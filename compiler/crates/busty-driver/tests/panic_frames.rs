@@ -48,6 +48,30 @@ fn compile(program: &str, dir: &Path, name: &str) -> PathBuf {
     out
 }
 
+/// The same program with one more variable set, for the arms a code path is
+/// chosen by: `BUSTY_DIRECT=off` keeps every item on the text path.
+fn compile_with(program: &str, dir: &Path, name: &str, key: &str, value: &str) -> PathBuf {
+    let path = dir.join(format!("{name}.rs"));
+    std::fs::write(&path, program).expect("the program is written out");
+    let out = dir.join("program");
+    let built = Command::new(env!("CARGO_BIN_EXE_bustc"))
+        .current_dir(dir)
+        .env(key, value)
+        .arg("--edition")
+        .arg("2021")
+        .arg(format!("{name}.rs"))
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .expect("this compiler runs");
+    assert!(
+        built.status.success(),
+        "`{name}` compiles with {key}={value}: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    out
+}
+
 /// The same program through the toolchain's own rustc, in a directory of its own
 /// so the two compilers write the same file name.
 fn reference(program: &str, dir: &Path, name: &str) -> PathBuf {
@@ -207,5 +231,32 @@ fn a_formatted_message_keeps_the_frame_around_it() {
         "formatted",
         "thread 'main' (<tid>) panicked at formatted.rs:4:5:",
         Message::Exact("n is 3 and len 1"),
+    );
+}
+
+/// The direct builder reports the same frame the text path does for the same
+/// program.
+///
+/// `BUSTY_DIRECT=off` keeps every item on the write-and-parse-back path; the
+/// default lets the builder carry a body that holds a run-time check. Both arms
+/// are this compiler, so the rustc comparison above cannot see a difference
+/// between them: a place the builder dropped, one it put on the wrong statement,
+/// or a check it emitted with the wrong call shape leaves one arm naming a place
+/// and the other not, and only this test fails.
+#[test]
+fn the_direct_builder_frames_its_checks_like_the_text_path() {
+    const PROGRAM: &str = "fn at(a: &[u64], i: usize) -> u64 {\n    a[i]\n}\n\nfn main() {\n    let a = [1u64, 2, 3];\n    let live = at(&a, 7);\n    if live == 0 {\n        return;\n    }\n}\n";
+    let dir = scratch("direct-arm");
+    // One file name, two directories: the frame is the file's, so the arms are
+    // only comparable when both compilers see `arm.rs`.
+    let carried = run(&compile(PROGRAM, &dir.join("ours"), "arm"));
+    let text = run(&compile_with(PROGRAM, &dir.join("theirs"), "arm", "BUSTY_DIRECT", "off"));
+    assert_eq!(carried.status.code(), Some(101), "the index panic is a panic: {}", String::from_utf8_lossy(&carried.stderr));
+    assert_eq!(carried.status.code(), text.status.code(), "both arms refuse the same way");
+    assert_eq!(masked(&carried.stderr), masked(&text.stderr), "the frame and the message are the text path's");
+    assert!(
+        frame_line(&carried.stderr).contains("arm.rs:2:6"),
+        "the frame names the bracket: {}",
+        frame_line(&carried.stderr)
     );
 }

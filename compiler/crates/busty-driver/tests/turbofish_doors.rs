@@ -89,8 +89,9 @@ fn shapes(pos: Position) -> &'static [Shape] {
 /// The programs that must compile: a written instantiation is what a generic
 /// function's turbofish is for, and `None::<T>` is what the option's is for. These
 /// are the over-refusal direction of the same rule — a door that asks it too
-/// eagerly turns a program rustc accepts into a refusal, and `&g::<u8>` is
-/// already that (`E0618`, unpicked here) — so the shapes this build answers
+/// eagerly turns a program rustc accepts into a refusal, and `&g::<u8>` and
+/// `E::<u8>::V(1)` were that (`E0618` and the function-item sentence) until their
+/// own doors read the list as the one it is — so the shapes this build answers
 /// correctly are pinned to stay answered.
 const LEGAL: &[Shape] = &[
     shape("a generic function, bound to a name", "fn g<T>(v: T) -> T { v }", &["let h = g::<u8>;", "println!(\"{}\", h(1));"]),
@@ -100,6 +101,13 @@ const LEGAL: &[Shape] = &[
     shape("an empty option, sent a method", "", &["let b = None::<u8>.is_none();", "println!(\"{}\", b);"]),
     shape("a unit variant at the enum's written payload", "#[derive(Debug)] enum E<T> { V(T), N }", &["let e: E<u8> = E::N;", "println!(\"{:?}\", e);"]),
     shape("a struct literal at a written payload", "struct S<T> { x: T }", &["let s = S::<u8> { x: 1 };", "println!(\"{}\", s.x);"]),
+    // The two shapes that were refused by their own doors on a program rustc
+    // accepts (`E0618` and a function-item sentence), and the constructor
+    // spelling beside the variant one, which shared the refused door.
+    shape("a reference to a generic function item, called", "fn g<T>(v: T) -> T { v }", &["let h = &g::<u8>;", "println!(\"{}\", h(1));"]),
+    shape("a reference to a plain function item, called", "fn h(v: u8) -> u8 { v }", &["let p = &h;", "println!(\"{}\", p(1));"]),
+    shape("a variant at the enum's written payload, constructed", "enum E<T> { V(T) }", &["let e = E::<u8>::V(1);", "println!(\"{}\", match e { E::V(x) => x });"]),
+    shape("a tuple struct at the struct's written payload", "struct S<T>(T);", &["let s = S::<u8>(1);", "println!(\"{}\", s.0);"]),
 ];
 
 fn program(shape: &Shape) -> String {

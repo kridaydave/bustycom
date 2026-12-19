@@ -8,6 +8,7 @@
 //! budget row it is allowed (see `docs/busty-compiler-architecture.md`).
 
 use std::fmt;
+use std::sync::OnceLock;
 
 /// A byte offset into one source file.
 pub type BytePos = u32;
@@ -60,12 +61,55 @@ pub struct SourceFile {
     /// Set by [`SourceMap::drop_text`]. An empty `src` a scan reads then means the
     /// file's text is gone, which is not the same answer as a file that was empty.
     pub dropped: bool,
+    /// Byte offset of the first character of every line, starting with the 0 of
+    /// line 1, built on the first [`SourceFile::line_column`] call and dropped
+    /// with the text. A run-time check site asks for its place, and a crate that
+    /// puts everything in one file asks thousands of times: a line table turns
+    /// each question into a binary search over the file's lines instead of a walk
+    /// over its bytes from byte 0.
+    lines: OnceLock<Vec<u32>>,
 }
 
 impl SourceFile {
     pub fn text(&self, span: Span) -> Option<&str> {
         let text = self.src.get(span.lo as usize..span.hi() as usize)?;
         Some(text)
+    }
+
+    /// The 1-based line and the 1-based character column of a byte offset.
+    ///
+    /// An offset that is not a character boundary has no position in the text, and
+    /// answers the first line's first column rather than a column inside a
+    /// character.
+    pub fn line_column(&self, offset: usize) -> (u32, u32) {
+        let text = &self.src;
+        let offset = offset.min(text.len());
+        if !text.is_char_boundary(offset) {
+            return (1, 1);
+        }
+        let starts = self.line_starts();
+        let line = starts.partition_point(|start| *start as usize <= offset);
+        let line_start = starts[line - 1] as usize;
+        let column = text[line_start..offset].chars().count() as u32 + 1;
+        (line as u32, column)
+    }
+
+    /// The byte offset of every line's first character. One `u32` per line, and
+    /// the scan that fills it touches each byte of the file once for the life of
+    /// the file — a file whose spans are never located pays nothing.
+    fn line_starts(&self) -> &[u32] {
+        self.lines.get_or_init(|| {
+            let mut starts = Vec::new();
+            starts.push(0);
+            starts.extend(self.src.match_indices('\n').map(|(at, _)| at as u32 + 1));
+            starts.shrink_to_fit();
+            starts
+        })
+    }
+
+    /// Capacity the line table holds, for the source map's resident rows.
+    fn line_index_bytes(&self) -> u64 {
+        self.lines.get().map(|starts| vec_capacity_bytes(starts)).unwrap_or(0)
     }
 }
 
@@ -86,7 +130,12 @@ impl SourceMap {
         if self.files.len() >= u16::MAX as usize {
             return None;
         }
-        self.files.push(SourceFile { name: name.into(), src: src.into(), dropped: false });
+        self.files.push(SourceFile {
+            name: name.into(),
+            src: src.into(),
+            dropped: false,
+            lines: OnceLock::new(),
+        });
         Some(FileId((self.files.len() - 1) as u16))
     }
 
@@ -129,6 +178,9 @@ impl SourceMap {
         if let Some(f) = self.files.get_mut(file.0 as usize) {
             f.src.clear();
             f.src.shrink_to_fit();
+            // The line table describes text this file no longer holds; keeping it
+            // would answer a later locate where the text is gone.
+            f.lines.take();
             f.dropped = true;
         }
     }
@@ -152,7 +204,10 @@ impl SourceMap {
 
 impl Footprint for SourceMap {
     fn resident_bytes(&self) -> u64 {
-        self.files.iter().map(|f| (f.name.len() + f.src.len()) as u64).sum()
+        self.files
+            .iter()
+            .map(|f| (f.name.len() + f.src.len()) as u64 + f.line_index_bytes())
+            .sum()
     }
 }
 
@@ -201,6 +256,53 @@ mod tests {
         let b = Span::new(file, 10, 4);
         assert_eq!(a.to(b).width, 14);
         assert_eq!(map.get(file).unwrap().text(a), Some("fn m"));
+    }
+
+    /// The answer a walk from byte 0 gives, which the table must agree with at
+    /// every offset: the definition the compiler had before the table existed.
+    fn by_scan(text: &str, offset: usize) -> (u32, u32) {
+        let upto = text.get(..offset.min(text.len())).unwrap_or("");
+        let line = upto.matches('\n').count() as u32 + 1;
+        let line_start = upto.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        (line, upto[line_start..].chars().count() as u32 + 1)
+    }
+
+    #[test]
+    fn a_line_table_answers_every_offset_the_way_a_scan_does() {
+        let src = "fn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n\nfn b() {}\n";
+        let mut map = SourceMap::new();
+        let file = map.add("a.rs", src).unwrap();
+        let f = map.get(file).unwrap();
+        for offset in 0..=src.len() {
+            assert_eq!(f.line_column(offset), by_scan(src, offset), "offset {offset}");
+        }
+        // Past the end clamps to the last line's end rather than refusing.
+        assert_eq!(f.line_column(src.len() + 40), by_scan(src, src.len() + 40));
+        assert_eq!(f.line_column(0), (1, 1));
+        assert_eq!(f.line_column(16), (2, 5), "the first byte of `let` is column 5");
+    }
+
+    #[test]
+    fn a_column_counts_characters_not_bytes() {
+        let src = "let s = \"\u{e9}\u{e9}\";\nlet t = 2;\n";
+        let mut map = SourceMap::new();
+        let file = map.add("a.rs", src).unwrap();
+        let f = map.get(file).unwrap();
+        // Each `é` is two bytes and one column: the offset after both is column 12.
+        let after = "let s = \"".len() + 4;
+        assert_eq!(f.line_column(after), (1, 12));
+        // An offset inside a character has no place in the text.
+        assert_eq!(f.line_column("let s = \"".len() + 1), (1, 1));
+    }
+
+    #[test]
+    fn a_dropped_file_forgets_the_lines_it_inferred() {
+        let mut map = SourceMap::new();
+        let file = map.add("a.rs", "let a = 1;\nlet b = 2;\n").unwrap();
+        assert_eq!(map.get(file).unwrap().line_column(11), (2, 1));
+        map.drop_text(file);
+        // The text is gone, so the second line is not a place this file has.
+        assert_eq!(map.get(file).unwrap().line_column(11), (1, 1));
     }
 
     #[test]

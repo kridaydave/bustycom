@@ -34,7 +34,11 @@ use busty_store::{FieldName, FloatTy, IntTy};
 /// the reader wrote rather than naming a chain that is not there.
 pub(crate) const LET_CHAIN_OR_REFUSAL: &str = "a `||` operator beside a `let` in a condition";
 
-const MAX_EXPR_DEPTH: usize = 256;
+/// 2,048, and `MAX_EXPR_DEPTH` in the `syn` front end carries the measurement behind
+/// it: the walk builds a 3,328-term chain and aborts at 3,584 on the driver's 64 MiB
+/// stack, so this is the guard 1.6x under that ceiling and 1.44x above the deepest
+/// rung the portable ladder generates.
+const MAX_EXPR_DEPTH: usize = 2048;
 /// The deepest block this build parses before refusing it (mirrors `MAX_BLOCK_DEPTH`).
 const MAX_BLOCK_DEPTH: usize = 12;
 
@@ -1171,42 +1175,8 @@ impl<'a> Parser<'a> {
         while !self.at_close_angle() && !self.at_eof() {
             if self.cur().kind == Kind::Lifetime {
                 self.bump();
-            } else if self.cur().kind == Kind::Open(Delim::Brace) {
-                let block = self.block_expr()?;
-                let tail = match &block.kind {
-                    ExprKind::Block(body) if body.stmts.is_empty() => body.tail.as_ref(),
-                    _ => None,
-                };
-                let folded = tail.and_then(|tail| const_arg_from_tree(tail));
-                match folded {
-                    Some(expr) => args.push(TySrc::ConstExpr(Box::new(expr))),
-                    None => {
-                        return Err(Refusal {
-                            span: block.span,
-                            message: "a const argument this build cannot read".to_owned(),
-                        })
-                    }
-                }
-            } else if self.starts_const_arg() {
-                // A constant written without braces: `Cell::<Mark, 3>::filled(…)`.
-                // `syn` classifies a literal as `GenericArgument::Const` by its
-                // leading token and everything else as a type, so this test is
-                // the same test, and the tree built here is the tree
-                // `const_arg_src` builds: a bare integer literal is
-                // `TySrc::Const`, every other spelling goes through the folder.
-                let expr = self.unary()?;
-                match &expr.kind {
-                    ExprKind::Int { value, .. } => match u64::try_from(value.get()) {
-                        Ok(value) => args.push(TySrc::Const(value)),
-                        Err(_) => return Err(Refusal { span: expr.span, message: "a constant this build cannot hold".to_owned() }),
-                    },
-                    _ => match const_arg_from_tree(&expr) {
-                        Some(folded) => args.push(TySrc::ConstExpr(Box::new(folded))),
-                        None => {
-                            return Err(Refusal { span: expr.span, message: "a const argument this build cannot read".to_owned() })
-                        }
-                    },
-                }
+            } else if self.at_open(Delim::Brace) || self.starts_const_arg() {
+                args.push(self.const_arg()?);
             } else {
                 args.push(self.ty()?);
             }
@@ -1218,12 +1188,47 @@ impl<'a> Parser<'a> {
         Ok(args)
     }
 
+    /// One constant argument: `{ expr }` read whole for the folder, or a constant
+    /// written without braces (`Cell::<Mark, 3>::filled(…)`). `syn` classifies a
+    /// literal as `GenericArgument::Const` by its leading token and everything
+    /// else as a type, so this is the same test, and the tree built here is the
+    /// tree `const_arg_src` builds: a bare integer or `bool` literal is
+    /// `TySrc::Const`, every other spelling goes through the folder.
+    fn const_arg(&mut self) -> Result<TySrc, Refusal> {
+        if self.at_open(Delim::Brace) {
+            let block = self.block_expr()?;
+            let tail = match &block.kind {
+                ExprKind::Block(body) if body.stmts.is_empty() => body.tail.as_ref(),
+                _ => None,
+            };
+            return match tail.and_then(|tail| const_arg_from_tree(tail)) {
+                Some(folded) => Ok(TySrc::ConstExpr(Box::new(folded))),
+                None => Err(Refusal { span: block.span, message: "a const argument this build cannot read".to_owned() }),
+            };
+        }
+        let expr = self.unary()?;
+        match &expr.kind {
+            ExprKind::Int { value, .. } => match u64::try_from(value.get()) {
+                Ok(value) => Ok(TySrc::Const(value)),
+                Err(_) => Err(Refusal { span: expr.span, message: "a constant this build cannot hold".to_owned() }),
+            },
+            ExprKind::Bool(value) => Ok(TySrc::Const(u64::from(*value))),
+            _ => match const_arg_from_tree(&expr) {
+                Some(folded) => Ok(TySrc::ConstExpr(Box::new(folded))),
+                None => Err(Refusal { span: expr.span, message: "a const argument this build cannot read".to_owned() }),
+            },
+        }
+    }
+
     /// Whether the token at `pos` begins a const argument in `syn`'s grammar: an
-    /// integer literal, or `-`/`!` in front of one or in front of a name. A bare
-    /// name is a type argument on both sides (which of a type and a const
-    /// parameter it names is the scope's answer, not the parser's), a `{ … }`
-    /// block is the arm above, and the literals `syn` does not fold into a
-    /// constant (`true`, `'a'`, a string) are refused by `syn` too.
+    /// integer or `bool` literal, or `-`/`!` in front of one or in front of a
+    /// name. A bare name is a type argument on both sides (which of a type and a
+    /// const parameter it names is the scope's answer, not the parser's), a
+    /// `{ … }` block is the arm above, and the literals `syn` does not fold into
+    /// a constant (`'a'`, a string) are refused by `syn` too. `true`/`false` are
+    /// keywords this lexer carries as identifiers, so they are named here or they
+    /// reach `ty()` as a type called `true` — which is the wrong refusal for a
+    /// spelling `syn` reads as a constant.
     fn starts_const_arg(&self) -> bool {
         fn foldable(p: &Parser<'_>, at: usize) -> bool {
             match p.tokens.get(at).map(|t| t.kind) {
@@ -1233,6 +1238,7 @@ impl<'a> Parser<'a> {
         }
         match self.cur().kind {
             Kind::Int => true,
+            Kind::Ident => matches!(self.text(self.cur()), "true" | "false"),
             Kind::Punct => matches!(self.text(self.cur()), "-" | "!") && foldable(self, self.pos + 1),
             _ => false,
         }
@@ -2835,6 +2841,11 @@ impl<'a> Parser<'a> {
             while !self.at_close_angle() && !self.at_eof() {
                 if self.cur().kind == Kind::Lifetime {
                     self.bump();
+                } else if self.at_open(Delim::Brace) || self.starts_const_arg() {
+                    // The same argument list a turbofish writes, read the same
+                    // way: `let a: Arr<3>` names a const argument, and reading
+                    // the slot as a type would refuse a spelling `syn` parses.
+                    list.push(self.const_arg()?);
                 } else {
                     list.push(self.ty()?);
                 }

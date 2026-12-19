@@ -1,0 +1,10 @@
+[package]
+name = "type_macro_field_in_a_module"
+version = "0.0.0"
+edition = "2021"
+
+[[bin]]
+name = "type_macro_field_in_a_module"
+path = "src/main.rs"
+
+[workspace]

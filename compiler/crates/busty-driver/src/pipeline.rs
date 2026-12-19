@@ -21,6 +21,12 @@
 //! that adds the retention, in the run's own artifact, rather than a year later in
 //! a profile.
 //!
+//! Each boundary also carries a clock: `us`, microseconds since the run started,
+//! and `dur_us`, the microseconds since the boundary before it. The memory columns
+//! answer what a phase holds; without these two, no artifact in the repo answered
+//! what a phase *cost*, and a wall regression had to be bisected from outside the
+//! compiler.
+//!
 //! What the stamps are *not* is a monotone series. `VmHWM` reads as a high-water
 //! mark, but the kernel lowers it when reclaim runs (`reset_mm_hiwater_rss`), so a
 //! reading can come in under the one before it — this test caught exactly that on
@@ -3076,6 +3082,15 @@ const CORE_SLICE: &str = r#"    pub mod slice {
             at: usize,
         }
 
+        /// `core::slice::IterMut`: the name rustc gives a mutable slice walk. This
+        /// build writes a mutable walk as a `for` loop over `&mut v` rather than as
+        /// a value, so the type exists for the positions that *name* it — a
+        /// signature, a marker `impl` — and `syn`'s `impl TrivialDrop for
+        /// slice::IterMut<'_, T>` is exactly such a position.
+        pub struct IterMut<'a, T> {
+            at: usize,
+        }
+
         impl<'a, T> Iter<'a, T> {
             /// The rest of the slice: what `as_str` is to `Chars`.
             pub fn as_slice(&self) -> &'a [T] {
@@ -3410,6 +3425,12 @@ pub struct Map<I, F> {
 /// `core::iter::Cloned`: rustc's `cloned` adapter, a walk over `&T` items that
 /// hands `T`.
 pub struct Cloned<I> {
+}
+/// `core::iter::Empty`: rustc's `empty()`, a walk that yields nothing. A name a
+/// crate holds in a signature or a marker `impl` (`syn`'s `impl TrivialDrop for
+/// iter::Empty<T>`); the value itself is `core::iter::empty()`, which answers the
+/// sequence model's empty vector.
+pub struct Empty<T> {
 }
 /// `core::iter::Copied`: rustc's `copied` adapter, a walk over `&T` items that
 /// hands `T` where the element is copyable rather than cloneable.
@@ -5547,6 +5568,15 @@ impl Phase {
 #[derive(Clone, Debug)]
 pub struct Stamp {
     pub phase: Phase,
+    /// Microseconds from the run's start to this boundary, taken before the
+    /// boundary's own readings. A phase's own time is this row minus the one
+    /// above it.
+    pub us: u64,
+    /// Microseconds since the previous boundary, measured so that no phase is
+    /// charged for a boundary's instrument: returning the burst's freed pages and
+    /// reading `/proc/self/status` sit between this boundary and the next one's
+    /// start, not inside either phase.
+    pub dur_us: u64,
     /// `VmHWM` in kB: the kernel's peak resident set for this process.
     pub vm_hwm_kb: u64,
     /// `VmRSS` in kB: what happened to be resident when the phase ended.
@@ -5597,17 +5627,30 @@ pub struct PhaseStamps {
     /// says what the process was carrying when the boundary was crossed, which is
     /// the number a peak is made of.
     pub heap: Vec<crate::accounting::Reading>,
+    /// When the run began, for the stamps' time column. Set when the run asks for
+    /// stamps at all, so a run that asked for none pays no clock read.
+    started: Option<std::time::Instant>,
+    /// When the last boundary's readings finished, which is where the next one's
+    /// `dur_us` starts from.
+    marked: Option<std::time::Instant>,
 }
 
 impl PhaseStamps {
     /// The stamps a run was asked for, if it was asked at all.
     pub fn from_env() -> PhaseStamps {
+        let path = std::env::var_os("BUSTY_PHASE_STAMPS").map(PathBuf::from);
+        // The clock starts when the run does, so the first phase's row is its own
+        // extent rather than a zero, and a run that asked for no stamps reads no
+        // clock at all.
+        let at = path.as_ref().map(|_| std::time::Instant::now());
         PhaseStamps {
             stamps: Vec::new(),
-            path: std::env::var_os("BUSTY_PHASE_STAMPS").map(PathBuf::from),
+            path,
             stop: None,
             prelude_rows: None,
             heap: Vec::new(),
+            started: at,
+            marked: at,
         }
     }
 
@@ -5623,6 +5666,9 @@ impl PhaseStamps {
     /// the phase did to the code being compiled. The prelude's own rows are
     /// carried beside the reading and printed once, so nothing is merely dropped.
     pub fn stamp(&mut self, phase: Phase, store: &Store, preludes: &[busty_span::FileId]) {
+        let at = std::time::Instant::now();
+        let started = *self.started.get_or_insert(at);
+        let dur_us = self.marked.map(|mark| at.duration_since(mark).as_micros() as u64).unwrap_or(0);
         // Return the burst's freed pages before reading: a stamp taken over
         // glibc's retained arenas prices the largest transient tree, not the
         // structure this boundary holds (see `crate::trim_heap`).
@@ -5634,10 +5680,18 @@ impl PhaseStamps {
         if prelude != (0, 0, 0) {
             self.prelude_rows = Some(prelude);
         }
-        self.stamps.push(Stamp { phase, vm_hwm_kb, vm_rss_kb, counts: program });
+        self.stamps.push(Stamp {
+            phase,
+            us: at.duration_since(started).as_micros() as u64,
+            dur_us,
+            vm_hwm_kb,
+            vm_rss_kb,
+            counts: program,
+        });
         if crate::accounting::enabled() {
             self.heap.push(crate::accounting::boundary(phase.name()));
         }
+        self.marked = Some(std::time::Instant::now());
     }
 
     /// Write the run's readings as one JSON object. Called on every path out of
@@ -5659,6 +5713,9 @@ impl PhaseStamps {
             json_string(&input.map(|p| p.display().to_string()).unwrap_or_default())
         ));
         json.push_str("  \"units\": \"kB; VmHWM and VmRSS from /proc/self/status\",\n");
+    json.push_str(
+        "  \"time\": \"us; `us` is microseconds from the run's start to the boundary, `dur_us` the microseconds since the previous boundary, both taken around a boundary's own readings so no phase is charged for one\",\n",
+    );
         json.push_str(
             "  \"counts\": \"the program's own store rows; the synthesised prelude's are excluded and reported as prelude_rows\",\n",
         );
@@ -5677,8 +5734,10 @@ impl PhaseStamps {
     json.push_str("  \"stamps\": [\n");
         for (i, stamp) in self.stamps.iter().enumerate() {
             json.push_str(&format!(
-                "    {{\"phase\": \"{}\", \"vm_hwm_kb\": {}, \"vm_rss_kb\": {}, \"defs\": {}, \"hir\": {}, \"bodies\": {}}}",
+                "    {{\"phase\": \"{}\", \"us\": {}, \"dur_us\": {}, \"vm_hwm_kb\": {}, \"vm_rss_kb\": {}, \"defs\": {}, \"hir\": {}, \"bodies\": {}}}",
                 stamp.phase.name(),
+                stamp.us,
+                stamp.dur_us,
                 stamp.vm_hwm_kb,
                 stamp.vm_rss_kb,
                 stamp.counts.defs,
@@ -6503,8 +6562,8 @@ impl Session {
             // empty name and no position, which is what rustc emits for one.
             return busty_diag::Located::default();
         };
-        let (line, column) = line_column(&file.src, span.lo as usize);
-        let (line_end, column_end) = line_column(&file.src, span.hi() as usize);
+        let (line, column) = file.line_column(span.lo as usize);
+        let (line_end, column_end) = file.line_column(span.hi() as usize);
         busty_diag::Located {
             file_name: file.name.clone(),
             line_start: line,
@@ -6552,15 +6611,6 @@ impl Session {
         }
         Ok(())
     }
-}
-
-/// The 1-based line and the 1-based character column of a byte offset.
-fn line_column(text: &str, offset: usize) -> (u32, u32) {
-    let upto = text.get(..offset.min(text.len())).unwrap_or("");
-    let line = upto.matches('\n').count() as u32 + 1;
-    let line_start = upto.rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let column = upto[line_start..].chars().count() as u32 + 1;
-    (line, column)
 }
 
 /// Compile one invocation. Returns rustc's status for it.
@@ -15450,7 +15500,15 @@ mod tests {
         let inv = inv_for(&path, "--emit=link");
         let mut s = session_with(&inv);
         let stamp_path = std::env::temp_dir().join(format!("bustc-stamps-{}.json", std::process::id()));
-        s.stamps = PhaseStamps { stamps: Vec::new(), path: Some(stamp_path.clone()), stop: None, prelude_rows: None, heap: Vec::new() };
+        s.stamps = PhaseStamps {
+            stamps: Vec::new(),
+            path: Some(stamp_path.clone()),
+            stop: None,
+            prelude_rows: None,
+            heap: Vec::new(),
+            started: None,
+            marked: None,
+        };
         assert_eq!(compile(&inv, &mut s), Status::Success);
         let text = std::fs::read_to_string(&stamp_path).expect("the run wrote its stamps");
         let _ = std::fs::remove_file(&stamp_path);
@@ -15485,6 +15543,29 @@ mod tests {
         // Not a monotone series: the kernel lowers VmHWM when reclaim runs. What
         // must hold is that every reading is a reading.
         assert!(s.stamps.stamps.iter().all(|stamp| stamp.vm_rss_kb > 0), "a zero reading is a stamp that never happened");
+        // The time column is a clock, so it can be read for a phase's share: the
+        // clock only moves forward, the last row is the run's wall, and the phase
+        // rows add up to it. A column that were a placeholder would fail one.
+        let stamps = &s.stamps.stamps;
+        assert!(
+            stamps.windows(2).all(|pair| pair[0].us <= pair[1].us),
+            "a boundary was reached before the one above it"
+        );
+        assert!(stamps.last().is_some_and(|last| last.us > 0), "the run took no time at all");
+        // The rows between the first boundary and the last do not sum to the span
+        // exactly, and the difference is the instrument's own cost: each boundary
+        // returns the burst's freed pages and reads `/proc`, and those readings sit
+        // between two `dur_us` marks rather than inside either. A phase row is
+        // therefore the phase and never the report, and the report stays small
+        // enough to be one.
+        assert_eq!(stamps[0].dur_us, 0, "the first boundary had nothing before it to measure");
+        let summed: u64 = stamps.iter().map(|stamp| stamp.dur_us).sum();
+        let span = stamps.last().unwrap().us - stamps[0].us;
+        let report = span.saturating_sub(summed);
+        assert!(
+            report <= 2_000 * stamps.len() as u64,
+            "the stamps cost {report} us of a {span} us run: that is the instrument, not the phases"
+        );
     }
 
     /// A body asked for again inside the window is a lookup: this is the shape a

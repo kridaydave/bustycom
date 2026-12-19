@@ -2445,6 +2445,130 @@ pub fn from(kind: ErrorKind) -> Error {
 Error { code: kind.code(), raw: 0 }
 }
 }
+/// `std::io::BufRead`: a reader that hands out the bytes it has buffered, and the
+/// one thing a caller may then say about them, how many it has used.
+///
+/// rustc's trait is `BufRead: Read` and provides `read_until`, `read_line`,
+/// `lines` and `split` on top of the two below; this build writes no provided
+/// method body, so the supertrait and the two required methods are the surface,
+/// and a call to a provided one is refused by name rather than answered.
+pub trait BufRead: Read {
+fn fill_buf(&mut self) -> Result<&[u8]>;
+fn consume(&mut self, amt: usize);
+}
+/// `std::io::BufReader<R>`: rustc's buffered reader over a `Read`, with the same
+/// fields — the reader, the buffer, and the two cursors that say which part of
+/// the buffer a `fill_buf` hands out.
+///
+/// rustc allocates the buffer at the capacity it was built with on the first
+/// read; this one allocates that length up front, because the first read is the
+/// only one that needs it and a buffer that grows would have to be resized while
+/// the caller holds the slice it handed out.
+pub struct BufReader<R> {
+inner: R,
+buf: Vec<u8>,
+pos: usize,
+cap: usize,
+}
+impl<R: Read> BufReader<R> {
+/// rustc's `DEFAULT_BUF_SIZE`, which `new` asks for.
+pub fn new(inner: R) -> BufReader<R> {
+BufReader::with_capacity(8192, inner)
+}
+pub fn with_capacity(capacity: usize, inner: R) -> BufReader<R> {
+let mut buf: Vec<u8> = Vec::new();
+let mut i = 0;
+while i < capacity {
+buf.push(0u8);
+i += 1;
+}
+BufReader { inner, buf, pos: 0, cap: 0 }
+}
+pub fn get_ref(&self) -> &R {
+&self.inner
+}
+pub fn get_mut(&mut self) -> &mut R {
+&mut self.inner
+}
+pub fn into_inner(self) -> R {
+self.inner
+}
+pub fn capacity(&self) -> usize {
+self.buf.len()
+}
+/// The bytes the buffer holds and has not handed out: rustc's `buffer`.
+pub fn buffer(&self) -> &[u8] {
+&self.buf[self.pos..self.cap]
+}
+/// Refill an empty buffer, and answer how many bytes are buffered after it. A
+/// read of zero is the end of the stream and leaves the buffer empty, so the
+/// next caller sees the same zero.
+fn fill(&mut self) -> Result<usize> {
+if self.pos < self.cap {
+return Ok(self.cap - self.pos);
+}
+let n = match self.inner.read(&mut self.buf[..]) {
+Ok(n) => n,
+Err(error) => return Err(error),
+};
+self.pos = 0;
+self.cap = n;
+Ok(n)
+}
+}
+impl<R: Read> Read for BufReader<R> {
+fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+// A caller's buffer at least as large as ours reads straight through, which is
+// rustc's own shortcut: buffering a full-size read only copies it once more.
+if self.pos == self.cap && buf.len() >= self.buf.len() {
+return self.inner.read(buf);
+}
+let filled = match self.fill() {
+Ok(n) => n,
+Err(error) => return Err(error),
+};
+let mut n = filled;
+if n > buf.len() {
+n = buf.len();
+}
+let mut i = 0;
+while i < n {
+buf[i] = self.buf[self.pos + i];
+i += 1;
+}
+self.pos += n;
+Ok(n)
+}
+}
+impl<R: Read> BufRead for BufReader<R> {
+fn fill_buf(&mut self) -> Result<&[u8]> {
+match self.fill() {
+Ok(_) => Ok(&self.buf[self.pos..self.cap]),
+Err(error) => Err(error),
+}
+}
+fn consume(&mut self, amt: usize) {
+let mut n = amt;
+if n > self.cap - self.pos {
+n = self.cap - self.pos;
+}
+self.pos += n;
+}
+}
+impl<R: Read + Seek> Seek for BufReader<R> {
+fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+// The bytes already buffered are the ones a relative seek must give back, which
+// is why rustc discards the buffer and corrects a `Current` by its length.
+let buffered = self.cap - self.pos;
+self.pos = 0;
+self.cap = 0;
+let asked = match pos {
+SeekFrom::Current(n) => SeekFrom::Current(n - (buffered as i64)),
+other => other,
+};
+self.inner.seek(asked)
+}
+}
 }
 "#),
     // fs
@@ -3763,6 +3887,50 @@ crate::core::fmt::Result::Ok(())
 }
 }
 impl crate::core::error::Error for ParseFloatError {}
+/// `std::str::ParseBoolError`: what a bool `parse` answers when the text is
+/// neither `true` nor `false`. rustc's is a unit struct, and its `Debug` is the
+/// type's own name while its `Display` is the sentence — which is the pair an
+/// enum that carries one by value (`csv`'s `DeserializeErrorKind::ParseBool`)
+/// derives over and prints.
+pub struct ParseBoolError;
+impl Clone for ParseBoolError {
+fn clone(&self) -> ParseBoolError {
+ParseBoolError
+}
+}
+impl PartialEq for ParseBoolError {
+fn eq(&self, other: &ParseBoolError) -> bool {
+let _ = other;
+true
+}
+}
+impl Eq for ParseBoolError {}
+impl crate::core::fmt::Debug for ParseBoolError {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str("ParseBoolError")
+}
+}
+impl crate::core::fmt::Display for ParseBoolError {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str("provided string was not `true` or `false`")
+}
+}
+impl crate::core::error::Error for ParseBoolError {}
+/// `impl FromStr for bool`: rustc's, which reads exactly `true` and `false` and
+/// nothing else — `True` is the error, not a spelling of `true` — and is what
+/// makes `"false".parse::<bool>()` answer `Result<bool, ParseBoolError>` instead
+/// of the width parse `parse` falls back to for a target this build has no impl
+/// for.
+impl FromStr for bool {
+type Err = ParseBoolError;
+fn from_str(s: &str) -> Result<bool, ParseBoolError> {
+match s {
+"true" => Result::Ok(true),
+"false" => Result::Ok(false),
+_ => Result::Err(ParseBoolError),
+}
+}
+}
 /// The decimal-to-binary conversion behind `str::parse` into a float.
 ///
 /// rustc's `parse` is correctly rounded: the decimal text is read as the exact
@@ -7046,7 +7214,9 @@ pub fn names_primitive_modules<'a>(texts: impl Iterator<Item = &'a str>) -> bool
 /// test, so `IntoIter` and `ExactSizeIterator` do not keep a module that declares
 /// neither. A crate that never writes it parses nothing of the module.
 pub fn names_slice_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
-    texts.into_iter().any(|text| code_names(text, "Iter"))
+    texts
+        .into_iter()
+        .any(|text| code_names(text, "Iter") || code_names(text, "IterMut"))
 }
 
 /// Whether the crate writes `Any`, the trait `core::any` is named for.
