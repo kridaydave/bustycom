@@ -8081,6 +8081,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 inv.lints,
                 &refused_consts,
                 &[s.prelude_file, s.core_file].into_iter().flatten().collect::<Vec<_>>(),
+                // An instantiation is not the place a declaration's promise is
+                // asked: the body is checked once, open, before its objects, and
+                // anything this check would record is already recorded there.
+                &mut Vec::new(),
             );
             {
                 let attempt_diags = std::mem::replace(&mut s.diags, std::mem::take(&mut saved_diags));
@@ -9816,8 +9820,20 @@ fn metadata_image(
     // cannot spell, including an associated type the floor cannot answer. A
     // trait's *provided* method is left out too: its body is the declaration's, and
     // a dependent that needs one keeps the refusal it has.
+    let shipped_trait_path = |trait_def: busty_store::DefId| res.item_path_of(store, trait_def);
     let self_token = |ty: Ty| -> Option<String> {
         match ty {
+            // An impl written on a **trait object** — `impl Display for dyn Expected + '_`.
+            // The object is the whole type rustc keys the impl on, markers included:
+            // `dyn Expected + Send` is not `dyn Expected`, so a row that dropped the
+            // markers would answer for a type the crate never implemented the trait for.
+            Ty::DynPointee { def, markers } | Ty::Dyn { def, mutable: false, owned: false, markers } => {
+                let path = match shipped_def(store, preludes, def) {
+                    true => shipped_trait_path(def),
+                    false => public_path(def),
+                }?;
+                Some(format!("dyn {path}{}", markers.suffix()))
+            }
             Ty::StrPointee => Some("str".to_owned()),
             Ty::String => Some("String".to_owned()),
             Ty::Bool => Some("bool".to_owned()),
@@ -9843,7 +9859,6 @@ fn metadata_image(
     // The path a program writes for a trait the floor declares: `Resolution::item_path_of`
     // keeps the shipped crate's own root name, which `module_name` drops — without it
     // `core::ops::Add` came back as a bare `Add` a dependent cannot resolve.
-    let shipped_trait_path = |trait_def: busty_store::DefId| res.item_path_of(store, trait_def);
     // Every impl of a trait the image can name, as a row of its own: an
     // obligation (`A: Into<B>`, `It: Iterator<Item = u8>`) is answered from the
     // impl and not from a method, and a row without the header's own trait
@@ -10907,18 +10922,60 @@ struct Job {
     chain: Vec<DefId>,
 }
 
+/// The statement tree a generic body is checked with, read back out of the source
+/// when the item pass deferred it.
+///
+/// `Err` is the reason the body cannot be checked at all, in the words a side
+/// file's withheld record keeps. A deferred body is re-parsed and expanded under
+/// the scope its item was lowered in; an eager one is already a tree.
+fn generic_body_ast(
+    s: &mut Session,
+    body_id: u32,
+    deferred: Option<busty_syntax::BodySpan>,
+    scope: Option<busty_syntax::MacroScope>,
+    body_cache: &mut BodyCache,
+) -> Result<BodyTree, &'static str> {
+    let Some(span) = deferred else {
+        return match s.bodies.get(body_id as usize).and_then(|slot| slot.as_ref()) {
+            Some(lowered) => Ok(lowered.ast.clone()),
+            None => Err("it has no statement tree"),
+        };
+    };
+    if body_cache.get(body_id).is_none() {
+        let Some(src) = s.sources.get(span.file).map(|file| file.src[span.lo as usize..span.hi as usize].to_owned()) else {
+            return Err("its text is not in this session");
+        };
+        let Some(parsed) = parse_deferred_body(span.file, &src, span.lo, &s.cfgs, &mut s.diags) else {
+            // The parser already said what it met at the byte it failed.
+            return Err("its text does not parse");
+        };
+        body_cache.insert(body_id, parsed);
+    }
+    let body = body_cache.get(body_id).expect("the body was parsed above");
+    s.expansion.set_scope(scope);
+    s.expansion.set_item_dir(None);
+    match s.expansion.expand_body(body, &mut s.diags) {
+        Some(expanded) => Ok(expanded),
+        None => Err("a macro in it did not expand"),
+    }
+}
+
 /// Carry every public generic function's body into the side file a dependent reads
 /// when it instantiates one.
 ///
 /// Three things have to be true before a body is carried, and each is checked here
 /// rather than at the dependent:
 ///
-/// * **It checks with its own parameters in place of the arguments.** A generic
-///   body is checked once per instantiation today and never as a declaration, so
-///   the body an image would carry does not otherwise exist. The check runs in a
+/// * **It checks with its own parameters in place of the arguments.** The item pass
+///   checks a generic body at each of its instantiations, and the walk at the end of
+///   this pass checks it once more with the declaration's parameters standing in for
+///   the arguments — that check is what a carried body is, and it is also the only
+///   place a bound the body needs and the signature does not promise is asked, so it
+///   is the same check `Checker::record_missing_bound` answers from. The check runs in a
 ///   scratch diagnostic bag: a body that does not pass is *withheld* by name and
-///   reason, never carried unchecked and never turned into an error in the crate
-///   that wrote it — the library builds either way, which is the point.
+///   reason, never carried unchecked — the library builds either way, which is the
+///   point. (A missing bound is the one answer that is not a scratch one: it refuses
+///   the crate, as it refuses rustc's.)
 /// * **The borrow checker accepts it** for the same reason: a carried body is one
 ///   a dependent will emit, so a template this build cannot borrow-check is not one
 ///   it can hand over.
@@ -10947,6 +11004,10 @@ fn carry_generic_bodies(
         "the crate's own body count must be read before the carry walk, not after it"
     );
     let mut file = busty_meta::BodyFile::default();
+    // What the open checks below found a declaration does not promise. One
+    // vector, drained per body, because a record is about a *parameter* and the
+    // def it belongs to is the body being checked.
+    let mut missing: Vec<busty_typeck::MissingBound> = Vec::new();
     let preludes: Vec<busty_span::FileId> = [s.prelude_file, s.core_file].into_iter().flatten().collect();
     // The path a local's type is spelled by: this crate's own published path for a
     // declared item, and nothing for a type the image does not publish — a body
@@ -10980,6 +11041,7 @@ fn carry_generic_bodies(
                 .map(|(def, path, self_ty)| (def, path, Some(self_ty))),
         )
         .collect();
+    let published: Vec<DefId> = candidates.iter().map(|(def, _, _)| *def).collect();
     for (def, path, self_ty) in candidates {
         if file.bodies.len() >= crate::carry::BODY_COUNT_CAP {
             file.withheld.push(busty_meta::WithheldBody {
@@ -11008,38 +11070,12 @@ fn carry_generic_bodies(
             withhold(&mut file, "it has no statement tree", &path);
             continue;
         };
-        let ast = match deferred {
-            Some(span) => {
-                if body_cache.get(body_id).is_none() {
-                    let Some(src) = s.sources.get(span.file).map(|file| file.src[span.lo as usize..span.hi as usize].to_owned()) else {
-                        withhold(&mut file, "its text is not in this session", &path);
-                        continue;
-                    };
-                    let Some(parsed) = parse_deferred_body(span.file, &src, span.lo, &s.cfgs, &mut s.diags) else {
-                        // The parser already said what it met at the byte it failed.
-                        withhold(&mut file, "its text does not parse", &path);
-                        continue;
-                    };
-                    body_cache.insert(body_id, parsed);
-                }
-                let body = body_cache.get(body_id).expect("the body was parsed above");
-                s.expansion.set_scope(scope);
-                s.expansion.set_item_dir(None);
-                match s.expansion.expand_body(body, &mut s.diags) {
-                    Some(expanded) => expanded,
-                    None => {
-                        withhold(&mut file, "a macro in it did not expand", &path);
-                        continue;
-                    }
-                }
+        let ast = match generic_body_ast(s, body_id, deferred, scope, body_cache) {
+            Ok(ast) => ast,
+            Err(why) => {
+                withhold(&mut file, why, &path);
+                continue;
             }
-            None => match s.bodies.get(body_id as usize).and_then(|slot| slot.as_ref()) {
-                Some(lowered) => lowered.ast.clone(),
-                None => {
-                    withhold(&mut file, "it has no statement tree", &path);
-                    continue;
-                }
-            },
         };
         // The declaration's own parameters stand in for the arguments: a body is
         // checked here once, against the abstract shape its library declared.
@@ -11057,7 +11093,9 @@ fn carry_generic_bodies(
             lints,
             refused_consts,
             &preludes,
+            &mut missing,
         );
+        report_missing_bounds(s, resolution, def, std::mem::take(&mut missing));
         // The abstract check's own first sentence is the reason, not a summary of
         // it: a dependent reads this text as "the statement that stopped it", and
         // "it does not check" sends its reader to look at the whole body.
@@ -11093,11 +11131,102 @@ fn carry_generic_bodies(
             Err(why) => withhold(&mut file, &why, &path),
         }
     }
+    // Every generic body rustc checks once, checked once. rustc asks the question
+    // whether or not anything instantiates the item — `fn dup<T>(o: Option<&T>)`
+    // is `E0277` in a crate that never calls it — and the open check is the only
+    // place a bound the body needs and the signature does not promise is asked at
+    // all: an instantiation answers every bound from its argument, so the question
+    // never comes up there. The published items above ran the check already; every
+    // other free generic function runs it here, and its diagnostics are dropped.
+    //
+    // Dropping them is the point. With a parameter open this build's vocabulary is
+    // not rustc's — a method on a parameter resolves differently, a shape it cannot
+    // name refuses by name — so a body the open check cannot *decide* is left to
+    // its instantiations, which still check it exactly as they did. The one answer
+    // that is not a vocabulary gap is a bound recorded by `record_missing_bound`,
+    // and that one becomes `E0277`.
+    for id in 0..s.store.defs.len() {
+        let def = id as DefId;
+        let Some(row) = s.store.defs.get(id) else { continue };
+        if row.kind != def_kind::FN || preludes.contains(&row.file) || published.contains(&def) {
+            continue;
+        }
+        // A method is left alone: its parameters are the `impl`'s as much as its
+        // own, and a bound reached through the impl's list is not one the
+        // declaration's rows alone can answer. Abstaining keeps a shape this check
+        // does not model from becoming a refusal.
+        if resolution.self_ty_of_method(def).is_some() {
+            continue;
+        }
+        let param_count = resolution.params(def).len() as u32;
+        if param_count == 0 {
+            continue;
+        }
+        let Some(&body_id) = body_of.get(&def) else { continue };
+        let Some((params, deferred, scope)) = s
+            .bodies
+            .get(body_id as usize)
+            .and_then(|slot| slot.as_ref())
+            .map(|lowered| (lowered.params.clone(), lowered.span, lowered.scope.clone()))
+        else {
+            continue;
+        };
+        let Ok(ast) = generic_body_ast(s, body_id, deferred, scope, body_cache) else { continue };
+        let args: Vec<Ty> = (0..param_count).map(Ty::Param).collect();
+        let mut scratch = Diags::new();
+        let _ = check_body(
+            &mut s.store,
+            resolution,
+            &ast,
+            &params,
+            body_id,
+            &args,
+            None,
+            &mut scratch,
+            lints,
+            refused_consts,
+            &preludes,
+            &mut missing,
+        );
+        report_missing_bounds(s, resolution, def, std::mem::take(&mut missing));
+    }
     // The instantiations the abstract checks asked for have no object in this
     // crate and no dependent to ask for one: a template's clone is the *dependent's*
     // to build.
     resolution.pending.clear();
     file
+}
+
+/// Turn the open check's records into rustc's `E0277`: `the trait bound `T: Clone`
+/// is not satisfied`.
+///
+/// One diagnostic per (parameter, trait) pair — two statements needing the same
+/// missing bound are one error in rustc too — at the span of the first statement
+/// that needed it, which is where rustc points.
+fn report_missing_bounds(
+    s: &mut Session,
+    resolution: &busty_resolve::Resolution,
+    def: DefId,
+    found: Vec<busty_typeck::MissingBound>,
+) {
+    let mut reported: Vec<(u32, DefId)> = Vec::new();
+    for record in found {
+        if reported.contains(&(record.param, record.trait_def)) {
+            continue;
+        }
+        reported.push((record.param, record.trait_def));
+        let name = resolution
+            .params(def)
+            .get(record.param as usize)
+            .map(|param| param.name.clone())
+            .unwrap_or_else(|| format!("T{}", record.param));
+        let trait_name = resolution.trait_name(&s.store, record.trait_def);
+        s.diags.error(
+            Code::TRAIT_NOT_IMPLEMENTED,
+            record.span,
+            format!("the trait bound `{name}: {trait_name}` is not satisfied"),
+        );
+    }
 }
 
 /// The instantiations a checked body asked for join the work list: the checker

@@ -86,6 +86,20 @@ with the first body — the one place this layer gives up "one body resident at 
 time", and it applies only to templates (`Resolution::pending` and the `Job` list
 in `busty-driver`).
 
+A template's body is checked **twice over**, and the two checks answer different
+questions. At an instantiation every bound the body needs is answered by the
+argument, so "does this body need more than the signature promises?" is never asked
+there; the item pass therefore walks the crate's free generic functions once more at
+the end with each parameter an opaque type carrying only its declared bounds
+(`busty-typeck`'s `MissingBound`, recorded by `Checker::record_missing_bound`), and a
+bound the body needs and the declaration does not write is rustc's `E0277` — at the
+declaration, whether or not anything instantiates it. The same open check is what a
+side body file needs before a body can be carried at all, so it is one mechanism
+with two readers rather than two. It costs one body resident and one scratch
+diagnostic bag at a time; a shape it cannot decide — a parameter reaching an
+operation through an `impl`'s parameter list, a vocabulary this build lacks — is
+left to the instantiations, which still check the body exactly as they did.
+
 ### Where the store's arenas sit
 
 One `Store`, six arenas, all of them `Vec`-backed rows addressed by `u32` ids:

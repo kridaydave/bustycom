@@ -285,6 +285,30 @@ const UNIMPLEMENTED_SLICE_METHODS: [&str; 15] = [
     "reverse",
 ];
 
+/// A trait one of a body's own type parameters had to satisfy, where the
+/// declaration wrote no bound that promises it: rustc's `E0277`, decided with the
+/// parameter **open** rather than at an instantiation.
+///
+/// The record is a fact the checker is *sure* of, not a diagnostic: at an
+/// instantiation the same statement is answered by the argument, and only a body
+/// checked against its declaration can ask it. Every other answer the open check
+/// gives — a shape whose vocabulary this build lacks, a type it cannot name — is
+/// left alone, because a parameter that reaches an operation through a `where`
+/// clause, a supertrait, an associated type or a closure must be decided
+/// correctly or left alone. (A `where` predicate is folded into the parameter's
+/// rows, a supertrait is reached through them, and a closure written in the body
+/// shares its open scope; an `impl`'s parameter list is the one of those this
+/// check does not model, and it abstains there.)
+#[derive(Clone, Copy, Debug)]
+pub struct MissingBound {
+    /// The index of the parameter in the item's declared list.
+    pub param: u32,
+    /// The trait the statement needed it to satisfy.
+    pub trait_def: DefId,
+    /// Where the statement that needed it is written.
+    pub span: Span,
+}
+
 /// What a body's check produced, and what MIR construction consumes. It is
 /// dropped as soon as the body's MIR exists.
 pub struct CheckedBody {
@@ -4850,6 +4874,20 @@ struct Checker<'a> {
     /// (discarding this attempt and its diagnostics) once every opaque
     /// owner it depends on has been checked.
     opaque_needed: bool,
+    /// Whether the body's own type parameters are the **declaration's** — the
+    /// body checked once, with each parameter an opaque type carrying only the
+    /// bounds its signature wrote, rather than at an argument.
+    ///
+    /// A free function's body is checked twice in a crate that calls it: open,
+    /// here, and once per instantiation. The instantiation answers every bound
+    /// from the argument; the open check is the only one that can ask whether the
+    /// body needs more than the signature promises.
+    open: bool,
+    /// The bounds the open check found the declaration does not promise. A
+    /// parameter's own bounds, its supertraits and a `where` clause's predicates
+    /// are all consulted before a record is made, and anything undecidable —
+    /// this build's missing vocabulary, a type it cannot name — is left alone.
+    missing: &'a mut Vec<MissingBound>,
     /// The block nesting depth: 0 is the body itself, every nested block one more.
     /// The ids of the scopes open right now, outermost first. A binding is
     /// visible when its scope is one of these.
@@ -5042,6 +5080,14 @@ struct Checker<'a> {
     /// nothing, and `let x = Default::default(); x + 1u8;` is `E0790` there while
     /// it compiles if the operator's unification is read as the settlement.
     named_settles: Vec<u32>,
+    /// The variables an operator settled, and nothing else did. An operator's
+    /// unification is a width its operands are read at, so it settles a binding
+    /// that no position names — `let x = Default::default(); x + 1u8;` is rustc's
+    /// `E0790` — while a use that does name it later still answers (`let y = x +
+    /// 1u8; let z: u8 = x;` builds). A binding an operator never touched needs no
+    /// such name: `v.push(x); v.push(1u8)` settles it through the vector's element,
+    /// and rustc builds that.
+    operand_settled: Vec<u32>,
     /// The signature a call's `Fn(..)` bound gives the argument being checked.
     /// The parameter's own type is still an open variable at that point, so the
     /// bound is the only place a generic function named as the argument can read
@@ -5203,7 +5249,8 @@ pub fn check_item_const(
 ) -> bool {
     let Some(item) = res.value_item(def) else { return true };
     let (name, module, ty) = (item.name.clone(), item.module, item.ty);
-    let mut checker = Checker::new(store, res, diags, module, def, name.clone(), ty, Vec::new(), None, Vec::new());
+    let mut nothing = Vec::new();
+    let mut checker = Checker::new(store, res, diags, module, def, name.clone(), ty, Vec::new(), None, Vec::new(), &mut nothing);
     checker.preset_const(&name, 0);
     !checker.diags.has_errors()
 }
@@ -5346,6 +5393,7 @@ pub fn check_body(
     lints: busty_diag::Lints,
     refused_consts: &[DefId],
     prelude: &[busty_span::FileId],
+    missing: &mut Vec<MissingBound>,
 ) -> Option<CheckedBody> {
     let row = store.bodies.get(body as usize)?.clone();
     let def = store.defs.get(row.owner as usize)?.clone();
@@ -5479,7 +5527,7 @@ pub fn check_body(
     // beside them both — are the block's. The checker opens the body's own scope,
     // so the block is the first one in the stack rather than a later one.
     let declared_in = res.block_of(row.owner);
-    let mut checker = Checker::new(store, res, diags, module, row.owner, owner_name, sig.ret, subst.to_vec(), self_ty, prelude.to_vec());
+    let mut checker = Checker::new(store, res, diags, module, row.owner, owner_name, sig.ret, subst.to_vec(), self_ty, prelude.to_vec(), missing);
     checker.declared_params = declared_params;
     checker.instance_args = subst.to_vec();
     checker.block_scopes.extend(declared_in);
@@ -5803,11 +5851,23 @@ impl<'a> Checker<'a> {
         subst: Vec<Ty>,
         self_ty: Option<Ty>,
         prelude: Vec<busty_span::FileId>,
+        missing: &'a mut Vec<MissingBound>,
     ) -> Self {
         let owner_trait = res.methods.iter().find(|method| method.def == owner).and_then(|method| method.trait_def);
         // A body checked at an instantiation reads its parameter names off the
         // template: the instance row carries the arguments, not the names.
         let param_owner = res.instantiation_of(owner).unwrap_or(owner);
+        // The declaration's own body: the arguments are the parameters themselves,
+        // one for one, and the def is no instance row. An instantiation that passes
+        // a parameter through (`f::<T>` inside another generic body) looks the same
+        // by its argument list, which is why the row is asked as well — and a
+        // method is left alone entirely: its parameters are the impl's as much as
+        // its own, and a bound reached through an impl's list is not one this check
+        // can answer from `param_owner`'s rows.
+        let open = self_ty.is_none()
+            && !subst.is_empty()
+            && res.instantiation_of(owner).is_none()
+            && subst.iter().enumerate().all(|(at, ty)| matches!(ty, Ty::Param(index) if *index as usize == at));
         // The bounds this body's parameters were declared with are in scope while it
         // is checked: `fn f<T: Display>(v: T)` may format `v`, and the impl walk
         // cannot answer a bound about a `Ty::Param` because a parameter has no impl.
@@ -5874,6 +5934,7 @@ impl<'a> Checker<'a> {
             deferred_lets: Vec::new(),
             deferred_just: None,
             named_settles: Vec::new(),
+            operand_settled: Vec::new(),
             fn_item_hint: None,
             param_reads: Vec::new(),
             suppress_borrow_note: false,
@@ -5887,6 +5948,8 @@ impl<'a> Checker<'a> {
             preset: Vec::new(),
             unsafe_depth: 0,
             opaque_needed: false,
+            open,
+            missing,
             temp_ref_ok: false,
             dyn_branch: false,
             probing_candidates: false,
@@ -13939,6 +14002,29 @@ self.is_place(base)
         }
         let ty = elem.ty(self.store);
         if self.debug_printable(ty, span)? {
+            // The body the element prints through is the **instantiation**, not
+            // the template: a derived `Debug` for `Pair<T>` is one generic impl,
+            // and MIR names the `fmt` it resolves at the element's own type. The
+            // template's symbol is emitted for nobody, so naming it is
+            // `undefined reference to busty_…` at link — measured on
+            // `println!("{:?}", vec![Pair { .. }])`. Minting it here, where the
+            // checker can, is what MIR then reads back by `(template, args)`.
+            //
+            // Only a declared type's own impl is minted here: a reference's
+            // `Debug` is the floor's blanket `impl<T: ?Sized + Debug> Debug for
+            // &T`, whose body this build checks at the instantiation, and minting
+            // it for `&&str` — an element the printer already forwards through —
+            // reported `&&str: Debug` unsatisfied inside the prelude. The printer
+            // takes the reference itself in that case, so there is nothing to mint.
+            if let Some(debug) = self.res.builtins.debug {
+                if matches!(self.representative(ty), Ty::Adt(_)) {
+                    if let Some((callee, inst)) = self.res.impl_method_in(self.store, ty, debug, "fmt") {
+                        if !inst.is_empty() {
+                            self.res.instantiate(self.store, callee, &inst);
+                        }
+                    }
+                }
+            }
             return Ok(());
         }
         let name = self.ty_text(whole);
@@ -18052,6 +18138,27 @@ self.is_place(base)
         answer
     }
 
+    /// Run `body` as one operator's check: a binding whose variable it finds open
+    /// and leaves bound was settled by the operator, and is recorded so that a
+    /// statement naming it nowhere is refused. A comparison is an operator here
+    /// (`let x = Default::default(); x == x;` is rustc's `E0790`) though its
+    /// operands are read at no width, which is why the two regions are separate.
+    fn in_operator<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
+        let open: Vec<u32> = self
+            .deferred_lets
+            .iter()
+            .map(|deferred| deferred.var)
+            .filter(|var| matches!(self.representative(Ty::GenVar(*var)), Ty::GenVar(_)))
+            .collect();
+        let answer = body(self);
+        for var in open {
+            if !matches!(self.representative(Ty::GenVar(var)), Ty::GenVar(_)) && !self.operand_settled.contains(&var) {
+                self.operand_settled.push(var);
+            }
+        }
+        answer
+    }
+
     /// Record that a position naming a type has met a variable a deferred `let`
     /// holds: [`Self::expect`] is that position — an annotation, an argument, a
     /// return, a field's value — and it is the only one whose unification names
@@ -18099,7 +18206,11 @@ self.is_place(base)
             // named it: either way there is no impl to call, which is rustc's
             // `E0790` — the code and the sentence it gives a trait's associated
             // function called with no `Self` anywhere.
-            if matches!(settled, Ty::GenVar(_)) || !self.named_settles.contains(&deferred.var) {
+            // Settled only by an operator and named nowhere: rustc refuses it. A
+            // position that names it anywhere in the block answers, before or
+            // after the operator did.
+            let unnamed = !self.named_settles.contains(&deferred.var) && self.operand_settled.contains(&deferred.var);
+            if matches!(settled, Ty::GenVar(_)) || unnamed {
                 self.diags.error(
                     Code::TRAIT_ASSOC_FN_BY_PATH,
                     deferred.span,
@@ -20817,6 +20928,53 @@ self.is_place(base)
         self.res.params(self.param_owner).iter().enumerate().any(|(index, param)| {
             self.subst.get(index).is_some_and(|settled| self.representative(*settled) == ty) && reached_by(param)
         })
+    }
+
+    /// The parameter index a type *is*, when this body is being checked against
+    /// its own declaration. `None` at an instantiation, where the parameter is
+    /// gone and its argument answers every bound.
+    fn open_param(&self, ty: Ty) -> Option<u32> {
+        if !self.open {
+            return None;
+        }
+        match self.representative(ty) {
+            Ty::Param(index) => Some(index),
+            _ => None,
+        }
+    }
+
+    /// Whether a statement needs one of this body's own parameters to satisfy a
+    /// trait the declaration wrote no bound for — rustc's `E0277`, recorded where
+    /// it is decided.
+    ///
+    /// `None` is "not this check's question", and every arm of it is a shape a
+    /// wrong answer would refuse: the type is not one of this body's open
+    /// parameters; a declared bound — or a supertrait of one, or a `where`
+    /// predicate, which is folded into the parameter's rows — already promises it;
+    /// or the trait is an auto trait, which every type satisfies here. Only then
+    /// is the record made, and only a record becomes a diagnostic: an answer this
+    /// build cannot reach (a vocabulary it lacks, a type it cannot name) never
+    /// does.
+    fn record_missing_bound(&mut self, ty: Ty, trait_def: DefId, span: Span) -> Option<u32> {
+        let index = self.open_param(ty)?;
+        if self.res.trait_of(trait_def).is_some_and(|decl| decl.auto) {
+            return None;
+        }
+        if self.bound_reaches_trait(Ty::Param(index), trait_def) {
+            return None;
+        }
+        self.missing.push(MissingBound { param: index, trait_def, span });
+        Some(index)
+    }
+
+    /// The name a parameter was written with, for a sentence a program's writer
+    /// reads: `T`, not `{type parameter}`.
+    fn param_written_name(&self, index: u32) -> String {
+        self.res
+            .params(self.param_owner)
+            .get(index as usize)
+            .map(|param| param.name.clone())
+            .unwrap_or_else(|| self.shown(Ty::Param(index)))
     }
 
     /// `"…".parse::<T>()` where `T` is not an integer: the call is `T`'s own
@@ -25677,6 +25835,7 @@ self.is_place(base)
                         self.expect(span, elem_ty, Some(sig.params[0]))?;
                     }
                     let out_ty = self.expect(span, sig.ret, None)?;
+                    let out_ty = self.payload_instantiation(out_ty, span);
                     // A function answering a reference answers the `OptRef`
                     // shape (`Option<&OsStr>` is a tag beside an address),
                     // as the `OptRef` receiver's own `map` already reads it.
@@ -26124,6 +26283,7 @@ self.is_place(base)
                             self.expect(span, elem_ty, Some(sig.params[0]))?;
                         }
                         let out_ty = self.expect(span, sig.ret, None)?;
+                        let out_ty = self.payload_instantiation(out_ty, span);
                         let result_ty = match self.representative(out_ty) {
                             Ty::Ref { def, mutable: out_mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable: out_mutable, raw: false },
                             Ty::PrimRef { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable, raw: false },
@@ -26344,6 +26504,27 @@ self.is_place(base)
                                 if Self::option_of_payload(pointee).is_none() {
                                     refusal(self.diags, span, &format!("a `{name}` on an `Option` of `{}` (this build has no value of that type)", self.shown(pointee)));
                                     return Err(());
+                                }
+                                // A bare type parameter is the one pointee whose
+                                // `Clone` is a question about the *signature*
+                                // rather than about an impl row. rustc's
+                                // `impl<'a, T: Clone> Option<&'a T>::cloned`
+                                // requires `T: Clone`, so a declaration that writes
+                                // no such bound is `E0277` — and with the
+                                // parameter open that is decidable here, once,
+                                // where every instantiation would otherwise answer
+                                // it from the argument and never ask the
+                                // declaration at all.
+                                if let Some(clone_def) = self.res.prelude_trait_def(self.store, "Clone") {
+                                    if let Some(index) = self.record_missing_bound(pointee, clone_def, span) {
+                                        let name = self.param_written_name(index);
+                                        self.diags.error(
+                                            Code::TRAIT_NOT_IMPLEMENTED,
+                                            span,
+                                            format!("the trait bound `{name}: Clone` is not satisfied"),
+                                        );
+                                        return Err(());
+                                    }
                                 }
                                 // The item's own `Clone`, resolved where
                                 // `x.clone()` resolves it. The probe decides
@@ -36347,7 +36528,13 @@ self.is_place(base)
                 other => ParamBinding::Pattern { pattern: other.clone(), deref: false },
             })
             .collect();
+        // A closure written in a declaration's body is in the same open scope as
+        // the body that writes it — its `subst` and `param_owner` are the item's —
+        // so a bound it needs of a parameter is the same question, recorded in the
+        // same place.
         let mut sub = Checker {
+            open: self.open,
+            missing: &mut *self.missing,
             store: self.store,
             res: self.res,
             diags: self.diags,
@@ -36417,6 +36604,7 @@ self.is_place(base)
             deferred_lets: Vec::new(),
             deferred_just: None,
             named_settles: Vec::new(),
+            operand_settled: Vec::new(),
             fn_item_hint: None,
             param_reads: self.param_reads.clone(),
             created_closures: Vec::new(),
@@ -36674,6 +36862,7 @@ self.is_place(base)
         // is a name this body's deferred `let` was given: `let f = || push(&mut x)`
         // settles `x` exactly as the same call written outside would.
         self.named_settles.extend_from_slice(&sub.named_settles);
+        self.operand_settled.extend_from_slice(&sub.operand_settled);
         self.deferred_parse.extend_from_slice(&sub.deferred_parse);
         self.deferred_none.extend_from_slice(&sub.deferred_none);
         self.deferred_vec.extend_from_slice(&sub.deferred_vec);
@@ -38303,6 +38492,18 @@ self.is_place(base)
         }
     }
 
+    /// A payload's type, with an open application settled into the instantiation
+    /// it names first. `Some(Pair { .. })` over a crate's own generic struct is an
+    /// `Option` of `Pair<u64>`: the literal is an [`Ty::App`] while its arguments
+    /// are being inferred, and an element is a shape the store names by `DefId`, so
+    /// the application has to become the instantiation before the payload question
+    /// can be answered. An argument that never settles settles nothing here, and
+    /// the caller then refuses the payload by name exactly as it did before.
+    fn payload_instantiation(&mut self, ty: Ty, span: Span) -> Ty {
+        let settled = self.settled(ty);
+        self.settle_app(settled, span)
+    }
+
     /// The option an element read out of a sequence answers: the element's own
     /// `Option<T>`, and `Option<&T>` — the [`Ty::OptRef`] shape the program writes
     /// — when the element is a reference. `Vec::<&u8>::pop` answering
@@ -38355,6 +38556,7 @@ self.is_place(base)
                 let _ = self.unify(open, Ty::Option { elem });
                 return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) });
             }
+            let value_ty = self.payload_instantiation(value_ty, span);
             let Some(opt_ty) = Self::option_of_payload(value_ty) else {
                 refusal(
                     self.diags,
@@ -38414,7 +38616,7 @@ self.is_place(base)
                     // first: `Some((1, 2))` is an option of a tuple whose members
                     // are integer literals, and an unsettled row is a shape MIR
                     // has no lowering for (a `BUSTY001` from `{:?}` of one).
-                    let value_ty = self.settled(value.ty);
+                    let value_ty = self.payload_instantiation(value.ty, span);
                     let value = TExpr { ty: value_ty, ..value };
                     let Some(opt_ty) = Self::option_of_payload(value_ty) else {
                         refusal(
@@ -40895,6 +41097,25 @@ self.is_place(base)
                 // `let n = 3; match n { 0 => .. }` and a later `take(n)` taking an
                 // `i64` both hold. The range check waits for the type to resolve.
                 (ExprKind::Int { value, .. }, Ty::IntVar(_)) => Ok(TPat::Int { value: value.get(), span: literal.span }),
+                // A scrutinee that is still an open variable — a `let` whose type a
+                // later use names — is settled by the pattern's own type, which is
+                // rustc's rule: `let x = Default::default(); match x { 1u8 => .., _
+                // => .. }` builds and reads the arm. The pattern names the binding,
+                // so it is a settle that resolution accepts.
+                (ExprKind::Int { value, suffix: Some(suffix) }, Ty::GenVar(var)) => {
+                    self.unify(Ty::GenVar(var), Ty::Int(*suffix));
+                    self.named_settles.push(var);
+                    let value = value.get();
+                    if value < suffix.min() || value > suffix.max() {
+                        self.diags.error(
+                            Code::LITERAL_OUT_OF_RANGE,
+                            literal.span,
+                            format!("literal out of range for `{}`: {value}", suffix.name()),
+                        );
+                        return Err(());
+                    }
+                    Ok(TPat::Int { value, span: literal.span })
+                }
                 (ExprKind::Int { value, .. }, Ty::Int(int)) => {
                     let value = value.get();
                     if value < int.min() || value > int.max() {
@@ -48710,7 +48931,7 @@ self.function_item_of(segments)
                 (ty, TExprKind::Unary(*op, Box::new(inner)))
             }
             ExprKind::Binary(op, left, right) => {
-                self.check_binary(*op, left, right, span, expected)?
+                self.in_operator(|checker| checker.check_binary(*op, left, right, span, expected))?
             }
             ExprKind::Assign(payload) => {
                 let AssignExpr { place, value, compound } = &**payload;

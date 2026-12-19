@@ -1,0 +1,13 @@
+[package]
+name = "dyn_object_across_crates"
+version = "0.0.0"
+edition = "2021"
+
+[[bin]]
+name = "dyn_object_across_crates"
+path = "main.rs"
+
+[dependencies]
+shape = { path = "shape" }
+
+[workspace]
