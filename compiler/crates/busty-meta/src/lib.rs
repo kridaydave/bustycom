@@ -958,9 +958,15 @@ pub struct MetaAlias {
 /// claim the dependency does not export a name it does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetaShape {
-    /// A function, type or constant with its own type parameters: the image
-    /// carries no generics.
+    /// A generic item whose **body** the image did not carry: a free function or a
+    /// method that declares its own type parameters, whose side-file body the writer
+    /// could not write. The reason travels beside the shape, because "generic" alone
+    /// names the layer above the statement that stopped it.
     Generic,
+    /// A method of an **`impl`** that declares type parameters. Its own signature
+    /// spells both lists as `param:<pos>`, and one argument list cannot fill two, so
+    /// the image carries no row for it at all.
+    GenericImpl,
     /// A signature or field naming a type the image has no spelling for.
     Unspellable,
     /// A `type` alias whose right-hand side names a type the image has no
@@ -989,6 +995,7 @@ impl MetaShape {
     pub fn encode(self) -> &'static str {
         match self {
             MetaShape::Generic => "generic",
+            MetaShape::GenericImpl => "generic-impl",
             MetaShape::Unspellable => "unspellable",
             MetaShape::TypeAlias => "alias",
             MetaShape::Static => "static",
@@ -1001,6 +1008,7 @@ impl MetaShape {
     pub fn decode(text: &str) -> Option<MetaShape> {
         match text {
             "generic" => Some(MetaShape::Generic),
+            "generic-impl" => Some(MetaShape::GenericImpl),
             "unspellable" => Some(MetaShape::Unspellable),
             "alias" => Some(MetaShape::TypeAlias),
             "static" => Some(MetaShape::Static),
@@ -1015,7 +1023,13 @@ impl MetaShape {
     /// reader of the diagnostic is looking for.
     pub fn description(self) -> &'static str {
         match self {
-            MetaShape::Generic => "generic, and this build's metadata carries no generic items",
+            // A generic item whose body this image did not carry — a free function or
+            // a method that declares its own parameters. The reason travels beside the
+            // shape (`withheld-why`), and a reader that has one quotes that instead.
+            MetaShape::Generic => "a generic item whose body this build's metadata image does not carry",
+            MetaShape::GenericImpl => {
+                "a method of an `impl` that declares type parameters: its signature spells both parameter lists as one position, and this build's metadata image carries no `impl` rows"
+            }
             MetaShape::Unspellable => {
                 "of a shape this build's metadata image has no spelling for (a field or a signature names a type only its own crate can name)"
             }
@@ -2544,6 +2558,51 @@ mod tests {
             ret: MetaTy::Adt("Point".to_owned()),
             unsafety: true,
         }
+    }
+
+    /// A method's **own** type parameters cross on its record, and the writer's
+    /// reason for withholding an item travels beside the shape.
+    ///
+    /// Both are fields this format gained together, and both exist for one wall:
+    /// `proc-macro2`'s `fn extend<I: IntoIterator<Item = TokenTree>>(&mut self, tokens: I)`
+    /// is a method a dependent cannot even write a call to unless the image says it
+    /// takes a parameter of its own — and one whose body it may have to be told about,
+    /// because the reason is a statement of the body and not a property of `generic`.
+    #[test]
+    fn a_methods_own_type_parameters_and_a_withheld_reason_cross() {
+        let mut index = MetaIndex { name: "proc-macro2".to_owned(), ..MetaIndex::default() };
+        index.trait_methods.push(MetaTraitMethod {
+            impl_ix: None,
+            trait_path: "core::iter::Extend".to_owned(),
+            self_ty: "TokenStream".to_owned(),
+            name: "extend".to_owned(),
+            symbol: String::new(),
+            type_params: vec![None],
+            receiver: MetaReceiver::MutRef,
+            params: vec![MetaTy::Param(0)],
+            ret: MetaTy::Unit,
+            unsafety: false,
+        });
+        index.methods.push(MetaMethod {
+            ty: "Tag".to_owned(),
+            name: "plain".to_owned(),
+            symbol: "busty_dep_1".to_owned(),
+            type_params: Vec::new(),
+            receiver: MetaReceiver::Ref,
+            params: vec![MetaTy::Ref { path: "Tag".to_owned(), mutable: false }],
+            ret: MetaTy::Unit,
+            unsafety: false,
+        });
+        index.opaque.push(MetaOpaque { path: "TokenStream::extend".to_owned(), shape: MetaShape::Generic });
+        index.opaque_why.push(("TokenStream::extend".to_owned(), "a `for` loop over `{type parameter}`".to_owned()));
+        let read = read_meta(&write_meta(&index)).expect("the image reads back");
+        assert_eq!(read, index);
+        // The parameter list is positional, so a record that lost it would read as a
+        // method with none — the shape that made the call unwritable.
+        assert_eq!(read.trait_methods[0].type_params, vec![None]);
+        assert!(read.methods[0].type_params.is_empty(), "a method with none writes an empty field, not a field of one");
+        assert_eq!(read.withheld("TokenStream::extend"), Some(MetaShape::Generic));
+        assert_eq!(read.withheld_why("TokenStream::extend"), Some("a `for` loop over `{type parameter}`"));
     }
 
     /// A trait impl's method crosses beside the impl it came from: the trait's

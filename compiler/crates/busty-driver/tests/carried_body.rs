@@ -49,6 +49,29 @@ pub fn ident<T>(value: T) -> T { value }
 pub fn take<T>(a: T, b: T) -> T { let x = a; x }
 pub fn keep<T>(value: T) { let _held = value; }
 pub fn make_pair<T: Copy>(value: T) -> (T, T) { (value, value) }
+
+pub struct Tag(pub u64);
+
+impl Tag {
+    pub fn bump(&mut self, by: u64) { self.0 += by; }
+    pub fn keep_it<T>(&self, value: T) -> T { value }
+}
+
+pub trait Tagged {
+    fn tagged<T>(&self, value: T) -> T;
+}
+
+impl Tagged for Tag {
+    fn tagged<T>(&self, value: T) -> T { value }
+}
+
+pub struct Wall(pub u64);
+
+impl core::iter::Extend<u8> for Wall {
+    fn extend<I: IntoIterator<Item = u8>>(&mut self, items: I) {
+        for item in items { self.0 += item as u64; }
+    }
+}
 ";
 
 /// Build the dependency and return its output directory.
@@ -151,6 +174,82 @@ fn a_body_the_format_cannot_spell_is_refused_by_name() {
     assert!(
         stderr.contains("`dep::make_pair` is a generic function `dep` declares"),
         "the refusal names the item and the crate:\n{stderr}"
+    );
+}
+
+/// A **method** that declares its own type parameters is the same mechanism one
+/// position wider: the image carries the method's parameter list, so the dependent
+/// can write the call, and the body crosses under `<Self>::<name>`.
+///
+/// Two shapes in one program because they resolve through two different tables — an
+/// inherent method of a carried type and a method of a trait the dependency declares
+/// and implements — and the third line is the non-generic neighbour that must keep
+/// building, so a change that broke the ordinary path fails here.
+#[test]
+fn a_program_calls_a_dependencys_generic_method() {
+    let dir = scratch("method");
+    let out = dependency(&dir);
+    let (code, stdout, stderr) = program(
+        &dir,
+        &out,
+        "use dep::Tagged;\n\
+         fn main() {\n\
+             let mut tag = dep::Tag(1);\n\
+             tag.bump(2);\n\
+             println!(\"{} {} {}\", tag.keep_it(7u64), tag.tagged(9u64), tag.0);\n\
+         }\n",
+    );
+    assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
+    assert_eq!(stdout, "7 9 3\n", "which is what rustc prints for it");
+}
+
+/// The method's own parameters are on the record, and its body is in the side file
+/// under the path the record is named by — the two facts that make the call above
+/// writable at all.
+#[test]
+fn the_image_carries_a_methods_own_type_parameters() {
+    let dir = scratch("method-image");
+    let out = dependency(&dir);
+    let image = std::fs::read_to_string(out.join("libdep.rmeta")).expect("the image");
+    assert!(
+        image.lines().any(|line| line.starts_with("method\tTag\tkeep_it\t") && line.contains("\t-\t&self\t&Tag,param:0\tparam:0\t")),
+        "the inherent method carries one parameter of its own: {image}"
+    );
+    assert!(
+        image.lines().any(|line| line.starts_with("trait-method\t") && line.contains("\tTag\ttagged\t") && line.contains("\t-\t&self\tparam:0\tparam:0\t")),
+        "and so does the trait method: {image}"
+    );
+    let side = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
+    assert!(side.contains("body\tTag::keep_it\t2\tparam:0"), "the body is filed under `<Self>::<name>`: {side}");
+    assert!(side.contains("body\tTag::tagged\t2\tparam:0"), "and the trait method's: {side}");
+}
+
+/// The risk this mechanism is worth a careful unit for: a generic method whose body
+/// the side file **cannot** carry is withheld by name, and the writer's own reason
+/// reaches the dependent's sentence. Publishing the row would let the call resolve
+/// and fail at the instantiation, which names the wrong layer.
+///
+/// `Extend::extend` is the shape the field's crates write — `proc-macro2`'s
+/// `impl Extend<TokenTree> for TokenStream`, which `quote` calls at
+/// `to_tokens.rs:275`. rustc builds and runs this program, so a refusal is the
+/// honest answer and an `E0599` would be a false one.
+#[test]
+fn a_generic_methods_body_that_cannot_carry_is_withheld_by_name() {
+    let dir = scratch("method-withheld");
+    let out = dependency(&dir);
+    let (code, stdout, stderr) = program(
+        &dir,
+        &out,
+        "fn main() {\n    let mut wall = dep::Wall(1);\n    wall.extend(core::iter::once(3u8));\n    println!(\"{}\", wall.0);\n}\n",
+    );
+    assert_ne!(code, Some(0), "the call is refused, not answered: {stdout}");
+    assert!(
+        stderr.contains("`dep` exports `Wall::extend`, which is a generic item whose side body file carries no body for it"),
+        "the refusal names the item, the crate and the layer:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("a `for` loop over `{type parameter}`"),
+        "and the statement of the body that stopped it:\n{stderr}"
     );
 }
 

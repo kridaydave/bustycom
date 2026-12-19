@@ -10344,7 +10344,7 @@ fn publish_methods(
                         "the public method `{item_path}` is not in this crate's metadata image: its `impl` declares type parameters, and this image carries no generics for an `impl`, so a dependent cannot call it"
                     ),
                 ));
-                index.opaque.push(busty_meta::MetaOpaque { path: item_path, shape: busty_meta::MetaShape::Generic });
+                index.opaque.push(busty_meta::MetaOpaque { path: item_path, shape: busty_meta::MetaShape::GenericImpl });
                 continue;
             }
             let item_path = format!("{type_path}::{}", method.name);

@@ -2459,7 +2459,13 @@ impl Resolution {
     /// name the image withheld reads as `E0599 cannot find variant `BOLD` in struct
     /// `Eff``, which names a variant the program never wrote.
     pub fn extern_associated_reason(&self, store: &Store, ty: Ty, name: &str) -> Option<String> {
-        let Ty::Adt(def) = ty else { return None };
+        // The head of the receiver's type, not the type itself: `Wrapper<u64>` is an
+        // application, and a withheld method of its generic `impl` is a row the image
+        // names by the *type* alone (`Wrapper::inner`). Asking the written type left
+        // the by-name refusal unreachable for exactly the methods a generic `impl`
+        // withholds, and the answer fell through to `E0599` — "no method named
+        // `inner`", which claims the crate has no such method.
+        let Ty::Adt(def) = self.head(ty) else { return None };
         let module = self.module_of(def);
         let (image, mut inside) = self.extern_image_of(module)?;
         let type_name = store.get_str(store.defs.get(def as usize)?.name)?;
