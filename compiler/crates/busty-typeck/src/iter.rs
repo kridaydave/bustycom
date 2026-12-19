@@ -54,12 +54,14 @@ use crate::{refusal, Checker, LocalDecl, LocalId, Lookup, TBlock, TExpr, TExprKi
 /// The calls that name a sequence: the sources.
 const SOURCES: [&str; 2] = ["iter", "into_iter"];
 /// The calls that transform a sequence into another one.
-const ADAPTERS: [&str; 13] = [
-    "map", "flat_map", "filter_map", "filter", "take", "skip", "rev", "enumerate", "zip", "cloned", "copied", "fuse", "flatten",
+const ADAPTERS: [&str; 14] = [
+    "map", "flat_map", "filter_map", "filter", "take", "skip", "rev", "enumerate", "zip", "cloned", "copied", "fuse",
+    "flatten", "peekable",
 ];
 /// The calls that end a sequence with a value.
-const CONSUMERS: [&str; 13] = [
+const CONSUMERS: [&str; 14] = [
     "collect", "count", "sum", "for_each", "last", "next", "nth", "find", "fold", "any", "all", "position", "product",
+    "peek",
 ];
 
 /// Where a chain's elements come from.
@@ -775,7 +777,7 @@ impl<'a> Checker<'a> {
                     // element on does not — `impl Iterator<Item = Vec<u8>>` freed
                     // every row twice under it.
                     let by_move = matches!(receiver.kind, TExprKind::Block(_))
-                        || (self.holds_buffer(elem.ty(self.store)) && (bound.is_none() || !matches!(name, "next")));
+                        || (self.holds_buffer(elem.ty(self.store)) && (bound.is_none() || !matches!(name, "next" | "peek")));
                     let mut source = self.vec_source(&mut prelude, &receiver, elem, by_move, false, span)?;
                     // A vector an adapter walks *is* this build's iterator, and its
                     // elements are already the items: `let it = v.iter();` binds the
@@ -1573,6 +1575,20 @@ match name.as_str() {
                 return Err(());
             }
             chain.steps.push(Step::Fuse);
+            return Ok(());
+        }
+        // `peekable()` is the identity here, and it is not a `Step`: rustc's
+        // adaptor wraps the walk in a one-item cache so the item can be read
+        // without being taken, and this build's sequence is the materialised walk
+        // itself — every element is still in it until `next` takes one off the
+        // front, so `peek` reads where `next` would take. A step that did nothing
+        // would also be a step `chain.steps.is_empty()` no longer sees, and that
+        // emptiness is what lets `next`/`peek` step a *binding* in place.
+        if name == "peekable" {
+            if !args.is_empty() {
+                self.diags.error(Code::WRONG_ARG_COUNT, span, "this method takes 0 arguments");
+                return Err(());
+            }
             return Ok(());
         }
         if name == "flatten" {
@@ -2523,6 +2539,31 @@ match name.as_str() {
                     }
                 }
                 self.chain_block(chain, Ask::Next, span, expected)
+            }
+            // `peek()`: the item `next` would hand, without taking it — the
+            // sequence's own `first`, which the checker already answers as
+            // `Option<&Item>` for a `Vec`/slice place by a checked index read.
+            // rustc's `peek` needs `&mut self` only because its answer borrows the
+            // one-item cache; nothing is written here, so a shared binding peeks.
+            "peek" => {
+                self.iter_no_args(args, span)?;
+                if chain.steps.is_empty() {
+                    if let Some(bound) = chain.bound.clone() {
+                        let elem = chain.elem();
+                        return self.whole_sequence_call("first", bound, elem, Ty::Vec { elem }, span);
+                    }
+                }
+                // A chain that is not a binding — a lookahead over steps that have
+                // not run, or over a value written at the expression — would have to
+                // be materialised to be read, and rustc refuses `peek` on a value
+                // this build has already gathered for the same reason it refuses it
+                // on a temporary: there is no iterator left to hold the cache.
+                refusal(
+                    self.diags,
+                    span,
+                    "a `peek` of a chain that is not bound to a name (bind the iterator with `let` first, because the answer borrows the binding)",
+                );
+                return Err(());
             }
             // `nth(n)`: rustc's `Iterator::nth` consumes the iterator up to the
             // n-th item and answers it, which is exactly the chain `skip(n).next()`
