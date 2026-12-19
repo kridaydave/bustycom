@@ -2538,7 +2538,14 @@ impl Builder<'_> {
     /// the struct is formatted where it lives rather than through a copy of it.
     fn write_adt_debug(&mut self, formatter: Operand, reference: Operand, def: DefId) -> Result<(), ()> {
         let Some(debug) = self.res.builtins.debug else { return Err(()) };
-        let Some((callee, _)) = self.res.impl_method(Ty::Adt(def), debug, "fmt") else { return Err(()) };
+        let Some((callee, inst)) = self.res.impl_method(Ty::Adt(def), debug, "fmt") else { return Err(()) };
+        // The *instantiation* is the def with a body: a derived `Debug` for
+        // `Pair<T>` is one generic impl, and the checker minted the one this
+        // element names where it asked whether the element prints at all
+        // (`Checker::debug_element`). Naming the template here emitted a call to
+        // a symbol nobody defines, which is `undefined reference` at link rather
+        // than a refusal.
+        let callee = self.res.instantiation_in(callee, &inst).unwrap_or(callee);
         let ret = self
             .res
             .trait_of(debug)

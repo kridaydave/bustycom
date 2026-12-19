@@ -14002,6 +14002,29 @@ self.is_place(base)
         }
         let ty = elem.ty(self.store);
         if self.debug_printable(ty, span)? {
+            // The body the element prints through is the **instantiation**, not
+            // the template: a derived `Debug` for `Pair<T>` is one generic impl,
+            // and MIR names the `fmt` it resolves at the element's own type. The
+            // template's symbol is emitted for nobody, so naming it is
+            // `undefined reference to busty_…` at link — measured on
+            // `println!("{:?}", vec![Pair { .. }])`. Minting it here, where the
+            // checker can, is what MIR then reads back by `(template, args)`.
+            //
+            // Only a declared type's own impl is minted here: a reference's
+            // `Debug` is the floor's blanket `impl<T: ?Sized + Debug> Debug for
+            // &T`, whose body this build checks at the instantiation, and minting
+            // it for `&&str` — an element the printer already forwards through —
+            // reported `&&str: Debug` unsatisfied inside the prelude. The printer
+            // takes the reference itself in that case, so there is nothing to mint.
+            if let Some(debug) = self.res.builtins.debug {
+                if matches!(self.representative(ty), Ty::Adt(_)) {
+                    if let Some((callee, inst)) = self.res.impl_method_in(self.store, ty, debug, "fmt") {
+                        if !inst.is_empty() {
+                            self.res.instantiate(self.store, callee, &inst);
+                        }
+                    }
+                }
+            }
             return Ok(());
         }
         let name = self.ty_text(whole);

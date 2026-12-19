@@ -4098,6 +4098,17 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         self.instantiated_from.get(&def).copied()
     }
 
+    /// The instantiation the checker has minted for `(template, args)`, if it has
+    /// minted one. A body that names a generic method at a concrete self type —
+    /// a container printing its element through the element's own `Debug` — has
+    /// to name the *instance*: the template's symbol is emitted for nobody, so
+    /// naming it is an `undefined reference` at link. This is the read side of
+    /// the cache [`Resolution::instantiate`] fills, and it is a read so that a
+    /// body-builder holding `&Resolution` can ask it.
+    pub fn instantiation_in(&self, template: DefId, args: &[Ty]) -> Option<DefId> {
+        self.clones.get(&template).and_then(|rows| rows.get(args)).copied()
+    }
+
     /// Record a def's generic parameters. A def that declares none gets no row:
     /// the table is read through [`Resolution::params`], which answers `&[]` for an
     /// absent row, and an empty row per non-generic def was 98.8% of the rows on a
