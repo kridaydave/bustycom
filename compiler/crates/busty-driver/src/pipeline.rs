@@ -3346,6 +3346,21 @@ type Item;
 type IntoIter: Iterator<Item = Self::Item>;
 fn into_iter(self) -> Self::IntoIter;
 }
+/// rustc's blanket `impl<I: Iterator> IntoIterator for I`: every iterator is its
+/// own `IntoIterator`, and `into_iter` is the value itself. A `for` loop has the
+/// rule in its lowering, but a crate that *writes* the call — `proc-macro2`'s
+/// `RcVec<T>` is an `Iterator` and hands one to `DebugList::entries` — reaches
+/// the method by name, and without this row the name is `E0599` for a program
+/// rustc runs. `impl IntoIterator for <an iterator>` is rustc's `E0119` beside
+/// it, which coherence reports here too: `param_covers` asks this impl's bound
+/// of the other impl's subject.
+impl<I: Iterator> IntoIterator for I {
+type Item = <I as Iterator>::Item;
+type IntoIter = I;
+fn into_iter(self) -> I {
+self
+}
+}
 /// `core::iter::FromIterator`: how a collection is built from a walk. `A`
 /// is the item and the method is generic over the source iterator, which
 /// is rustc's own shape — so an `impl FromIterator<T> for Local` written

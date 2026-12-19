@@ -8902,16 +8902,11 @@ pub(crate) fn empty() -> IntoIter {
 IntoIter { _private: 0 }
 }
 }
-/// rustc's core has `impl<I: Iterator> IntoIterator for I`, and this build has
-/// no blanket impl to reach: an iterator a program steps, or hands to a `for`,
-/// asks the question by name. The walk of an empty stream is its own iterator.
-impl core::iter::IntoIterator for IntoIter {
-type Item = super::TokenTree;
-type IntoIter = IntoIter;
-fn into_iter(self) -> IntoIter {
-self
-}
-}
+/// rustc's core has `impl<I: Iterator> IntoIterator for I`, so an iterator is
+/// its own `IntoIterator` and this walk answers by that row: a program that
+/// writes `stream.into_iter()` reaches it through the blanket impl, exactly as
+/// it does under rustc, where a second `impl IntoIterator for IntoIter` beside
+/// the blanket one is `E0119`.
 /// rustc's iterator is `Clone`, and `proc-macro2`'s `TokenTreeIter` derives
 /// `Clone` over whichever stream it wraps. The empty walk clones to itself.
 impl Clone for IntoIter {

@@ -1200,6 +1200,20 @@ match name.as_str() {
                     self.move_out(place.local, span)?;
                     place.local
                 }
+                // A field of a binding this body owns — `self.inner` inside
+                // `fn into_iter(self)` — is taken out as `base.field` used by value
+                // is: a move that cuts the slot, then the loop's own local owns the
+                // buffer. The restrictions are that path's (not behind a reference,
+                // no `Drop` on the parent, nothing still borrowing the place).
+                TExprKind::Read { place } if !place.projections.is_empty() => {
+                    let mut place = place.clone();
+                    let written = self.locals[place.local as usize].name.clone();
+                    let value = self.take_fields_out(&mut place, Ty::Vec { elem }, &written, span)?;
+                    let local = self.mint(Ty::Vec { elem }, false, span);
+                    prelude.push(TStmt::Let { local, init: Some(value) });
+                    self.locals[local as usize].moved = true;
+                    local
+                }
                 // A vector this expression *builds* — `vec![1, 2, 3].into_iter()`,
                 // `Vec::new()`, a call's answer, the vector a chain above
                 // materialised — is promoted to a local of the loop's own, exactly
