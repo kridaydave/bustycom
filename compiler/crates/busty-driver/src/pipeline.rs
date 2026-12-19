@@ -9816,8 +9816,20 @@ fn metadata_image(
     // cannot spell, including an associated type the floor cannot answer. A
     // trait's *provided* method is left out too: its body is the declaration's, and
     // a dependent that needs one keeps the refusal it has.
+    let shipped_trait_path = |trait_def: busty_store::DefId| res.item_path_of(store, trait_def);
     let self_token = |ty: Ty| -> Option<String> {
         match ty {
+            // An impl written on a **trait object** — `impl Display for dyn Expected + '_`.
+            // The object is the whole type rustc keys the impl on, markers included:
+            // `dyn Expected + Send` is not `dyn Expected`, so a row that dropped the
+            // markers would answer for a type the crate never implemented the trait for.
+            Ty::DynPointee { def, markers } | Ty::Dyn { def, mutable: false, owned: false, markers } => {
+                let path = match shipped_def(store, preludes, def) {
+                    true => shipped_trait_path(def),
+                    false => public_path(def),
+                }?;
+                Some(format!("dyn {path}{}", markers.suffix()))
+            }
             Ty::StrPointee => Some("str".to_owned()),
             Ty::String => Some("String".to_owned()),
             Ty::Bool => Some("bool".to_owned()),
@@ -9843,7 +9855,6 @@ fn metadata_image(
     // The path a program writes for a trait the floor declares: `Resolution::item_path_of`
     // keeps the shipped crate's own root name, which `module_name` drops — without it
     // `core::ops::Add` came back as a bare `Add` a dependent cannot resolve.
-    let shipped_trait_path = |trait_def: busty_store::DefId| res.item_path_of(store, trait_def);
     // Every impl of a trait the image can name, as a row of its own: an
     // obligation (`A: Into<B>`, `It: Iterator<Item = u8>`) is answered from the
     // impl and not from a method, and a row without the header's own trait

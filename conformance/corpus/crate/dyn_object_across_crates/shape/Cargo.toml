@@ -1,0 +1,8 @@
+[package]
+name = "shape"
+version = "0.0.0"
+edition = "2021"
+
+[lib]
+name = "shape"
+path = "src/lib.rs"
