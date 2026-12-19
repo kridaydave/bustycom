@@ -4028,16 +4028,6 @@ fn comparable_elem(elem: ElemTy) -> bool {
     matches!(elem, ElemTy::Bool | ElemTy::Char | ElemTy::Int(_) | ElemTy::Float(_) | ElemTy::Str | ElemTy::Bytes)
 }
 
-/// The answer a lexicographic comparison is built from, given one pair per
-/// position: whether the two elements are equal there, and — for an order —
-/// whether the left is below the right.
-///
-/// Equality is the `&&` of the `eq`s. An order is `lt₀ || (eq₀ && (lt₁ || …))`,
-/// walked from the last position backwards because a position decides only if
-/// every earlier one tied. `<=` is that order plus equality and `>` is its
-/// negation, which is how rustc derives the four operators from two; `!=` is
-/// equality against false.
-///
 /// The scalar ranges rustc's ASCII and `White_Space` predicates answer with.
 ///
 /// Every set here is the whole of the class, not a block of it: the ASCII classes
@@ -4073,9 +4063,26 @@ fn char_class(name: &str) -> Option<&'static [(u32, u32)]> {
     })
 }
 
+/// The answer a lexicographic comparison is built from, given one entry per
+/// position: whether the two elements are equal there and — for an order —
+/// whether the left is below the right and whether it is above.
+///
+/// Equality is the `&&` of the `eq`s. Each order is its own walk,
+/// `lt₀ || (eq₀ && (lt₁ || …))` and the same one over the `gt`s, from the last
+/// position backwards because a position decides only if every earlier one tied.
+/// `<=` is the below-walk plus equality and `>=` is the above-walk plus
+/// equality; `!=` is equality against false.
+///
+/// Every operator is answered from the comparison it names and none from another
+/// operator's negation. In a *total* order those are the same answer — there
+/// `a > b` is `!(a <= b)` — and in a partial order they are not: a `NaN` at any
+/// position makes every one of the four `false` while that negation answers
+/// `true`, because the position is neither below nor equal. So an order asks its
+/// own question at each position instead of inverting the other one's.
+///
 /// One function for a tuple and an array both: the two shapes differ only in how
 /// a position is addressed, and that is the caller's part.
-fn comparison_chain(op: BinOp, span: Span, pairs: &[(TExpr, Option<TExpr>)]) -> TExpr {
+fn comparison_chain(op: BinOp, span: Span, pairs: &[(TExpr, Option<TExpr>, Option<TExpr>)]) -> TExpr {
     let combine = |left: TExpr, op: BinOp, right: TExpr| TExpr {
         ty: Ty::Bool,
         span,
@@ -4083,12 +4090,19 @@ fn comparison_chain(op: BinOp, span: Span, pairs: &[(TExpr, Option<TExpr>)]) -> 
     };
     let trivia = |value: bool| TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(value) };
     let mut equal: Option<TExpr> = None;
-    let mut less: Option<TExpr> = None;
-    for (same, order) in pairs.iter().rev() {
-        if let Some(order) = order {
-            less = Some(match less {
-                None => order.clone(),
-                Some(rest) => combine(order.clone(), BinOp::Or, combine(same.clone(), BinOp::And, rest)),
+    let mut below: Option<TExpr> = None;
+    let mut above: Option<TExpr> = None;
+    for (same, lower, greater) in pairs.iter().rev() {
+        if let Some(lower) = lower {
+            below = Some(match below {
+                None => lower.clone(),
+                Some(rest) => combine(lower.clone(), BinOp::Or, combine(same.clone(), BinOp::And, rest)),
+            });
+        }
+        if let Some(greater) = greater {
+            above = Some(match above {
+                None => greater.clone(),
+                Some(rest) => combine(greater.clone(), BinOp::Or, combine(same.clone(), BinOp::And, rest)),
             });
         }
         equal = Some(match equal {
@@ -4097,21 +4111,16 @@ fn comparison_chain(op: BinOp, span: Span, pairs: &[(TExpr, Option<TExpr>)]) -> 
         });
     }
     let equal = equal.unwrap_or_else(|| trivia(true));
-    let tail = match op {
-        BinOp::Eq | BinOp::Ne => equal,
-        _ => {
-            let less = less.unwrap_or_else(|| trivia(false));
-            match op {
-                BinOp::Le | BinOp::Gt => combine(less, BinOp::Or, equal.clone()),
-                _ => less,
-            }
-        }
-    };
+    let below = below.unwrap_or_else(|| trivia(false));
+    let above = above.unwrap_or_else(|| trivia(false));
     match op {
-        BinOp::Ne => combine(tail, BinOp::Eq, trivia(false)),
-        // `a > b` is `!(a <= b)`, and `a >= b` is `!(a < b)`.
-        BinOp::Gt | BinOp::Ge => TExpr { ty: Ty::Bool, span, kind: TExprKind::Unary(UnOp::Not, Box::new(tail)) },
-        _ => tail,
+        BinOp::Eq => equal,
+        BinOp::Ne => combine(equal, BinOp::Eq, trivia(false)),
+        BinOp::Lt => below,
+        BinOp::Le => combine(below, BinOp::Or, equal),
+        BinOp::Gt => above,
+        BinOp::Ge => combine(above, BinOp::Or, equal),
+        _ => unreachable!("a comparison chain answers the six comparison operators and no other"),
     }
 }
 
@@ -13550,9 +13559,10 @@ self.is_place(base)
     /// into a slot of its own unless it is already a place, so a call on either
     /// side runs exactly once.
     ///
-    /// `<=` is `lt || eq` and `>` is `!(lt || eq)`, which is rustc's derivation:
-    /// the four operators are the two comparisons the fields already answer, so a
-    /// tuple whose element orders compares without an impl anywhere.
+    /// `<=` is `lt || eq` and `>=` is `gt || eq`: each operator is the field
+    /// comparison it names, because `>` is not `!(a <= b)` for a field that is
+    /// only partially ordered, so a tuple whose element orders compares without an
+    /// impl anywhere.
     fn tuple_comparison(
         &mut self,
         op: BinOp,
@@ -13562,18 +13572,22 @@ self.is_place(base)
     ) -> Option<Result<(Ty, TExprKind), ()>> {
         let left_ty = self.representative(left.ty());
         let right_ty = self.representative(right.ty());
-        let (Ty::Tuple(a), Ty::Tuple(b)) = (left_ty, right_ty) else { return None };
-        if a != b {
+        if !matches!(left_ty, Ty::Tuple(_)) || !matches!(right_ty, Ty::Tuple(_)) {
             return None;
         }
-        let members = self.store.tuple_of(a).map(|row| row.to_vec()).unwrap_or_default();
+        // An order compares two of *one* tuple in rustc — `impl PartialOrd for (A,
+        // B)` takes one `Self` — so a member still open on one side settles on what
+        // the other side's member is, which is how `(f64, 1.0) < (1.0f64, 2.0)`
+        // names one element type for both.
+        let Some(Ty::Tuple(joined)) = self.unify(left_ty, right_ty) else { return None };
+        let members = self.store.tuple_of(joined).map(|row| row.to_vec()).unwrap_or_default();
         let mut stmts = Vec::new();
         let left_place = self.materialise_operand(left, left_ty, span, &mut stmts);
         let right_place = self.materialise_operand(right, right_ty, span, &mut stmts);
         // Each position answers whether the two are equal there and — when the
-        // operator is an order — whether the left is below the right, and one
-        // shared walk turns those into the answer a tuple and an array alike
-        // need.
+        // operator is an order — whether the left is below the right and whether it
+        // is above, and one shared walk turns those into the answer a tuple and an
+        // array alike need.
         let ordering = !matches!(op, BinOp::Eq | BinOp::Ne);
         let mut pairs = Vec::with_capacity(members.len());
         for (at, member) in members.iter().enumerate() {
@@ -13581,15 +13595,21 @@ self.is_place(base)
                 Ok(same) => same,
                 Err(()) => return Some(Err(())),
             };
-            let order = if ordering {
-                match self.element_comparison(BinOp::Lt, *member, left_place.clone(), right_place.clone(), at as u32, span) {
-                    Ok(order) => Some(order),
-                    Err(()) => return Some(Err(())),
+            let mut order = |this: &mut Self, op: BinOp| -> Result<Option<TExpr>, ()> {
+                if !ordering {
+                    return Ok(None);
                 }
-            } else {
-                None
+                this.element_comparison(op, *member, left_place.clone(), right_place.clone(), at as u32, span).map(Some)
             };
-            pairs.push((same, order));
+            let below = match order(self, BinOp::Lt) {
+                Ok(below) => below,
+                Err(()) => return Some(Err(())),
+            };
+            let above = match order(self, BinOp::Gt) {
+                Ok(above) => above,
+                Err(()) => return Some(Err(())),
+            };
+            pairs.push((same, below, above));
         }
         let tail = comparison_chain(op, span, &pairs);
         let block = TBlock { stmts, tail: Some(Box::new(tail)), ty: Ty::Bool, diverges: false };
@@ -13669,8 +13689,8 @@ self.is_place(base)
             },
         };
         let not = |value: TExpr| TExpr { ty: Ty::Bool, span, kind: TExprKind::Unary(UnOp::Not, Box::new(value)) };
-        // The two answers the four operators are derived from, each an `if` on the
-        // tag so a payload is read only where the option holds one.
+        // The two answers equality is derived from, each an `if` on the tag so a
+        // payload is read only where the option holds one.
         let less = iff(left_tag.clone(), iff(right_tag.clone(), TExpr { ty: Ty::Bool, span, kind: below }, trivia(false)), right_tag.clone());
         let equal = iff(
             left_tag.clone(),
@@ -13692,8 +13712,25 @@ self.is_place(base)
             }
             BinOp::Lt => less.kind,
             BinOp::Le => or(less, TExpr { ty: Ty::Bool, span, kind: equal.kind }).kind,
-            BinOp::Gt => not(or(less, TExpr { ty: Ty::Bool, span, kind: equal.kind })).kind,
-            _ => not(less).kind,
+            // `>` is not `!(a <= b)` for a payload that is only partially ordered:
+            // an incomparable pair answers `false` to `<`, `==` and `>` alike, and
+            // the negation answers `true` there. So the payload is asked its own
+            // greater-than, and an empty left option is above nothing.
+            BinOp::Gt | BinOp::Ge => {
+                let Some(above) = payload_comparison(self, BinOp::Gt) else {
+                    refusal(self.diags, span, &format!("an ordering between two options of `{}`", self.shown(elem_ty)));
+                    return Err(());
+                };
+                // `None` is below every `Some`, so a set left option is above an
+                // empty right one whatever the payloads would say.
+                let greater =
+                    iff(left_tag.clone(), iff(right_tag.clone(), TExpr { ty: Ty::Bool, span, kind: above }, trivia(true)), trivia(false));
+                match op {
+                    BinOp::Gt => greater.kind,
+                    _ => or(greater, TExpr { ty: Ty::Bool, span, kind: equal.kind }).kind,
+                }
+            }
+            _ => unreachable!("an option comparison answers the six comparison operators and no other"),
         };
         let answer = TExpr { ty: Ty::Bool, span, kind };
         Ok(match stmts.is_empty() {
@@ -13708,8 +13745,9 @@ self.is_place(base)
     /// `a < b` and `a == b` on two arrays: rustc's builtin `PartialOrd`/`PartialEq`
     /// for `[A; N]`, the same lexicographic walk a tuple does over a count the
     /// *type* knows. rustc's two arrays of one element type have one length — a
-    /// `[A; 2]` against a `[A; 3]` is a type mismatch, not an order — so the pair
-    /// is answered only when both the element and the count agree.
+    /// `[A; 2]` against a `[A; 3]` is a type mismatch, not an order, and an element
+    /// still open on one side settles on the other's rather than making the two
+    /// arrays two types — so the pair is one type here as it is there.
     ///
     /// An array has no field projection here: its positions are addressed, not
     /// laid out in a struct this build names. Each element is therefore read
@@ -13725,14 +13763,18 @@ self.is_place(base)
     ) -> Option<Result<(Ty, TExprKind), ()>> {
         let left_ty = self.representative(left.ty());
         let right_ty = self.representative(right.ty());
-        let (Ty::Array { elem: left_elem, len: left_len }, Ty::Array { elem: right_elem, len: right_len }) =
-            (left_ty, right_ty)
-        else {
-            return None;
-        };
-        if left_elem != right_elem || left_len != right_len {
+        if !matches!(left_ty, Ty::Array { .. }) || !matches!(right_ty, Ty::Array { .. }) {
             return None;
         }
+        let Some(Ty::Array { elem: left_elem, len: left_len }) = self.unify(left_ty, right_ty) else { return None };
+        // A position whose element is still an open numeric variable is the literal
+        // rustc's fallback settles, read here the way `element_comparison` reads one:
+        // `i32` for an integer, `f64` for a float.
+        let left_elem = match left_elem {
+            ElemTy::IntVar(_) => ElemTy::Int(IntTy::I32),
+            ElemTy::FloatVar(_) => ElemTy::Float(busty_store::FloatTy::F64),
+            other => other,
+        };
         // A position is compared the way a written comparison of the element would
         // be: an instruction for a number, a `char` and a `bool`, and `comparison_call`
         // for a `&str`, a `&[u8]` and a tuple — the same recursion a nested `Option`
@@ -13777,7 +13819,7 @@ self.is_place(base)
         let mut pairs = Vec::with_capacity(left_len as usize);
         for at in 0..left_len {
             // Each element is read once into a slot of its own: the equal and the
-            // less-than check of one position look at the same two values, and a
+            // two order checks of one position look at the same two values, and a
             // second read would be a second bounds check.
             let left_slot = self.materialise_operand(
                 ComparisonOperand::Value(element(&left_place, at), elem_ty),
@@ -13823,15 +13865,21 @@ self.is_place(base)
                 Ok(same) => same,
                 Err(()) => return Some(Err(())),
             };
-            let order = if ordering {
-                match compare(self, BinOp::Lt) {
-                    Ok(order) => Some(order),
-                    Err(()) => return Some(Err(())),
+            let mut order = |this: &mut Self, op: BinOp| -> Result<Option<TExpr>, ()> {
+                match ordering {
+                    true => compare(this, op).map(Some),
+                    false => Ok(None),
                 }
-            } else {
-                None
             };
-            pairs.push((same, order));
+            let below = match order(self, BinOp::Lt) {
+                Ok(below) => below,
+                Err(()) => return Some(Err(())),
+            };
+            let above = match order(self, BinOp::Gt) {
+                Ok(above) => above,
+                Err(()) => return Some(Err(())),
+            };
+            pairs.push((same, below, above));
         }
         let tail = comparison_chain(op, span, &pairs);
         let block = TBlock { stmts, tail: Some(Box::new(tail)), ty: Ty::Bool, diverges: false };
@@ -13854,7 +13902,15 @@ self.is_place(base)
             projections: [place.projections.clone(), vec![TProjection::Field(at)]].concat(),
         };
         let (left, right) = (field(&left), field(&right));
-        let seen = self.representative(member);
+        // A position whose type is still an open numeric variable is the literal
+        // rustc's fallback settles — `i32` for an integer, `f64` for a float — so
+        // it is compared at the width that literal will be built at rather than
+        // refused as a type with no comparison.
+        let seen = match self.representative(member) {
+            Ty::IntVar(_) => Ty::Int(IntTy::I32),
+            Ty::FloatVar(_) => Ty::Float(busty_store::FloatTy::F64),
+            seen => seen,
+        };
         match seen {
             // A nested tuple compares the same way, through the two fields.
             Ty::Tuple(_) => match self.tuple_comparison(
@@ -26700,8 +26756,31 @@ self.is_place(base)
         ElemTy::of(self.store, settled).filter(|settled| !settled.is_open()).unwrap_or(elem)
     }
 
+    /// An element type read at the variable it stands for: an open variable stays
+    /// itself, a settled one becomes what it settled on. [`Self::settled_elem`]
+    /// applies rustc's fallback here; this one must not, because a pair being
+    /// *unified* is what settles it.
+    fn settled_elem_var(&mut self, elem: ElemTy) -> ElemTy {
+        if !matches!(elem, ElemTy::IntVar(_) | ElemTy::FloatVar(_)) {
+            return elem;
+        }
+        match ElemTy::of(self.store, self.representative(elem.ty(self.store))) {
+            Some(settled) if settled != elem => settled,
+            _ => elem,
+        }
+    }
+
     /// Unify two array or slice elements, binding an open one to what it meets.
     fn unify_elem(&mut self, a: ElemTy, b: ElemTy) -> Option<ElemTy> {
+        // One pair of open elements can be unified twice — `a < b` and then `b > a`
+        // over two arrays of unsuffixed float literals is the same two variables in
+        // the other order — and the arms below bind one to the other's *written*
+        // index. After the first pass that index already follows back to the first
+        // variable, so the second binding is a cycle (`?0 → ?1 → ?0`) that
+        // `representative` walks until the compiler's stack runs out. Reading both
+        // sides at the variable they stand for leaves only the first, acyclic
+        // binding to make.
+        let (a, b) = (self.settled_elem_var(a), self.settled_elem_var(b));
         if a == b {
             return Some(a);
         }
