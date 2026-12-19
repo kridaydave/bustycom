@@ -181,10 +181,10 @@ each exits or is killed with. A case that busty refuses under `BUSTY002`, the co
 implemented yet, is counted `refused`: a result, not a failure. A `pass` case that busty compiles
 into a different program, crashes on, or refuses under any other code — `BUSTY001` and a compiler
 error code included — is `failed`, a bug; an `error` case is the one place a refusal is a pass,
-because rejection is what it asks for. Of 2560 cases, 2454 pass, 106 are refusals and 0 fail. The
-2454 passes are of two kinds: 1910 are programs that wrote the bytes rustc's binary wrote, and 544
+because rejection is what it asks for. Of 2561 cases, 2455 pass, 106 are refusals and 0 fail. The
+2455 passes are of two kinds: 1911 are programs that wrote the bytes rustc's binary wrote, and 544
 are invalid programs both compilers refused with the same code — a refusal is never counted as a
-pass of a program that must run. The floor is a minimum of 2454 cases passing of 2560 cases in the
+pass of a program that must run. The floor is a minimum of 2455 cases passing of 2561 cases in the
 corpus, and this run sits 0 pass and 0 cases above those rungs; the corpus cannot shrink, and the
 scheduled writer raises the rungs to what master measures, so a branch that adds a case states no
 count and edits no line of the floor.
@@ -202,7 +202,7 @@ count and edits no line of the floor.
 | ffi | 10 | 8 | 2 | 0 |
 | fmt | 120 | 115 | 5 | 0 |
 | items | 695 | 669 | 26 | 0 |
-| macros | 76 | 74 | 2 | 0 |
+| macros | 77 | 75 | 2 | 0 |
 | net | 1 | 1 | 0 | 0 |
 | option | 21 | 20 | 1 | 0 |
 | path | 15 | 15 | 0 | 0 |
@@ -217,9 +217,9 @@ count and edits no line of the floor.
 | unions | 4 | 4 | 0 | 0 |
 | unsafe | 58 | 57 | 1 | 0 |
 | vec | 82 | 77 | 5 | 0 |
-| **total** | **2560** | **2454** | **106** | **0** |
+| **total** | **2561** | **2455** | **106** | **0** |
 
-The corpus is `conformance/corpus` at sha256 `849aa49cb8d992c4`, 2560 cases — one file each, or a
+The corpus is `conformance/corpus` at sha256 `a7fe63102d134820`, 2561 cases — one file each, or a
 directory of files for a crate with modules: a header naming the behaviour the case demands, then
 the source. This scoreboard was written with `bustc` (which answers `rustc 1.99.0 (busty compiler
 0.1.0)`) against `rustc 1.100.1 (20ddd0171 2026-11-25)`; the gate re-derives every case against
