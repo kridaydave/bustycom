@@ -76,6 +76,21 @@ FLOOR = os.path.join("bench", "wall-floor.json")
 # set below its instrument's noise is a coin, not a gate.
 TOLERANCE = 1.15
 
+# The band for the class-independent reading, and it is wider than the millisecond band
+# because the measurement says it has to be. This tree's `tier:100k` wall over rustc's on
+# one rung, measured on three classes: 1.555 on the cloud box (`AMD EPYC`, kernel 6.1.158+),
+# 1.564 on the CI runner's `AMD EPYC 9V45`, and **1.821 on the CI runner's `AMD EPYC 7763`**
+# -- a 17.1% spread from the CPU alone, with `tier:10k` moving the same way (1.571, 1.617,
+# 1.727) so it is the class and not the rung. The first version of this file used the
+# millisecond band for this reading and read that 17.1% as a regression on a tree whose
+# ratio was 1.568 on the box that recorded it.
+#
+# So: a foreign class is judged coarsely, and a class with its own recorded milliseconds is
+# judged exactly. 25% still catches the 43% regression this lane exists for, which is the
+# only size it has to catch. What it buys is that a lane which cannot see the difference
+# between 1.56 and 1.82 across silicon does not claim one.
+RATIO_TOLERANCE = 1.25
+
 # The crew's absolute rule for anything with a millisecond in it: no number above a
 # 1-minute load of 2.0. `host.noise()` states a stricter threshold (half the box's
 # threads) for a *ratio* read on a shared runner; a wall on a whole box is asked the rule
@@ -226,7 +241,7 @@ def paired(base_peaks, head_peaks):
             "range": [round(ratios[0], 4), round(ratios[-1], 4)]}
 
 
-def judge(rows, floor, cls, tolerance=TOLERANCE, against=None):
+def judge(rows, floor, cls, tolerance=TOLERANCE, against=None, ratio_tolerance=RATIO_TOLERANCE):
     """The verdict on one session. Pure: a record, a class and rows in, a verdict out.
 
     A rung is priced only when it measured: a refusal is data, and a refuted rung cannot
@@ -264,13 +279,15 @@ def judge(rows, floor, cls, tolerance=TOLERANCE, against=None):
             # rung, against the same quotient recorded on another class.
             row["floor_ratio"] = ratio_recorded[name]
             row["ratio_delta_pct"] = round((row["ratio"] / row["floor_ratio"] - 1.0) * 100.0, 1)
-            row["band_pct"] = round((tolerance - 1.0) * 100.0, 1)
-            if row["ratio"] > row["floor_ratio"] * tolerance:
+            row["band_pct"] = round((ratio_tolerance - 1.0) * 100.0, 1)
+            row["band"] = "ratio between host classes"
+            if row["ratio"] > row["floor_ratio"] * ratio_tolerance:
                 row["verdict"] = "failed"
                 problems.append(
-                    "%s: **%.3fx of rustc** against a recorded **%.3fx** (%+.1f%%, the band is "
-                    "%.1f%%). The wall belongs to a host class, so this is judged against the "
-                    "compiler on the same rung in the same session; %s measures %.0f ms here."
+                    "%s: **%.3fx of rustc** against a recorded **%.3fx** (%+.1f%%, the band "
+                    "between host classes is %.1f%%). The wall belongs to a host class, so this "
+                    "is judged against the compiler on the same rung in the same session; %s "
+                    "measures %.0f ms here."
                     % (name, row["ratio"], row["floor_ratio"], row["ratio_delta_pct"],
                        row["band_pct"], "%s" % key, row["median_ms"]))
             else:
@@ -292,10 +309,11 @@ def judge(rows, floor, cls, tolerance=TOLERANCE, against=None):
             row["against"] = pair
         if row["median_ms"] > limit:
             row["verdict"] = "failed"
+            row["band"] = "this host class"
             problems.append(
-                "%s: **%.0f ms** against a recorded **%.0f ms** floor (%+.1f%%, the band is "
-                "%.1f%%). A compile that got slower than the tree it is measured against, on "
-                "this host class%s."
+                "%s: **%.0f ms** against a recorded **%.0f ms** floor (%+.1f%%, the band on "
+                "this class is %.1f%%). A compile that got slower than the tree it is measured "
+                "against, on this host class%s."
                 % (name, row["median_ms"], row["floor_ms"], row["delta_pct"], row["band_pct"],
                    ("; against its own base this session read %.2fx over %d paired reps"
                     % (pair["value"], pair["reps"])) if pair else ""))

@@ -97,6 +97,30 @@ class TheRatchet(unittest.TestCase):
         message = " ".join(verdict["problems"])
         self.assertIn("1.42x over 3 paired reps", message)
 
+    def test_a_foreign_class_ratio_is_judged_with_the_wider_band(self):
+        """The band across classes is 25%, because three classes measured 1.555 to 1.821.
+
+        A 15% band read the 7763 runner's 1.821x against this box's 1.555x as a 17.1%
+        regression on a tree whose own ratio was 1.568 when measured here. What must still
+        fail is the size this lane exists for: 43%.
+        """
+        floor = {"schema": 1, "classes": {KEY: {"cpu": CLASS["cpu"], "kernel": CLASS["kernel"],
+                                                "rungs": {"tier:100k": {"ms": 13339.8,
+                                                                       "ratio": 1.555}}}}}
+        other = {"cpu": "AMD EPYC 7763 64-Core Processor", "kernel": "7.0.0-1020-azure"}
+        row = _row(name="tier:100k", median=16982.0, spread=50.0)
+        row["ratio"] = 1.821
+        inside = wall_time.judge([row], floor, other)
+        self.assertTrue(inside["ok"], inside["problems"])
+        self.assertEqual(inside["rows"][0]["verdict"], "passed")
+        self.assertEqual(inside["rows"][0]["band"], "ratio between host classes")
+
+        regressed = _row(name="tier:100k", median=19000.0, spread=50.0)
+        regressed["ratio"] = 1.555 * 1.43
+        out = wall_time.judge([regressed], floor, other)
+        self.assertFalse(out["ok"])
+        self.assertIn("43", " ".join(out["problems"]))
+
     def test_the_ratio_is_the_median_of_the_pairs(self):
         # 1.10, 1.0909 and 1.0833: the median is the middle ratio, not the ratio of the
         # medians, which would be 1.111 -- a different number and a different claim.
