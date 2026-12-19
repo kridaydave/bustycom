@@ -34,6 +34,17 @@ landed on and re-read here against the committed artifacts; §13 is #59's slice.
   sides** (decimal MB ÷ 1.048576 is MiB), and each ratio row says so: mixing the bases makes a ratio
   4.86% low, which is larger than the noise the harness refuses to claim.
 - **Claims are quoted as worded** so a reader can grep for them.
+- **A memory ratio names two compilers.** `rustc 1.96.1` — the graded class's pin in
+  `compiler/rust-toolchain.toml`, and the toolchain the record's published rows were taken
+  on — is the bar's canonical denominator: every memory ratio is a multiple of its peak.
+  `rustc 1.100.1` is what the `--gate` lane runs, and its reading of the same row is
+  published **beside** the ratio rather than instead of it. The two are worth up to 15% of
+  a ratio at the larger rungs (BUST-857: one binary, one 444k fixture, 9.209x against the
+  first and 8.977x against the second), so **a row that names one number has not said
+  which compiler it beat**. `scripts/head_to_head.py` measures both in the same rounds
+  (`--rustc`, `--rustc-alt`, each recorded with its `-vV` and md5) and
+  `scripts/pr_memory_comment.py` prints both with the version on the face of the table's
+  header and of every row.
 
 ## 1. Harness self-checks
 
