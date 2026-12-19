@@ -143,6 +143,41 @@ class ManifestTest(unittest.TestCase):
             self.verify()
         self.assertIn("no `binaries` list", str(refused.exception))
 
+    def test_the_wall_a_build_measured_is_recorded_and_named_by_the_lane(self):
+        """A lane prints the head, the source digest, the wall and when — in one line.
+
+        The wall is what a reader compares between two runs: a compile that took 40 s where
+        its sibling took 5m39s did not compile the same tree, and before this the only way to
+        see it was to time two jobs by hand against each other. So the number travels with
+        the artifact rather than living in a job's duration.
+        """
+        written = build_manifest.write(self.target, self.manifest, ["debug/bustc"], wall=16.1)
+        self.assertEqual(written["wall_s"], 16.1, "the wall the build measured is not in the manifest")
+        self.assertEqual(self.rewrite()["wall_s"], 16.1)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            build_manifest.describe(self.manifest, ["debug/bustc"])
+        line = out.getvalue()
+        self.assertIn(written["head_sha"][:12], line, "the lane's line does not name the head it runs")
+        self.assertIn(written["sources"]["sha256"][:16], line,
+                      "the lane's line does not name the source bytes the build read")
+        self.assertIn("compiled in 16.1 s", line, "the lane's line does not carry the build's wall")
+        self.assertIn(written["binaries"][0]["sha256"][:16], line,
+                      "the lane's line does not name the binary it is about to run")
+
+    def test_a_manifest_that_recorded_no_wall_says_nothing_about_one(self):
+        # A build that did not measure its compile must not print a wall it invented: the
+        # absence is the honest reading, and `verify` must still pass.
+        written = self.write()
+        self.assertIsNone(written["wall_s"],
+                          "a build that measured no wall recorded one anyway: the manifest would "
+                          "be claiming a number nobody took")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            build_manifest.describe(self.manifest, ["debug/bustc"])
+        self.assertNotIn("compiled in", out.getvalue())
+        self.verify()
+
     def test_a_lane_that_names_no_binary_is_refused(self):
         # Its `::error::` line is the refusal under test; keep it out of the lane log,
         # where the gate's failure grep reads every one of those as a problem.

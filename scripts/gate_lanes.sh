@@ -93,10 +93,24 @@ ensure_valgrind() {
 }
 
 compiler() {
+    # What this lane is about to judge, said in the log before it judges it. The head, the
+    # source digest and the compile wall come from the manifest the `build` job wrote, so a
+    # lane that is running a compiler from an older tree names that tree here instead of
+    # reading as an ordinary red — and a compile that took a minute where its sibling took
+    # six is in the log rather than inferred from two jobs' timings compared by hand.
+    python3 scripts/build_manifest.py describe \
+        --manifest compiler/target/build-manifest.json --binary debug/bustc \
+        || echo "compiler lane: no usable build manifest, so this lane cannot name the tree the bustc it runs is a build of"
+    started=$(date +%s)
+    rc=0
     ensure_valgrind &&
     (cd compiler && cargo test) &&
     ./scripts/cargo_plumbing.py --json &&
-    ./experiments/syn-cost/scripts/check_render.py --mutate
+    ./experiments/syn-cost/scripts/check_render.py --mutate || rc=$?
+    # This lane's own wall. It is the second half of the pair above: 47 s beside a 5-minute
+    # sibling is a warm tree, and the number belongs in the log that failed.
+    echo "compiler lane: the four steps above took $(( $(date +%s) - started ))s"
+    return "$rc"
 }
 
 # What one shard is, said in the log: a run that fails says which slice it failed
