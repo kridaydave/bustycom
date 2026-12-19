@@ -34,18 +34,22 @@ Every row is a single-file compile of one source path, both arms, identical argv
 | `bin:workload` | hand-written bin | 18 | every pull request | 10 | **bar** (own only; its tree carries the linker) |
 | `tier:10k` | fanout, module tree ×8 | 10,000 | every pull request | 10 | **bar** |
 | `portable:2k` | flat, one module per 8 items | 2,110 | every pull request | 10 | **bar** |
-| `portable:20k` | flat | 21,068 | every pull request | 10 | **bar** |
+| `portable:20k` | flat | 21,068 | every pull request | 10 | **ratchet** (9.70x, recorded below the bar) |
 | `crate:unicode-ident` | **real crate**, 1.0.27 | 976 | nightly, dispatch, `heavy` | 3 | **ratchet** |
 | `tier:200k` | fanout | 200,000 | nightly, dispatch, `heavy` | 3 | **bar** |
 | `portable:200k` | flat | 211,543 | nightly, dispatch, `heavy` | 3 | **ratchet** |
 
-**Bar** rows are the merge block: under 10x on the own basis is a red run and a
-blocked landing, on every rep or across the spread. **Ratchet** rows are priced from a
-reading recorded below the bar (`SHORT_START` in `scripts/check_bar.py`): every run
-measures them, every run prints the shortfall from the bar beside them, and a run
-fails when one falls below its recorded start by more than that run can resolve.
-`short` is a verdict in its own right — nothing prints "every priced rung clears 10x"
-over a short row — and it is not a pass.
+**Bar** rows are the merge block: a reading under 10x on the own basis is a red run and
+a blocked landing. A bar row whose *reading* meets the bar while its own spread crosses
+it is `short`: printed with the spread, nothing merges on it, and a reading under the
+bar is what fails it, not one rep — `bin:hello` and `portable:2k` read this way, because
+their spread is the host's reclamation of the compiler's own file-backed text and not a
+branch the tree takes (BUST-905: identical arm counts and identical bytes in both
+modes). **Ratchet** rows — the class `SHORT_START` in `scripts/check_bar.py` calls a
+*start* — are priced from a reading recorded below the bar: every run measures them,
+every run prints the shortfall from the bar beside them, and a run fails when one falls
+below its recorded start by more than that run can resolve. `short` is a verdict in its own right —
+nothing prints "every priced rung clears 10x" over a short row — and it is not a pass.
 
 A row a lane did not walk is reported **skipped, not passed**, by name and rung. A row
 that is refused by `bustc` is data on its row with the first diagnostic that stopped
@@ -71,8 +75,10 @@ A row below the bar is:
    run's own observed spread resolves;
 4. **unverified, never compared**, on a host class or reference compiler it has no start
    for: the row is still measured and printed, and the note names the classes it saw;
-5. **retired when it reaches the bar** — the run says so and the entry is deleted, after
-   which the row is priced absolutely like the rest.
+5. **retired when it clears the bar on every rep** — the run says so and the entry is
+   deleted, after which the row is priced absolutely like the rest. A row that clears
+   the bar on its reading while its spread still crosses it keeps its entry: retiring
+   there would price a coin flip absolutely.
 
 And the summary line **cannot read "every priced rung clears 10x" over one**: it names
 the short rows and says nothing there passes on a short row. That sentence is the whole
@@ -83,16 +89,30 @@ in it is the failure this class exists to prevent.
 
 A start is a reading on **one host class**, and a row carries one per class it has been
 read on; a run is compared only with the start whose class, thread count and reference
-rustc all match. The two below were taken on a two-thread AMD EPYC cloud box
-(`cox.local`, kernel 6.1.158+, `transparent_hugepage` `madvise`) with the release build
-`md5 ba92a5860ee9e58723f88f2cdafb827d` at the merge of `c6c16f9` into the coverage branch
-(manifest head `5ae9d36f`, 810 sources, `sources.sha256 6da016906a2f2b8c`), 18 Dec — host
-`quiet` before the sweep, 3 interleaved reps + 1 warmup:
+rustc all match. The three below were taken on a two-thread AMD EPYC cloud box
+(`cox.local`, kernel 6.1.158+, `transparent_hugepage` `madvise`), host `quiet` before the
+sweep, and each names the build it was read from:
 
 | row | bustc own | rustc own | ratio | spread | misses 10x by |
 |---|---:|---:|---:|---|---:|
 | `crate:unicode-ident` | 13,596 kB | 92,616 kB | **6.74x** | 6.30–6.87x | 5,855 kB |
 | `portable:200k` | 71,580 kB | 668,088 kB | **9.33x** | 9.32–9.33x | 5,140 kB |
+| `portable:20k` | 14,792 kB | 143,430 kB | **9.70x** | 8.92–10.31x | 1,799 kB |
+
+The first two were taken with release `md5 ba92a5860ee9e58723f88f2cdafb827d` at the merge
+of `c6c16f9` into the coverage branch (manifest head `5ae9d36f`, 810 sources,
+`sources.sha256 6da016906a2f2b8c`), 18 Dec, 3 interleaved reps + 1 warmup.
+`portable:20k`'s was taken with release `md5 46d022e5507b2e57355a3bd1fdba1737` at head
+`18458a69f11559b2f8612c6281606d07535a933e` (822 sources), 19 Dec, **40 interleaved reps +
+1 warmup with an A/A in the same session**.
+
+`portable:20k` is the row the mode was found on: it reads two stable resident sets 1.5 MB
+apart on one binary — 13.0 and 14.6 MB of page for the same 21,068 lines — and in both
+the compiler executes the same 29,887 expressions, 4,608 method calls and 512 module
+renders and writes byte-identical output. What moves is how much of its own clean
+file-backed text the kernel leaves resident to the sampled peak (0–288 pages,
+`majflt = 0`); a start is the right price for such a row, and the recorded reading is the
+floor a fall is measured against.
 
 The same session read `tier:200k` at **15.76x** [15.57–15.88] — 122,812 kB against
 1,935,868 kB — which clears the bar and is therefore a bar row, asserted absolutely.

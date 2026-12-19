@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import tempfile
+import os
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1311,6 +1312,27 @@ class TheRowsPricedFromAStart(unittest.TestCase):
                     for s in entry["starts"]]
             self.assertEqual(len(seen), len(set(seen)),
                              "%s records two starts for one host class" % name)
+
+    def test_the_acceptance_set_document_names_every_start_the_code_prices(self):
+        # The document is what AGENTS.md points at for "which rows the claim is graded on",
+        # so a row that moves class in `check_bar.py` and not in the prose leaves a reader
+        # with the answer from before the change (BUST-905). Both halves are asserted: the
+        # row's class cell says `start`, and the sentence that counts them counts the right
+        # number.
+        text = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                 "docs", "memory-acceptance-set.md")).read()
+        words = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five"}
+        self.assertIn("The %s below were taken" % words[len(check_bar.SHORT_START)], text,
+                      "the document's start section counts %d rows and the table holds %d"
+                      % (len(check_bar.SHORT_START), len(check_bar.SHORT_START)))
+        for name in check_bar.SHORT_START:
+            cells = [line for line in text.splitlines()
+                     if line.startswith("| `%s` |" % name)]
+            self.assertTrue(cells, "`%s` is priced from a start and the document does not "
+                                   "name it" % name)
+            self.assertTrue(any(("start" in cell or "ratchet" in cell) for cell in cells),
+                            "`%s` is priced from a start and its row in the document does not "
+                            "say so: %r" % (name, cells[0]))
 
     def test_a_second_class_gets_its_own_start_and_the_first_still_judges(self):
         starts = [dict(self.START["starts"][0]),
