@@ -47,3 +47,5 @@ compiler/corpus/refusals/float_method_sqrt.rs	compiler/corpus/src/bin/float_roun
 compiler/corpus/refusals/macro_block_fragment.rs	compiler/corpus/src/bin/macro_block_fragment.rs
 compiler/corpus/refusals/macro_vis_fragment.rs	compiler/corpus/src/bin/macro_vis_fragment.rs
 compiler/corpus/refusals/array_of_array.rs	compiler/corpus/src/bin/p_array_of_array.rs
+compiler/corpus/refusals/iter_mut_chain.rs	compiler/corpus/src/bin/p74_iter_mut_chain.rs
+compiler/corpus/refusals/tuple_clone_owned.rs	compiler/corpus/src/bin/tuple_clone_owned.rs

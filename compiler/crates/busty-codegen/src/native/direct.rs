@@ -467,6 +467,14 @@ impl Builder<'_, '_> {
                 let inits = bytes.iter().map(|byte| Init::Int(u128::from(*byte), IrTy::I8)).collect();
                 Some((ir_ty, Init::Arr(IrTy::I8, inits)))
             }
+            // An empty `String` in a constant is the three words an allocation
+            // would own with nothing in them — buffer, length, capacity — and no
+            // buffer at all, which is what `String::new()` makes at run time. A
+            // string holding bytes would need a buffer this evaluation does not
+            // place, so it is refused rather than written behind a null pointer.
+            (Ty::String, ConstData::Bytes(bytes)) if bytes.is_empty() => {
+                Some((IrTy::Struct(vec![IrTy::Ptr, IrTy::I64, IrTy::I64]), Init::Zero))
+            }
             (Ty::Str, ConstData::Bytes(bytes)) => {
                 let label = blob(self, bytes.clone(), true);
                 Some((

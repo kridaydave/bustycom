@@ -1,14 +1,14 @@
-// kind = "refuse"
+// kind = "pass"
 // stdout = "41\n"
 // exit = 0
-// code = "BUSTY002"
 //
 // The same borrow the `unsafe fn` in the row beside this one hands back, written
-// in a **safe** function. rustc accepts it — the `unsafe` block inside the body
-// is where the author takes the responsibility — and this build refuses it,
-// because a safe function's body is the build's to prove and it has no lifetimes
-// to prove it with. The refusal is the loud half of the rule: the `unsafe fn`
-// spelling (`unsafe/unsafe_fn_hands_back_raw_borrow`) is the one that compiles.
+// in a **safe** function. It was refused while a returned reference was a claim
+// the *signature* had to make, so a body that took the responsibility through an
+// `unsafe` block could not say so; rustc accepts it, and registration now reads
+// the source the body proves (a `&'static` return written as such, an `unsafe`
+// block whose value is the address). Promoted from `refuse` when that rule was
+// narrowed: the `unsafe fn` spelling beside it never needed the exception.
 // ---
 use core::ptr::NonNull;
 

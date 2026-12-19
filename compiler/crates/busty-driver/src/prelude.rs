@@ -1972,6 +1972,19 @@ f.write_str(self.as_ref());
 crate::core::fmt::Result::Ok(())
 }
 }
+/// `Debug`: the text of whichever half is live, quoted and escaped the way a
+/// `&str` prints. rustc declares this once over `B: Debug + ToOwned + ?Sized`;
+/// this build lays out one `B`, so the row is `str`'s alone — the same
+/// narrowing, for the same reason, that `Display` above carries. clap_builder's
+/// `ErrorInner` holds a `Option<Cow<'static, str>>` in a `#[derive(Debug)]`
+/// struct, and without the row the derive's bound on the payload failed on a
+/// type rustc proves.
+impl<'a> crate::core::fmt::Debug for Cow<'a, str> {
+pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str_debug(self.as_ref().as_bytes());
+crate::core::fmt::Result::Ok(())
+}
+}
 /// `Deref`: the text of whichever half is live, the same view `as_ref`
 /// answers. `Target` is the unsized `str` — rustc's `Deref::Target` is
 /// `?Sized` — so `&**self` over a `Cow` is the `&str` rustc answers, and
@@ -3516,6 +3529,15 @@ fmt::Result::Ok(())
 impl From<&str> for PathBuf {
 pub fn from(value: &str) -> PathBuf {
 PathBuf { s: String::from(value) }
+}
+}
+/// `Clone` for an owned path: rustc's is a copy of the buffer, and a builder
+/// that hands a path back to its caller clones it — clap_builder's
+/// `PathBufValueParser` clones the `PathBuf` its `Value` associated type names,
+/// which was `E0277` while no row here answered `PathBuf: Clone`.
+impl Clone for PathBuf {
+pub fn clone(&self) -> PathBuf {
+PathBuf { s: String::from(self.s.as_str()) }
 }
 }
 /// The path `a` with `b` appended, as `PathBuf::push` appends it: `b`

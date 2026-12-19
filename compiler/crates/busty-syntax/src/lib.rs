@@ -1187,8 +1187,11 @@ pub enum TySrc {
     /// `impl` for one). `path` is the trait's name as written, which resolution
     /// walks like any other path; `bounds` are the `+ …` bounds written beside it,
     /// which is how every real error payload spells one (`dyn StdError + Send +
-    /// Sync + 'a`), and which carry the auto-trait identity the object's type has.
-    Dyn { path: Vec<String>, bounds: Vec<DynBound> },
+    /// Sync + 'a`), and which carry the auto-trait identity the object's type has;
+    /// `bindings` are the associated types its own argument list fixed
+    /// (`dyn Iterator<Item = u8>`), which is what tells an iterator object what it
+    /// hands.
+    Dyn { path: Vec<String>, bounds: Vec<DynBound>, bindings: Vec<(String, TySrc)> },
     /// `impl Trait`: an opaque type — in return position, the concrete type
     /// of the body's tail, settled when that body is checked; in parameter
     /// position it never reaches here (it becomes an anonymous generic
@@ -1302,7 +1305,7 @@ impl TySrc {
             TySrc::Slice { bare: false, mutable: true, of } => format!("the type `&mut [{}]`", of.spelling()),
             TySrc::Ptr { mutable: false, of } => format!("the type `*const {}`", of.spelling()),
             TySrc::Ptr { mutable: true, of } => format!("the type `*mut {}`", of.spelling()),
-            TySrc::Dyn { path, bounds } => format!("the type `{}`", dyn_spelling(path, bounds)),
+            TySrc::Dyn { path, bounds, .. } => format!("the type `{}`", dyn_spelling(path, bounds)),
             TySrc::ImplTrait { .. } => "the type `impl Trait`".to_owned(),
             TySrc::Tuple(elements) => {
                 let listed: Vec<String> = elements.iter().map(|element| element.spelling()).collect();
@@ -1489,7 +1492,7 @@ impl TySrc {
             TySrc::Qualified { self_ty, trait_path, trait_args, name } => {
                 format!("<{} as {}{}>::{name}", self_ty.spelling(), trait_path.join("::"), args_of(trait_args))
             }
-            TySrc::Dyn { path, bounds } => dyn_spelling(path, bounds),
+            TySrc::Dyn { path, bounds, .. } => dyn_spelling(path, bounds),
             TySrc::Unsupported(text) => text.clone(),
         }
     }
@@ -1531,6 +1534,13 @@ pub struct FnTree {
     pub params: Vec<ParamTree>,
     /// The return type. `fn main()` has none, and `-> ()` is the same type.
     pub ret: TySrc,
+    /// Whether a reference written in return position names a lifetime —
+    /// `-> &'a [u8]` and `-> &'static str` do, and `-> &[u8]` does not. The
+    /// lifetime itself is erased everywhere downstream (this build checks none),
+    /// so its *presence* is the one fact left, and it is the fact rustc's elision
+    /// rule turns on: a returned reference with no lifetime written and no
+    /// parameter to elide from is E0106.
+    pub ret_written_lifetime: bool,
     /// Generic parameters, lifetimes included.
     pub generics: GenericsTree,
     /// A `where` clause. It is not a parameter, and it constrains the item just as
@@ -5262,34 +5272,55 @@ fn fn_tree_of_sig<S: SpanSource>(
             BoundTree::Assoc { name, bindings } => {
                 let bindings = bindings
                     .into_iter()
-                    .map(|(n, ty)| match ty {
-                        TySrc::ImplTrait { bounds: inner } => {
-                            let pname = anonymous_param_name(anonymous.len());
-                            let inner_bounds: Vec<BoundTree> =
-                                inner.into_iter().map(|b| rewrite_bound(b, anonymous, span, cfg)).collect();
-                            anonymous.push(GenericParamTree { name: pname.clone(), span, bounds: inner_bounds, is_const: false, const_ty: None, default: None });
-                            (n, TySrc::Named(pname))
-                        }
-                        other => (n, other),
-                    })
+                    .map(|(n, ty)| (n, rewrite_type(ty, anonymous, span, cfg)))
                     .collect();
                 BoundTree::Assoc { name, bindings }
             }
             BoundTree::Applied { name, args, bindings } => {
-                let mut rewrite = |ty: TySrc| match ty {
-                    TySrc::ImplTrait { bounds: inner } => {
-                        let pname = anonymous_param_name(anonymous.len());
-                        let inner_bounds: Vec<BoundTree> =
-                            inner.into_iter().map(|b| rewrite_bound(b, anonymous, span, cfg)).collect();
-                        anonymous.push(GenericParamTree { name: pname.clone(), span, bounds: inner_bounds, is_const: false, const_ty: None, default: None });
-                        TySrc::Named(pname)
-                    }
-                    other => other,
-                };
-                let args = args.into_iter().map(&mut rewrite).collect();
-                let bindings = bindings.into_iter().map(|(n, ty)| (n, rewrite(ty))).collect();
+                let args = args.into_iter().map(|ty| rewrite_type(ty, anonymous, span, cfg)).collect();
+                let bindings = bindings.into_iter().map(|(n, ty)| (n, rewrite_type(ty, anonymous, span, cfg))).collect();
                 BoundTree::Applied { name, args, bindings }
             }
+            other => other,
+        }
+    }
+    // The type a binding (or an applied-bound argument) was written with, with
+    // every `impl Trait` it nests anywhere — `Item = (impl Into<Id>, impl
+    // Into<OsStr>)` — turned into an anonymous parameter the same way. rustc
+    // allows `impl Trait` in argument position, and a bound written on a
+    // parameter *is* argument position: the tuple inside the binding is not a
+    // second kind of place, only a deeper one, so the rewrite descends through
+    // it rather than leaving resolve to refuse a tree it could have lowered.
+    fn rewrite_type(ty: TySrc, anonymous: &mut Vec<GenericParamTree>, span: Span, cfg: Option<&CfgSet>) -> TySrc {
+        match ty {
+            TySrc::ImplTrait { bounds } => {
+                let inner_bounds: Vec<BoundTree> = bounds.into_iter().map(|b| rewrite_bound(b, anonymous, span, cfg)).collect();
+                let pname = anonymous_param_name(anonymous.len());
+                anonymous.push(GenericParamTree { name: pname.clone(), span, bounds: inner_bounds, is_const: false, const_ty: None, default: None });
+                TySrc::Named(pname)
+            }
+            TySrc::App { name, args } => TySrc::App {
+                name,
+                args: args.into_iter().map(|arg| rewrite_type(arg, anonymous, span, cfg)).collect(),
+            },
+            TySrc::Tuple(elements) => TySrc::Tuple(elements.into_iter().map(|element| rewrite_type(element, anonymous, span, cfg)).collect()),
+            TySrc::Ref { mutable, of } => TySrc::Ref { mutable, of: Box::new(rewrite_type(*of, anonymous, span, cfg)) },
+            TySrc::Slice { mutable, bare, of } => {
+                TySrc::Slice { mutable, bare, of: Box::new(rewrite_type(*of, anonymous, span, cfg)) }
+            }
+            TySrc::Array { elem, len } => TySrc::Array { elem: Box::new(rewrite_type(*elem, anonymous, span, cfg)), len },
+            TySrc::Ptr { mutable, of } => TySrc::Ptr { mutable, of: Box::new(rewrite_type(*of, anonymous, span, cfg)) },
+            TySrc::Fn { unsafety, params, ret } => TySrc::Fn {
+                unsafety,
+                params: params.into_iter().map(|param| rewrite_type(param, anonymous, span, cfg)).collect(),
+                ret: Box::new(rewrite_type(*ret, anonymous, span, cfg)),
+            },
+            TySrc::Qualified { self_ty, trait_path, trait_args, name } => TySrc::Qualified {
+                self_ty: Box::new(rewrite_type(*self_ty, anonymous, span, cfg)),
+                trait_path,
+                trait_args: trait_args.into_iter().map(|arg| rewrite_type(arg, anonymous, span, cfg)).collect(),
+                name,
+            },
             other => other,
         }
     }
@@ -5340,6 +5371,10 @@ fn fn_tree_of_sig<S: SpanSource>(
         ret: match &sig.output {
             syn::ReturnType::Default => TySrc::Unit,
             syn::ReturnType::Type(_, ty) => ty_src(ty, cfg),
+        },
+        ret_written_lifetime: match &sig.output {
+            syn::ReturnType::Type(_, ty) => matches!(&**ty, syn::Type::Reference(reference) if reference.lifetime.is_some()),
+            syn::ReturnType::Default => false,
         },
         generics,
         where_clause: sig.generics.where_clause.is_some(),
@@ -7669,7 +7704,7 @@ fn ty_src(ty: &syn::Type, cfg: Option<&CfgSet>) -> TySrc {
             Some(syn::TypeParamBound::Trait(bound))
                 if matches!(bound.modifier, syn::TraitBoundModifier::None)
                     && bound.lifetimes.is_none()
-                    && bound.path.segments.iter().all(|segment| matches!(segment.arguments, syn::PathArguments::None)) =>
+                    && bound.path.segments.iter().take(bound.path.segments.len().saturating_sub(1)).all(|segment| matches!(segment.arguments, syn::PathArguments::None)) =>
             {
                 let mut bounds = Vec::with_capacity(object.bounds.len().saturating_sub(1));
                 let mut read = true;
@@ -7682,8 +7717,34 @@ fn ty_src(ty: &syn::Type, cfg: Option<&CfgSet>) -> TySrc {
                         }
                     }
                 }
+                // The object trait's own argument list says which of its names this
+                // object fixes: `dyn Iterator<Item = u8>` binds an associated type,
+                // and `dyn Deserializer<'de>` erases a lifetime. Both are shapes an
+                // object can carry without a table row per instantiation, so they
+                // are read here rather than refused with the whole object. A
+                // positional *type* argument (`dyn Carrier<u8>`) names an
+                // instantiation whose vtable this build has no row for, and stays
+                // outside the shapes read here.
+                let mut bindings: Vec<(String, TySrc)> = Vec::new();
+                if let Some(last) = bound.path.segments.last() {
+                    match &last.arguments {
+                        syn::PathArguments::None => {}
+                        syn::PathArguments::AngleBracketed(arguments) => {
+                            for argument in &arguments.args {
+                                match argument {
+                                    syn::GenericArgument::Lifetime(_) => {}
+                                    syn::GenericArgument::AssocType(binding) => {
+                                        bindings.push((binding.ident.to_string(), ty_src(&binding.ty, cfg)))
+                                    }
+                                    _ => read = false,
+                                }
+                            }
+                        }
+                        syn::PathArguments::Parenthesized(_) => read = false,
+                    }
+                }
                 match read {
-                    true => TySrc::Dyn { path: path_segments(&bound.path), bounds },
+                    true => TySrc::Dyn { path: path_segments(&bound.path), bounds, bindings },
                     false => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
                 }
             }

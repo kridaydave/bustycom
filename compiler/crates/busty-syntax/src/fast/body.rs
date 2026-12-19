@@ -2787,7 +2787,7 @@ impl<'a> Parser<'a> {
                 let (path, _l, _s) = self.pattern_path()?;
                 bounds.push(DynBound::Trait(path));
             }
-            return Ok(TySrc::Dyn { path: segments, bounds });
+            return Ok(TySrc::Dyn { path: segments, bounds, bindings: Vec::new() });
         }
         if self.at_kw("impl") {
             // One bare bound, as `dyn` reads one: a richer `impl Trait + …`

@@ -2,7 +2,7 @@
 //! override.
 
 use busty_store::{DefId, ElemTy, IntTy, Store, Ty};
-use busty_syntax::ReceiverKind;
+use busty_syntax::{ReceiverKind, TySrc};
 
 use super::{item, Area, Builtins, TraitRow};
 use crate::Resolution;
@@ -182,6 +182,40 @@ pub fn shipped_iterator_path(store: &Store, res: &Resolution, segments: &[String
 fn into_iter(store: &Store, res: &Resolution) -> Option<DefId> {
     item(store, res, &["alloc", "vec", "IntoIter"])
         .or_else(|| item(store, res, &["__busty_alloc_crate", "vec", "IntoIter"]))
+}
+
+/// The `Item` a written `dyn Iterator<…>` fixes, when the object is this build's
+/// prelude `Iterator` — and `None` for every other object.
+///
+/// An iterator object stands for the sequence it hands, exactly as an adaptor
+/// type does ([`adaptor_ty`]), so `Box<dyn Iterator<Item = T>>` is the `Vec<T>` a
+/// chain over `T` already is and the binding's right-hand side is the whole of
+/// what the lowering needs. `None` is the three ways an object is not that: a
+/// trait that is not `Iterator` (a crate's own, or any other object), a binding of
+/// another name than `Item`, and a bare `dyn Iterator` that fixes no item at all —
+/// rustc accepts the last as a type, and a sequence with no element is not one
+/// this build can name.
+pub(crate) fn iterator_object_item<'a>(
+    store: &Store,
+    res: &Resolution,
+    module: crate::ModuleId,
+    path: &[String],
+    bindings: &'a [(String, TySrc)],
+) -> Option<&'a TySrc> {
+    let item_ty = bindings.iter().find(|(name, _)| name == "Item").map(|(_, ty)| ty)?;
+    if path.last().map(String::as_str) != Some("Iterator") {
+        return None;
+    }
+    let floor = item(store, res, &["core", "iter", "Iterator"])?;
+    match res.item_path(store, module, path, false, crate::Namespace::Type, busty_span::Span::DUMMY) {
+        Ok(resolved) if resolved == floor => Some(item_ty),
+        // A qualified spelling that names another `Iterator` — a crate's own trait
+        // imported under the name — is that trait's object and not this one.
+        Ok(_) => None,
+        // A name no scope declares is rustc's prelude entry, which every module has
+        // without a `use`: clap writes `dyn Iterator<Item = …>` exactly so.
+        Err(_) => (path.len() == 1).then_some(item_ty),
+    }
 }
 
 /// The element a `&T` is, for a `T` that is one: what a `Cloned` hands behind its

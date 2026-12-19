@@ -338,6 +338,11 @@ impl Code {
     pub const DUPLICATE_METHOD: Code = Code("E0592");
     /// A trait a bound or an `impl` names, which this crate does not declare.
     pub const TRAIT_NOT_FOUND: Code = Code("E0405");
+    /// A trait's associated function — one with no receiver — named by the
+    /// trait's own path: `Val::make`, read as a value or called. Nothing in the
+    /// spelling names the `impl` type, so rustc refuses the name itself in a
+    /// value position as well as a call.
+    pub const TRAIT_ASSOC_FN_BY_PATH: Code = Code("E0790");
     /// An applied type whose argument count is not the declaration's.
     pub const GENERIC_ARGS: Code = Code("E0107");
     /// A generic argument in the wrong slot: a type written where the template

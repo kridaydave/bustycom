@@ -724,7 +724,13 @@ fn field_at(
     base: &ExprTree,
     field: &busty_store::FieldName,
 ) -> Option<usize> {
-    let busty_store::FieldName::Named(name) = field else { return None };
+    let name = match field {
+        busty_store::FieldName::Named(name) => name,
+        // A tuple field is reached by its position, and a tuple struct's fields are
+        // built in declaration order: `V::from(1).0` is the aggregate's first member.
+        // A position is not a name, so nothing has to be looked up for it.
+        busty_store::FieldName::Index(index) => return Some(*index as usize),
+    };
     if let ExprKind::Path(payload) = &base.kind {
         if payload.segments.len() == 1 {
             if let Some((_, binding)) = env.iter().rev().find(|(bound, _)| bound == &payload.segments[0]) {
@@ -957,6 +963,22 @@ fn scalar(store: &mut Store, res: &mut Resolution, ctx: Ctx, e: &ExprTree) -> Re
     }
 }
 
+/// A builtin type's own constructor, folded without a def.
+///
+/// `String` and the containers are types of the language here rather than declared
+/// structs, so `associated_fn` has no def to find for `String::new` and the type
+/// checker reads it at the call instead. An empty `String` is the three words an
+/// allocation would own with nothing in them — the value the runtime constructor
+/// makes — and the folder carries it as no bytes, which is how the emitter spells
+/// an owned string that holds none. Every other constructor of a builtin allocates
+/// or has a shape this folder does not build, so it stays a refusal by its name.
+fn builtin_ctor(callee: &[String], args: &[ConstData]) -> Option<ConstData> {
+    match (callee, args) {
+        ([ty, name], []) if ty == "String" && name == "new" => Some(ConstData::Bytes(Vec::new())),
+        _ => None,
+    }
+}
+
 /// `name(..)` in a `static`'s initialiser: an enum variant's constructor, or a
 /// `const fn` of this crate evaluated with its arguments.
 #[allow(clippy::too_many_arguments)]
@@ -980,6 +1002,9 @@ fn call_value(
         && args.len() == 1
     {
         return Ok(ConstData::Option(Some(Box::new(args.pop().expect("one argument")))));
+    }
+    if let Some(value) = builtin_ctor(&call.callee, &args) {
+        return Ok(value);
     }
     // A constructor: `Some(x)`, `Ok(x)`, a user enum's tuple variant brought into
     // scope, or a tuple struct's.
@@ -1174,6 +1199,13 @@ fn adt_of_path(
     segments: &[String],
     span: busty_span::Span,
 ) -> Option<(busty_store::DefId, u32)> {
+    // `Self(..)` and `Self { .. }` inside an `impl`: the type the body is written
+    // in, which no module holds. The context carries that type the way it carries
+    // it for `Self::splat64(..)`, and a free function has none.
+    if segments.len() == 1 && segments[0] == "Self" {
+        let def = ctx.self_def?;
+        return res.adt(def).map(|_| (def, 0));
+    }
     if let Ok(def) = res.item_path(store, ctx.module, segments, false, Namespace::Type, span) {
         if res.adt(def).is_some() {
             return Some((def, 0));
