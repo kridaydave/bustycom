@@ -43795,7 +43795,7 @@ self.function_item_of(segments)
                         }
                     },
                     Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
-                        Some(ty) => match ElemTy::of(self.store, self.representative(ty)) {
+                        Some(ty) => match ElemTy::of_place(self.store, self.representative(ty)) {
                             Some(elem) => elem,
                             None => {
                                 refusal(
@@ -43811,7 +43811,7 @@ self.function_item_of(segments)
                             return Err(());
                         }
                     },
-                    other => match ElemTy::of(self.store, other) {
+                    other => match ElemTy::of_place(self.store, other) {
                         Some(elem) if !elem.is_open() => elem,
                         _ => {
                             refusal(

@@ -1671,6 +1671,23 @@ impl ElemTy {
         }
     }
 
+    /// The element a *place's address* is taken at: what `ptr::addr_of!` reads.
+    ///
+    /// A place is a value in a slot, so its address is one word whatever the value
+    /// is — an owning object included. `Box<dyn Trait>` is two words and a pointer
+    /// to it is one, which is why this cannot be [`ElemTy::of`]: that answers the
+    /// bytes a *sequence* lays down, and an owning object has no element there
+    /// because a copy of one would be two owners. Nothing is copied through an
+    /// address, so the place rules accept it — `Ty::Dyn`'s `owned` word is what
+    /// says the value is sized, and [`size_of`] gives a raw pointer over it one
+    /// word for the same reason.
+    pub fn of_place(store: &mut Store, ty: Ty) -> Option<ElemTy> {
+        match ty {
+            Ty::Dyn { def, mutable, owned: true, markers } => Some(ElemTy::Dyn { def, mutable, owned: true, markers }),
+            other => ElemTy::of(store, other),
+        }
+    }
+
     /// The element a type is when its type is carried inline — every element but a
     /// container, whose row is the store's. A caller that answers a question about
     /// *shapes* (`is this a reference's pointee?`) needs only this; a caller that
@@ -2674,6 +2691,12 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], poi
         // `*const dyn Trait` — an object as the pointee has no size either, so the
         // pointer is the fat pair its own type is.
         Ty::RawPtr { elem, .. } => match elem.inline() {
+            // `*const dyn Trait` points at a value with no size and is the pair.
+            // `*const Box<dyn Trait>` points at a *sized* two-word value, so it is
+            // the one word every address of a place is; the element's `owned` word
+            // is what tells the two apart (`ptr::addr_of!` of a `Box<dyn Trait>`
+            // field is what needs it).
+            Some(Ty::Dyn { owned: true, .. }) => 8,
             Some(Ty::Dyn { .. }) => 16,
             Some(pointee) if no_size(pointee, layouts) => 16,
             _ => 8,
