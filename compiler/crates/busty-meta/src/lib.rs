@@ -48,6 +48,16 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA14` adds a record kind — `reexport-crate`, the crate a `pub use
+/// quote;` or an `extern crate self as name;` binds — and that kind is why the
+/// version moved rather than the format growing quietly. The reader's dispatch
+/// refuses a kind it does not know as a corrupt record, so an old reader handed a
+/// v14 image would say "not an image this build reads" about a file that is one,
+/// and a new reader handed a v13 image would simply find no re-export records and
+/// answer a `syn`-shaped path as missing. Neither sentence names the cause; the
+/// version does, in both directions, and `bustc -vV` carries it so cargo rebuilds
+/// a dependency rather than reading an older image of it.
+///
 /// `BUSTYMETA13` is the first that carries **properties of a declaration** and
 /// not only its shape. Six of them, each a field on a record that already
 /// existed, and five of the six were silent accepts — a program rustc refuses
@@ -158,7 +168,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA13";
+pub const MAGIC: &str = "BUSTYMETA14";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -2179,12 +2189,34 @@ mod tests {
     /// between a rebuild and a layout built from a variant name.
     #[test]
     fn the_previous_image_is_refused_by_name_rather_than_read() {
-        for older in ["BUSTYMETA11", "BUSTYMETA12"] {
+        for older in ["BUSTYMETA11", "BUSTYMETA12", "BUSTYMETA13"] {
             assert_eq!(
                 read_meta(format!("{older}\ncrate\tdep\n").as_bytes()).err(),
                 Some(MetaError::Version { found: older.to_owned() })
             );
         }
+    }
+
+    /// A v13 image that carries the record this reader added is refused by its
+    /// **version**, not as a record it could not read. That is the half a user
+    /// meets: the dispatch below refuses a kind it does not know (`Record`), which
+    /// reads as a corrupt image about a file that is a perfectly good one from
+    /// another build. The `reexport-crate` line is the one that separates the two
+    /// sentences, because it is what the bump is for.
+    #[test]
+    fn an_older_image_that_carries_the_new_record_is_a_version_not_a_corrupt_record() {
+        let image = "BUSTYMETA13\ncrate\tdep\nreexport-crate\t__private::quote\tquote\n";
+        assert_eq!(
+            read_meta(image.as_bytes()).err(),
+            Some(MetaError::Version { found: "BUSTYMETA13".to_owned() })
+        );
+        // And the same line under this image's magic is a record this reader takes,
+        // so the assertion above is about the version line and not about
+        // `reexport-crate` being unreadable at all.
+        let ours = format!("{MAGIC}\ncrate\tdep\nreexport-crate\t__private::quote\tquote\n");
+        let index = read_meta(ours.as_bytes()).expect("this build's own image is readable");
+        assert_eq!(index.reexport_crates.len(), 1);
+        assert_eq!(index.reexport_crates[0].krate, "quote");
     }
 
     /// A `union` crosses as its own record kind: a dependent that reads it lays
