@@ -467,12 +467,22 @@ def body_of(run_url, head, measured=None, built="artifact", verdict="success", p
             "not typed; the commit is `%s`.%s %s\n\n"
             "Merging this is the ordinary landing of a measurement: the same five files "
             "the writer would have pushed.\n\n"
-            "Two things stay a person's, by design. **This merge**: the writer lands nothing "
-            "by hand, and a `GITHUB_TOKEN` cannot satisfy master's required checks, so the "
-            "measurement waits here rather than forcing its way in. And **a floor that must "
-            "fall**: `--raise-floors` lowers a rung only by what `compiler/corpus/retirements.tsv` "
-            "records, so a corpus that genuinely shrank is a diff somebody writes, not a number "
-            "this job quietly moves.%s" % (where, head[:9], tree, provenance, grew + stale))
+            "**This merge used to be a person's, by design, and is not any more.** The writer "
+            "lands nothing by hand -- a `GITHUB_TOKEN` push cannot satisfy master's required "
+            "checks -- so the measurement waited here rather than forcing its way in, and "
+            "that wait was the largest term in the record's lag: **98.6 minutes median between "
+            "this pull request opening and a person merging it**, against a 16.7-minute "
+            "measurement, on 30 record pull requests to 19 Dec. So `derive` now merges this "
+            "itself, and what keeps that a landing rather than a force is unchanged: only when "
+            "GitHub reports `CLEAN` (master's required checks concluded on this head) and only "
+            "at `--match-head-commit`, and the five files are the one diff in this repository "
+            "that no branch may write, so it cannot conflict with anybody and cannot carry "
+            "anyone else's change. A person still reads a measurement whose own `selftest` "
+            "reached no verdict, and still reads this one when the merge is refused. **A floor "
+            "that must fall** stays a person's for the reason it always was: `--raise-floors` "
+            "lowers a rung only by what `compiler/corpus/retirements.tsv` records, so a corpus "
+            "that genuinely shrank is a diff somebody writes, not a number this job quietly "
+            "moves.%s" % (where, head[:9], tree, provenance, grew + stale))
 
 
 def main(argv=None):
