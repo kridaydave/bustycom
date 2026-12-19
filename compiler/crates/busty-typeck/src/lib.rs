@@ -285,6 +285,30 @@ const UNIMPLEMENTED_SLICE_METHODS: [&str; 15] = [
     "reverse",
 ];
 
+/// A trait one of a body's own type parameters had to satisfy, where the
+/// declaration wrote no bound that promises it: rustc's `E0277`, decided with the
+/// parameter **open** rather than at an instantiation.
+///
+/// The record is a fact the checker is *sure* of, not a diagnostic: at an
+/// instantiation the same statement is answered by the argument, and only a body
+/// checked against its declaration can ask it. Every other answer the open check
+/// gives — a shape whose vocabulary this build lacks, a type it cannot name — is
+/// left alone, because a parameter that reaches an operation through a `where`
+/// clause, a supertrait, an associated type or a closure must be decided
+/// correctly or left alone. (A `where` predicate is folded into the parameter's
+/// rows, a supertrait is reached through them, and a closure written in the body
+/// shares its open scope; an `impl`'s parameter list is the one of those this
+/// check does not model, and it abstains there.)
+#[derive(Clone, Copy, Debug)]
+pub struct MissingBound {
+    /// The index of the parameter in the item's declared list.
+    pub param: u32,
+    /// The trait the statement needed it to satisfy.
+    pub trait_def: DefId,
+    /// Where the statement that needed it is written.
+    pub span: Span,
+}
+
 /// What a body's check produced, and what MIR construction consumes. It is
 /// dropped as soon as the body's MIR exists.
 pub struct CheckedBody {
@@ -4850,6 +4874,20 @@ struct Checker<'a> {
     /// (discarding this attempt and its diagnostics) once every opaque
     /// owner it depends on has been checked.
     opaque_needed: bool,
+    /// Whether the body's own type parameters are the **declaration's** — the
+    /// body checked once, with each parameter an opaque type carrying only the
+    /// bounds its signature wrote, rather than at an argument.
+    ///
+    /// A free function's body is checked twice in a crate that calls it: open,
+    /// here, and once per instantiation. The instantiation answers every bound
+    /// from the argument; the open check is the only one that can ask whether the
+    /// body needs more than the signature promises.
+    open: bool,
+    /// The bounds the open check found the declaration does not promise. A
+    /// parameter's own bounds, its supertraits and a `where` clause's predicates
+    /// are all consulted before a record is made, and anything undecidable —
+    /// this build's missing vocabulary, a type it cannot name — is left alone.
+    missing: &'a mut Vec<MissingBound>,
     /// The block nesting depth: 0 is the body itself, every nested block one more.
     /// The ids of the scopes open right now, outermost first. A binding is
     /// visible when its scope is one of these.
@@ -5211,7 +5249,8 @@ pub fn check_item_const(
 ) -> bool {
     let Some(item) = res.value_item(def) else { return true };
     let (name, module, ty) = (item.name.clone(), item.module, item.ty);
-    let mut checker = Checker::new(store, res, diags, module, def, name.clone(), ty, Vec::new(), None, Vec::new());
+    let mut nothing = Vec::new();
+    let mut checker = Checker::new(store, res, diags, module, def, name.clone(), ty, Vec::new(), None, Vec::new(), &mut nothing);
     checker.preset_const(&name, 0);
     !checker.diags.has_errors()
 }
@@ -5354,6 +5393,7 @@ pub fn check_body(
     lints: busty_diag::Lints,
     refused_consts: &[DefId],
     prelude: &[busty_span::FileId],
+    missing: &mut Vec<MissingBound>,
 ) -> Option<CheckedBody> {
     let row = store.bodies.get(body as usize)?.clone();
     let def = store.defs.get(row.owner as usize)?.clone();
@@ -5487,7 +5527,7 @@ pub fn check_body(
     // beside them both — are the block's. The checker opens the body's own scope,
     // so the block is the first one in the stack rather than a later one.
     let declared_in = res.block_of(row.owner);
-    let mut checker = Checker::new(store, res, diags, module, row.owner, owner_name, sig.ret, subst.to_vec(), self_ty, prelude.to_vec());
+    let mut checker = Checker::new(store, res, diags, module, row.owner, owner_name, sig.ret, subst.to_vec(), self_ty, prelude.to_vec(), missing);
     checker.declared_params = declared_params;
     checker.instance_args = subst.to_vec();
     checker.block_scopes.extend(declared_in);
@@ -5811,11 +5851,23 @@ impl<'a> Checker<'a> {
         subst: Vec<Ty>,
         self_ty: Option<Ty>,
         prelude: Vec<busty_span::FileId>,
+        missing: &'a mut Vec<MissingBound>,
     ) -> Self {
         let owner_trait = res.methods.iter().find(|method| method.def == owner).and_then(|method| method.trait_def);
         // A body checked at an instantiation reads its parameter names off the
         // template: the instance row carries the arguments, not the names.
         let param_owner = res.instantiation_of(owner).unwrap_or(owner);
+        // The declaration's own body: the arguments are the parameters themselves,
+        // one for one, and the def is no instance row. An instantiation that passes
+        // a parameter through (`f::<T>` inside another generic body) looks the same
+        // by its argument list, which is why the row is asked as well — and a
+        // method is left alone entirely: its parameters are the impl's as much as
+        // its own, and a bound reached through an impl's list is not one this check
+        // can answer from `param_owner`'s rows.
+        let open = self_ty.is_none()
+            && !subst.is_empty()
+            && res.instantiation_of(owner).is_none()
+            && subst.iter().enumerate().all(|(at, ty)| matches!(ty, Ty::Param(index) if *index as usize == at));
         // The bounds this body's parameters were declared with are in scope while it
         // is checked: `fn f<T: Display>(v: T)` may format `v`, and the impl walk
         // cannot answer a bound about a `Ty::Param` because a parameter has no impl.
@@ -5896,6 +5948,8 @@ impl<'a> Checker<'a> {
             preset: Vec::new(),
             unsafe_depth: 0,
             opaque_needed: false,
+            open,
+            missing,
             temp_ref_ok: false,
             dyn_branch: false,
             probing_candidates: false,
@@ -20853,6 +20907,53 @@ self.is_place(base)
         })
     }
 
+    /// The parameter index a type *is*, when this body is being checked against
+    /// its own declaration. `None` at an instantiation, where the parameter is
+    /// gone and its argument answers every bound.
+    fn open_param(&self, ty: Ty) -> Option<u32> {
+        if !self.open {
+            return None;
+        }
+        match self.representative(ty) {
+            Ty::Param(index) => Some(index),
+            _ => None,
+        }
+    }
+
+    /// Whether a statement needs one of this body's own parameters to satisfy a
+    /// trait the declaration wrote no bound for — rustc's `E0277`, recorded where
+    /// it is decided.
+    ///
+    /// `None` is "not this check's question", and every arm of it is a shape a
+    /// wrong answer would refuse: the type is not one of this body's open
+    /// parameters; a declared bound — or a supertrait of one, or a `where`
+    /// predicate, which is folded into the parameter's rows — already promises it;
+    /// or the trait is an auto trait, which every type satisfies here. Only then
+    /// is the record made, and only a record becomes a diagnostic: an answer this
+    /// build cannot reach (a vocabulary it lacks, a type it cannot name) never
+    /// does.
+    fn record_missing_bound(&mut self, ty: Ty, trait_def: DefId, span: Span) -> Option<u32> {
+        let index = self.open_param(ty)?;
+        if self.res.trait_of(trait_def).is_some_and(|decl| decl.auto) {
+            return None;
+        }
+        if self.bound_reaches_trait(Ty::Param(index), trait_def) {
+            return None;
+        }
+        self.missing.push(MissingBound { param: index, trait_def, span });
+        Some(index)
+    }
+
+    /// The name a parameter was written with, for a sentence a program's writer
+    /// reads: `T`, not `{type parameter}`.
+    fn param_written_name(&self, index: u32) -> String {
+        self.res
+            .params(self.param_owner)
+            .get(index as usize)
+            .map(|param| param.name.clone())
+            .unwrap_or_else(|| self.shown(Ty::Param(index)))
+    }
+
     /// `"…".parse::<T>()` where `T` is not an integer: the call is `T`'s own
     /// `FromStr` impl, and its answer is the `Result<T, E>` that impl spells —
     /// the trait declaration leaves the error as `Self::Err`, which is a shape
@@ -26380,6 +26481,27 @@ self.is_place(base)
                                 if Self::option_of_payload(pointee).is_none() {
                                     refusal(self.diags, span, &format!("a `{name}` on an `Option` of `{}` (this build has no value of that type)", self.shown(pointee)));
                                     return Err(());
+                                }
+                                // A bare type parameter is the one pointee whose
+                                // `Clone` is a question about the *signature*
+                                // rather than about an impl row. rustc's
+                                // `impl<'a, T: Clone> Option<&'a T>::cloned`
+                                // requires `T: Clone`, so a declaration that writes
+                                // no such bound is `E0277` — and with the
+                                // parameter open that is decidable here, once,
+                                // where every instantiation would otherwise answer
+                                // it from the argument and never ask the
+                                // declaration at all.
+                                if let Some(clone_def) = self.res.prelude_trait_def(self.store, "Clone") {
+                                    if let Some(index) = self.record_missing_bound(pointee, clone_def, span) {
+                                        let name = self.param_written_name(index);
+                                        self.diags.error(
+                                            Code::TRAIT_NOT_IMPLEMENTED,
+                                            span,
+                                            format!("the trait bound `{name}: Clone` is not satisfied"),
+                                        );
+                                        return Err(());
+                                    }
                                 }
                                 // The item's own `Clone`, resolved where
                                 // `x.clone()` resolves it. The probe decides
@@ -36320,7 +36442,13 @@ self.is_place(base)
                 other => ParamBinding::Pattern { pattern: other.clone(), deref: false },
             })
             .collect();
+        // A closure written in a declaration's body is in the same open scope as
+        // the body that writes it — its `subst` and `param_owner` are the item's —
+        // so a bound it needs of a parameter is the same question, recorded in the
+        // same place.
         let mut sub = Checker {
+            open: self.open,
+            missing: &mut *self.missing,
             store: self.store,
             res: self.res,
             diags: self.diags,
