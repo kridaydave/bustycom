@@ -7832,7 +7832,18 @@ impl<'a> Checker<'a> {
                 }
                 match self.unify(ty, expected) {
                     Some(_) if diverges && open => Ok(Ty::Never),
-                    Some(ty) => Ok(self.representative(ty)),
+                    // The caller's view of a callee's `-> impl Trait` is the
+                    // expression's answer, and reading the type behind it here
+                    // resolved it at every position that has an expectation of
+                    // its own: the `impl Iterator` a closure tail answered met
+                    // its own opaque through the hidden `Vec` one frame up the
+                    // block, which is an E0308 about two types rustc never told
+                    // apart. An opaque this body settles is the exception — the
+                    // tail of the item that declares it *is* what it hides.
+                    Some(joined) => match self.identity(ty) {
+                        Ty::Opaque(id) if !self.owes_opaque(id) => Ok(Ty::Opaque(id)),
+                        _ => Ok(self.representative(joined)),
+                    },
                     // The one node a `let`'s annotation is checking: the
                     // annotation is a deref-coercion site, and the chain
                     // [`Self::coerce_let`] walks is longer than the one step every
@@ -23149,6 +23160,89 @@ self.is_place(base)
                             return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecExtend { base: place, other: Box::new(other) } });
                         }
                         return self.absorb_walk(receiver, &args[0], "push", span);
+                    }
+                    // `v.append(other)`: rustc's `pub fn append(&mut self, other:
+                    // &mut Vec<T>)` moves every element of `other` onto the back of
+                    // `self` and leaves `other` empty — with its buffer and its
+                    // capacity, which is what a later `push` reuses. Those are the
+                    // two ends this build already has: `drain(..)` is the run come
+                    // out of `other` with its length set to zero, and `extend` is the
+                    // destination absorbing a vector's buffer into its own. Empty
+                    // source included: the drain answers an empty vector and the
+                    // extend moves nothing.
+                    "append" => {
+                        if args.len() != 1 {
+                            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 1 argument but {} were supplied", args.len()));
+                            return Err(());
+                        }
+                        writer(self)?;
+                        // The argument is written `&mut <vec>`, so the borrow is the
+                        // signature's and what it names is the vector the elements
+                        // come out of: the borrow's own check is the mutability one,
+                        // asked of the place it names.
+                        let source = match &args[0].kind {
+                            ExprKind::Ref { mutable: true, inner } => (**inner).clone(),
+                            _ => {
+                                let found = self.check_expr(&args[0], None)?;
+                                let wanted = busty_resolve::referenced(self.store, Ty::Vec { elem }, true).unwrap_or(receiver_expr.ty);
+                                self.diags.error(
+                                    Code::TYPE_MISMATCH,
+                                    args[0].span,
+                                    format!("mismatched types: expected `{}`, found `{}`", self.shown(wanted), self.shown(found.ty)),
+                                );
+                                return Err(());
+                            }
+                        };
+                        let mut stmts = Vec::new();
+                        let source_place = if self.is_place(&source) {
+                            let (place, ty) = self.check_place(&source)?;
+                            self.expect(source.span, ty, Some(Ty::Vec { elem }))?;
+                            place
+                        } else {
+                            // A temporary behind the borrow — `&mut make()` — is a
+                            // vector of its own for the length of the statement, so
+                            // it is held in a slot: the drain empties it and its
+                            // release is the slot's.
+                            let value = self.check_expr_temp_ok(&source, Some(Ty::Vec { elem }))?;
+                            let held = self.mint(Ty::Vec { elem }, true, span);
+                            stmts.push(TStmt::Let { local: held, init: Some(value) });
+                            TPlace { local: held, projections: Vec::new() }
+                        };
+                        self.check_place_can_write(&source_place, source.span, false)?;
+                        // The borrow `append` takes is written `&mut`, so it is
+                        // checked as one: a source a live `&` is reading is rustc's
+                        // E0502, and a source that *is* the receiver's own place —
+                        // `v.append(&mut v)` — is its E0499.
+                        if self.live_borrow_of(&source_place).is_some() {
+                            let name = self.locals[source_place.local as usize].name.clone();
+                            self.diags.error(
+                                Code::BORROW_CONFLICT,
+                                source.span,
+                                format!("cannot borrow `{name}` as mutable because it is also borrowed as immutable"),
+                            );
+                            return Err(());
+                        }
+                        if places_overlap(&place, &source_place) {
+                            let name = self.locals[source_place.local as usize].name.clone();
+                            self.diags.error(
+                                Code::BORROW_TWICE,
+                                source.span,
+                                format!("cannot borrow `{name}` as mutable more than once at a time"),
+                            );
+                            return Err(());
+                        }
+                        let drained = self.mint(Ty::Vec { elem }, true, span);
+                        stmts.push(TStmt::Let {
+                            local: drained,
+                            init: Some(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::VecDrain { base: source_place, elem } }),
+                        });
+                        let other = TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::Local(drained) };
+                        let tail = TExpr { ty: Ty::Unit, span, kind: TExprKind::VecExtend { base: place, other: Box::new(other) } };
+                        return Ok(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::Block(TBlock { stmts, tail: Some(Box::new(tail)), ty: Ty::Unit, diverges: false }),
+                        });
                     }
                     "sort" => {
                         if !args.is_empty() {
