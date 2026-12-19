@@ -634,6 +634,17 @@ pub struct TraitDef {
     /// methods it lists are names only, because the impl a call would run lives in
     /// the crate that wrote it, and its symbol is not in this image.
     pub foreign: Option<String>,
+    /// The supertrait bounds a **dependency's** declaration wrote at a path no
+    /// dependent can name — the sealed idiom, `pub trait Widget: private::Sealed` —
+    /// as the declaring crate spelled them.
+    ///
+    /// The path itself cannot cross: it names a module that is private to the crate
+    /// that wrote it, so no `impl` here could ever prove the bound. What crosses is
+    /// the fact that the declaration wrote one, which is enough to answer `E0277`
+    /// for an `impl` of the trait in this crate — rustc's own answer — where the
+    /// bound being dropped accepted it. Empty for a trait this crate declares, whose
+    /// private bounds it can check for itself.
+    pub private_supertraits: Vec<String>,
     /// Whether this row's `methods` are the declaration's whole list.
     ///
     /// A crate-declared trait gets a row before its methods are read — a field
@@ -667,6 +678,26 @@ pub struct TraitDef {
 pub struct ForeignMembers {
     pub methods: Vec<String>,
     pub provided: Vec<String>,
+    /// The associated constants the declaration names: what an `impl` here owes
+    /// (`E0046`) and what a read of `<S as Trait>::NAME` answers.
+    pub consts: Vec<ForeignConst>,
+}
+
+/// One associated constant a dependency's `trait` declaration names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignConst {
+    pub name: String,
+    /// The declared type, resolved in the declaration's own parameter scope (`Self`
+    /// is parameter 0). `None` for one whose type this reader cannot build, which
+    /// still owes an `impl` a value but cannot answer a read of it.
+    pub ty: Option<Ty>,
+    /// Whether the declaration gave it a body, in which case an `impl` here may
+    /// leave it out.
+    pub provided: bool,
+    /// The scalar a provided constant stands for, in the declaration's own
+    /// parameter scope. `None` for a required one and for a provided one whose
+    /// initialiser is not a scalar this format carries.
+    pub value: Option<busty_meta::MetaConstVal>,
 }
 
 /// The four lists an `impl` header carries, together.
@@ -1630,6 +1661,13 @@ pub struct Resolution {
     /// appear: a length written as an associated constant waits for it silently
     /// and is an error only afterwards.
     pub consts_settled: bool,
+    /// Whether the type walk just run stopped on an array length that names a
+    /// constant this pass has not read yet — the same wait a *field* takes, which
+    /// the field pass retries. A **signature** has no retry of its own, so the
+    /// walk sets this and the caller defers the item to the pass that runs after
+    /// the constants; without it `fn total(xs: [i64; CAP])` was refused for a
+    /// length the crate reads a moment later.
+    pub waiting_len: bool,
     /// Every module-level `const` and `static`, keyed by def.
     pub values: Vec<ValueItem>,
     /// The module every item was declared in, keyed by def: the context a body's
@@ -8663,6 +8701,7 @@ fn register_items<'a>(
                         foreign: None,
                         methods_read: false,
                         foreign_members: None,
+                        private_supertraits: Vec::new(),
                     });
                     pending.push((def, PendingItem::Trait(t), module));
                 }
@@ -9363,6 +9402,10 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     transparent: repr.transparent,
                     align: repr.align,
                     c_order: repr.c_order,
+                    // The declaring crate's `#[non_exhaustive]`, which is the whole
+                    // of what it promises a dependent: the attribute decides
+                    // nothing inside the crate that wrote it.
+                    non_exhaustive: structure.non_exhaustive,
                 },
             );
         }
@@ -9444,6 +9487,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 transparent: repr.transparent,
                 align: repr.align,
                 c_order: repr.c_order,
+                non_exhaustive: structure.non_exhaustive,
             };
             if kind == AdtKind::Struct && adt.variants.first().is_some_and(|variant| variant.fields.is_empty()) {
                 res.unit_structs.push(def);
@@ -9458,8 +9502,8 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             // own and never a type a dependent could write.
             if !structure.params.is_empty() {
                 let mut params = Vec::with_capacity(structure.params.len());
-                for (at, default) in structure.params.iter().enumerate() {
-                    let default = default.as_ref().and_then(|ty| resolve_meta_ty(store, res, ty, &adts, &mut opaques));
+                for (at, param) in structure.params.iter().enumerate() {
+                    let default = param.default.as_ref().and_then(|ty| resolve_meta_ty(store, res, ty, &adts, &mut opaques));
                     params.push(GenericParam {
                         name: format!("P{at}"),
                         bounds: Vec::new(),
@@ -9469,7 +9513,11 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                         applied: Vec::new(),
                         higher_ranked: Vec::new(),
                         subject: Vec::new(),
-                        is_const: false,
+                        // `const N: usize`: the position stands for a value, which is
+                        // what an application writing `Arr<4>` there supplies. A
+                        // dependent that read every position as a type refused it
+                        // with `E0747`.
+                        is_const: param.is_const,
                         const_ty: None,
                         default,
                         span: Span::DUMMY,
@@ -9733,6 +9781,16 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     span: Span::DUMMY,
                 })
                 .collect();
+            let foreign_consts: Vec<ForeignConst> = trait_item
+                .assoc_consts
+                .iter()
+                .map(|constant| ForeignConst {
+                    name: constant.name.clone(),
+                    ty: resolve_meta_ty(store, res, &constant.ty, &adts, &mut opaques),
+                    provided: constant.provided,
+                    value: constant.value.clone(),
+                })
+                .collect();
             res.traits.push(TraitDef {
                 def,
                 name: name.to_owned(),
@@ -9757,7 +9815,15 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 foreign_members: Some(Box::new(ForeignMembers {
                     methods: trait_item.methods.clone(),
                     provided: trait_item.provided.clone(),
+                    // The associated constants the declaration names: a required
+                    // one an `impl` here owes (`E0046`), a provided one a read of
+                    // it answers. `Self` in a declared type is parameter 0, the
+                    // position a trait's own list gives it.
+                    consts: foreign_consts,
                 })),
+                // The bounds the declaration wrote at a path this crate cannot
+                // name: the sealed idiom, which no `impl` here can ever satisfy.
+                private_supertraits: trait_item.private_supertraits.clone(),
             });
             // The parameters the declaration writes, so a use of it is held to
             // rustc's arity: `Self` holds position 0 of every trait's list, and
@@ -9766,8 +9832,13 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             // that omits that argument gets, which is what `E0107` is asked
             // about: `trait IntoDeserializer<'de, E = Error>` may be written with
             // one argument and `trait Serializer` with none.
-            if !trait_item.params.is_empty() {
-                let placeholder = |name: String, default: Option<Ty>| GenericParam {
+            // Always, even for a trait that declares none: `Self` holds position 0
+            // of every trait's list, exactly as it does for a trait this crate
+            // declares, and a consumer that reads the list's length as the arity
+            // (`register_provided_consts`) would otherwise answer 0 for a trait
+            // whose argument list is `[Self]`.
+            {
+                let placeholder = |name: String, default: Option<Ty>, is_const: bool| GenericParam {
                     name,
                     bounds: Vec::new(),
                     markers: Vec::new(),
@@ -9776,18 +9847,19 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     applied: Vec::new(),
                     higher_ranked: Vec::new(),
                     subject: Vec::new(),
-                    is_const: false,
+                    is_const,
                     const_ty: None,
                     default,
                     span: Span::DUMMY,
                 };
                 let mut params = Vec::with_capacity(trait_item.params.len() + 1);
-                params.push(placeholder("Self".to_owned(), None));
-                for (at, default) in trait_item.params.iter().enumerate() {
-                    let default = default
+                params.push(placeholder("Self".to_owned(), None, false));
+                for (at, param) in trait_item.params.iter().enumerate() {
+                    let default = param
+                        .default
                         .as_ref()
                         .and_then(|ty| resolve_meta_ty(store, res, ty, &adts, &mut opaques));
-                    params.push(placeholder(format!("P{at}"), default));
+                    params.push(placeholder(format!("P{at}"), default, param.is_const));
                 }
                 res.push_params(def, params);
             }
@@ -10467,6 +10539,12 @@ fn resolve_meta_ty(
             Some(Ty::Slice { elem: resolve_elem_ty(store, res, elem, adts, opaques)?, mutable: *mutable, raw: false })
         }
         MetaTy::Array { elem, len } => Some(Ty::Array { elem: resolve_elem_ty(store, res, elem, adts, opaques)?, len: *len }),
+        // `[T; N]` where `N` is a const parameter of the declaration: the length is
+        // the value an application supplies, so the shape is the template's and an
+        // instantiation is what turns it into a number.
+        MetaTy::ArrayParam { elem, param } => {
+            Some(Ty::ArrayParam { elem: resolve_elem_ty(store, res, elem, adts, opaques)?, param: *param })
+        }
         MetaTy::Vec { elem } => Some(Ty::Vec { elem: resolve_elem_ty(store, res, elem, adts, opaques)? }),
         MetaTy::Option { elem } => Some(Ty::Option { elem: resolve_elem_ty(store, res, elem, adts, opaques)? }),
         // The floor's `Result<A, B>`, by its two arguments. It is *instantiated*
@@ -10528,6 +10606,7 @@ fn opaque_def(store: &mut Store, opaques: &mut Opaques, size: u64, align: u64) -
         AdtDef {
             name,
             kind: AdtKind::Struct,
+            non_exhaustive: false,
             variants: vec![VariantDef {
                 name: String::new(),
                 value: 0,
@@ -11217,6 +11296,7 @@ fn ensure_builtin_trait(store: &mut Store, res: &mut Resolution, name: &str) -> 
         foreign: None,
         methods_read: true,
         foreign_members: None,
+        private_supertraits: Vec::new(),
     });
     // The trait's own parameters, `Self` first — then the one type argument
     // `From`/`Into`/`AsRef`… carry, so an applied bound (`T: Into<U>`) counts
@@ -13042,6 +13122,7 @@ pub fn register(
         const_fns,
         const_fn_bodies: HashMap::new(),
         consts_settled: false,
+        waiting_len: false,
         values: Vec::new(),
         places: Vec::new(),
         unit_structs: Vec::new(),
@@ -13557,12 +13638,39 @@ pub fn register(
     let deferred = still_deferred;
 
     // 5. Signatures, now that `Ty` can name a struct or an enum.
+    //
+    // A signature whose type is an array sized by a module-level `const` waits:
+    // `fn total(xs: [i64; CAP])` needs `CAP`'s value, and constants are read after
+    // the impls, exactly as a *field* sized by one is. A field has a retry of its
+    // own; a signature had none, so `ty_of` answered nothing for a type the crate
+    // can name a line later and the item was refused with "cannot be built in this
+    // build". The waiting ones are collected here and re-asked after the constants.
+    let mut deferred_sigs: Vec<(DefId, &busty_syntax::FnTree, ModuleId, Span)> = Vec::new();
     for (def, item, module) in &pending {
         let PendingItem::Fn(f) = item else { continue };
         let span = store.defs.get(*def as usize).map(|row| Span::new(row.file, row.span_lo, 0)).unwrap_or(Span::DUMMY);
         let params = res.params(*def).to_vec();
         let scope = Scope::plain(&params, None).owned(res.nested.get(def).copied()).within(res.block_scoped.get(def).copied());
-        let Some(sig) = signature_of(store, &mut res, *module, *def, f, None, &scope, span, diags) else { continue };
+        res.waiting_len = false;
+        let mut scratch = Diags::new();
+        let sig = signature_of(store, &mut res, *module, *def, f, None, &scope, span, &mut scratch);
+        let Some(sig) = sig else {
+            // A length that is still waiting is the whole reason, and the sentence
+            // this attempt produced ("a type it names was refused where it was
+            // declared") is exactly the one the retry re-issues if the constant
+            // still does not fold. Anything else this attempt said is reported now.
+            if res.waiting_len {
+                deferred_sigs.push((*def, f, *module, span));
+            } else {
+                for diagnostic in scratch.items() {
+                    diags.push(diagnostic.clone());
+                }
+            }
+            continue;
+        };
+        for diagnostic in scratch.items() {
+            diags.push(diagnostic.clone());
+        }
         if f.foreign && !declare_c_abi(&mut res, *def, f, &sig, span, diags) {
             continue;
         }
@@ -13742,6 +13850,22 @@ pub fn register(
                 span,
             });
         }
+    }
+
+    // 7b-bis0. The signatures that waited for a module-level `const`, now that the
+    //          constant's value is read: `fn total(xs: [i64; CAP])` is the shape,
+    //          and a length naming an associated constant is answered by the same
+    //          pass, since every `impl` has been registered above. One that still
+    //          fails here reports its own sentence — the deferral was silent, and
+    //          this is where silence ends.
+    for (def, f, module, span) in deferred_sigs {
+        let params = res.params(def).to_vec();
+        let scope = Scope::plain(&params, None).owned(res.nested.get(&def).copied()).within(res.block_scoped.get(&def).copied());
+        let Some(sig) = signature_of(store, &mut res, module, def, f, None, &scope, span, diags) else { continue };
+        if f.foreign && !declare_c_abi(&mut res, def, f, &sig, span, diags) {
+            continue;
+        }
+        res.sigs.push(def, sig);
     }
 
     // 7b-bis. Enum discriminants: the tag each variant's values carry.
@@ -16395,7 +16519,10 @@ fn array_len(
                 None => {
                     return match array_len_segments(store, res, module, std::slice::from_ref(name)) {
                         LenFold::Value(value) => Some(ArrayLength::Value(value)),
-                        LenFold::Waiting => None,
+                        LenFold::Waiting => {
+                            res.waiting_len = true;
+                            None
+                        }
                         LenFold::Refused(reason) => {
                             refusal(
                                 diags,
@@ -16415,7 +16542,10 @@ fn array_len(
             return match array_len_value(store, res, module, expr) {
                 LenFold::Value(value) => Some(ArrayLength::Value(value)),
                 // No diagnostic: the field is retried once the constants are read.
-                LenFold::Waiting => None,
+                LenFold::Waiting => {
+                    res.waiting_len = true;
+                    None
+                }
                 LenFold::Refused(reason) => {
                     refusal(
                         diags,
@@ -18723,6 +18853,7 @@ fn resolve_adt(
                     value: 0,
                 }],
                 align: repr_align(&s.attrs),
+                non_exhaustive: s.attrs.has("non_exhaustive"),
             })
         }
         PendingItem::Union(s) => {
@@ -18759,6 +18890,7 @@ fn resolve_adt(
                 // `#[repr(C)]` on a union says nothing a union does not already
                 // mean, and no union's layout is order-dependent.
                 c_order: true,
+                non_exhaustive: s.attrs.has("non_exhaustive"),
             })
         }
         PendingItem::Enum(e) => {
@@ -18842,6 +18974,7 @@ fn resolve_adt(
                 // A `#[repr(C)]` enum is refused where it is written, so every enum
                 // that reaches here is rustc's default representation.
                 c_order: false,
+                non_exhaustive: e.attrs.has("non_exhaustive"),
             })
         }
     }
@@ -20009,6 +20142,7 @@ fn operator_trait(store: &mut Store, res: &mut Resolution, name: &str) -> Option
         foreign: None,
         methods_read: true,
         foreign_members: None,
+        private_supertraits: Vec::new(),
     });
     let param = |pname: &str, default: Option<Ty>| GenericParam {
         name: pname.to_owned(),
@@ -20133,6 +20267,7 @@ fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<
         foreign: None,
         methods_read: true,
         foreign_members: None,
+        private_supertraits: Vec::new(),
     });
     res.push_params(def, Vec::new());
     Some(def)
@@ -20333,6 +20468,7 @@ fn register_trait(
             foreign: None,
             methods_read: false,
             foreign_members: None,
+            private_supertraits: Vec::new(),
         }),
     }
 
@@ -20514,6 +20650,7 @@ fn register_trait(
             foreign: None,
             methods_read: true,
             foreign_members: None,
+            private_supertraits: Vec::new(),
         }),
     }
 }
@@ -20888,6 +21025,25 @@ fn register_impl(
                 Code::IMPL_NOT_UNSAFE,
                 tree.self_ty_span,
                 format!("implementing the trait `{}` is not unsafe", res.trait_name(store, def)),
+            );
+            return;
+        }
+        // A dependency's trait declared with a **private** supertrait — the sealed
+        // idiom, `pub trait Widget: private::Sealed` — is one nothing here can
+        // implement: the bound's path names a module of the crate that wrote it,
+        // so no type in this crate can ever prove it. The image carries the fact
+        // that the bound exists even though it cannot carry the path, and this is
+        // the answer it exists for; a v16 image dropped the bound and accepted the
+        // `impl`.
+        if let Some(sealed) = declared.and_then(|row| row.private_supertraits.first()) {
+            let name = declared.map(|row| row.name.clone()).unwrap_or_default();
+            diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                tree.self_ty_span,
+                format!(
+                    "the trait bound `{}: {sealed}` is not satisfied: `{name}` requires a supertrait its own crate keeps private",
+                    tree.self_ty.spelling()
+                ),
             );
             return;
         }
@@ -21989,6 +22145,24 @@ fn register_impl(
                         );
                     }
                 }
+                // The declaration's associated constants, by the same rule: a
+                // required one the block left out is `E0046`, and it was accepted
+                // while the image carried no constants at all — `bitflags::Flags`'
+                // `FLAGS` is the shape whose whole contract is the constant.
+                let wrote_const = |name: &str| tree.consts.iter().any(|constant| constant.name == name);
+                for required in &members.consts {
+                    if required.provided || wrote_const(&required.name) {
+                        continue;
+                    }
+                    diags.error(
+                        Code::MISSING_TRAIT_ITEM,
+                        tree.self_ty_span,
+                        format!(
+                            "not all trait items implemented, missing: `{}` of trait `{}`",
+                            required.name, trait_decl.name
+                        ),
+                    );
+                }
             }
         }
     }
@@ -22223,7 +22397,12 @@ fn register_provided_consts(store: &mut Store, res: &mut Resolution) {
         .collect();
     for (impl_def, trait_def, self_ty, trait_args) in headers {
         let Some(decl) = res.trait_of(trait_def).cloned() else { continue };
-        if !decl.consts.iter().any(|constant| constant.default.is_some()) {
+        // A trait this crate declares carries its defaults as initialisers; a
+        // dependency's carries them as folded scalars in its member list, and
+        // either is a row this pass may owe the impl.
+        let has_provided = decl.consts.iter().any(|constant| constant.default.is_some())
+            || decl.foreign_members.as_ref().is_some_and(|members| members.consts.iter().any(|constant| constant.provided));
+        if !has_provided {
             continue;
         }
         // A header that named fewer arguments than the trait declares is one the
@@ -22232,6 +22411,49 @@ fn register_provided_consts(store: &mut Store, res: &mut Resolution) {
         let arity = res.params(trait_def).len();
         if 1 + trait_args.len() != arity {
             continue;
+        }
+        // A **dependency's** declaration carries its provided constants as folded
+        // scalars rather than as initialisers: there is no expression to inline
+        // here, and the value the image carried is the one a read of
+        // `<S as Trait>::NAME` answers. A provided constant whose value the image
+        // could not carry (a `&'static str`, an aggregate, a default that names
+        // `Self`) gets no row, and a read of it is refused by name where the lookup
+        // fails rather than answered with a number nothing wrote.
+        if let Some(members) = &decl.foreign_members {
+            let at = res.module_of(trait_def);
+            let impl_params = res.params(impl_def).to_vec();
+            let mut args = Vec::with_capacity(1 + trait_args.len());
+            args.push(self_ty);
+            args.extend(trait_args.iter().copied());
+            for constant in &members.consts {
+                let (Some(declared_ty), Some(value)) = (constant.ty, constant.value) else { continue };
+                if res.consts.iter().any(|row| {
+                    row.trait_def == Some(trait_def)
+                        && row.name == constant.name
+                        && res.overlaps(store, row.self_ty, self_ty)
+                }) {
+                    continue;
+                }
+                let value = match value {
+                    busty_meta::MetaConstVal::Int(value) => ConstVal::Int(value),
+                    busty_meta::MetaConstVal::Bool(value) => ConstVal::Bool(value),
+                    // A `()` a provided constant folded to says nothing a row can
+                    // answer: no read of the name asks for it as a value.
+                    busty_meta::MetaConstVal::Unit => continue,
+                };
+                let ty = res.subst_ty(store, declared_ty, &args).unwrap_or(declared_ty);
+                res.consts.push(ConstDef {
+                    name: constant.name.clone(),
+                    self_ty,
+                    impl_params: impl_params.clone(),
+                    trait_def: Some(trait_def),
+                    public: true,
+                    ty,
+                    init: ConstInit::Scalar(value),
+                    module: at,
+                    span: Span::DUMMY,
+                });
+            }
         }
         // The block's own answer wins, in either spelling: an impl that writes the
         // constant has a row of this name for this type already.
@@ -23278,6 +23500,25 @@ fn const_owner_src(res: &Resolution, store: &Store, module: ModuleId, src: &TySr
     }
 }
 
+/// The scalar a **trait declaration's** provided constant stands for, folded in the
+/// declaration's own parameter scope — where `Self` is parameter 0, the position a
+/// trait's list gives it.
+///
+/// It exists for the metadata image: a provided constant crosses as the value a
+/// dependent's read of `<S as Trait>::NAME` answers, the same way an implemented
+/// one already crosses. A default that names `Self` (or anything else this fold
+/// cannot see from the declaration alone) answers `None`, which the image writes as
+/// provided-with-no-value rather than as a number it invented.
+pub fn trait_const_value(
+    store: &Store,
+    res: &Resolution,
+    module: ModuleId,
+    default: &busty_syntax::ExprTree,
+) -> Option<ConstVal> {
+    let mut seen = Vec::new();
+    const_expr(module, store, res, default, Ty::Param(0), &mut seen)
+}
+
 fn const_expr(
     module: ModuleId,
     store: &Store,
@@ -23486,6 +23727,7 @@ mod tests {
             foreign: None,
             methods_read: false,
             foreign_members: None,
+            private_supertraits: Vec::new(),
         }
     }
 

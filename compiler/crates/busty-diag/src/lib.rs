@@ -577,6 +577,11 @@ impl Code {
     /// rustc's "expected struct, variant or union type, found `u8`", which names
     /// the type rather than the kind of item it found.
     pub const STRUCT_LIT_NOT_A_TYPE: Code = Code("E0071");
+    /// A struct literal naming a type a dependency marked `#[non_exhaustive]`:
+    /// rustc's "cannot create non-exhaustive struct using struct expression".
+    /// The attribute decides nothing inside the crate that wrote it, so the only
+    /// place this is answerable is a dependent.
+    pub const NON_EXHAUSTIVE_STRUCT: Code = Code("E0639");
     /// A field the reading module may not see: rustc's "field `y` of struct `P`
     /// is private".
     pub const PRIVATE_FIELD: Code = Code("E0616");

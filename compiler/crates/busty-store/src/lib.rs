@@ -3185,6 +3185,11 @@ pub struct AdtDef {
     /// layout attribute this build already produced, and rustc's default
     /// representation — which reorders by alignment — must not touch it.
     pub c_order: bool,
+    /// Whether the declaration wrote `#[non_exhaustive]`: a type a *dependent* may
+    /// neither build with a struct literal (`E0639`) nor match without a wildcard
+    /// arm (`E0004`). The attribute says nothing inside the crate that wrote it,
+    /// which is why it is a fact about the declaration and not about the layout.
+    pub non_exhaustive: bool,
     /// The alignment `#[repr(align(N))]` asks for, or 0 for the natural one.
     ///
     /// rustc reads `align(N)` as a floor on the type's alignment: the value is

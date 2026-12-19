@@ -15,26 +15,27 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA16`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA17`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA16
+BUSTYMETA17
 crate	helper
 fn	poke	busty_helper_<hash>_1425		i64	unsafe
 method	Point	new	busty_helper_<hash>_1427	-	i64,i64	Point	safe
 method	Point	raw	busty_helper_<hash>_1428	&self	&Point	i64	unsafe
 trait-impl	Base	Point		
 trait-method	1	Named	Point	name	busty_helper_<hash>_1431	&self		str	safe
-struct	Point	busty_helper_<hash>_1421		c	Point=0{+x=i64|+y=i64}
-struct	Aligned	busty_helper_<hash>_1422		a16	Aligned=0{+n=u8}
-union	Bits	busty_helper_<hash>_1423		c	Bits=0{+whole=u64}
-enum	Code	busty_helper_<hash>_1424		-	Ok=200	Moved=301
+struct	Point	busty_helper_<hash>_1421		c	-	Point=0{+x=i64|+y=i64}
+struct	Aligned	busty_helper_<hash>_1422		a16	-	Aligned=0{+n=u8}
+struct	Arr	busty_helper_<hash>_1426		+-	-	Arr=0{+data=[u8;@0]}
+union	Bits	busty_helper_<hash>_1423		c	-	Bits=0{+whole=u64}
+enum	Code	busty_helper_<hash>_1424		-	x	Ok=200	Moved=301
 link	libleaf-1a2b3c4d.rlib
 mod	geo
-trait	Base					whole		safe
-trait	Named		name|title	title		whole	Base	safe
+trait	Base					whole		-		-		safe
+trait	Named		name|title	title		whole	Base	WIDTH:u64=i7|NAME:str=?	private::Sealed	safe
 reexport	Token	geo::Token
 macro	twice
 withheld	pair	unspellable
@@ -56,6 +57,21 @@ older image, the reader would refuse it with `rebuild the dependency`, and
 A field is `+name=type` for a public field and `-name=type` for a private one,
 joined by `|`: none of `+ - = |` occurs in the type grammar, so a field's type
 (`[i64; 4]`, `geo::Point`, `Vec<u8>`) can never be split inside itself.
+
+A `struct`, `enum` or `union` record carries one field a layout cannot: `x` for a
+declaration written `#[non_exhaustive]`, `-` for one that is not. The attribute
+decides nothing inside the crate that wrote it — that crate builds and matches the
+type whole — so the only place it is answerable is a dependent, where a struct
+expression is `E0639` and a `match` without a wildcard arm is `E0004`.
+
+A declaration parameter is `-` for one with no default, the default's own type
+otherwise, and `+` in front when the position stands for a **value** rather than a
+type (`struct Arr<const N: usize>`), so `+-` is a const parameter with no default.
+No type begins with `+`, so the marker can never be read as part of one. An array
+whose length is that parameter is spelled `[T;@N]`: `@` is not a digit, so it can
+never be read as a length that names a value. Without the marker a dependent's
+`helper::Arr<4>` was "a constant where a type was expected", which refused the
+whole shape.
 
 An `opaque:<size>/<align>` field type is a type the image could not name, carried
 as the layout it has. It appears **only** on a private field: a dependent may not
@@ -200,7 +216,24 @@ name (`Copy`). The two lists after `whole` are what hold a dependent's
 `T: DepTrait` imply them: a bound is spelled `path`, `path?` when its arguments
 were a shape the image could not spell, or `path(arg,Name=ty)` — `Self` written as
 the declaring trait's own `param:0`. Without them a program rustc refuses with
-`E0277` compiled, ran and printed the right answer. The shape is what an `impl` of the trait **in a dependent** is
+`E0277` compiled, ran and printed the right answer.
+
+A bound whose **path** no dependent can name — the sealed idiom,
+`pub trait Widget: private::Sealed` — cannot cross as a bound, because the path
+names a module the declaring crate keeps private. The fact that the declaration
+wrote one crosses instead, by the name the declaring crate gave the trait, in the
+field after the constants: nothing outside the crate can ever satisfy it, so
+`impl helper::Widget for S` here is `E0277` and never a promise kept. A writer that dropped the bound instead accepted the `impl`,
+which is the one direction of this class that is worse than a refusal.
+
+The field after the bounds is the declaration's **associated constants**, written
+`name:type` for a required one and `name:type=value` for a provided one, with `?`
+in place of the value when the initialiser is not a scalar this image folds (a
+`&'static str`, an aggregate, a default that names `Self`). An `impl` here owes
+every required one — leaving one out is `E0046`, rustc's missing-item code — and a
+read of `<S as Trait>::NAME` answers the provided value. A row without them
+accepted the incomplete impl and answered `E0599` for a constant the trait does
+declare. The shape is what an `impl` of the trait **in a dependent** is
 judged against — a method the declaration never wrote is `E0407`, one it requires
 and the block leaves out is `E0046` (a provided one may be left out), and a binding
 for an associated type is a member (`E0437`) rather than a name the declaration does
