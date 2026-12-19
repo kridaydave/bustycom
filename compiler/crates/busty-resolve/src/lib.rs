@@ -2614,6 +2614,21 @@ impl Resolution {
                 }
                 None => "{tuple}".to_owned(),
             },
+            // A box names its pointee, whose row this call can read: `Box<{struct}>`
+            // was the placeholder a refusal printed for `Option<Box<CStr>>` even
+            // where the pointee's own name was one lookup away.
+            Ty::Box(pointee) | Ty::BoxUnsized(pointee) => match store.pointees.get(pointee as usize).copied() {
+                Some(inner) => format!("Box<{}>", self.ty_name_with(store, inner)),
+                None => "Box<{struct}>".to_owned(),
+            },
+            // An `Option` of a box names both halves: the payload's row is a type
+            // this call can read, and `Option<{struct}>` is not the type a reader
+            // wrote. Every other option payload is inline, so `ty_name` already
+            // spells it and is left to.
+            Ty::Option { elem: ElemTy::Box(pointee) } => match store.pointees.get(pointee as usize).copied() {
+                Some(inner) => format!("Option<Box<{}>>", self.ty_name_with(store, inner)),
+                None => "Option<Box<{struct}>>".to_owned(),
+            },
             // An element carried inline is the only one `ty_name_in` can see, so a
             // tuple element is where `[{tuple}; 2]` came from.
             Ty::Array { elem, len } => match elem.inline_ty() {
@@ -4022,7 +4037,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     // reason #353 exists), so an `Option<Wrap<T>>` return stayed
                     // `{type parameter}` and every read of its field refused.
                     // Falling through lets that arm finish the job.
-                    other => ElemTy::of(store, other).map(|elem| Ty::Option { elem }),
+                    other => option_elem(store, other).map(|elem| Ty::Option { elem }),
                 };
                 if let Some(resolved) = resolved {
                     return resolved;
@@ -4088,7 +4103,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // declared type — and a payload with no element shape (an option of an
             // option) is left as it stands rather than guessed at.
             Ty::Option { elem } => match self.subst_ty(store, elem.ty(store), args) {
-                Some(mapped) => ElemTy::of(store, mapped).map(|elem| Ty::Option { elem }).unwrap_or(ty),
+                Some(mapped) => option_elem(store, mapped).map(|elem| Ty::Option { elem }).unwrap_or(ty),
                 None => ty,
             },
             // A vector's, a slice's and an array's element substitutes like an
@@ -4318,6 +4333,18 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     let params: Vec<Ty> = sig.params.iter().map(|param| self.subst_shape(store, *param, args)).collect();
                     let ret = self.subst_shape(store, sig.ret, args);
                     ElemTy::FnPtr(store.intern_fn_ptr(FnSig { unsafety: sig.unsafety, params, ret }))
+                }
+                None => elem,
+            },
+            // A boxed payload: `Option<Box<T>>` in a template is a box over the
+            // parameter, so the pointee follows the instantiation exactly as a
+            // declared field's `Ty::Box` does. Without this the row would keep the
+            // template's parameter and a body's dereference would be a type no
+            // instantiation named.
+            ElemTy::Box(pointee) => match store.pointees.get(pointee as usize).copied() {
+                Some(inner) => {
+                    let mapped = self.subst_shape(store, inner, args);
+                    ElemTy::Box(store.intern_pointee(mapped))
                 }
                 None => elem,
             },
@@ -7379,7 +7406,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable, raw: false }),
                     Ty::RawPtr { elem, mutable } => Some(Ty::OptRef { elem, mutable, raw: true }),
                     Ty::Assoc(id) => Some(Ty::Option { elem: ElemTy::Assoc(id) }),
-                    other => ElemTy::of(store, other).map(|elem| Ty::Option { elem }),
+                    other => option_elem(store, other).map(|elem| Ty::Option { elem }),
                 }
             }
             // A container whose element is a parameter: `fn take<T>(v: Vec<T>)`,
@@ -8139,6 +8166,22 @@ impl Footprint for Resolution {
     }
 }
 
+/// The element a *substituted* option payload is: [`ElemTy::of`] and the one
+/// payload it does not answer, a box.
+///
+/// `Ty::Box` is an element only inside an `Option` here — `Option<Box<T>>` is the
+/// `last` field of syn's `Punctuated<T, P>`, and the substitution that carries an
+/// instantiation's argument into that payload has to rebuild the same element it
+/// started from. [`ElemTy::of`] is left answering `None` for a box so that a
+/// sequence of boxes stays the shape this build refuses rather than one it lays
+/// out without a release for.
+fn option_elem(store: &mut Store, inner: Ty) -> Option<ElemTy> {
+    match inner {
+        Ty::Box(row) => Some(ElemTy::Box(row)),
+        other => ElemTy::of(store, other),
+    }
+}
+
 /// The `Option` a written payload type names: the tag-and-payload shape
 /// `Some`/`None` build, or the tag-beside-address [`Ty::OptRef`] when the
 /// payload is an address — `&T`, `*const T`, and the `__ptr<T>` the prelude
@@ -8195,6 +8238,20 @@ pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
         // never the one-word `OptRef` a `Box`-shaped payload is. This is the shape
         // an error chain's `next` field holds.
         Ty::Dyn { def, mutable, owned, markers } => Some(Ty::Option { elem: ElemTy::Dyn { def, mutable, owned, markers } }),
+        // `Option<Box<T>>`: the box is one address and never null, so the option
+        // is that address and `None` is the word no `Box` holds — rustc's own
+        // one-word layout for it, and the shape syn's `Punctuated<T, P>` keeps
+        // its `last` element in. The pointee may be a parameter: the address is
+        // one word whatever it points at, which is what makes this the payload an
+        // *open* `T` needs.
+        //
+        // Only a one-word box is this element, and every box of more than one word
+        // is a variant of its own before it can arrive here: `Box<[T]>` is
+        // [`Ty::BoxSlice`], `Box<str>` is [`Ty::BoxStr`], and a box of a type with
+        // no size is [`Ty::BoxUnsized`]. So a `Ty::Box` is one address whatever its
+        // row names, and laying one out in a slot sized for its address cannot
+        // truncate it. Those three fall through to the refusal that names them.
+        Ty::Box(row) => Some(Ty::Option { elem: ElemTy::Box(row) }),
         other => ElemTy::of(store, other).map(|elem| Ty::Option { elem }),
     }
 }
@@ -8285,6 +8342,12 @@ fn comparable_shape(store: &Store, res: &Resolution, ty: Ty) -> bool {
         // A raw pointer's row is the type itself, so the two sides compare as
         // spellings of one address type.
         ElemTy::RawPtr { pointee, .. } => store
+            .pointees
+            .get(pointee as usize)
+            .is_some_and(|inner| comparable_shape(store, res, *inner)),
+        // A box names its pointee the same way, so `Box<T>` against `Box<u8>` is
+        // `T` against `u8`.
+        ElemTy::Box(pointee) => store
             .pointees
             .get(pointee as usize)
             .is_some_and(|inner| comparable_shape(store, res, *inner)),
@@ -14557,7 +14620,7 @@ fn copy_impls_are_plain(store: &Store, res: &mut Resolution, diags: &mut Diags) 
                         None => "a generic parameter".to_owned(),
                     },
                     Ty::GenVar(_) => "a generic parameter".to_owned(),
-                    other => res.ty_name(other),
+                    other => res.ty_name_with(store, other),
                 };
                 match unread {
                     Some(param) => diags.error(
@@ -14794,6 +14857,16 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
                 true => FieldCopy::Copy,
                 false => FieldCopy::NotCopy,
             },
+            // An element that owns a block is not `Copy` however it is wrapped.
+            // This arm answered `Copy` for all of them, so `#[derive(Copy)]` on a
+            // struct whose field is an `Option<Box<T>>`, an `Option<String>` or an
+            // `Option<Vec<T>>` was accepted where rustc answers E0204 — two owners
+            // of one block, released twice. The box is the element this unit
+            // added; the other three were already wrong here.
+            ElemTy::Box(_) | ElemTy::String | ElemTy::Vec(_) | ElemTy::Dyn { owned: true, .. } => FieldCopy::NotCopy,
+            // A container element is `Copy` exactly when its own element is, which
+            // is what `Option<Option<String>>` needs and the arm above cannot see.
+            ElemTy::Option(_) | ElemTy::Array(_) => copyable_field(store, res, def, elem.ty(store), args, params),
             _ => FieldCopy::Copy,
         },
         // A trait object is unsized behind its pointer: an owning one is a box by
@@ -17587,7 +17660,12 @@ fn option_ty(
             refusal(
                 diags,
                 span,
-                &format!("an `Option` of `{}` (a payload here is {}, and `{}` is not)", res.ty_name(inner), PAYLOAD_ROWS, res.ty_name(inner)),
+                &format!(
+                    "an `Option` of `{}` (a payload here is {}, and `{}` is not)",
+                    res.ty_name_with(store, inner),
+                    PAYLOAD_ROWS,
+                    res.ty_name_with(store, inner)
+                ),
             );
             None
         }
@@ -19100,7 +19178,7 @@ pub const ELEMENT_ROWS: &str =
 /// not to a slice or a `str`, which the payload holds whole), a raw pointer, and
 /// a `Box<dyn Trait>`.
 pub const PAYLOAD_ROWS: &str =
-    "a number, a `bool`, a `char`, a `&str`, a `String`, a `&[u8]`, a tuple, a reference to a sized value, a raw pointer, a struct, an enum, a `Vec`, an `Option`, a `Box<dyn Trait>` or `()`";
+    "a number, a `bool`, a `char`, a `&str`, a `String`, a `&[u8]`, a tuple, a reference to a sized value, a raw pointer, a `Box<T>` of a sized type, a struct, an enum, a `Vec`, an `Option`, a `Box<dyn Trait>` or `()`";
 
 /// Whether this ADT is the unsized type a `Box` of it cannot be laid out at one
 /// word: the `core::ffi::CStr` this compiler ships, or any type the driver has

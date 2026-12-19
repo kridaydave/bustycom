@@ -10190,6 +10190,11 @@ fn ty_to_meta(
             // A fixed array as an element is the array type the row names, so
             // `[[u8; 2]; 3]` is written as the nested array it is.
             ElemTy::Array(id) => ty_to_meta(*store.pointees.get(id as usize)?, adt_name, store),
+            // The image has no spelling for a box, and writing its pointee alone
+            // would record `Option<Box<T>>` as `Option<T>` — a dependent then
+            // handing the crate a value it never asked for. Kept out of the public
+            // surface for that reason, as `Vec` and `RefTo` above are.
+            ElemTy::Box(_) => None,
             // A reference whose pointee is not a struct: `Ty::PrimRef` and
             // `Ty::RefTo` have no spelling in this image either, and writing the
             // pointee alone would record `Vec<&u8>` as `Vec<u8>` — a dependent
