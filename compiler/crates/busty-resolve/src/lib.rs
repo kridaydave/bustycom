@@ -5547,19 +5547,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             if !self.solve_assoc_slots(header.params(), own, &mut binds) {
                 return false;
             }
-            header.params().iter().enumerate().all(|(index, param)| {
-                let Some(arg) = binds.get(index).copied().flatten() else { return param.bounds.is_empty() };
-                // An argument that is the asking impl's own parameter is answered by
-                // its header, through the supertrait chain.
-                if let Ty::Param(open) = arg {
-                    if own.get(open as usize).is_some_and(|mine| {
-                        param.bounds.iter().all(|bound| mine.bounds.iter().any(|declared| self.implies(*declared, *bound)))
-                    }) {
-                        return true;
-                    }
-                }
-                self.param_answers(store, param, arg, &binds)
-            })
+            self.row_parameters_answer(store, header.params(), &binds, own)
         })
     }
 
@@ -5576,6 +5564,47 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         self.param_bounds(param)
             .into_iter()
             .all(|(bound, bound_args)| self.bound_holds_in_with(store, arg, bound, bound_args, &subst))
+    }
+
+    /// Whether every parameter of an impl row is answered by the types the match
+    /// bound it to — the one rule both questions about a row read, so that the
+    /// obligation a supertrait makes and the obligation a bound makes cannot
+    /// disagree about `impl<T: Sealed> Wrapper<T>`.
+    ///
+    /// An argument that is the *asking* impl's own parameter is answered by its
+    /// header rather than by the type: `impl<I: Sealed> IndexMut<I> for V` owes
+    /// `V: Index<I>`, and the `Index` impl's `where I: Sealed` is a bound the
+    /// outer impl already wrote. Without that reading the inner row's bound was
+    /// asked of an open parameter, which nothing can answer, and rustc's E0277
+    /// appeared on an impl pair rustc accepts (`serde_json`'s `Value`).
+    fn row_parameters_answer(&self, store: &Store, params: &[GenericParam], binds: &[Option<Ty>], own: &[GenericParam]) -> bool {
+        params.iter().enumerate().all(|(index, param)| {
+            let Some(arg) = binds.get(index).copied().flatten() else {
+                return param.bounds.is_empty() && param.markers.is_empty();
+            };
+            if !param.markers.is_empty() && !self.markers_hold(store, &param.markers, arg) {
+                return false;
+            }
+            if !self.is_closed(arg) {
+                // A parameter the row declares no bound on asks nothing of the
+                // argument, open or not: `impl<T> Copy for PhantomData<T>` is
+                // answered for a field type written with the enclosing impl's own
+                // `E`, which is the shape every `serde_core` deserializer has.
+                if param.bounds.is_empty() {
+                    return true;
+                }
+                return match arg {
+                    Ty::Param(open) => own.get(open as usize).is_some_and(|mine| {
+                        param.bounds.iter().all(|bound| mine.bounds.iter().any(|declared| self.implies(*declared, *bound)))
+                    }),
+                    // An open argument that is not the asking impl's own parameter
+                    // is a shape this build cannot read, and the bounds on it are
+                    // not decided either way.
+                    _ => true,
+                };
+            }
+            self.param_answers(store, param, arg, binds)
+        })
     }
 
     /// Fill the slots an impl row's own bindings determine, and refute the row when
@@ -21697,11 +21726,18 @@ fn obligation_holds_args(store: &Store, res: &Resolution, subject: Ty, bound: De
             if !res.match_template(&store.pointees, row.self_ty, subject, &mut binds) && !res.match_template(&store.pointees, subject, row.self_ty, &mut binds) {
                 return false;
             }
+            // A parameter the *self type* does not settle is settled by the
+            // argument list: `impl<I> Index<I> for V where I: Sealed` asked
+            // `V: Index<I>` binds its own `I` to the asking impl's `I`. Without
+            // this the slot stayed empty and its bounds were read against
+            // `Ty::Unit`, which refused an impl pair rustc accepts.
+            if !res.trait_args_match(store, &row.trait_args(), args, &mut binds, &[]) {
+                return false;
+            }
             if !res.solve_assoc_slots(&row.params(), own, &mut binds) {
                 return false;
             }
-            let filled: Vec<Ty> = binds.iter().map(|slot| slot.unwrap_or(Ty::Unit)).collect();
-            if !res.bounds_hold(store, &row.params(), &filled) {
+            if !res.row_parameters_answer(store, row.params(), &binds, own) {
                 return false;
             }
             row.trait_args()
