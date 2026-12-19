@@ -56,5 +56,29 @@ class EnvFlagTest(unittest.TestCase):
         self.assertIn("--env wants K=V", json.loads(stdout)["error"])
 
 
+class SelftestDetailTest(unittest.TestCase):
+    """A failing self-check says what failed, not only which check it was.
+
+    `./busty selftest --json` reported `"detail": [str(test)]`, and the lane that reads it
+    prints the aggregate and no traceback: on 19 Dec a required check failed on
+    `poopmachine` and the CI log carried a test id with no assertion under it, which is a
+    lane nobody can debug from the log that reported it. The last line of a unittest
+    traceback is the exception, and that is the sentence.
+    """
+
+    def test_the_detail_carries_the_assertion_after_the_id(self):
+        trace = ("Traceback (most recent call last):\n"
+                 '  File "harness/tests/test_core.py", line 208, in test_x\n'
+                 '    self.assertIn("sleep", names, "the child the tree held is named")\n'
+                 "AssertionError: 'sleep' not found in [] : the child the tree held is named\n")
+        said = cli.selftest_detail("test_x (test_core.C.test_x)", trace)
+        self.assertTrue(said.startswith("test_x (test_core.C.test_x): "), said)
+        self.assertIn("'sleep' not found in []", said)
+
+    def test_an_empty_traceback_still_names_the_test(self):
+        self.assertEqual(cli.selftest_detail("test_x (test_core.C.test_x)", "\n\n"),
+                         "test_x (test_core.C.test_x)")
+
+
 if __name__ == "__main__":
     unittest.main()

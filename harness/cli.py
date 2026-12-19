@@ -402,6 +402,19 @@ def cmd_help(args):
     emit(out, lambda d: json.dumps(d, indent=2), args)
 
 
+def selftest_detail(test, trace):
+    """A failing check, named and said: the test's id and the last line of its traceback.
+
+    The id alone names the check and not the failure, and a CI lane has only this string:
+    `scripts/gate_lanes.sh` prints the aggregate and never a traceback, so a test whose
+    detail stops at its id cannot be debugged from the log that reported it. The last
+    non-empty line of a unittest traceback is the exception and its message, which is the
+    assertion the check is about.
+    """
+    said = [line.strip() for line in trace.splitlines() if line.strip()]
+    return f"{test}: {said[-1]}" if said else str(test)
+
+
 def cmd_selftest(args):
     import unittest
     suite = unittest.defaultTestLoader.discover(os.path.join(ROOT, "harness", "tests"))
@@ -415,7 +428,8 @@ def cmd_selftest(args):
            "errors": len(result.errors), "skipped": len(result.skipped),
            "refused": [f"{test}: {why}" for test, why in result.skipped],
            "ok": result.wasSuccessful(),
-           "detail": [str(t) for t, _ in result.failures + result.errors]}
+           "detail": [selftest_detail(t, trace)
+                      for t, trace in result.failures + result.errors]}
     emit(out, lambda d: f"{d['ran']} tests, {d['skipped']} skipped, {d['failures']} failures, "
          f"{d['errors']} errors"
          + "".join("\nrefused: " + r for r in d["refused"])
