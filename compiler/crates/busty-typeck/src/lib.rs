@@ -4979,6 +4979,12 @@ struct Checker<'a> {
     /// nothing, and `let x = Default::default(); x + 1u8;` is `E0790` there while
     /// it compiles if the operator's unification is read as the settlement.
     named_settles: Vec<u32>,
+    /// The variables an operator settled. A binding an arithmetic operator or a
+    /// compound assignment settled is refused even if a later position names it:
+    /// rustc's `E0790` on `let x = Default::default(); x + 1u8;` stands with the
+    /// result annotated `u8`, so the operator is what the refusal is about, not
+    /// the absence of a name.
+    operand_settled: Vec<u32>,
     /// The signature a call's `Fn(..)` bound gives the argument being checked.
     /// The parameter's own type is still an open variable at that point, so the
     /// bound is the only place a generic function named as the argument can read
@@ -5798,6 +5804,7 @@ impl<'a> Checker<'a> {
             deferred_lets: Vec::new(),
             deferred_just: None,
             named_settles: Vec::new(),
+            operand_settled: Vec::new(),
             fn_item_hint: None,
             param_reads: Vec::new(),
             suppress_borrow_note: false,
@@ -17808,6 +17815,34 @@ self.is_place(base)
         }
     }
 
+    /// Run `body` where a name it records is not a type position's, and take it
+    /// back: an operator's operand types and a compound assignment's value are
+    /// widths the operator reads, not positions that name the binding. rustc
+    /// refuses `let x = Default::default(); x + 1u8;` with `E0790` and accepts
+    /// `takes_u8(&mut x)`, and this is the difference between them.
+    fn without_naming<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
+        let before = self.named_settles.len();
+        // The bindings this operator finds open are the ones it may bind: a
+        // variable it settles is refused at resolution whatever else names it,
+        // because rustc refuses the statement that names it only here
+        // (`let x = Default::default(); x + 1u8;` is `E0790` even with a `u8`
+        // annotation on the result).
+        let open: Vec<u32> = self
+            .deferred_lets
+            .iter()
+            .map(|deferred| deferred.var)
+            .filter(|var| matches!(self.representative(Ty::GenVar(*var)), Ty::GenVar(_)))
+            .collect();
+        let answer = body(self);
+        self.named_settles.truncate(before);
+        for var in open {
+            if !matches!(self.representative(Ty::GenVar(var)), Ty::GenVar(_)) && !self.operand_settled.contains(&var) {
+                self.operand_settled.push(var);
+            }
+        }
+        answer
+    }
+
     /// Record that a position naming a type has met a variable a deferred `let`
     /// holds: [`Self::expect`] is that position — an annotation, an argument, a
     /// return, a field's value — and it is the only one whose unification names
@@ -17854,7 +17889,10 @@ self.is_place(base)
             // Settled by an operator and never named: rustc's `E0790`, reported
             // here as the sentence this build gives the same call with nothing to
             // settle it.
-            if matches!(settled, Ty::GenVar(_)) || !self.named_settles.contains(&deferred.var) {
+            if matches!(settled, Ty::GenVar(_))
+                || !self.named_settles.contains(&deferred.var)
+                || self.operand_settled.contains(&deferred.var)
+            {
                 self.diags.error(
                     Code::AMBIGUOUS_SELF_TYPE,
                     deferred.span,
@@ -35738,6 +35776,7 @@ self.is_place(base)
             deferred_lets: Vec::new(),
             deferred_just: None,
             named_settles: Vec::new(),
+            operand_settled: Vec::new(),
             fn_item_hint: None,
             param_reads: self.param_reads.clone(),
             created_closures: Vec::new(),
@@ -35990,6 +36029,11 @@ self.is_place(base)
         let generic = std::mem::take(&mut sub.generic);
         // A `None` the closure's body opened is one the creating body finalises:
         // one index space, and one body's E0282 text.
+        // A closure body shares the variable space, so a name its `expect` records
+        // is a name this body's deferred `let` was given: `let f = || push(&mut x)`
+        // settles `x` exactly as the same call written outside would.
+        self.named_settles.extend_from_slice(&sub.named_settles);
+        self.operand_settled.extend_from_slice(&sub.operand_settled);
         self.deferred_parse.extend_from_slice(&sub.deferred_parse);
         self.deferred_none.extend_from_slice(&sub.deferred_none);
         self.deferred_vec.extend_from_slice(&sub.deferred_vec);
@@ -47844,9 +47888,12 @@ self.function_item_of(segments)
                 };
                 (ty, TExprKind::Unary(*op, Box::new(inner)))
             }
-            ExprKind::Binary(op, left, right) => {
-                self.check_binary(*op, left, right, span, expected)?
-            }
+            ExprKind::Binary(op, left, right) => match op.is_comparison() {
+                true => self.check_binary(*op, left, right, span, expected)?,
+                // An arithmetic operator reads its operands' width; it does not
+                // name the type of a binding whose own type is still open.
+                false => self.without_naming(|checker| checker.check_binary(*op, left, right, span, expected))?,
+            },
             ExprKind::Assign(payload) => {
                 let AssignExpr { place, value, compound } = &**payload;
 {
@@ -47925,7 +47972,12 @@ self.function_item_of(segments)
                         // rule keeps it: see `Checker::materialised_locals`.
                         let holds_a_chain = place.projections.is_empty() && self.materialised_locals.contains(&place.local);
                         let outer = std::mem::replace(&mut self.assign_place, holds_a_chain);
-                        let value = self.check_expr(value, Some(place_ty));
+                        // `x += 1u8` names nothing either: rustc's `E0790` on that
+                        // statement alone, and `x += 1u8; takes_u8(&mut x);` accepted.
+                        let value = match compound {
+                            Some(_) => self.without_naming(|checker| checker.check_expr(value, Some(place_ty))),
+                            None => self.check_expr(value, Some(place_ty)),
+                        };
                         self.assign_place = outer;
                         let value = value?;
                         // An assignment is a coercion site, and the one conversion
