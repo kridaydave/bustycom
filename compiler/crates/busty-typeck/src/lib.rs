@@ -492,6 +492,24 @@ pub struct TPlace {
     pub projections: Vec<TProjection>,
 }
 
+/// One `&mut` of an **element** — `&mut a[i]` — which no projection chain can name
+/// because the index is a value. rustc's borrow checker treats two of them over one
+/// base place as two mutable borrows of one place: indices are values, so no reading
+/// of the program proves two of them disjoint. Each one is recorded with the base
+/// place it was taken of and the scope that keeps it alive.
+#[derive(Clone, Debug)]
+struct ElementBorrow {
+    /// The container place the index was taken of, with the projections that reach it:
+    /// two borrows under different fields of one local (`s.a[i]`, `s.b[j]`) are disjoint.
+    base: TPlace,
+    span: Span,
+    /// The block scope that keeps the borrow alive. Liveness here is the block, as it
+    /// is for the move check [`Checker::note_borrow_of`] feeds, and for the same
+    /// reason: telling a borrow whose holder is never read again from one still live
+    /// needs a last use, and the other error writes memory.
+    scope: usize,
+}
+
 /// What inside a temporary's slot an extended borrow names: the whole value
 /// (`let r = &make();`), one field of it (`let r = &make().n;`), or one element
 /// of it (`let r = &make()[i]`, bounds checked where the borrow is taken).
@@ -4772,6 +4790,10 @@ struct Checker<'a> {
     /// while `let r = &s.a; use(r); w(&mut s.a);` is legal under NLL and is
     /// decided by nothing here. Cleared at every statement boundary.
     stmt_borrows: Vec<(TPlace, bool, usize)>,
+    /// The `&mut` of an indexed place this body has taken, with the scope that keeps
+    /// each alive. Two of them over one base place, both alive, are rustc's E0499:
+    /// indices are values, so nothing proves two of them disjoint.
+    element_borrows: Vec<ElementBorrow>,
     /// Set while a format argument is being checked. The formatter reads a place
     /// and prints it without taking it — its copy is never dropped — so a field
     /// printed through `&self` stays a read there, and every other read behind a
@@ -5629,6 +5651,7 @@ impl<'a> Checker<'a> {
             frame: 0,
             next_frame: 1,
             stmt_borrows: Vec::new(),
+            element_borrows: Vec::new(),
             in_format_arg: false,
             collect_receiver: false,
             assign_place: false,
@@ -8468,6 +8491,48 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    /// Record a `&mut` of an indexed place, which no projection chain names, and refuse
+    /// it when another one over an overlapping base place is still alive: rustc's
+    /// `E0499`, "cannot borrow `arr[_]` as mutable more than once at a time".
+    ///
+    /// Two indices never prove themselves disjoint — `[i]` is a value, and rustc's
+    /// borrow checker does not reason about what it holds — so `&mut arr[0]` and
+    /// `&mut arr[1]` are two mutable borrows of one place. Two borrows under **different
+    /// fields** of one local are disjoint places and neither rustc nor this build
+    /// refuses them. The two-argument shape `f(&mut v[0], &mut v[1])` is the same
+    /// conflict and is refused here too.
+    ///
+    /// The life of a borrow is the block, not its holder's last use — the same choice
+    /// [`Checker::note_borrow_of`] makes for a move, and for the same reason: telling a
+    /// borrow whose binding is never read again from one still live needs a last use
+    /// this walk does not carry. So `let a = &mut v[0]; *a = 9; let b = &mut v[1];` in
+    /// one block is refused where rustc accepts it, and the corpus writes that order
+    /// in a block of its own, where the borrow ends with the block and both compilers
+    /// build it (`mutable_borrow_of_sequential_elements.rs`).
+    fn note_element_borrow(&mut self, base: &TPlace, written: &ExprTree, span: Span) -> Result<(), ()> {
+        // One expression is walked more than once while a call's receiver or an
+        // argument is settled, so a record at this very span is this same borrow and
+        // never the one it conflicts with.
+        let conflict = self
+            .element_borrows
+            .iter()
+            .any(|prior| prior.span != span && self.scopes.contains(&prior.scope) && places_overlap(&prior.base, base));
+        if conflict {
+            self.diags.error(
+                Code::BORROW_TWICE,
+                span,
+                format!("cannot borrow `{}[_]` as mutable more than once at a time", callee_place_text(written)),
+            );
+            return Err(());
+        }
+        if self.element_borrows.iter().any(|seen| seen.span == span && seen.base.local == base.local) {
+            return Ok(());
+        }
+        let scope = *self.scopes.last().unwrap_or(&0);
+        self.element_borrows.push(ElementBorrow { base: base.clone(), span, scope });
+        Ok(())
+    }
+
     /// `check_place` without the diagnostics: the borrow question is asked about a
     /// place the arm is about to check properly, and answering it must not report
     /// a second time.
@@ -9823,6 +9888,16 @@ self.is_place(base)
         let ExprKind::Ref { mutable, inner } = &init.kind else { return Ok(None) };
         if self.is_place(inner) {
             return Ok(None);
+        }
+        // An indexed **place** — `&mut a[i]` — is not a temporary: the slot this rule
+        // is about holds a value the expression built, and an element of a local is not
+        // one. Reading it as a whole value in a slot borrows a *copy* — `let a = &mut
+        // arr[0]; *a = 9;` left `arr[0]` at 1 — and it also swallowed the refusal the
+        // ordinary walk raises about the real borrow. That walk answers this shape.
+        if let ExprKind::Index { base, .. } = &inner.kind {
+            if self.is_place(base) {
+                return Ok(None);
+            }
         }
         if matches!(
             inner.kind,
@@ -34498,6 +34573,7 @@ self.is_place(base)
             frame: 0,
             next_frame: 1,
             stmt_borrows: Vec::new(),
+            element_borrows: Vec::new(),
             in_format_arg: false,
             collect_receiver: false,
             assign_place: false,
@@ -44646,7 +44722,7 @@ self.function_item_of(segments)
                 // names it — the index is a runtime value — so the borrow is
                 // its own shape, bounds checked exactly as an index read is.
                 if let ExprKind::Index { base, index } = &inner.kind {
-                    if !matches!(index.kind, ExprKind::Range { .. }) && self.is_place(base) && !*mutable {
+                    if !matches!(index.kind, ExprKind::Range { .. }) && self.is_place(base) {
                         let mark = self.diags.checkpoint();
                         let indexed = match self.check_index_base(base, span) {
                             Ok(found) => Some(found),
@@ -44702,6 +44778,9 @@ self.function_item_of(segments)
                                 }
                             },
                         };
+                        if *mutable {
+                            self.note_element_borrow(&place, base, span)?;
+                        }
                         let ty = self.expect(span, borrowed, expected)?;
                         return Ok(TExpr {
                             ty,
@@ -47105,6 +47184,7 @@ fn finalize_body(
         temporary: vec![false; body.locals.len()],
         dying: vec![None; body.locals.len()],
         gated_return: false,
+        bindings: body.locals.iter().map(|local| (local.name.clone(), local.param)).collect(),
         reachable: true,
         lints,
         reported: Vec::new(),
@@ -47299,6 +47379,10 @@ struct Finalize<'a> {
     /// strength of its source, so the walk has to prove the source of what it
     /// hands back.
     gated_return: bool,
+    /// The body's bindings by `LocalId` — the name each was written under and whether
+    /// it is a parameter — so a refusal can name the binding a value borrows from and
+    /// tell the caller's storage from this frame's own.
+    bindings: Vec<(String, bool)>,
     /// How loudly each lint this folder stands in for is reported.
     lints: busty_diag::Lints,
     /// How many `break` statements have been walked inside the loop body being
@@ -48269,11 +48353,18 @@ impl Finalize<'_> {
                     false => "cannot return value referencing temporary value",
                 },
             ),
-            None => refusal(
-                self.diags,
-                value.span,
-                "a returned borrow of a place this function owns (a returned reference may only borrow from a `&` parameter or the receiver, and this build checks no lifetimes)",
-            ),
+            // A value this frame built and projected borrows from the binding its
+            // field names, and rustc's E0515 sentence for that shape names the binding.
+            None => match self.projected_borrow_local(value, 0) {
+                Some(name) => self
+                    .diags
+                    .error(Code::RETURNED_TEMPORARY, value.span, format!("cannot return value referencing local variable `{name}`")),
+                None => refusal(
+                    self.diags,
+                    value.span,
+                    "a returned borrow of a place this function owns (a returned reference may only borrow from a `&` parameter or the receiver, and this build checks no lifetimes)",
+                ),
+            },
         }
         self.ok = false;
     }
@@ -48449,8 +48540,73 @@ impl Finalize<'_> {
                 _ => false,
             },
             TExprKind::Tuple(elements) | TExprKind::Array(elements) => elements.iter().all(|element| self.value_sourced(element, depth + 1)),
+            // A **field of a value** is whatever that value's field holds: `F { r: &y }.r`
+            // is a copy of the reference the literal was built with, so the answer is the
+            // literal's, and a literal this frame built answers for its fields one by one.
+            // This is the arm whose absence answered `true` for a place the walk never
+            // looked at, which is how a reference to a frame's own binding left through a
+            // struct's field — rustc's E0515.
+            TExprKind::ReadField { base, .. } | TExprKind::FieldRef { base, .. } => self.value_sourced(base, depth + 1),
+            TExprKind::Struct { fields, .. } => fields.iter().all(|field| self.value_sourced(field, depth + 1)),
             _ => true,
         }
+    }
+
+    /// The binding a value **built and then projected** borrows from, when it is one:
+    /// `F { r: &y }.r` is a copy of a reference into `y`, and rustc names the binding
+    /// with `E0515`, "cannot return value referencing local variable `y`".
+    ///
+    /// Only the projection is asked. A value that *is* the borrow — `&y` — keeps the
+    /// provenance refusal this build already answers, which names the fact it can
+    /// check rather than one of rustc's three sentences.
+    fn projected_borrow_local(&self, expr: &TExpr, depth: usize) -> Option<String> {
+        if depth > 8 {
+            return None;
+        }
+        match &expr.kind {
+            TExprKind::ReadField { base, .. } | TExprKind::FieldRef { base, .. } => self.unsourced_local_named(base, depth + 1),
+            _ => None,
+        }
+    }
+
+    /// The first binding of this frame that a value borrows from and that no
+    /// parameter, promoted value or static answers for, by the name the program wrote.
+    fn unsourced_local_named(&self, expr: &TExpr, depth: usize) -> Option<String> {
+        if depth > 8 {
+            return None;
+        }
+        match &expr.kind {
+            TExprKind::Borrow { place, .. }
+            | TExprKind::Read { place }
+            | TExprKind::IndexRef { base: place, .. }
+            | TExprKind::SliceGet { base: place, .. }
+            | TExprKind::SliceRange { base: place, .. }
+            | TExprKind::StringView { base: place, .. }
+            | TExprKind::MakeSlice { place, .. } => self.unsourced_place(place),
+            TExprKind::Local(local) => self.unsourced_place(&TPlace { local: *local, projections: Vec::new() }),
+            TExprKind::ReadField { base, .. } | TExprKind::FieldRef { base, .. } => self.unsourced_local_named(base, depth + 1),
+            TExprKind::Struct { fields, .. } => fields.iter().find_map(|field| self.unsourced_local_named(field, depth + 1)),
+            TExprKind::Tuple(elements) | TExprKind::Array(elements) => {
+                elements.iter().find_map(|element| self.unsourced_local_named(element, depth + 1))
+            }
+            TExprKind::Block(block) => block.tail.as_deref().and_then(|tail| self.unsourced_local_named(tail, depth + 1)),
+            TExprKind::If { then, otherwise, .. } => then
+                .tail
+                .as_deref()
+                .and_then(|tail| self.unsourced_local_named(tail, depth + 1))
+                .or_else(|| otherwise.as_deref().and_then(|other| self.unsourced_local_named(other, depth + 1))),
+            TExprKind::Match { arms, .. } => arms.iter().find_map(|arm| self.unsourced_local_named(&arm.body, depth + 1)),
+            TExprKind::MakeDyn { value, .. } => self.unsourced_local_named(value, depth + 1),
+            _ => None,
+        }
+    }
+
+    fn unsourced_place(&self, place: &TPlace) -> Option<String> {
+        let (name, parameter) = self.bindings.get(place.local as usize)?;
+        if self.local_sourced(place.local) || *parameter {
+            return None;
+        }
+        Some(name.clone())
     }
 
     /// A pattern binding of a reference type is a source a returned borrow may

@@ -20521,6 +20521,57 @@ fn signature_of(
                 || (f.unsafety && params.iter().any(|param| carries_address(store, res, *param, 0)))
         }
     };
+    // rustc's elision rule has two halves and the source check below is only one of
+    // them. An elided output lifetime is the input's when the input list writes
+    // **exactly one** lifetime position — a `&self`/`&mut self` receiver is one — and two
+    // `&` parameters are two positions however few lifetime *names* they share, so
+    // `fn f<'a>(x: &'a u32, y: &'a u32) -> &u32` is rustc's `E0106` rather than a borrow
+    // of `x`. Accepting it hands the caller a reference nothing tied to one argument, and
+    // this build has no lifetime to catch the read that follows.
+    //
+    // The question is asked of every spelling a written `&` answers, which is not the
+    // three names `ref_return` above carries: a `&u32` is `Ty::PrimRef`, a `&str` is
+    // `Ty::Str`, and a `&String` is `Ty::RefTo`.
+    let borrowed_return = matches!(
+        ret,
+        Ty::Ref { .. }
+            | Ty::PrimRef { .. }
+            | Ty::AppRef { .. }
+            | Ty::RefTo { .. }
+            | Ty::ParamRef { .. }
+            | Ty::GenRef { .. }
+            | Ty::AssocRef { .. }
+            | Ty::Slice { .. }
+            | Ty::Str
+            | Ty::StrMut
+            | Ty::Dyn { owned: false, .. }
+    );
+    let self_borrows = matches!(f.receiver, Some(busty_syntax::ReceiverTree { kind: ReceiverKind::Ref | ReceiverKind::MutRef, .. }));
+    let input_lifetimes = f.param_lifetimes.iter().sum::<usize>() + usize::from(self_borrows);
+    if borrowed_return && f.ret_elided && !self_borrows && input_lifetimes >= 2 {
+        let named = |index: u32| {
+            res.params(owner).get(index as usize).map(|param| param.name.clone()).unwrap_or_else(|| format!("T{index}"))
+        };
+        let shown_ret = match ret {
+            Ty::ParamRef { index, mutable: false } => format!("&{}", named(index)),
+            Ty::ParamRef { index, mutable: true } => format!("&mut {}", named(index)),
+            other => res.ty_name(other),
+        };
+        let carriers: Vec<String> = f
+            .params
+            .iter()
+            .zip(&f.param_lifetimes)
+            .filter(|(_, positions)| **positions > 0)
+            .map(|(param, _)| format!("`{}`", param.name))
+            .collect();
+        let message = format!(
+            "missing lifetime specifier: `{}` is returned with its lifetime elided, and rustc gives the elided return the input's lifetime only when the parameters write exactly one — this signature writes {input_lifetimes} ({})",
+            shown_ret,
+            carriers.join(", ")
+        );
+        diags.error(Code::MISSING_LIFETIME, item_span, message);
+        return None;
+    }
     if ref_return && !sourced {
         // The sentence keeps the prefix the refusal table already names, and says
         // which of the two things was missing: a `&mut` return through a `&self`
