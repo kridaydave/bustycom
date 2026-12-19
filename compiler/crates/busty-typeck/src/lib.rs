@@ -13955,10 +13955,19 @@ self.is_place(base)
             // `undefined reference to busty_…` at link — measured on
             // `println!("{:?}", vec![Pair { .. }])`. Minting it here, where the
             // checker can, is what MIR then reads back by `(template, args)`.
+            //
+            // Only a declared type's own impl is minted here: a reference's
+            // `Debug` is the floor's blanket `impl<T: ?Sized + Debug> Debug for
+            // &T`, whose body this build checks at the instantiation, and minting
+            // it for `&&str` — an element the printer already forwards through —
+            // reported `&&str: Debug` unsatisfied inside the prelude. The printer
+            // takes the reference itself in that case, so there is nothing to mint.
             if let Some(debug) = self.res.builtins.debug {
-                if let Some((callee, inst)) = self.res.impl_method_in(self.store, ty, debug, "fmt") {
-                    if !inst.is_empty() {
-                        self.res.instantiate(self.store, callee, &inst);
+                if matches!(self.representative(ty), Ty::Adt(_)) {
+                    if let Some((callee, inst)) = self.res.impl_method_in(self.store, ty, debug, "fmt") {
+                        if !inst.is_empty() {
+                            self.res.instantiate(self.store, callee, &inst);
+                        }
                     }
                 }
             }
