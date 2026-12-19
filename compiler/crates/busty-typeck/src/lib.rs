@@ -20711,6 +20711,19 @@ self.is_place(base)
         }
     }
 
+    /// The reference a type of no size is reached through, the inverse of
+    /// [`Self::pointee_head`]: `AsRef<T: ?Sized>` names its target by the pointee
+    /// (`str`, `[T]`, `dyn Trait`), and the view the conversion answers is the
+    /// reference to it.
+    fn view_of(&self, pointee: Ty) -> Ty {
+        match self.representative(pointee) {
+            Ty::StrPointee => Ty::Str,
+            Ty::SlicePointee { elem } => Ty::Slice { elem, mutable: false, raw: false },
+            Ty::DynPointee { def, markers } => Ty::Dyn { def, mutable: false, owned: false, markers },
+            other => other,
+        }
+    }
+
     /// Whether `receiver` meets an impl's written self type, settling the fresh
     /// variables made for the impl's parameters.
     ///
@@ -30939,13 +30952,19 @@ self.is_place(base)
         // for `str` because the bound is the only place the target is written, and
         // rustc resolves the call from the same declaration. A conversion has no impl
         // row for the blanket to be found by, so the bound is what supplies it.
+        //
+        // The declaration is `AsRef<T: ?Sized>`, so the argument a bound writes is
+        // the *pointee* — `str`, `[u8]` — and every question below is asked of the
+        // view the call answers, `&str`, `&[u8]`. The bound's argument is read as
+        // the reference to it, the inverse of `pointee_head`.
         let wanted = match expected.map(|ty| self.representative(ty)) {
             Some(want) => Some(want),
             None => self
                 .res
                 .builtin_trait_def("AsRef")
                 .and_then(|asref_def| self.bound_trait_args(recv_ty, asref_def))
-                .and_then(|args| args.first().copied()),
+                .and_then(|args| args.first().copied())
+                .map(|arg| self.view_of(arg)),
         };
         let Some(want) = wanted else { return Ok(None) };
         if recv_ty == want {
@@ -30957,6 +30976,15 @@ self.is_place(base)
         }
         if recv_ty == Ty::Str && want == Ty::Str {
             return Ok(Some(receiver_expr));
+        }
+        // `Vec<T>` is `AsRef<[T]>` through rustc's `impl<T> AsRef<[T]> for Vec<T>`,
+        // and the view it answers is the slice over its buffer — the call
+        // `v.as_slice()` is.
+        if let (Ty::Vec { elem }, Ty::Slice { elem: asked, mutable: false, raw: false }) = (recv_ty, want) {
+            if elem == asked {
+                let view = self.check_method_call(receiver, "as_slice", span, &[], &[], span, Some(want))?;
+                return Ok(Some(view));
+            }
         }
         // The trait argument the view names: `&str` is `AsRef<str>`'s `str`,
         // `&Path` is `AsRef<Path>`'s `Path`, a slice keeps its element.

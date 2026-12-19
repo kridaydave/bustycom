@@ -5988,15 +5988,23 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     if target == ty {
                         return true;
                     }
-                    let byte_slice = matches!(target, Ty::Slice { elem, .. } if matches!(elem, ElemTy::Int(IntTy::U8)));
-                    let as_bytes = byte_slice
-                        && (matches!(ty, Ty::String) || matches!(ty, Ty::Vec { elem } if matches!(elem, ElemTy::Int(IntTy::U8))));
+                    let byte_slice = matches!(target, Ty::Slice { elem, .. } | Ty::SlicePointee { elem } if matches!(elem, ElemTy::Int(IntTy::U8)));
+                    let as_bytes = byte_slice && matches!(ty, Ty::String);
+                    // `impl<T> AsRef<[T]> for Vec<T>`: a vector's view is the slice
+                    // over its buffer, for every element — the bytes are the one
+                    // spelling this build's own text conversions already needed,
+                    // not the only element rustc's blanket covers. The argument
+                    // arrives in either slice spelling, as `str` does below.
+                    let as_slice = matches!(
+                        (ty, target),
+                        (Ty::Vec { elem }, Ty::Slice { elem: asked, .. }) | (Ty::Vec { elem }, Ty::SlicePointee { elem: asked }) if elem == asked
+                    );
                     // `str` is the argument in either spelling this build keeps:
                     // the pointee at the relaxed slot `AsRef<T: ?Sized>` declares,
                     // and the `&str` view an unrelaxed slot would have carried
                     // before it did.
                     let as_str = matches!(target, Ty::Str | Ty::StrPointee) && matches!(ty, Ty::String | Ty::Str);
-                    if as_bytes || as_str {
+                    if as_bytes || as_slice || as_str {
                         return true;
                     }
                 }
