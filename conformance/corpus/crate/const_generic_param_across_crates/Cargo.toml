@@ -1,0 +1,13 @@
+[package]
+name = "const_generic_param_across_crates"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "const_generic_param_across_crates"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]

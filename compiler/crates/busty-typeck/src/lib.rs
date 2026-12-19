@@ -2454,6 +2454,8 @@ fn register_environment(
             // Nor an order to derive one from: its slots are the order it was
             // built in, and its layout is this build's own either way.
             c_order: true,
+            // Synthetic, so no crate marked it and nothing outside this body sees it.
+            non_exhaustive: false,
         },
     );
 }
@@ -14863,6 +14865,16 @@ self.is_place(base)
     /// its last segment names. A path may start anywhere — `P`, `shapes::P`,
     /// `crate::shapes::P`, `shapes::E::V` — so the whole path is read as a type
     /// first and, failing that, its last segment as a variant of the type before.
+    /// Whether `def` is a type this crate's *dependencies* declared with
+    /// `#[non_exhaustive]`: the one case where the marker is a restriction, because
+    /// the crate that wrote the attribute may still build and match it whole.
+    fn non_exhaustive_from_an_image(&self, def: DefId) -> bool {
+        self.res
+            .adt(def)
+            .is_some_and(|adt| adt.non_exhaustive)
+            && self.res.extern_image_of(self.res.module_of(def)).is_some()
+    }
+
     fn struct_lit_target(&mut self, path: &[String], span: Span) -> Result<(DefId, u32), ()> {
         if let Some(def) = self.try_type_path(path, span) {
             return match self.res.adt(def).map(|adt| adt.kind) {
@@ -33956,6 +33968,7 @@ self.is_place(base)
             // A closure's environment is synthesised here and never read by
             // `size_of`: its slots are the order the captures were added in.
             c_order: true,
+            non_exhaustive: false,
         });
         // The env pointer's type: `Ty::Ptr` over the environment's own type, which
         // is what lets a capture be an ordinary `Deref, Field, Deref` place.
@@ -39491,6 +39504,19 @@ self.is_place(base)
             Some((def, _)) => Ty::Adt(def),
             None => scrutinee_ty,
         };
+        // An enum a dependency marked `#[non_exhaustive]` may grow a variant this
+        // crate has never seen, so no list of the variants it carries is
+        // exhaustive — rustc asks for the wildcard arm the marker exists to
+        // require. Inside the crate that wrote the marker the variants are the
+        // declaration's whole list, which is why this is asked of an image only.
+        if covered.iter().all(|cover| !matches!(cover, Cover::All)) {
+            if let Ty::Adt(def) = scrutinee_ty {
+                if self.non_exhaustive_from_an_image(def) {
+                    self.diags.error(Code::NON_EXHAUSTIVE_MATCH, span, "non-exhaustive patterns: `_` not covered");
+                    return Err(());
+                }
+            }
+        }
         // One question, asked by `match` here and by a `let` through
         // `covers_every_value`: what does this set of covers leave out?
         match uncovered_value(self.res, self.store, covered, scrutinee_ty, &dead) {
@@ -45093,6 +45119,21 @@ self.function_item_of(segments)
                 let StructLitExpr { path, fields, type_args, rest, .. } = &**payload;
 {
                 let (def, variant) = self.struct_lit_target(path, span)?;
+                // A type a dependency marked `#[non_exhaustive]` cannot be built
+                // with a literal from here: the declaration promises the shape may
+                // grow, so this crate may name a subset of its fields and no
+                // literal is the whole of it. The attribute decides nothing in the
+                // crate that wrote it, which is why the fact has to cross the image
+                // — and why only a type from an image is refused here.
+                if self.non_exhaustive_from_an_image(def) {
+                    let name = self.res.adt_name(def).unwrap_or("this type").to_owned();
+                    self.diags.error(
+                        Code::NON_EXHAUSTIVE_STRUCT,
+                        span,
+                        format!("cannot create non-exhaustive struct using struct expression: `{name}` is `#[non_exhaustive]` in the crate that declares it"),
+                    );
+                    return Err(());
+                }
                 let Some(adt) = self.res.adt(def).cloned() else { return Err(()) };
                 let Some(variant_def) = adt.variants.get(variant as usize).cloned() else { return Err(()) };
                 // The instantiation this literal builds: the expected type's
