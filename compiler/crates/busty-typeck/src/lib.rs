@@ -17353,10 +17353,6 @@ self.is_place(base)
             && want_markers.bits() & !have_markers.bits() == 0
     }
 
-            _ => None,
-        }
-    }
-
     /// The one unsizing coercion: a value of `concrete` becomes a `dyn` object,
     /// provided the concrete type implements the trait and is one whose table this
     /// build can build.
