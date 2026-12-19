@@ -15,18 +15,18 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA19`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA21`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA19
+BUSTYMETA21
 crate	helper
 fn	poke	busty_helper_<hash>_1425		i64	unsafe
-method	Point	new	busty_helper_<hash>_1427	-	i64,i64	Point	safe
-method	Point	raw	busty_helper_<hash>_1428	&self	&Point	i64	unsafe
+method	Point	new	busty_helper_<hash>_1427	-		i64,i64	Point	safe
+method	Point	raw	busty_helper_<hash>_1428	-	&self	&Point	i64	unsafe
 trait-impl	Base	Point		
-trait-method	1	Named	Point	name	busty_helper_<hash>_1431	&self		str	safe
+trait-method	1	Named	Point	name	busty_helper_<hash>_1431	-	&self		str	safe
 struct	Point	busty_helper_<hash>_1421		c	-	Point=0{+x=i64|+y=i64}
 struct	Aligned	busty_helper_<hash>_1422		a16	-	Aligned=0{+n=u8}
 struct	Arr	busty_helper_<hash>_1426		+-	-	Arr=0{+data=[u8;@0]}
@@ -164,10 +164,29 @@ first parameter position and an associated function whose first argument is of
 the type write the same type token, and only one of them is a method a `.` call
 can reach.
 
+A method that declares **type parameters of its own** carries them, in the field
+between its symbol and its receiver — one entry per parameter, `-` for one with no
+default, exactly the list a `fn` record writes. `proc_macro2`'s
+`fn extend<I: IntoIterator<Item = TokenTree>>(&mut self, tokens: I)` is the shape
+this exists for: a dependent cannot write the call at all unless it knows the
+method takes one argument of its own, and the record spells that parameter as
+`param:<pos>` for the dependent to substitute. The body crosses in the side body
+file under `<Self>::<name>` — `TokenStream::extend` — because a parameter with no
+bound type has no object to emit, so the dependent compiles the instantiation
+itself, exactly as it does for a free generic function.
+
+A generic method is published only when its body crossed. If the side file could
+not carry it, the row is **withheld by name** and the reason travels beside the
+shape: the `withheld` record says `generic`, and a `withheld-why` record carries
+the writer's own sentence — `a \`for\` loop over \`{type parameter}\`` — so the
+dependent's refusal names the statement that stopped the body rather than the layer
+above it. Publishing the row without the body would let the call resolve and fail
+at the instantiation, which is a refusal about the wrong thing.
+
 Two shapes stay out of a `method` record and are recorded as `withheld`: a method
-that declares type parameters of its own, or sits in an `impl` that does — the
-image carries no generics — and one whose signature names a type the image cannot
-spell.
+that sits in an **`impl`** that declares type parameters (one argument list cannot
+name both lists as `param:<pos>`), and one whose signature names a type the image
+cannot spell.
 
 A `trait-method` record is one method of an `impl` of a trait the crate publishes,
 which is what makes `impl ToKebabCase for str` in a dependency answerable. Its
@@ -206,8 +225,8 @@ lookup finds it — including the trait-in-scope rule, because the caller still 
 import the trait, as rustc asks.
 
 What stays out of a `trait-method` record is what stays out of a `method` one, plus
-three shapes of its own: an `impl` or method with type parameters (a blanket
-`impl<T: ?Sized + ToSnakeCase> ToSnekCase for T`), a signature naming an associated
+three shapes of its own: a method whose **`impl`** declares type parameters (a
+blanket `impl<T: ?Sized + ToSnakeCase> ToSnekCase for T`), a signature naming an associated
 type the floor cannot answer — `fn to_kebab_case(&self) -> Self::Owned` is carried
 because `<str as ToOwned>::Owned` is `String`, and one nothing answers keeps the
 refusal it had — and a **provided** method, the one a trait declares with a body and

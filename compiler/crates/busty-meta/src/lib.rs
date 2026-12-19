@@ -248,7 +248,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA20";
+pub const MAGIC: &str = "BUSTYMETA21";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -579,6 +579,15 @@ pub struct MetaMethod {
     pub ty: String,
     pub name: String,
     pub symbol: String,
+    /// The method's **own** type parameters, in order, the same list a `fn` record
+    /// carries. A method of an `impl` that declares none may still declare one —
+    /// `fn extend<I: IntoIterator<Item = u8>>(&mut self, items: I)` — and a
+    /// dependent can only write that call if it knows how many arguments the
+    /// method takes: its signature spells each as `param:<pos>`.
+    ///
+    /// A method in an `impl` that declares its own parameters is still withheld,
+    /// because `param:0` would be ambiguous between the two lists.
+    pub type_params: Vec<Option<MetaTy>>,
     pub receiver: MetaReceiver,
     /// The parameters as written, receiver first when `receiver` is not `None`.
     pub params: Vec<MetaTy>,
@@ -678,6 +687,12 @@ pub struct MetaTraitMethod {
     pub self_ty: String,
     pub name: String,
     pub symbol: String,
+    /// The method's own type parameters, spelled the way a `fn` record spells the
+    /// declaration's — the position a dependent substitutes an argument into.
+    /// `proc-macro2`'s `Extend for TokenStream` is the shape: `extend` declares
+    /// `I`, so the image must say how many parameters the method takes before a
+    /// dependent can write the call at all.
+    pub type_params: Vec<Option<MetaTy>>,
     pub receiver: MetaReceiver,
     pub params: Vec<MetaTy>,
     pub ret: MetaTy,
@@ -1334,6 +1349,12 @@ pub struct MetaIndex {
     /// withheld them: a dependent that names one is told which shape, not that
     /// the item is missing.
     pub opaque: Vec<MetaOpaque>,
+    /// Why a withheld item was withheld, in the writer's own words, for the one
+    /// shape whose reason is not a property of the shape: a generic item whose
+    /// body the side file could not carry. `("ident", "a body with a run-time
+    /// panic site")` is a sentence no `MetaShape` can say, and a dependent that
+    /// quotes only the shape sends its reader to the wrong mechanism.
+    pub opaque_why: Vec<(String, String)>,
     /// The `#[macro_export]` macros, by the name a dependent invokes them by,
     /// with their arms' token text.
     pub macros: Vec<MetaMacro>,
@@ -1403,6 +1424,13 @@ impl MetaIndex {
     /// The shape that kept `path` out of the image, if the crate exports it.
     pub fn withheld(&self, path: &str) -> Option<MetaShape> {
         self.opaque.iter().find(|item| item.path == path).map(|item| item.shape)
+    }
+
+    /// The writer's own reason for withholding `path`, when it wrote one: the
+    /// only shape whose reason is not already the shape's is a generic item whose
+    /// side-file body the writer could not carry.
+    pub fn withheld_why(&self, path: &str) -> Option<&str> {
+        self.opaque_why.iter().find(|(item, _)| item == path).map(|(_, why)| why.as_str())
     }
 
     pub fn exports_macro(&self, name: &str) -> bool {
@@ -1487,6 +1515,37 @@ pub fn read_rustc_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
 }
 
 /// The format this compiler writes for crates it compiled itself.
+/// One declaration's own type parameters as the image writes them: `-` for one
+/// that declares no default, a default's spelling for one that does, and an empty
+/// field for a declaration with none. A `fn` record and both method records use
+/// it, so a reader has one list shape to know.
+fn encode_type_params(params: &[Option<MetaTy>]) -> String {
+    params
+        .iter()
+        .map(|param| match param {
+            None => "-".to_owned(),
+            Some(ty) => ty.encode(),
+        })
+        .collect::<Vec<String>>()
+        .join("|")
+}
+
+/// [`encode_type_params`]'s reader. An absent or empty field is a declaration
+/// with no parameters, which is what an image written before this field existed
+/// carries for every method.
+fn decode_type_params(field: Option<&str>, line: &str) -> Result<Vec<Option<MetaTy>>, MetaError> {
+    match field.unwrap_or("") {
+        "" => Ok(Vec::new()),
+        text => text
+            .split('|')
+            .map(|param| match param {
+                "-" => Ok(None),
+                ty => MetaTy::decode(ty).map(Some).ok_or_else(|| MetaError::Record(line.to_owned())),
+            })
+            .collect(),
+    }
+}
+
 pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
     let mut out = String::new();
     out.push_str(MAGIC);
@@ -1504,17 +1563,7 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         // spelling, the same field a `struct` and a `trait` record carry. A
         // function with none writes the field empty.
         out.push('\t');
-        out.push_str(
-            &function
-                .type_params
-                .iter()
-                .map(|param| match param {
-                    None => "-".to_owned(),
-                    Some(ty) => ty.encode(),
-                })
-                .collect::<Vec<String>>()
-                .join("|"),
-        );
+        out.push_str(&encode_type_params(&function.type_params));
         out.push('\t');
         out.push_str(&function.params.iter().map(MetaTy::encode).collect::<Vec<_>>().join(","));
         out.push('\t');
@@ -1532,6 +1581,8 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&method.name);
         out.push('\t');
         out.push_str(&method.symbol);
+        out.push('\t');
+        out.push_str(&encode_type_params(&method.type_params));
         out.push('\t');
         out.push_str(method.receiver.encode());
         out.push('\t');
@@ -1576,6 +1627,8 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&method.name);
         out.push('\t');
         out.push_str(&method.symbol);
+        out.push('\t');
+        out.push_str(&encode_type_params(&method.type_params));
         out.push('\t');
         out.push_str(method.receiver.encode());
         out.push('\t');
@@ -1756,6 +1809,13 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(item.shape.encode());
         out.push('\n');
     }
+    for (path, why) in &index.opaque_why {
+        out.push_str("withheld-why\t");
+        out.push_str(path);
+        out.push('\t');
+        out.push_str(&why.replace('\t', " ").replace('\n', " "));
+        out.push('\n');
+    }
     for mac in &index.macros {
         out.push_str("macro\t");
         out.push_str(&mac.name);
@@ -1860,6 +1920,7 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                 let ty = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let name = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let symbol = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let type_params = decode_type_params(parts.next(), line)?;
                 let receiver = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let params = parts.next().unwrap_or("");
                 let ret = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
@@ -1871,6 +1932,7 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                     ty: ty.to_owned(),
                     name: name.to_owned(),
                     symbol: symbol.to_owned(),
+                    type_params,
                     receiver: MetaReceiver::decode(receiver).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                     params,
                     ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
@@ -1927,6 +1989,7 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                 let self_ty = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let name = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let symbol = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let type_params = decode_type_params(parts.next(), line)?;
                 let receiver = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let params = parts.next().unwrap_or("");
                 let ret = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
@@ -1940,6 +2003,7 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                     self_ty: self_ty.to_owned(),
                     name: name.to_owned(),
                     symbol: symbol.to_owned(),
+                    type_params,
                     receiver: MetaReceiver::decode(receiver).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                     params,
                     ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
@@ -2031,6 +2095,13 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                     // one would be a sentence about something else.
                     shape: MetaShape::decode(shape).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                 });
+            }
+            // The writer's own reason for a withholding, beside the shape. Absent
+            // is a withheld item whose reason the shape already says.
+            Some("withheld-why") => {
+                let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let why = parts.next().unwrap_or("").to_owned();
+                index.opaque_why.push((path.to_owned(), why));
             }
             Some("alias") => {
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
@@ -2488,6 +2559,7 @@ mod tests {
             self_ty: "str".to_owned(),
             name: "to_kebab_case".to_owned(),
             symbol: "busty_heck_12".to_owned(),
+            type_params: Vec::new(),
             receiver: MetaReceiver::Ref,
             params: vec![MetaTy::Str],
             ret: MetaTy::String,
@@ -2499,6 +2571,7 @@ mod tests {
             self_ty: "u32".to_owned(),
             name: "doubled".to_owned(),
             symbol: "busty_heck_13".to_owned(),
+            type_params: Vec::new(),
             receiver: MetaReceiver::Ref,
             params: vec![MetaTy::Str],
             ret: MetaTy::Primitive("u32".to_owned()),
@@ -2591,6 +2664,7 @@ mod tests {
             ty: "Point".to_owned(),
             name: "new".to_owned(),
             symbol: "busty_dep_1".to_owned(),
+            type_params: Vec::new(),
             receiver: MetaReceiver::None,
             params: vec![MetaTy::Primitive("i64".to_owned()), MetaTy::Primitive("i64".to_owned())],
             ret: point.clone(),
@@ -2600,6 +2674,7 @@ mod tests {
             ty: "Point".to_owned(),
             name: "sum".to_owned(),
             symbol: "busty_dep_2".to_owned(),
+            type_params: Vec::new(),
             receiver: MetaReceiver::Ref,
             params: vec![point_ref.clone()],
             ret: MetaTy::Primitive("i64".to_owned()),
@@ -2609,6 +2684,7 @@ mod tests {
             ty: "Point".to_owned(),
             name: "shift".to_owned(),
             symbol: "busty_dep_3".to_owned(),
+            type_params: Vec::new(),
             receiver: MetaReceiver::MutRef,
             params: vec![MetaTy::Ref { path: "Point".to_owned(), mutable: true }, MetaTy::Primitive("i64".to_owned())],
             ret: point.clone(),
@@ -2621,6 +2697,7 @@ mod tests {
             ty: "Point".to_owned(),
             name: "abs".to_owned(),
             symbol: "busty_dep_4".to_owned(),
+            type_params: Vec::new(),
             receiver: MetaReceiver::None,
             params: vec![point.clone()],
             ret: point.clone(),
@@ -3098,6 +3175,7 @@ mod tests {
             ty: "Point".to_owned(),
             name: "also_dangerous".to_owned(),
             symbol: "busty_dep_2".to_owned(),
+            type_params: Vec::new(),
             receiver: MetaReceiver::Ref,
             params: vec![MetaTy::Ref { path: "Point".to_owned(), mutable: false }],
             ret: MetaTy::Unit,
@@ -3109,6 +3187,7 @@ mod tests {
             self_ty: "Point".to_owned(),
             name: "cmp".to_owned(),
             symbol: "busty_dep_3".to_owned(),
+            type_params: Vec::new(),
             receiver: MetaReceiver::Ref,
             params: vec![MetaTy::Ref { path: "Point".to_owned(), mutable: false }],
             ret: MetaTy::Primitive("i64".to_owned()),
