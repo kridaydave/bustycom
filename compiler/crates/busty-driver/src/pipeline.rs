@@ -4770,8 +4770,14 @@ __busty_swap(a, b)
 pub fn replace<T>(dest: &mut T, src: T) -> T {
 __busty_replace(dest, src)
 }
-pub fn take<T>(dest: &mut T) -> T {
-__busty_take(dest)
+/// rustc's `take` is `replace(dest, T::default())`: the destination is refilled
+/// with its type's `Default`, not with zeros. The zero-fill intrinsic is that
+/// value only for a number, a `bool`, a `char`, a `String` and a `Vec`, which is
+/// why the call was refused for every other type — `clap_builder` takes a
+/// `Command` whose default names its own binary. Written as the `replace` rustc
+/// writes, the call is the `Default` impl the type declares.
+pub fn take<T: Default>(dest: &mut T) -> T {
+    replace(dest, T::default())
 }
 pub fn forget<T>(value: T) {
 __busty_forget(value)
@@ -16290,7 +16296,7 @@ mod tests {
     /// `T::default()` and this build fills with zeros — is refused by name for a
     /// pointee whose default is not zeros.
     #[test]
-    fn core_mem_is_a_surface_and_take_is_refused_where_zeros_are_not_default() {
+    fn core_mem_is_a_surface_and_take_writes_the_types_own_default() {
         let source = concat!(
             "use core::mem;\n",
             "use core::mem::MaybeUninit;\n",
@@ -16308,6 +16314,23 @@ mod tests {
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
 
+        // `core::mem::take` is rustc's `replace(dest, T::default())`: a type that
+        // declares a `Default` is taken and refilled with it, and a type that
+        // declares none is the missing bound rustc reports — `E0277`, at the call
+        // that needs it. The refusal this test used to assert (`BUSTY002`, "fills
+        // the destination with zeros") was a rule about the zero-fill intrinsic,
+        // and the prelude writes `T::default()` now.
+        let source = concat!(
+            "use core::mem;\n",
+            "struct Counter { n: u64 }\n",
+            "impl Default for Counter { fn default() -> Counter { Counter { n: 3 } } }\n",
+            "pub fn emptied(dest: &mut Counter) -> Counter { mem::take(dest) }\n",
+        );
+        let path = write_crate(source);
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
+
         let source = concat!(
             "use core::mem;\n",
             "struct Counter { n: u64 }\n",
@@ -16318,8 +16341,8 @@ mod tests {
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Failure);
         let first = first_error(&s);
-        assert_eq!(first.code, Some(Code::UNSUPPORTED), "{}", first.message);
-        assert!(first.message.contains("core::mem::take` of `Counter`"), "{}", first.message);
+        assert_eq!(first.code, Some(Code::TRAIT_NOT_IMPLEMENTED), "{}", first.message);
+        assert!(first.message.contains("Counter: Default"), "{}", first.message);
     }
 
     /// A published crate's root opens with its own header, and the attributes in

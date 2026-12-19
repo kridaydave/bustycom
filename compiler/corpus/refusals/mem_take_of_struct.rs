@@ -1,5 +1,7 @@
-// `core::mem::take` fills its destination with `T::default()` in rustc and with
-// zeros here, and those are one value only for a type whose default is zeros.
+// `core::mem::take` is `replace(dest, T::default())` in rustc, and this build's
+// prelude now writes the same `Default`. A type that declares none is the missing
+// bound rustc reports — `E0277`, "the trait bound `Counter: Default` is not
+// satisfied" — at the call that needs it.
 struct Counter {
     n: u64,
 }
