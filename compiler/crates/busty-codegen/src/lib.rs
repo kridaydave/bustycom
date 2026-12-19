@@ -1494,6 +1494,10 @@ fn const_data_ir(
             let members = bytes.iter().map(|byte| format!("i8 {byte}")).collect::<Vec<_>>();
             Ok((ty_text, format!("[{}]", members.join(", "))))
         }
+        // An empty `String` in a constant is the same three zero words the runtime
+        // constructor makes; a string with contents is a buffer this path does not
+        // place in read-only data.
+        (Ty::String, ConstData::Bytes(bytes)) if bytes.is_empty() => Ok(("{ ptr, i64, i64 }".to_owned(), "zeroinitializer".to_owned())),
         (Ty::Str, ConstData::Bytes(bytes)) => {
             let text = std::str::from_utf8(bytes).map_err(|_| "a `static` whose text is not UTF-8")?;
             let label = blob_label(arrays, written, busty_mir::Literal::text(text));
@@ -8577,6 +8581,8 @@ fn elem_ty(item: &CodegenItem<'_>, elem: ElemTy) -> Ty {
         ElemTy::RefTo(pointee) | ElemTy::RawPtr { pointee, .. } => {
             item.pointees.get(pointee as usize).copied().unwrap_or(Ty::Unit)
         }
+        // A slice payload's row holds the slice type, so the slot is that type.
+        ElemTy::Slice(row) => item.pointees.get(row as usize).copied().unwrap_or(Ty::Unit),
         // A box's row is its pointee, so the slot's type is the `Box` over it —
         // the one element whose type is a constructor of its row. Falling through
         // to `Ty::Unit` spelled the slot `{}` and a `Some(b)` stored nothing.
@@ -8606,6 +8612,13 @@ fn elem_for(item: &CodegenItem<'_>, ty: Ty) -> Option<ElemTy> {
             .iter()
             .position(|row| *row == ty)
             .map(|index| ElemTy::RawPtr { pointee: index as u32, mutable: matches!(ty, Ty::RawPtr { mutable: true, .. }) }),
+        // A box is an element by its pointee's row, exactly as the `Ty::Box` it is
+        // indexes it, and a slice of anything but bytes by its own row.
+        Ty::Box(pointee) => Some(ElemTy::Box(pointee)),
+        Ty::Slice { elem: busty_store::ElemTy::Int(busty_store::IntTy::U8), mutable: false, raw: false } => {
+            Some(ElemTy::Bytes)
+        }
+        Ty::Slice { .. } => item.pointees.iter().position(|row| *row == ty).map(|index| ElemTy::Slice(index as u32)),
         other => ElemTy::inline_of(other),
     }
 }

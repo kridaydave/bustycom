@@ -338,6 +338,11 @@ impl Code {
     pub const DUPLICATE_METHOD: Code = Code("E0592");
     /// A trait a bound or an `impl` names, which this crate does not declare.
     pub const TRAIT_NOT_FOUND: Code = Code("E0405");
+    /// A trait's associated function — one with no receiver — named by the
+    /// trait's own path: `Val::make`, read as a value or called. Nothing in the
+    /// spelling names the `impl` type, so rustc refuses the name itself in a
+    /// value position as well as a call.
+    pub const TRAIT_ASSOC_FN_BY_PATH: Code = Code("E0790");
     /// An applied type whose argument count is not the declaration's.
     pub const GENERIC_ARGS: Code = Code("E0107");
     /// A generic argument in the wrong slot: a type written where the template
@@ -481,8 +486,11 @@ impl Code {
     pub const TEMPORARY_DROPPED: Code = Code("E0716");
     /// A write to a value a live borrow is reading: rustc's E0502, "cannot borrow
     /// as mutable because it is also borrowed as immutable". This build has no
-    /// borrow checker, so the one shape it knows is the one it emits code for that
-    /// cannot survive: a vector written while a slice of its buffer is being read.
+    /// borrow checker, so the shapes it knows are the ones it emits code for that
+    /// cannot survive — a vector written while a slice of its buffer is being read —
+    /// and the ones whose overlap it can name without a last use: a write to a
+    /// place, or to a prefix or extension of one, that a shared borrow taken in a
+    /// still-open block covers.
     pub const BORROW_CONFLICT: Code = Code("E0502");
     /// A second mutable borrow of a value one live `&mut` walk already holds:
     /// rustc's E0499, "cannot borrow `v` as mutable more than once at a time". The
@@ -505,6 +513,11 @@ impl Code {
     /// A value moved while a borrow of the place that holds it is live: the
     /// borrow promises the storage stays where it is, and a move empties it.
     pub const MOVE_WHILE_BORROWED: Code = Code("E0505");
+    /// An assignment to a place a live borrow covers: rustc's E0506, "cannot
+    /// assign to `x` because it is borrowed". The write-conflict of
+    /// [`Self::BORROW_CONFLICT`] under the word rustc uses for a store into a
+    /// place, where E0502's is a borrow the program asks for.
+    pub const ASSIGN_WHILE_BORROWED: Code = Code("E0506");
     /// An element moved out of an array: rustc's `E0508`, "cannot move out of
     /// type `[T; N]`, a non-copy array" — an array is not indexed into by value,
     /// so the element is copied by an index read and the array still owns it.

@@ -1551,6 +1551,15 @@ pub enum ElemTy {
     /// caller can then read as bytes. Only the immutable view: a `&mut [u8]`
     /// payload is a shape no crate in the reference tree asks for.
     Bytes,
+    /// `&[T]` for an element that is not `u8`: the pointer and length a slice
+    /// reference is, with the slice itself in the [`Store::pointees`] row this
+    /// names. It exists so that `Option<&[T]>` — `clap_builder`'s
+    /// `get_value_names` answers one — has a payload type; a payload has to name
+    /// the element it indexes, and an element is `Copy`, so the slice lives in the
+    /// table. [`ElemTy::Bytes`] is this same row for the one element a program
+    /// reads as bytes, kept apart because a byte slice is compared by the text
+    /// rules and `&[T]`'s are the element's own.
+    Slice(u32),
     /// A tuple, by its row in [`Store::tuples`]: `Vec<(u128, u64)>` and
     /// `[(u128, u64); 2]` are elements this build lays out, because the row holds
     /// the element types their own layout is walked from.
@@ -1785,6 +1794,7 @@ impl ElemTy {
             | ElemTy::Array(_)
             | ElemTy::RefTo(_)
             | ElemTy::RawPtr { .. }
+            | ElemTy::Slice(_)
             | ElemTy::Box(_) => return None,
             ElemTy::Unit => Ty::Unit,
             ElemTy::Bool => Ty::Bool,
@@ -1827,6 +1837,9 @@ impl ElemTy {
                 ElemTy::RefTo(pointee) | ElemTy::RawPtr { pointee, .. } => {
                     pointees.get(pointee as usize).copied().unwrap_or(Ty::Unit)
                 }
+                // A slice payload's row holds the `Ty::Slice` it reads back out
+                // as.
+                ElemTy::Slice(row) => pointees.get(row as usize).copied().unwrap_or(Ty::Unit),
                 // A box's row is its pointee, so the type is a `Box` over the row
                 // rather than the row itself — the one element whose type is a
                 // constructor of its row.
@@ -1874,7 +1887,7 @@ impl ElemTy {
     /// sequence hands one of these, and a chain over it does not take the address
     /// of an address.
     pub fn is_reference(self) -> bool {
-        matches!(self, ElemTy::Ref { .. } | ElemTy::RefTo(_) | ElemTy::Str | ElemTy::Bytes)
+        matches!(self, ElemTy::Ref { .. } | ElemTy::RefTo(_) | ElemTy::Str | ElemTy::Bytes | ElemTy::Slice(_))
     }
 
     /// Whether this element's value is carried out of line: a `String`'s or a
@@ -1890,7 +1903,7 @@ impl ElemTy {
         // width is the payload's, and a reference to it is the row that names it.
         matches!(
             self,
-            ElemTy::String | ElemTy::Vec(_) | ElemTy::Option(_) | ElemTy::Dyn { owned: true, .. }
+            ElemTy::String | ElemTy::Vec(_) | ElemTy::Option(_) | ElemTy::Dyn { owned: true, .. } | ElemTy::Box(_)
         )
     }
 
@@ -1915,6 +1928,7 @@ impl ElemTy {
             // the mood is part of a raw pointer's identity while its pointee is not
             // readable without the table.
             ElemTy::RefTo(_) => "{ref}".to_owned(),
+            ElemTy::Slice(_) => "{slice}".to_owned(),
             ElemTy::Box(_) => "Box<{struct}>".to_owned(),
             ElemTy::RawPtr { mutable: true, .. } => "*mut {pointee}".to_owned(),
             ElemTy::RawPtr { mutable: false, .. } => "*const {pointee}".to_owned(),
@@ -2606,6 +2620,12 @@ pub fn elem_size(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty
                 Some(ty) => size_of(*ty, layouts, tuples, pointees),
                 None => 8,
             },
+            // A slice reference is its row's own two words, on the same rule the
+            // reference row above follows.
+            ElemTy::Slice(row) => match pointees.get(row as usize) {
+                Some(ty) => size_of(*ty, layouts, tuples, pointees),
+                None => 8,
+            },
             // A box's width is the box's own, not its pointee's: one address, the
             // same word a reference is. The `_ => 24` below is a container's
             // width, and a box that fell through to it would be a payload three
@@ -2636,6 +2656,10 @@ pub fn elem_align(elem: ElemTy, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[T
             },
             // A reference element is aligned as its row is, on `elem_size`'s rule.
             ElemTy::RefTo(pointee) => match pointees.get(pointee as usize) {
+                Some(ty) => align_of(*ty, layouts, tuples, pointees),
+                None => 8,
+            },
+            ElemTy::Slice(row) => match pointees.get(row as usize) {
                 Some(ty) => align_of(*ty, layouts, tuples, pointees),
                 None => 8,
             },
@@ -2697,9 +2721,11 @@ pub fn elem_niche(elem: ElemTy) -> Option<Niche> {
         // one — so the option of one is that address and its `None` is the null
         // word, exactly as the `&str` and `&dyn Trait` rows above already answer.
         ElemTy::Ref { .. } | ElemTy::RefTo(_) => Some(Niche::NULL_WORD),
-        // `Option<Box<T>>` is one word, which is rustc's layout for it and the
-        // reason this element needs no tag: `None` is the address no `Box` holds.
-        ElemTy::Box(_) => Some(Niche::NULL_WORD),
+        // A slice payload is a data word beside its length and a box is one word
+        // that owns what it addresses: both leave the null word unused, so
+        // rustc's `Option<&[T]>` and `Option<Box<T>>` widths are the payload's own
+        // — `None` is the word no `Box` holds.
+        ElemTy::Slice(_) | ElemTy::Box(_) => Some(Niche::NULL_WORD),
         ElemTy::Char => Some(Niche { at: 0, size: 4, value: 0x11_0000 }),
         _ => None,
     }
