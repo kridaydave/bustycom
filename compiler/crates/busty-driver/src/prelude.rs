@@ -2329,6 +2329,67 @@ false => Some(self.raw),
 /// number — `No such file or directory (os error 2)`. An error this build
 /// synthesised has no `errno` (a failed `parse`), and prints the kind's
 /// name where rustc prints that operation's own message.
+/// rustc derives `Debug` for `ErrorKind`, and a program that prints a kind —
+/// `assert_eq!(err.kind(), ErrorKind::InvalidData)`'s message, a
+/// `Debug`-formatted error — needs the variant's own name.
+impl Debug for ErrorKind {
+pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+match self {
+ErrorKind::NotFound => f.write_str("NotFound"),
+ErrorKind::PermissionDenied => f.write_str("PermissionDenied"),
+ErrorKind::AlreadyExists => f.write_str("AlreadyExists"),
+ErrorKind::IsADirectory => f.write_str("IsADirectory"),
+ErrorKind::NotADirectory => f.write_str("NotADirectory"),
+ErrorKind::InvalidInput => f.write_str("InvalidInput"),
+ErrorKind::Other => f.write_str("Other"),
+ErrorKind::DirectoryNotEmpty => f.write_str("DirectoryNotEmpty"),
+ErrorKind::WriteZero => f.write_str("WriteZero"),
+ErrorKind::InvalidData => f.write_str("InvalidData"),
+ErrorKind::Interrupted => f.write_str("Interrupted"),
+ErrorKind::TimedOut => f.write_str("TimedOut"),
+ErrorKind::BrokenPipe => f.write_str("BrokenPipe"),
+ErrorKind::WouldBlock => f.write_str("WouldBlock"),
+ErrorKind::UnexpectedEof => f.write_str("UnexpectedEof"),
+}
+}
+}
+/// rustc derives `Debug` for `io::Error`, and its two shapes are what a program
+/// that prints one reads: `Custom { kind: InvalidData, error: "boom" }` for an
+/// error a payload made, and `Os { code: 2, kind: NotFound, message: "…" }` for
+/// one the kernel made.
+impl Debug for Error {
+pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+if self.raw != 0 {
+f.write_str("Os { code: ");
+f.write_int(self.raw as i64);
+f.write_str(", kind: ");
+crate::core::fmt::Debug::fmt(&self.kind(), f);
+f.write_str(", message: ");
+crate::core::fmt::Debug::fmt(&__busty_strerror(self.raw), f);
+f.write_str(" }");
+} else if self.message.is_empty() {
+f.write_str("Kind(");
+crate::core::fmt::Debug::fmt(&self.kind(), f);
+f.write_str(")");
+} else {
+f.write_str("Custom { kind: ");
+crate::core::fmt::Debug::fmt(&self.kind(), f);
+f.write_str(", error: ");
+crate::core::fmt::Debug::fmt(&self.message.as_str(), f);
+f.write_str(" }");
+}
+crate::core::fmt::Result::Ok(())
+}
+}
+/// `impl std::error::Error for io::Error`: the trait serde_json forwards
+/// `source` through. rustc keeps the payload in a box and answers the payload's
+/// own `source`; this build keeps the payload's *rendering*, so there is no
+/// object left to ask and the answer is `None`.
+impl crate::core::error::Error for Error {
+fn source(&self) -> Option<&dyn crate::core::error::Error> {
+None
+}
+}
 impl Display for Error {
 pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
 match self.raw == 0 {
