@@ -595,7 +595,11 @@ a second block, a closure — is **withheld**, never dropped: a body that lost a
 statement would compile a shorter function than the library wrote and a program
 built from it would print something rustc does not. Two caps keep the worst case
 stated rather than open-ended: 64 KiB of encoded body per item and 4096 items per
-crate, both refused **by name** above the bound.
+crate, both refused **by name** above the bound. The per-item cap is reachable and
+measured: a whole-local move costs ≈30 encoded bytes, so it sits at ≈2,335 locals —
+a dependent over `pub fn big<T>(v: T) -> T` with 2,320 chained `let`s carried a
+65,113-byte body and printed rustc's `7`, and the same function with 2,340 locals was
+withheld with `its encoded body is 65704 bytes, above this build's 65536 byte cap`.
 
 **What the dependent does.** Registration reads **no body**: the image's `fn` record
 with its parameter list is enough to bind the name, and where the crate's side file
