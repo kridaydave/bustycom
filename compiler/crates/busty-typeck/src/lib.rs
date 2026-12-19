@@ -22821,7 +22821,11 @@ self.is_place(base)
                     let ty = self.expect(span, sub.ty, expected)?;
                     return Ok(TExpr { ty, ..sub });
                 }
-                let subslice = self.check_slice_range(receiver, &args[0], mutable, span)?;
+                let Some((start, end, inclusive)) = self.range_index_ends(&args[0], span)? else {
+                    refusal(self.diags, span, "a range method whose argument is not a range");
+                    return Err(());
+                };
+                let subslice = self.check_slice_range(receiver, start, end, inclusive, mutable, span)?;
                 let ty = self.expect(span, subslice.ty, expected)?;
                 return Ok(TExpr { ty, ..subslice });
             }
@@ -29240,7 +29244,11 @@ self.is_place(base)
         let ExprKind::Index { base, index } = &expr.kind else {
             unreachable!("bare_slice_range is called on a range index only")
         };
-        self.check_slice_range(base, index, false, span)
+        let Some((start, end, inclusive)) = self.range_index_ends(index, span)? else {
+            refusal(self.diags, span, "a range index whose bounds this build cannot read");
+            return Err(());
+        };
+        self.check_slice_range(base, start, end, inclusive, false, span)
     }
 
     /// `&a[1..3]`: the base's place, the two ends (a missing end is the base's
@@ -29738,16 +29746,13 @@ self.is_place(base)
     /// answer or a `Vec` is a temporary whose slot would never be dropped, and a
     /// `&mut` one has a write the statement's temporary would take and this
     /// slot would not, so both keep the refusal by name.
-    fn slice_of_a_temporary(&mut self, base: &ExprTree, index: &ExprTree, mutable: bool, span: Span) -> Result<TExpr, ()> {
-        let ExprKind::Range { start, end, inclusive } = &index.kind else {
-            unreachable!("check_slice_range is called on a range index only")
-        };
+    fn slice_of_a_temporary(&mut self, base: &ExprTree, start: Option<Box<TExpr>>, end: Option<Box<TExpr>>, inclusive: bool, mutable: bool, span: Span) -> Result<TExpr, ()> {
         let literal = matches!(base.kind, ExprKind::Array { .. } | ExprKind::Repeat { .. } | ExprKind::ByteStr(_));
         // A base that is not a literal is a *value* — a call's result, most often —
         // so what it holds decides: `&mut moving(output)[o..]` is csv-core's
         // reborrow, and the slot below holds the reference the range reads through.
         if !literal {
-            return self.slice_a_value_by_range(base, index, mutable, span);
+            return self.slice_a_value_by_range(base, start, end, inclusive, mutable, span);
         }
         if mutable {
             refusal(self.diags, span, "a slice of a temporary value");
@@ -29783,30 +29788,114 @@ self.is_place(base)
                 return Err(());
             }
         };
-        let usize_ty = Ty::Int(IntTy::Usize);
-        let start = match start {
-            Some(start) => Some(Box::new(self.check_expr(start, Some(usize_ty))?)),
-            None => None,
-        };
-        let end = match end {
-            Some(end) => Some(Box::new(self.check_expr(end, Some(usize_ty))?)),
-            None => None,
-        };
         let slice_ty = Ty::Slice { elem, mutable: false, raw: false };
         let sliced = TExpr {
             ty: slice_ty,
             span,
-            kind: TExprKind::SliceRange { base: place, start, end, inclusive: *inclusive, elem },
+            kind: TExprKind::SliceRange { base: place, start, end, inclusive, elem },
         };
         Ok(TExpr { ty: slice_ty, span, kind: TExprKind::Block(TBlock { stmts, tail: Some(Box::new(sliced)), ty: slice_ty, diverges: false }) })
     }
 
-    fn check_slice_range(&mut self, base: &ExprTree, index: &ExprTree, mutable: bool, span: Span) -> Result<TExpr, ()> {
-        let ExprKind::Range { start, end, inclusive } = &index.kind else {
-            unreachable!("check_slice_range is called on a range index only")
+    /// The ends of an index that is a *range*: a written `1..3`, or a value whose
+    /// type is one of the floor's range types — `let r = 1..3; &v[r]`, which rustc
+    /// indexes by `Index<Range<usize>>` exactly as it does by a written one, and
+    /// which `csv` writes (`&self.0.fields[range]`).
+    ///
+    /// `None` when the index is not a range at all, which is how a caller tells
+    /// `&v[i]` from `&v[r]`. A range *value* is read only from a **place**: a
+    /// temporary range is rustc's E0716 and reading it here would move it, so it
+    /// keeps the ordinary index path's refusal.
+    fn range_index_ends(&mut self, index: &ExprTree, span: Span) -> Result<Option<(Option<Box<TExpr>>, Option<Box<TExpr>>, bool)>, ()> {
+        let usize_ty = Ty::Int(IntTy::Usize);
+        if let ExprKind::Range { start, end, inclusive } = &index.kind {
+            let start = match start {
+                Some(start) => Some(Box::new(self.check_expr(start, Some(usize_ty))?)),
+                None => None,
+            };
+            let end = match end {
+                Some(end) => Some(Box::new(self.check_expr(end, Some(usize_ty))?)),
+                None => None,
+            };
+            return Ok(Some((start, end, *inclusive)));
+        }
+        if !self.is_place(index) {
+            return Ok(None);
+        }
+        let (place, ty) = self.check_place(index)?;
+        let Some((def, args)) = self.res.decompose(self.representative(ty)) else { return Ok(None) };
+        if !self.res.is_floor(self.res.module_of(def)) {
+            return Ok(None);
+        }
+        let Some(name) = self.res.adt_name(def).map(str::to_owned) else { return Ok(None) };
+        let writable = matches!(name.as_str(), "Range" | "RangeFrom" | "RangeTo" | "RangeInclusive" | "RangeFull");
+        // `RangeFull` is `..` written once: a value with no bounds at all and no
+        // type argument; the other four carry the width of their bounds.
+        if !writable || (name != "RangeFull" && args.len() != 1) {
+            return Ok(None);
+        }
+        // A range of another width names no `SliceIndex`: rustc answers E0277 and
+        // names the type, so the ends are not coerced into `usize` here.
+        // `let r = 1..3;` leaves the bounds an integer *variable*: nothing has said
+        // which width the literals are, and the index is what says it. rustc reads
+        // the same range at the slice's own width, so an open bound settles here —
+        // and a bound something else already pinned (`1u64..3u64`) does not.
+        // `let r = 1..3;` leaves the bounds an integer *variable*: nothing has said
+        // which width the literals are, and the index is what says it. rustc reads
+        // the same range at the slice's own width, so an open bound is coerced where
+        // the ends are read — and a bound something already pinned (`1u64..3u64`) is
+        // not, because that names no `SliceIndex`.
+        let element = match args.first() {
+            Some(element) => self.representative(*element),
+            None => usize_ty,
         };
+        let open = matches!(element, Ty::IntVar(_));
+        if !open && element != usize_ty {
+            self.diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                format!("a slice indexed by `{name}<{}>`, which is not a range of `usize`", self.shown(element)),
+            );
+            return Err(());
+        }
+        if open {
+            // The value's own type carries the open width — `Range<{integer}>` — and
+            // codegen needs it settled, not just the reads taken off it.
+            let wanted = self.res.app(def, vec![usize_ty]);
+            self.unify(ty, wanted);
+        }
+        let declared: Vec<String> = self
+            .res
+            .adt(def)
+            .and_then(|adt| adt.variants.first())
+            .map(|variant| variant.fields.iter().filter_map(|field| field.name.clone()).collect())
+            .unwrap_or_default();
+        let mut end_of = |this: &mut Self, field: &str, span: Span| -> Result<Option<Box<TExpr>>, ()> {
+            if !declared.iter().any(|name| name == field) {
+                return Ok(None);
+            }
+            let (at, field_ty) = this.field_of(ty, &FieldName::Named(field.to_owned()), span)?;
+            let mut projections = place.projections.clone();
+            projections.push(TProjection::Field(at));
+            let read = TExpr {
+                ty: field_ty,
+                span,
+                kind: TExprKind::Read { place: TPlace { local: place.local, projections } },
+            };
+            let read = match open {
+                true => this.coerce(span, usize_ty, read)?,
+                false => read,
+            };
+            Ok(Some(Box::new(read)))
+        };
+        let start = end_of(self, "start", span)?;
+        let end = end_of(self, "end", span)?;
+        Ok(Some((start, end, name == "RangeInclusive")))
+    }
+
+    fn check_slice_range(&mut self, base: &ExprTree, start: Option<Box<TExpr>>, end: Option<Box<TExpr>>, inclusive: bool, mutable: bool, span: Span) -> Result<TExpr, ()> {
         if !self.is_place(base) {
-            return self.slice_of_a_temporary(base, index, mutable, span);
+            return self.slice_of_a_temporary(base, start, end, inclusive, mutable, span);
         }
         // `cow[..]` and `(**cow)[..]`: the base is the text a `Cow` hands back
         // through its `Deref<Target = str>`, which is a view this build computes
@@ -29817,19 +29906,10 @@ self.is_place(base)
                 refusal(self.diags, span, "slicing `&mut str` by range");
                 return Err(());
             }
-            let usize_ty = Ty::Int(IntTy::Usize);
-            let start = match start {
-                Some(start) => Some(Box::new(self.check_expr(start, Some(usize_ty))?)),
-                None => None,
-            };
-            let end = match end {
-                Some(end) => Some(Box::new(self.check_expr(end, Some(usize_ty))?)),
-                None => None,
-            };
             return Ok(TExpr {
                 ty: Ty::Str,
                 span,
-                kind: TExprKind::CowSliceRange { view: Box::new(view), start, end, inclusive: *inclusive },
+                kind: TExprKind::CowSliceRange { view: Box::new(view), start, end, inclusive },
             });
         }
         let (place, ty) = self.read_through_reference(base)?;
@@ -29844,19 +29924,10 @@ self.is_place(base)
                 return Err(());
             }
             let view = TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } };
-            let usize_ty = Ty::Int(IntTy::Usize);
-            let start = match start {
-                Some(start) => Some(Box::new(self.check_expr(start, Some(usize_ty))?)),
-                None => None,
-            };
-            let end = match end {
-                Some(end) => Some(Box::new(self.check_expr(end, Some(usize_ty))?)),
-                None => None,
-            };
             return Ok(TExpr {
                 ty: Ty::Str,
                 span,
-                kind: TExprKind::CowSliceRange { view: Box::new(view), start, end, inclusive: *inclusive },
+                kind: TExprKind::CowSliceRange { view: Box::new(view), start, end, inclusive },
             });
         }
         let is_str = matches!(self.representative(ty), Ty::Str);
@@ -29879,19 +29950,10 @@ self.is_place(base)
         if mutable {
             self.check_place_can_write(&place, span, false)?;
         }
-        let usize_ty = Ty::Int(IntTy::Usize);
-        let start = match start {
-            Some(start) => Some(Box::new(self.check_expr(start, Some(usize_ty))?)),
-            None => None,
-        };
-        let end = match end {
-            Some(end) => Some(Box::new(self.check_expr(end, Some(usize_ty))?)),
-            None => None,
-        };
         Ok(TExpr {
             ty: if is_str { Ty::Str } else { Ty::Slice { elem, mutable, raw: false } },
             span,
-            kind: TExprKind::SliceRange { base: place, start, end, inclusive: *inclusive, elem },
+            kind: TExprKind::SliceRange { base: place, start, end, inclusive, elem },
         })
     }
 
@@ -29906,10 +29968,7 @@ self.is_place(base)
     /// [u8]` — and the write goes through that word to the caller's buffer, which
     /// is why a **reference** base may be sliced mutably where a literal's own
     /// storage may not.
-    fn slice_a_value_by_range(&mut self, base: &ExprTree, index: &ExprTree, mutable: bool, span: Span) -> Result<TExpr, ()> {
-        let ExprKind::Range { start, end, inclusive } = &index.kind else {
-            unreachable!("check_slice_range is called on a range index only")
-        };
+    fn slice_a_value_by_range(&mut self, base: &ExprTree, start: Option<Box<TExpr>>, end: Option<Box<TExpr>>, inclusive: bool, mutable: bool, span: Span) -> Result<TExpr, ()> {
         let value = self.check_expr(base, None)?;
         let mut stmts: Vec<TStmt> = Vec::new();
         let (place, elem) = match self.representative(value.ty) {
@@ -29944,20 +30003,11 @@ self.is_place(base)
                 return Err(());
             }
         };
-        let usize_ty = Ty::Int(IntTy::Usize);
-        let start = match start {
-            Some(start) => Some(Box::new(self.check_expr(start, Some(usize_ty))?)),
-            None => None,
-        };
-        let end = match end {
-            Some(end) => Some(Box::new(self.check_expr(end, Some(usize_ty))?)),
-            None => None,
-        };
         let slice_ty = Ty::Slice { elem, mutable, raw: false };
         let sliced = TExpr {
             ty: slice_ty,
             span,
-            kind: TExprKind::SliceRange { base: place, start, end, inclusive: *inclusive, elem },
+            kind: TExprKind::SliceRange { base: place, start, end, inclusive, elem },
         };
         Ok(TExpr { ty: slice_ty, span, kind: TExprKind::Block(TBlock { stmts, tail: Some(Box::new(sliced)), ty: slice_ty, diverges: false }) })
     }
@@ -46531,8 +46581,11 @@ self.function_item_of(segments)
                 // what makes it one, and it is checked against the base's length
                 // when the program runs.
                 if let ExprKind::Index { base, index } = &inner.kind {
-                    if matches!(index.kind, ExprKind::Range { .. }) {
-                        let subslice = self.check_slice_range(base, index, *mutable, span)?;
+                    // A written `&v[1..3]` and a `&v[r]` whose `r` is a range value
+                    // are one rule: rustc indexes by `Index<Range<usize>>` either
+                    // way, and the ends are the value's own fields when it is one.
+                    if let Some((start, end, inclusive)) = self.range_index_ends(index, span)? {
+                        let subslice = self.check_slice_range(base, start, end, inclusive, *mutable, span)?;
                         // As above: a subslice is a coercion site too.
                         let ty = self.expect(span, subslice.ty, expected)?;
                         return Ok(TExpr { ty, ..subslice });
