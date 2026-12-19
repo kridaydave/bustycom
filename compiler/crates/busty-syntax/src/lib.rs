@@ -8162,10 +8162,26 @@ fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprK
 /// tree below recurses, and a ~700-term `a + b + …` overflowed this compiler's
 /// stack and aborted with exit 134 and no diagnostic — after it had already
 /// written an object. Refusing by name keeps a source program from crashing the
-/// driver, and 256 is where this build's own margin sits rather than a copy of
-/// rustc's number.
+/// driver, and this bound is where this build's own margin sits rather than a copy
+/// of rustc's number.
+///
+/// **The bound is measured against the stack the compile runs on, not guessed.** For
+/// a chain `f(0u64) ^ f(1u64) ^ …` of N terms, `bustc` on the 64 MiB `COMPILE_STACK`
+/// of `crates/busty-driver/src/main.rs` builds N = 3,328 and aborts with exit 134 at
+/// N = 3,584, so the walk's own ceiling is about 3.45k terms. 2,048 is 1.6x under
+/// that ceiling and 1.44x above the deepest rung the flat ladder needs (the 444k
+/// portable crate's `entry()` chains 1,423 module calls), which is why it is this
+/// number: a program one term past it is refused by name, and a program the ladder
+/// needs is compiled. Raising it further means raising `COMPILE_STACK` first and
+/// re-measuring that boundary — the abort costs real resident pages as well, 79 MB
+/// peak at 3,072 terms against 55 MB at 2,048, because the frames are stack the
+/// process actually touches.
+///
+/// `fast/body.rs` carries the same number and its own copy of this reasoning: the two
+/// front ends must refuse at the same depth, or a program's outcome depends on which
+/// one read its body.
 #[cfg(feature = "syn-frontend")]
-const MAX_EXPR_DEPTH: usize = 256;
+const MAX_EXPR_DEPTH: usize = 2048;
 
 #[cfg(feature = "syn-frontend")]
 thread_local! {

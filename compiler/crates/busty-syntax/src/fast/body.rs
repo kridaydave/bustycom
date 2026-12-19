@@ -34,7 +34,11 @@ use busty_store::{FieldName, FloatTy, IntTy};
 /// the reader wrote rather than naming a chain that is not there.
 pub(crate) const LET_CHAIN_OR_REFUSAL: &str = "a `||` operator beside a `let` in a condition";
 
-const MAX_EXPR_DEPTH: usize = 256;
+/// 2,048, and `MAX_EXPR_DEPTH` in the `syn` front end carries the measurement behind
+/// it: the walk builds a 3,328-term chain and aborts at 3,584 on the driver's 64 MiB
+/// stack, so this is the guard 1.6x under that ceiling and 1.44x above the deepest
+/// rung the portable ladder generates.
+const MAX_EXPR_DEPTH: usize = 2048;
 /// The deepest block this build parses before refusing it (mirrors `MAX_BLOCK_DEPTH`).
 const MAX_BLOCK_DEPTH: usize = 12;
 
