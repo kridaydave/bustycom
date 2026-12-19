@@ -15,12 +15,12 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA15`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA16`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA15
+BUSTYMETA16
 crate	helper
 fn	poke	busty_helper_<hash>_1425		i64	unsafe
 method	Point	new	busty_helper_<hash>_1427	-	i64,i64	Point	safe
@@ -226,7 +226,8 @@ name and nothing else, because a macro's tokens are not a type or an item.
 A `withheld` record is the opposite of a carried item: a public name the crate
 **does** export and the image could not spell, with the shape that stopped it —
 `generic`, `unspellable` (a signature or a field names a type only its own crate
-can name), `alias` (a `type` alias), `static` (a place rather than a value),
+can name), `alias` (a `type` alias whose right-hand side this image cannot
+spell), `static` (a place rather than a value),
 `module` (a module a `pub use` reached through a private one) or `foreign` (an
 item another crate declares and this one re-exports). It exists so the
 dependent's diagnostic can name the shape. Silence here would read as "no such
@@ -234,6 +235,14 @@ item", which is the worst answer available: it claims the dependency does not
 export a name it does. Every walk that can skip a **public** name writes one of
 these; a name inside a private module is not part of the surface and is not
 recorded, because rustc gives `E0603` for it too.
+
+An `alias` record is the other half of that walk, and it is what a `use dep::Result;`
+binds. It carries the path, the parameters the declaration writes with the default
+each declares (`-` for none), and the right-hand side spelled like a type in a
+signature: `alias	Result	-|Error	Result<param:0,param:1>` is
+`pub type Result<T, E = Error> = core::result::Result<T, E>`. A parameter is
+`param:N` by its position, so a dependent expands the alias with the arguments it
+wrote and the defaults it left out.
 
 A `pub use` is also part of the surface: when the item it names sits in a private
 module of this crate, the re-export path is the only public path there is, so the

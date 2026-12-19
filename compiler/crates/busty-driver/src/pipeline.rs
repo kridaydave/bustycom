@@ -9188,13 +9188,19 @@ fn metadata_image(
                         store,
                     ));
                 }
-                // A `type` alias is a name in the type namespace this image has no
-                // record for: carried as withheld, so a dependent that names one is
-                // told it is an alias rather than that it does not exist.
-                Some(busty_store::def_kind::ALIAS) => index.opaque.push(busty_meta::MetaOpaque {
-                    path: item_path.join("::"),
-                    shape: busty_meta::MetaShape::TypeAlias,
-                }),
+                // A `type` alias crosses as the record a dependent expands, or
+                // is withheld by name when the image cannot spell its right-hand
+                // side, so a dependent that names one is told why rather than
+                // that it does not exist.
+                Some(busty_store::def_kind::ALIAS) => {
+                    match meta_alias(&*res, store, entry.def, &item_path.join("::"), &published_name) {
+                        Some(alias) => index.aliases.push(alias),
+                        None => index.opaque.push(busty_meta::MetaOpaque {
+                            path: item_path.join("::"),
+                            shape: busty_meta::MetaShape::TypeAlias,
+                        }),
+                    }
+                }
                 _ => {}
             }
         }
@@ -9518,6 +9524,7 @@ fn publish_reexports(
                         || index.consts.iter().any(|item| item.path == declaration)
                         || index.structs.iter().any(|item| item.path == declaration)
                         || index.traits.iter().any(|item| item.path == declaration)
+                        || index.aliases.iter().any(|item| item.path == declaration)
                 });
                 if let Some(declaration) = declaration.filter(|_| carried_at_declaration) {
                     index.reexports.push(busty_meta::MetaReexport { path: path.clone(), target: declaration });
@@ -9589,7 +9596,13 @@ fn publish_reexports(
                         },
                     },
                     busty_store::def_kind::ALIAS => {
-                        index.opaque.push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::TypeAlias })
+                        match meta_alias(&*res, store, *def, &path, &published_name) {
+                            Some(alias) => index.aliases.push(alias),
+                            None => index.opaque.push(busty_meta::MetaOpaque {
+                                path,
+                                shape: busty_meta::MetaShape::TypeAlias,
+                            }),
+                        }
                     }
                     busty_store::def_kind::FN => match res.sig(*def) {
                         Some(sig) => {
@@ -9959,6 +9972,53 @@ fn signature_ty(
     adt_name: &impl Fn(DefId) -> Option<String>,
 ) -> Option<busty_meta::MetaTy> {
     spell_signature_ty(res, store, ty, adt_name, 0)
+}
+
+/// A **stored** type as the image spells it: the type an alias's right-hand side
+/// names, and a parameter's default, both of which the declaration settled
+/// before the image is written.
+///
+/// [`ty_to_meta`] plus the one generic application the image names — the floor's
+/// `Result<A, B>`, whose instantiation is a def `drop_pass_tables` freed, which
+/// is why the operands come from `result_instances`. It is the spelling
+/// [`signature_ty`] gives a signature without its associated-type arm, which is
+/// a *signature* rule: a right-hand side was written by the declaration, and
+/// nothing projects into it.
+fn stored_ty_to_meta(
+    res: &busty_resolve::Resolution,
+    store: &Store,
+    ty: Ty,
+    adt_name: &impl Fn(DefId) -> Option<String>,
+) -> Option<busty_meta::MetaTy> {
+    match result_operands(res, store, ty) {
+        Some((ok, err)) => Some(busty_meta::MetaTy::Result {
+            ok: Box::new(stored_ty_to_meta(res, store, ok, adt_name)?),
+            err: Box::new(stored_ty_to_meta(res, store, err, adt_name)?),
+        }),
+        None => ty_to_meta(ty, adt_name, store),
+    }
+}
+
+/// One public `type` alias as the record a dependent expands, or `None` when the
+/// image cannot spell its right-hand side — the caller withholds the name, the
+/// policy a type whose field the image cannot spell already gets.
+fn meta_alias(
+    res: &busty_resolve::Resolution,
+    store: &Store,
+    def: DefId,
+    path: &str,
+    adt_name: &impl Fn(DefId) -> Option<String>,
+) -> Option<busty_meta::MetaAlias> {
+    let rhs = stored_ty_to_meta(res, store, res.aliases.get(def)?.rhs, adt_name)?;
+    // A default the image cannot spell is written as none, as it is on a
+    // `struct`: a use that omits the argument is then `E0107` rather than a
+    // substitution of a type the image invented.
+    let params = res
+        .params(def)
+        .iter()
+        .map(|param| param.default.and_then(|ty| ty_to_meta(ty, adt_name, store)))
+        .collect();
+    Some(busty_meta::MetaAlias { path: path.to_owned(), params, rhs })
 }
 
 /// [`signature_ty`]'s recursion. The bound is not a type's depth but an

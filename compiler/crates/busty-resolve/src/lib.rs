@@ -1406,6 +1406,17 @@ pub enum DeferredRecord {
         impl_def: DefId,
         adts: HashMap<String, DefId>,
     },
+    /// A carried `type` alias's right-hand side, which names the floor's
+    /// `Result` and so cannot be built until the floor's declaration has
+    /// parameters: `instantiate` on the bare template answers a type whose
+    /// layout is nothing like `Result<A, B>`'s.
+    Alias {
+        krate: String,
+        record: String,
+        def: DefId,
+        rhs: busty_meta::MetaTy,
+        adts: HashMap<String, DefId>,
+    },
 }
 
 impl ExternImage {
@@ -7452,7 +7463,19 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             filled.push(self.subst_shape(store, default, &filled));
         }
         let row = *self.aliases.get(def)?;
-        self.subst_ty(store, row.rhs, &filled)
+        let expanded = self.subst_ty(store, row.rhs, &filled)?;
+        // An expansion that is still an application is instantiated here, exactly
+        // as a written `Pair<u8>` is: a signature is where a layout is read from,
+        // and an open application's layout is its template's. Left open, a
+        // `type Result<T, E = Error> = core::result::Result<T, E>` reached a
+        // dependent's `fn f() -> Result<u8, String>` as a 16-byte template for a
+        // 32-byte value, and the body's `Err(String)` wrote past it.
+        match self.decompose(expanded) {
+            Some((template, args)) if !args.is_empty() && !self.params(template).is_empty() => {
+                self.instantiate(store, template, &args).map(Ty::Adt)
+            }
+            _ => Some(expanded),
+        }
     }
 
     /// Instantiate a template with concrete (or, for a template used inside
@@ -7494,6 +7517,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 | DeferredRecord::Method { krate, record, def, symbol, .. }
                 | DeferredRecord::TraitMethod { krate, record, def, symbol, .. } => {
                     (krate.clone(), record.clone(), *def, symbol.clone())
+                }
+                DeferredRecord::Alias { krate, record, def, .. } => {
+                    (krate.clone(), record.clone(), *def, String::new())
                 }
             };
             let settled: Result<(), String> = match &record {
@@ -7579,12 +7605,29 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                         Ok(())
                     })
                 }
+                DeferredRecord::Alias { rhs, adts, .. } => {
+                    let rhs = rhs.clone();
+                    match resolve_meta_ty(store, &mut *self, &rhs, adts, &mut opaques) {
+                        Some(named) => {
+                            self.aliases.push(def, AliasDef { rhs: named });
+                            Ok(())
+                        }
+                        None => Err(rhs.encode()),
+                    }
+                }
             };
             if let Err(spelling) = settled {
+                // A signature and an alias's right-hand side fail here for the
+                // same reason and are named apart: the record that failed is not
+                // always a signature.
+                let shape = match &record {
+                    DeferredRecord::Alias { .. } => "a right-hand side",
+                    _ => "a signature",
+                };
                 diags.error(
                     Code::UNSUPPORTED,
                     Span::DUMMY,
-                    format!("the metadata of `{krate}` gives `{path}` a signature this build cannot represent: `{spelling}`"),
+                    format!("the metadata of `{krate}` gives `{path}` {shape} this build cannot represent: `{spelling}`"),
                 );
                 ok = false;
             }
@@ -9257,6 +9300,13 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 written.extend(variant.fields.iter().map(|field| &field.ty));
             }
         }
+        // An alias's right-hand side and a parameter's default are types a
+        // signature may name too, and a shipped path among them — `std::io::Error`
+        // — resolves through the same table.
+        for alias in &krate.aliases {
+            written.push(&alias.rhs);
+            written.extend(alias.params.iter().flatten());
+        }
         for path in written.into_iter().flat_map(shipped_paths_in) {
             if adts.contains_key(&path) {
                 continue;
@@ -9455,6 +9505,74 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     });
                 }
                 res.push_params(def, params);
+            }
+        }
+        // The `type` aliases: a name in the type namespace that stands for
+        // another type. The record carries the right-hand side the way a
+        // signature is spelled, so `use dep::Result;` binds here and every use
+        // expands to the type the declaring crate meant — including the default
+        // an omitted argument takes. One whose right-hand side names the floor's
+        // `Result` waits for the floor's declaration, exactly as a signature
+        // does; one this pass cannot spell withholds the name rather than
+        // refusing a dependent that never writes it.
+        for alias in &krate.aliases {
+            let Some((module_path, name)) = split_item_path(&alias.path) else {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!("the metadata of `{}` names an item path with no item: `{}`", krate.name, alias.path),
+                );
+                continue;
+            };
+            let module = ensure_extern_modules(store, res, root, &module_path);
+            let name: &str = name;
+            let def = push_extern_def(store, name, def_kind::ALIAS);
+            res.modules.modules[module as usize].types.push(Name {
+                name: store.intern_str(name),
+                def,
+                vis: Vis::Public,
+                imported: false,
+                owner: None,
+            });
+            // The parameters, so a use is held to rustc's arity and a use that
+            // leaves a trailing argument out gets the declaration's default —
+            // the same two rows a carried `struct` gets, because an alias is
+            // applied with the same argument list.
+            if !alias.params.is_empty() {
+                let mut params = Vec::with_capacity(alias.params.len());
+                for (at, default) in alias.params.iter().enumerate() {
+                    let default = default.as_ref().and_then(|ty| resolve_meta_ty(store, res, ty, &adts, &mut opaques));
+                    params.push(GenericParam {
+                        name: format!("P{at}"),
+                        bounds: Vec::new(),
+                        markers: Vec::new(),
+                        call: None,
+                        assoc: Vec::new(),
+                        applied: Vec::new(),
+                        higher_ranked: Vec::new(),
+                        subject: Vec::new(),
+                        is_const: false,
+                        const_ty: None,
+                        default,
+                        span: Span::DUMMY,
+                    });
+                }
+                res.push_params(def, params);
+            }
+            match resolve_meta_ty(store, res, &alias.rhs, &adts, &mut opaques) {
+                Some(rhs) => res.aliases.push(def, AliasDef { rhs }),
+                // A right-hand side this pass cannot build yet — the floor's
+                // `Result` in a crate whose splice it cannot reach — is settled
+                // after the prelude is classified, exactly as a signature that
+                // names one is. A row built here is one this crate's own item
+                // signatures can already name.
+                None => res.deferred.push(DeferredRecord::Alias {
+                    krate: krate.name.clone(),
+                    record: alias.path.clone(),
+                    def,
+                    rhs: alias.rhs.clone(),
+                    adts: adts.clone(),
+                }),
             }
         }
         for function in &krate.fns {
@@ -10435,6 +10553,25 @@ fn shipped_paths_in(ty: &busty_meta::MetaTy) -> Vec<String> {
     }
 }
 
+/// The floor's `std::result::Result`, found the way [`classify`](crate) will
+/// find it when it fills [`Store::prelude`](busty_store::Store): the enum the
+/// splice declares, by the module it is declared in.
+///
+/// It exists for a record resolved *before* the prelude is classified, which is
+/// where a carried `type` alias's right-hand side is built: a dependent's own
+/// item signatures are registered before the table exists, so an alias that could
+/// only be built at the settlement pass would be a name no signature could use.
+/// `None` is a crate whose splice carries no `std::result`, which is the same
+/// answer an empty [`Prelude`](busty_store::Prelude) would give.
+fn floor_result(store: &Store, res: &Resolution) -> Option<DefId> {
+    let std = res.child_module(store, CRATE_ROOT, "std")?;
+    let result = res.child_module(store, std, "result")?;
+    if res.is_unspliced(result) {
+        return None;
+    }
+    res.lookup_type(store, result, "Result")
+}
+
 /// One record's type as a type this compilation holds. A path in a record is the
 /// providing image's own (`X`) or another image's (`dep::X`) — the two spellings
 /// [`extern_adt`] answers — so a dependency's trait impl for a type its own
@@ -10488,9 +10625,21 @@ fn resolve_meta_ty(
             // `Result<A, B>`'s. A crate whose own text never demanded the
             // declaration gets a refusal here, which is what this build owes a
             // shape it cannot do — never a `Result` laid out as the template.
-            let result = store.prelude.map(|prelude| prelude.result).filter(|def| *def != 0)?;
+            let result = match store.prelude.map(|prelude| prelude.result).filter(|def| *def != 0) {
+                Some(result) => result,
+                // Before the prelude is classified — a carried alias's right-hand
+                // side is built where the alias is bound, and this crate's own
+                // item signatures are resolved before the table exists — the
+                // floor's `Result` is the one the splice declared.
+                None => floor_result(store, res)?,
+            };
             if res.params(result).is_empty() {
-                return None;
+                // The floor's declaration is registered, and its parameters are
+                // not: this is a record resolved before registration finished —
+                // a carried alias's right-hand side is built where the alias is
+                // bound, which is before this crate's own item signatures. The
+                // application is recorded open, and `alias_ty` instantiates it.
+                return Some(res.app(result, vec![ok, err]));
             }
             res.instantiate(store, result, &[ok, err]).map(Ty::Adt)
         }
