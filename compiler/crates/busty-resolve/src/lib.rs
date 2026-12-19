@@ -1753,6 +1753,10 @@ pub struct Resolution {
     /// declaration alone. Carried to the end of registration, where the impls they
     /// ask about exist, and judged there whether or not anything uses the item.
     pub closed_subjects: Vec<SubjectBound>,
+    /// The templates whose recorded default is being completed, so a default
+    /// that names its own item (`struct A<T = A>`) is left to the refusal rather
+    /// than walked forever.
+    closing_defaults: Vec<DefId>,
     /// The templates currently being instantiated, so a type that contains itself
     /// with no indirection is caught before its layout is an infinite walk.
     building: Vec<DefId>,
@@ -3604,10 +3608,42 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             match slot.default {
                 Some(default) => {
                     let filled = self.subst_shape(store, default, concrete);
+                    let filled = self.elided_argument_of(store, filled);
                     concrete.push(filled);
                 }
                 None => break,
             }
+        }
+    }
+
+    /// The type an elided generic argument in a recorded default names.
+    ///
+    /// A parameter's default is read in the pass that registers parameter lists,
+    /// in source order, so a default that names a type declared *below* its use
+    /// site (`pub type Result<T, E = Error>` above `struct Error<F = DefaultFormatter>`)
+    /// was read when that type's parameters were not yet known: the name resolved
+    /// to its bare template, which is not a type — its own trailing parameter
+    /// carries a default too. By the time a use substitutes the default the
+    /// declaration is registered, so the argument the elided position names is
+    /// that declaration's default, exactly as `DefaultFormatter` is at
+    /// `Result<T, Error>` written by hand.
+    fn elided_argument_of(&mut self, store: &mut Store, ty: Ty) -> Ty {
+        let Ty::Adt(def) = ty else { return ty };
+        let params = self.params(def).len();
+        if params == 0 || self.defaulted_slots(def) < params || self.closing_defaults.contains(&def) {
+            return ty;
+        }
+        self.closing_defaults.push(def);
+        let mut concrete = Vec::with_capacity(params);
+        self.fill_defaults(store, def, &mut concrete);
+        let closed = if concrete.len() == params { self.instantiate(store, def, &concrete) } else { None };
+        self.closing_defaults.pop();
+        match closed {
+            Some(clone) => Ty::Adt(clone),
+            // The declaration's own fields are not read yet: the use site is
+            // still inside the pass that walks them, and it is that pass's job to
+            // re-substitute this default once the row exists.
+            None => ty,
         }
     }
 
@@ -7784,7 +7820,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 );
                 return None;
             };
-            filled.push(self.subst_shape(store, default, &filled));
+            let filled_default = self.subst_shape(store, default, &filled);
+            let filled_default = self.elided_argument_of(store, filled_default);
+            filled.push(filled_default);
         }
         let row = *self.aliases.get(def)?;
         self.subst_ty(store, row.rhs, &filled)
@@ -13542,6 +13580,7 @@ pub fn register(
         reported_instantiation: None,
         reported_assoc: None,
         closed_subjects: Vec::new(),
+        closing_defaults: Vec::new(),
         building: Vec::new(),
         infinite: None,
         stuck_projection: None,

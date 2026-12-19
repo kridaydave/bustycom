@@ -1000,6 +1000,18 @@ match name.as_str() {
         if matches!(expr.kind, ExprKind::Array { .. } | ExprKind::VecLit { .. }) {
             return true;
         }
+        // A call's answer — `self.unroll_args_in_group(&group.id).iter().map(..)` —
+        // is the same shape as a literal here, and for the same reason: the
+        // sequence it answers is a temporary, and a chain that *materialises* its
+        // source into a vector first hands each item out of a buffer the block
+        // that built it releases where it ends. A chain rooted here is one block,
+        // so the temporary is declared in the block that walks it, and the walk
+        // outlives neither. Whether the call really answers a sequence is
+        // `chain_of`'s question: one that does not answers `None` and the ordinary
+        // method surface takes the call.
+        if matches!(expr.kind, ExprKind::Call(_) | ExprKind::MethodCall(_)) {
+            return true;
+        }
         let ExprKind::Path(payload) = &expr.kind else { return false };
         let segments = &payload.segments;
         if segments.len() != 1 {
@@ -2610,6 +2622,91 @@ match name.as_str() {
         Err(())
     }
 
+    /// Whether the address a chain ends with could be a slot of the sequence it
+    /// read, which is the only way a temporary source's buffer can be named after
+    /// the block that declared it has ended.
+    ///
+    /// [`Chain::hands_the_sources_address`] asks the shape of the item — an
+    /// `ElemTy` reference over a source whose slots hold values is an address of
+    /// one of those slots. A `map` that answers a reference is where that shape
+    /// stops being enough: `|p| &p.x` hands a field of the slot (`&X` out of a
+    /// `&P`), while clap's `|id| self.find(id).expect(..)` hands `&Arg` out of an
+    /// `&Id` slot — an address into the collection the lookup read, which nobody
+    /// frees with this chain. The two are told apart by the types: a reference of
+    /// type `&U` can only name a slot of a sequence of `T` when `U` is `T` itself
+    /// or is reachable from it, field by field.
+    ///
+    /// Conservative in the one direction that matters: an answer that might name
+    /// the slot keeps the refusal.
+    fn item_could_name_the_sources_slots(&self, chain: &Chain) -> bool {
+        if !chain.hands_the_sources_address() {
+            return false;
+        }
+        // A view — `&str`, `&[u8]`, a slice — reads its words out of the slot and
+        // names whatever they named, which `hands_the_sources_address` already
+        // answered for the source's own element. It has no pointee to compare.
+        let Some(pointee) = chain.elem().pointee(self.store) else {
+            return true;
+        };
+        // A slot that owns a buffer can hand an interior address out through a
+        // method the layout walk cannot follow — a table's `get`, a handle's
+        // `deref` — so only a source of plain slots is read this way. `Id` and
+        // `Arg` are such slots: a `&str` and numbers.
+        let source = chain.source.elem().ty(self.store);
+        if self.holds_buffer(source) {
+            return true;
+        }
+        self.slot_reaches(source, pointee.ty(self.store), 0)
+    }
+
+    /// Whether a reference to `to` could name a slot of a sequence of `from`:
+    /// `from` itself, one of its fields, or a member of the container it is.
+    /// `true` whenever this build cannot see the layout, so the caller refuses
+    /// rather than accepting a chain that reads freed words.
+    fn slot_reaches(&self, from: Ty, to: Ty, depth: u32) -> bool {
+        if depth > 6 {
+            return true;
+        }
+        let from = self.representative(from);
+        let to = self.representative(to);
+        if from == to {
+            return true;
+        }
+        match from {
+            Ty::Adt(def) => match self.res.layout(def) {
+                Some(layout) => layout
+                    .variants
+                    .iter()
+                    .any(|variant| variant.fields.iter().any(|field| self.slot_reaches(*field, to, depth + 1))),
+                None => true,
+            },
+            Ty::Tuple(index) => match self.store.tuple_of(index).map(<[Ty]>::to_vec) {
+                Some(members) => members.iter().any(|member| self.slot_reaches(*member, to, depth + 1)),
+                None => true,
+            },
+            Ty::Array { elem, .. } | Ty::ArrayParam { elem, .. } | Ty::Option { elem } | Ty::Vec { elem } => {
+                self.slot_reaches(elem.ty(self.store), to, depth + 1)
+            }
+            Ty::String => matches!(to, Ty::Str | Ty::Slice { .. }),
+            // A view names the bytes it was cut from and nothing else: `&str` is
+            // a `u8` (and a `char`'s scalar), and a `&[T]` is a `T`. A borrow of
+            // a struct reaches the struct's own fields, one step through the
+            // pointer.
+            Ty::Str => matches!(to, Ty::Str | Ty::Slice { .. } | Ty::Char | Ty::Int(IntTy::U8) | Ty::Int(IntTy::I8)),
+            Ty::Slice { elem, .. } => {
+                self.slot_reaches(elem.ty(self.store), to, depth + 1) || matches!(to, Ty::Str | Ty::Slice { .. })
+            }
+            Ty::Ref { def, .. } => self.slot_reaches(Ty::Adt(def), to, depth + 1),
+            Ty::PrimRef { elem, .. } => self.slot_reaches(elem.ty(self.store), to, depth + 1),
+            Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
+                Some(behind) => self.slot_reaches(behind, to, depth + 1),
+                None => true,
+            },
+            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Unit | Ty::Never => false,
+            _ => true,
+        }
+    }
+
     /// One chain lowered: the block that walks it and answers with the consumer's
     /// value.
     fn chain_block(&mut self, mut chain: Chain, ask: Ask, span: Span, expected: Option<Ty>) -> Result<TExpr, ()> {
@@ -2679,8 +2776,13 @@ match name.as_str() {
                 // What dies with the block is the buffer, so the item has to be an
                 // address *out of it* — `hands_the_sources_address`, beside
                 // `escapes`: a `&str` a closure lifted out of a slot that held a
-                // `&Command` names the `Command`, not the temporary.
-                if chain.escapes() && chain.hands_the_sources_address() {
+                // `&Command` names the `Command`, not the temporary. A `map` that
+                // answers a reference is the same question one call deeper
+                // (`item_could_name_the_sources_slots`): `|p| &p.x` projects out of
+                // the slot, while `|id| self.find(id).expect(..)` — clap's
+                // `command.rs` — answers an address from somewhere the walk never
+                // read, which dies with nobody.
+                if chain.escapes() && self.item_could_name_the_sources_slots(&chain) {
                     refusal(
                         self.diags,
                         span,

@@ -25061,6 +25061,57 @@ self.is_place(base)
                             },
                         });
                     }
+                    // `o.unwrap_or_default()` on `Option<&T>`: the reference, or
+                    // the one `&T`'s own `Default` answers —
+                    // `impl Default for &'_ Styles` is why clap's `get_styles`
+                    // writes this call. The bound rustc checks is the payload's,
+                    // and the payload of the niche'd option is the reference.
+                    ("unwrap_or_default", 0) => {
+                        let mut payload_ty = Ty::optref_payload(elem, mutable, raw);
+                        // An option whose argument is still open (`get::<T>()`
+                        // under a `-> &Styles` tail) names its payload by the
+                        // position the call sits in: `&?T` met by the reference
+                        // that position asks for settles `T` to its pointee.
+                        if let (Ty::PrimRef { elem: ElemTy::GenVar(var), .. }, Some(want)) = (payload_ty, expected) {
+                            let want = self.representative(want);
+                            let pointee = match want {
+                                Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+                                Ty::PrimRef { elem, .. } | Ty::RawPtr { elem, .. } => Some(elem.ty(self.store)),
+                                _ => None,
+                            };
+                            if let Some(pointee) = pointee {
+                                let _ = self.unify(Ty::GenVar(var), pointee);
+                                payload_ty = want;
+                            }
+                        }
+                        let type_name = self.shown(self.representative(payload_ty));
+                        let default = match self.default_value(payload_ty, span) {
+                            Some(default) => default,
+                            None => {
+                                let implements = self
+                                    .res
+                                    .prelude_trait_def(self.store, "Default")
+                                    .is_some_and(|def| self.res.implementers_of(self.representative(payload_ty), def).next().is_some());
+                                if !implements {
+                                    self.diags.error(
+                                        Code::TRAIT_NOT_IMPLEMENTED,
+                                        span,
+                                        format!("the trait bound `{type_name}: Default` is not satisfied"),
+                                    );
+                                    return Err(());
+                                }
+                                self.check_assoc_on(payload_ty, &type_name, "default", span, &[], Some(payload_ty), span, &[])?
+                            }
+                        };
+                        return Ok(TExpr {
+                            ty: payload_ty,
+                            span,
+                            kind: TExprKind::UnwrapOr {
+                                value: Box::new(receiver_expr),
+                                default: Box::new(default),
+                            },
+                        });
+                    }
                     _ => {}
                 }
                 // The names this build has but does not implement answer the same
