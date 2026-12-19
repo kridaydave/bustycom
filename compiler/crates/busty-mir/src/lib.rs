@@ -7607,9 +7607,14 @@ impl Builder<'_> {
             }
             // A `parse` failure carries no `errno`: the kind byte says only that
             // the digits were not a number of this width, and `raw_os_error` is
-            // `None` — the `0` this build stores instead of an errno.
+            // `None` — the `0` this build stores instead of an errno. No payload
+            // either: the kind is the whole of what it says.
             Intrinsic::StrParseInt => {
-                (error_ty, vec![Operand::Int(1, Ty::Int(IntTy::U8)), Operand::Int(0, Ty::Int(IntTy::I32))])
+                let no_text = self.empty_error_text();
+                (
+                    error_ty,
+                    vec![Operand::Int(1, Ty::Int(IntTy::U8)), Operand::Int(0, Ty::Int(IntTy::I32)), Operand::Copy(no_text)],
+                )
             }
             _ => {
                 let kind = self.temp(Ty::Int(IntTy::U8));
@@ -7619,7 +7624,13 @@ impl Builder<'_> {
                 );
                 let raw = self.temp(Ty::Int(IntTy::I32));
                 self.assign(raw, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::Errno), args: Vec::new() });
-                (Ty::Adt(prelude.error), vec![Operand::Copy(kind), Operand::Copy(raw)])
+                // The kernel names its own failure through `errno`, so the text
+                // `Display` prints is `strerror`'s and the payload is empty.
+                let no_text = self.empty_error_text();
+                (
+                    Ty::Adt(prelude.error),
+                    vec![Operand::Copy(kind), Operand::Copy(raw), Operand::Copy(no_text)],
+                )
             }
         };
         let error = self.temp(error_ty);
@@ -7629,6 +7640,14 @@ impl Builder<'_> {
 
         self.switch_to(join);
         Ok(Operand::Copy(dest))
+    }
+
+    /// The empty `String` an `io::Error` carries when no payload gave it text —
+    /// a kernel failure, where `Display` prints `strerror` instead.
+    fn empty_error_text(&mut self) -> Local {
+        let text = self.temp(Ty::String);
+        self.assign(text, Rvalue::StringNew);
+        text
     }
 
     /// `for x in slice`. The index is the loop's counter and each element is read

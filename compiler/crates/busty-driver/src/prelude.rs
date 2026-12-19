@@ -2237,17 +2237,27 @@ DirectoryNotEmpty,
 /// bytes, which is rustc's own error for one that cannot progress.
 WriteZero,
 /// `InvalidData`: bytes that are not the text they claim to be —
-/// `fs::read_to_string` on a file that is not UTF-8. Last, because the
-/// enum's variant order is its tag and a variant inserted above would move
-/// every code below it.
+/// `fs::read_to_string` on a file that is not UTF-8.
 InvalidData,
+/// `Interrupted`: `EINTR`, a call the signal handler cut short.
+Interrupted,
+/// `TimedOut`: a pipe or descriptor that answered nothing in time.
+TimedOut,
+/// `BrokenPipe`: `EPIPE`, a write to a reader that has gone.
+BrokenPipe,
+/// `WouldBlock`: a non-blocking call with nothing ready.
+WouldBlock,
+/// `UnexpectedEof`: the input ended inside what it said it would carry —
+/// serde_json's `io::Error::new(ErrorKind::UnexpectedEof, …)`. Appended at
+/// the end rather than slotted into rustc's order, because the enum's variant
+/// index is the code an `Error` carries and every code below one would move.
+UnexpectedEof,
 }
 impl PartialEq for ErrorKind {
 pub fn eq(&self, other: &ErrorKind) -> bool {
 self.code() == other.code()
 }
 }
-impl Eq for ErrorKind {}
 impl ErrorKind {
 /// The variant's own tag, which is what equality and the `error` code
 /// in an [`Error`] both carry.
@@ -2263,6 +2273,11 @@ ErrorKind::Other => 6,
 ErrorKind::DirectoryNotEmpty => 7,
 ErrorKind::WriteZero => 8,
 ErrorKind::InvalidData => 9,
+ErrorKind::Interrupted => 10,
+ErrorKind::TimedOut => 11,
+ErrorKind::BrokenPipe => 12,
+ErrorKind::WouldBlock => 13,
+ErrorKind::UnexpectedEof => 14,
 }
 }
 }
@@ -2272,12 +2287,31 @@ code: u8,
 /// The `errno` the failing call left, or `0` for an error this build
 /// makes itself (a failed `parse`, which has no OS call behind it).
 raw: i32,
+/// The text a payload carried — `io::Error::new(kind, e)`'s `e`, rendered —
+/// and empty for an error the kernel made or the kind alone names. rustc
+/// keeps the payload in a `Box<dyn Error + Send + Sync>` and renders it where
+/// the error is printed; this build keeps its rendering, which is the whole of
+/// what `Display` asks of it.
+message: String,
 }
 impl Error {
 /// The error a writer that accepts no bytes answers: rustc's
 /// `ErrorKind::WriteZero`, with no `errno` behind it.
 pub fn write_zero() -> Error {
-Error { code: ErrorKind::WriteZero.code(), raw: 0 }
+Error { code: ErrorKind::WriteZero.code(), raw: 0, message: String::new() }
+}
+/// rustc's `Error::new`: an error of this kind carrying a payload. rustc's
+/// bound is `E: Into<Box<dyn Error + Send + Sync>>`, which is how `&str`,
+/// `String` and any `Error` type are accepted and a number is not; this build
+/// has no object box to put one in, so it takes the payload's rendering — the
+/// whole use `Display` makes of it. A payload rustc refuses (an integer, say)
+/// is therefore accepted here, which is the one divergence and it is stated.
+pub fn new<E: crate::core::fmt::Display>(kind: ErrorKind, error: E) -> Error {
+Error { code: kind.code(), raw: 0, message: format!("{}", error) }
+}
+/// rustc's `Error::other`: `new(ErrorKind::Other, error)`.
+pub fn other<E: crate::core::fmt::Display>(error: E) -> Error {
+Error { code: ErrorKind::Other.code(), raw: 0, message: format!("{}", error) }
 }
 pub fn kind(&self) -> ErrorKind {
 loop {}
@@ -2298,8 +2332,16 @@ false => Some(self.raw),
 impl Display for Error {
 pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
 match self.raw == 0 {
+// A payload is what rustc prints, and the kind's own name is only the
+// answer when there is none: `io::Error::new(ErrorKind::InvalidData,
+// "boom")` prints `boom`, and `io::Error::from(ErrorKind::InvalidData)`
+// prints `invalid data`.
 true => {
+if self.message.is_empty() {
 f.write_str(kind_name(self.kind()));
+} else {
+f.write_str(self.message.as_str());
+}
 }
 false => {
 f.write_str(__busty_strerror(self.raw));
@@ -2323,6 +2365,11 @@ ErrorKind::Other => "uncategorized error",
 ErrorKind::DirectoryNotEmpty => "directory not empty",
 ErrorKind::WriteZero => "failed to write whole buffer",
 ErrorKind::InvalidData => "invalid data",
+ErrorKind::Interrupted => "interrupted function call",
+ErrorKind::TimedOut => "timed out",
+ErrorKind::BrokenPipe => "broken pipe",
+ErrorKind::WouldBlock => "operation would block",
+ErrorKind::UnexpectedEof => "unexpected end of file",
 }
 }
 fn __busty_strerror(raw: i32) -> &'static str {
@@ -2467,7 +2514,7 @@ fn seek(&mut self, pos: SeekFrom) -> Result<u64>;
 /// produced it.
 impl From<ErrorKind> for Error {
 pub fn from(kind: ErrorKind) -> Error {
-Error { code: kind.code(), raw: 0 }
+Error { code: kind.code(), raw: 0, message: String::new() }
 }
 }
 /// `std::io::BufRead`: a reader that hands out the bytes it has buffered, and the
