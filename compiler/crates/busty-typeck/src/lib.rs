@@ -17600,6 +17600,14 @@ self.is_place(base)
             return Err(());
         }
         let concrete = self.representative(concrete);
+        // An application whose arguments have all settled is the instantiation it
+        // names, and the table question is about that type: anyhow's
+        // `object_boxed::<BoxedError>` hands `Box<ErrorImpl<BoxedError>>` to this
+        // coercion from inside a generic body, so the pointee arrives as the app
+        // `ErrorImpl<BoxedError>` — no type a table can be built over — while the
+        // instantiation the app names has one. Settled here, beside the finaliser,
+        // which reads the app the same way before it builds the table.
+        let concrete = self.settle_app(concrete, span);
         // A type this build gives no table has no object to make: an open
         // parameter or an instantiation that never settled is not a type a table
         // can name, and rustc's own answer for it is E0277 rather than a shape
