@@ -4514,6 +4514,13 @@ struct Checker<'a> {
     /// refused for that reason is a refusal by name rather than a mismatch between
     /// two `{generic}` spellings (BUST-807).
     out_of_frame_join: bool,
+    /// The widths a `parse` opened with nothing naming the target. Their cell is
+    /// an integer variable, because that is the answer when the place the value
+    /// goes wants an integer and nothing else — but the place may want any
+    /// `FromStr` type at all, so a unification against one settles the width on
+    /// it instead of refusing, and the body's finalisation turns the node into
+    /// that type's own `from_str` call.
+    deferred_parse: Vec<u32>,
     /// The subset of [`Self::generic`] opened by a `None` written with nothing to
     /// expect, so the E0282 a body that never settles one gets names `None`'s
     /// payload rather than an undetermined call argument.
@@ -5501,6 +5508,7 @@ impl<'a> Checker<'a> {
             use_scopes: Vec::new(),
             block_scopes: Vec::new(),
             item_views: Vec::new(),
+            deferred_parse: Vec::new(),
             deferred_none: Vec::new(),
             deferred_vec: Vec::new(),
             deferred_map: Vec::new(),
@@ -6714,6 +6722,22 @@ impl<'a> Checker<'a> {
             // variables are appended after its creating body's, so the creator can
             // only write into the lower one: keeping the higher index would lose a
             // type the creator settles later (`let h = || 7; let x: i64 = h();`).
+            // A `parse` whose target nothing has named reads its width off the
+            // place the value goes, and that place may want a type that is not an
+            // integer at all: `let n: Num = s.parse().unwrap()` settles the width
+            // on `Num`, and the body's finalisation turns the node into `Num`'s
+            // own `FromStr` call, and a float the prelude's decimal routine. Every
+            // other answer — an integer, another open variable, anything a caller
+            // wrote — keeps the arms below.
+            (Ty::IntVar(i), other) | (other, Ty::IntVar(i))
+                if self.deferred_parse.contains(&i)
+                    && !matches!(other, Ty::Int(_) | Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) | Ty::Param(_)) =>
+            {
+                if let Some(cell) = self.vars.get_mut(i as usize) {
+                    cell.bound = Some(other);
+                }
+                Some(other)
+            }
             (Ty::IntVar(i), Ty::IntVar(j)) => match i == j {
                 true => Some(a),
                 false => {
@@ -23410,11 +23434,23 @@ self.is_place(base)
                     }
                     // The width is what the expectation asks for: `…parse().ok()`
                     // returned as an `Option<u32>` is a `u32`. Nothing here names a
-                    // width, and nothing but an integer can be one, so the variable
-                    // stays open until the expectation binds it. `fresh_var` pushes
-                    // the cell it answers, so its index is the width to watch.
+                    // width, so the variable stays open until the expectation
+                    // binds it. `fresh_var` pushes the cell it answers, so its
+                    // index is the width to watch.
                     let width = self.vars.len() as u32;
                     let payload = self.fresh_var(false);
+                    // Nothing here names the target and no type argument writes
+                    // one: `let n: Num = s.parse().unwrap()` writes the type on
+                    // the *accessor*, so it reaches this width only after `unwrap`
+                    // has handed the payload back, and a place that wants a type
+                    // which is not an integer has to be able to settle it on that
+                    // one. The cell stays an integer variable — a place that names
+                    // no type at all is the integer fallback rustc has no answer
+                    // for either — and `Finalize` turns a width settled on
+                    // anything else into that type's own `FromStr` call.
+                    if named.is_none() && type_args.is_empty() {
+                        self.deferred_parse.push(width);
+                    }
                     // A turbofish names the width instead of leaving it to the
                     // place the result goes: `"12".parse::<u128>()`. The written
                     // type has to be an integer, because that is what a width is.
@@ -34056,6 +34092,7 @@ self.is_place(base)
             dyn_branch: false,
             probing_candidates: false,
             bytes_view_param: false,
+            deferred_parse: Vec::new(),
             deferred_none: Vec::new(),
             deferred_vec: Vec::new(),
             deferred_map: Vec::new(),
@@ -34259,6 +34296,7 @@ self.is_place(base)
         let generic = std::mem::take(&mut sub.generic);
         // A `None` the closure's body opened is one the creating body finalises:
         // one index space, and one body's E0282 text.
+        self.deferred_parse.extend_from_slice(&sub.deferred_parse);
         self.deferred_none.extend_from_slice(&sub.deferred_none);
         self.deferred_vec.extend_from_slice(&sub.deferred_vec);
         self.deferred_map.extend_from_slice(&sub.deferred_map);
@@ -47785,8 +47823,103 @@ impl Finalize<'_> {
             || self.static_locals.get(index).copied().unwrap_or(false)
     }
 
+    /// `s.parse()` where nothing wrote the target: `let n: Num = s.parse().unwrap()`
+    /// writes the type on the *accessor*, so it settles the width the check left
+    /// open only after `unwrap` has handed the payload back. An integer there is
+    /// the width path the node already is; any other type is that type's own
+    /// `FromStr` impl, and the node becomes the call the named-target path builds.
+    /// A width nothing settled is left to the E0284 the walk reports below, and a
+    /// `FromStr` lookup that finds nothing is rustc's `E0277`.
+    fn settle_str_parse(&mut self, expr: &mut TExpr) {
+        let TExprKind::StrParse { width, .. } = expr.kind else { return };
+        let Some(bound) = self.vars.get(width as usize).and_then(|cell| cell.bound) else { return };
+        let settled = resolve_ty(&mut *self.store, &mut *self.res, bound, self.vars, self.generic);
+        let Some(prelude) = self.store.prelude else { return };
+        if matches!(settled, Ty::Int(_) | Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) | Ty::Param(_)) {
+            return;
+        }
+        // A float parses through the prelude's own decimal-to-binary routine,
+        // told which width to round into, exactly as the named-target path does.
+        if let Ty::Float(float) = settled {
+            let body = prelude.parse_float[float.parse_slot()];
+            if body == 0 {
+                self.diags.error(
+                    Code::UNSUPPORTED,
+                    expr.span,
+                    format!("`{}::parse`, whose body the prelude did not register", float.name()),
+                );
+                self.ok = false;
+                return;
+            }
+            let answer = self.res.app(prelude.result, vec![settled, Ty::Adt(prelude.parse_float_error)]);
+            let TExprKind::StrParse { value, .. } = std::mem::replace(&mut expr.kind, TExprKind::Unit) else {
+                return;
+            };
+            expr.kind = TExprKind::Call { callee: body, inst: Vec::new(), args: vec![*value] };
+            expr.ty = answer;
+            return;
+        }
+        let Some(trait_def) = prelude.from_str else { return };
+        let name = self.res.trait_of(trait_def).map_or("FromStr", |decl| decl.name.as_str()).to_owned();
+        let shown = self.res.ty_name(settled);
+        let found = self
+            .res
+            .candidates(settled, "from_str")
+            .into_iter()
+            .find(|method| method.trait_def == Some(trait_def) && method.receiver.is_none());
+        let found = match found {
+            None => {
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    expr.span,
+                    format!("the trait bound `{shown}: {name}` is not satisfied: nothing here turns text into a `{shown}`"),
+                );
+                self.ok = false;
+                return;
+            }
+            // A generic impl's arguments come from a candidate test against this
+            // body's own variables, which the check has already left; the
+            // inferred form answers an impl whose header writes no parameter.
+            Some(found) if !found.own_params().is_empty() || found.impl_params().len() > 1 => {
+                self.diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    expr.span,
+                    format!("this build reads `parse` through a `{name}` impl whose header declares no parameter, and the impl for `{shown}` declares one"),
+                );
+                self.ok = false;
+                return;
+            }
+            Some(found) => found,
+        };
+        let inst: Vec<Ty> = match found.impl_params().len() {
+            0 => Vec::new(),
+            _ => vec![settled],
+        };
+        let Some(param) = found.sig.params.first().copied() else { return };
+        let param = self.res.subst_shape(&mut *self.store, param, &inst);
+        let ret = self.res.subst_shape(&mut *self.store, found.sig.ret, &inst);
+        let TExprKind::StrParse { value, .. } = std::mem::replace(&mut expr.kind, TExprKind::Unit) else {
+            return;
+        };
+        // `parse` is `str`'s own method and the check coerced the receiver to
+        // the `&str` the trait declares, so the call takes it as written.
+        if value.ty != param {
+            let wanted = self.res.ty_name(param);
+            self.diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                expr.span,
+                format!("the `{name}` impl for `{shown}` declares `from_str` with a `{wanted}` parameter, and this build's `parse` hands it a `&str`"),
+            );
+            self.ok = false;
+            return;
+        }
+        expr.kind = TExprKind::Call { callee: found.def, inst, args: vec![*value] };
+        expr.ty = ret;
+    }
+
     fn expr(&mut self, expr: &mut TExpr, negated_literal: bool) {
         self.span = expr.span;
+        self.settle_str_parse(expr);
         expr.ty = self.resolve(expr.ty);
         // An array is a length, not a list: a repeat's count is held to
         // `MAX_REPEAT_LEN` where it is read and a written length to `MAX_ARRAY_LEN`
