@@ -6053,7 +6053,23 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     // and the `&str` view an unrelaxed slot would have carried
                     // before it did.
                     let as_str = matches!(target, Ty::Str | Ty::StrPointee) && matches!(ty, Ty::String | Ty::Str);
-                    if as_bytes || as_slice || as_str {
+                    // `impl AsRef<OsStr> for str`, `String`, `OsString`, `OsStr`,
+                    // `Path` and `PathBuf` — the six rustc ships. Every one of them
+                    // is one UTF-8 buffer here, and the view the conversion answers
+                    // is the receiver's own bytes read as `&str` (`as_ref_call`),
+                    // because this build's `OsStr` owns its text and a `&'a OsStr`
+                    // made from a `&'a str` would borrow a copy. `clap_builder`'s
+                    // `find_subcommand(id)` at `id: &str` is the bound that asks.
+                    let as_os_str = store.prelude.is_some_and(|prelude| {
+                        let four = |def| {
+                            def == prelude.os_str || def == prelude.os_string || def == prelude.path || def == prelude.path_buf
+                        };
+                        let text = matches!(ty, Ty::String | Ty::Str)
+                            || matches!(ty, Ty::Adt(def) | Ty::Ref { def, .. } if four(def));
+                        let os = matches!(target, Ty::Adt(def) | Ty::Ref { def, .. } if def == prelude.os_str);
+                        text && os
+                    });
+                    if as_bytes || as_slice || as_str || as_os_str {
                         return true;
                     }
                 }

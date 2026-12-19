@@ -273,3 +273,4 @@ product_of_a_non_number.rs	BUSTY002	a `product` of `String`
 scalar_ref_as_ptr.rs	E0599	no method named `as_ptr` found
 trait_assoc_fn_by_path.rs	E0790	cannot call associated function on trait without specifying
 write_through_a_live_borrow.rs	E0502	cannot borrow `v` as mutable because it is also borrowed as immutable
+as_ref_os_str_view.rs	BUSTY002	this build's `OsStr` owns its text
