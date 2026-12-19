@@ -7689,14 +7689,16 @@ impl<'a> Checker<'a> {
     /// fallback, and so does this.
     /// `c` inside any of `ranges`, as the boolean expression the ranges mean:
     /// `(c <= hi && lo <= c) || …`. A `char` compares against a `u32` limit the
-    /// same way `char::is_ascii` already does, so no cast is written.
-    fn char_in_ranges(&mut self, receiver: TExpr, span: Span, ranges: &[(u32, u32)]) -> TExpr {
+    /// same way `char::is_ascii` already does, so no cast is written; a `u8`
+    /// names the width it is, because the class tables are the same ranges and
+    /// only the width differs.
+    fn int_in_ranges(&mut self, receiver: TExpr, span: Span, ranges: &[(u32, u32)], limit_ty: IntTy) -> TExpr {
         let combine = |left: TExpr, op: BinOp, right: TExpr| TExpr {
             ty: Ty::Bool,
             span,
             kind: TExprKind::Binary(op, Box::new(left), Box::new(right)),
         };
-        let limit = |n: u32| TExpr { ty: Ty::Int(busty_store::IntTy::U32), span, kind: TExprKind::Int(n as i128) };
+        let limit = |n: u32| TExpr { ty: Ty::Int(limit_ty), span, kind: TExprKind::Int(n as i128) };
         let mut acc: Option<TExpr> = None;
         for (lo, hi) in ranges {
             let at_most = combine(receiver.clone(), BinOp::Le, limit(*hi));
@@ -7708,6 +7710,132 @@ impl<'a> Checker<'a> {
             });
         }
         acc.unwrap_or(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) })
+    }
+
+    /// A checked value bound to a slot of its own, so a rule that reads it more
+    /// than once evaluates it once: the statement list the caller is building gets
+    /// the binding, and the answer is the read of it.
+    fn bound_to_a_slot(&mut self, value: TExpr, span: Span, stmts: &mut Vec<TStmt>) -> TExpr {
+        let ty = value.ty;
+        self.locals.push(LocalDecl {
+            name: "<the value this rule asks about>".to_owned(),
+            ty,
+            mutable: false,
+            param: false,
+            span,
+            scope: *self.scopes.last().unwrap_or(&0),
+            moved: false,
+            moved_paths: Vec::new(),
+            init: true,
+            assigned: true,
+            untyped: false,
+        });
+        let local = (self.locals.len() - 1) as LocalId;
+        stmts.push(TStmt::Let { local, init: Some(value) });
+        TExpr { ty, span, kind: TExprKind::Local(local) }
+    }
+
+    /// Whether a value is a reference to a byte array or a byte slice: the type a
+    /// byte-string literal has (`&[u8; N]`) and the one a `&[u8]` binding has.
+    fn behind_a_byte_pair(&self, ty: Ty) -> bool {
+        let pointee = match self.representative(ty) {
+            Ty::RefTo { pointee, .. } => pointee,
+            Ty::PrimRef { elem, .. } => return elem == ElemTy::Int(IntTy::U8),
+            _ => return false,
+        };
+        matches!(
+            self.store.pointee_of(pointee).map(|inside| self.representative(inside)),
+            Some(Ty::Array { elem, .. } | Ty::Slice { elem, .. }) if elem == ElemTy::Int(IntTy::U8)
+        )
+    }
+
+    /// `[u8]::is_ascii()`: rustc's `self.iter().all(u8::is_ascii)`, written as the
+    /// loop it is. The empty slice answers `true` — there is no byte that fails —
+    /// and one byte at or past 0x80 answers `false`.
+    ///
+    /// This is the *only* ASCII-class spelling rustc has on a slice: `b"09".
+    /// is_ascii_digit()` is `E0599` there too, so the rest of the family belongs to
+    /// the byte alone. The walk reads its subject once (the `let`), because the
+    /// receiver may be an index expression or a range over a field.
+    fn slice_is_ascii(&mut self, receiver: &ExprTree, span: Span, written_as_a_slice: bool) -> Result<TExpr, ()> {
+        let bytes = "<the bytes this slice names>";
+        let at = "<the position the walk is at>";
+        let so_far = "<whether every byte so far is ASCII>";
+        let read = |name: &str| ExprTree {
+            span,
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+        };
+        let call0 = |on: ExprTree, name: &str| ExprTree {
+            span,
+            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                receiver: Box::new(on),
+                name: name.to_owned(),
+                name_span: span,
+                type_args: Vec::new(),
+                args: Vec::new(),
+            })),
+        };
+        let uint = |n: i128| ExprTree { span, kind: ExprKind::Int { value: n.into(), suffix: Some(IntTy::Usize) } };
+        let bind = |name: &str, mutable: bool, ty: Option<TySrc>, init: ExprTree| StmtTree {
+            span,
+            form: StmtForm::Let(Box::new(LetStmt { name: name.to_owned(), name_span: span, mutable, ty, init: Some(init) })),
+        };
+        // A receiver this build already holds as a byte slice — a place, or the
+        // range a place was cut with — is bound bare. One held as a reference to an
+        // array (`b"a1"`, whose type is `&[u8; 2]`) names the slice on the binding,
+        // which is the coercion rustc makes when the method is looked up on `[u8]`.
+        let as_slice = written_as_a_slice.then(|| TySrc::Slice {
+            bare: false,
+            mutable: false,
+            of: Box::new(TySrc::Int(IntTy::U8)),
+        });
+        let store = |name: &str, value: ExprTree| StmtTree {
+            span,
+            form: StmtForm::Expr(ExprTree {
+                span,
+                kind: ExprKind::Assign(Box::new(AssignExpr {
+                    place: PlaceTree { base: name.to_owned(), base_span: span, type_args: Vec::new(), derefs: 0, fields: Vec::new(), span },
+                    // The walk's own `n = n + 1`, not a written `+=`: there is no
+                    // operator here for a checker to call.
+                    compound: None,
+                    value: Box::new(value),
+                })),
+            }),
+        };
+        let element = ExprTree { span, kind: ExprKind::Index { base: Box::new(read(bytes)), index: Box::new(read(at)) } };
+        let covered = ExprTree {
+            span,
+            kind: ExprKind::Binary(BinOp::Lt, Box::new(read(at)), Box::new(call0(read(bytes), "len"))),
+        };
+        let keep = ExprTree {
+            span,
+            kind: ExprKind::Binary(BinOp::And, Box::new(read(so_far)), Box::new(call0(element, "is_ascii"))),
+        };
+        let step = ExprTree {
+            span,
+            kind: ExprKind::Binary(BinOp::Add, Box::new(read(at)), Box::new(uint(1))),
+        };
+        let walk = ExprTree {
+            span,
+            kind: ExprKind::While(Box::new(WhileExpr {
+                label: None,
+                cond: Box::new(covered),
+                body: BodyTree { stmts: vec![store(so_far, keep), store(at, step)], tail: None },
+            })),
+        };
+        let block = ExprTree {
+            span,
+            kind: ExprKind::Block(Box::new(BodyTree {
+                stmts: vec![
+                    bind(bytes, false, as_slice, receiver.clone()),
+                    bind(at, true, None, uint(0)),
+                    bind(so_far, true, None, ExprTree { span, kind: ExprKind::Bool(true) }),
+                    StmtTree { span, form: StmtForm::Expr(walk) },
+                ],
+                tail: Some(Box::new(read(so_far))),
+            })),
+        };
+        self.check_expr(&block, None)
     }
 
     fn shown(&self, ty: Ty) -> String {
@@ -20716,7 +20844,7 @@ self.is_place(base)
             if let Some(ranges) = ranges {
                 let value = self.check_expr(&args[0], Some(Ty::Char))?;
                 let value = self.coerce(span, Ty::Char, value)?;
-                return Ok(self.char_in_ranges(value, span, ranges));
+                return Ok(self.int_in_ranges(value, span, ranges, IntTy::U32));
             }
             // `is_alphanumeric`, `is_lowercase` and `is_uppercase` are the three
             // classes that are a property table rather than a range list, and
@@ -23257,6 +23385,15 @@ self.is_place(base)
                 }
             }
         }
+        // `b"a1".is_ascii()`: a byte string is a reference to its own array — a
+        // value with no place behind it — so the read-through above finds nothing
+        // to deref and the slice arm below, which dispatches on a place's type,
+        // never sees it. The test is asked of the value as written, with `&[u8]` on
+        // the binding so the reference to the array coerces to the pair the walk
+        // reads.
+        if name == "is_ascii" && args.is_empty() && type_args.is_empty() && self.behind_a_byte_pair(receiver_expr.ty) {
+            return self.slice_is_ascii(receiver, span, true);
+        }
         let mut receiver_ty = self.representative(receiver_expr.ty);
         // The receiver the dereference chain started from: a method that is found
         // nowhere is reported on it rather than on whatever the last `Deref`
@@ -24889,6 +25026,15 @@ self.is_place(base)
                     );
                     return Err(());
                 } else if elem == ElemTy::Int(IntTy::U8) {
+                    // `[u8]::is_ascii`: every byte below 0x80. It is the one ASCII
+                    // class rustc declares on the slice, and `csv`'s UTF-8 fast path
+                    // is written as it (`self.0.fields[..self.0.bounds.end()]
+                    // .is_ascii()`).
+                    if let ("is_ascii", 0) = (name, args.len()) {
+                        if type_args.is_empty() {
+                            return self.slice_is_ascii(receiver, span, false);
+                        }
+                    }
                     // A byte slice's own tests: the same byte-wise kernel the
                     // string's `starts_with` uses, over the same two words.
                     if let ("starts_with" | "ends_with" | "contains", 1) = (name, args.len()) {
@@ -25207,6 +25353,29 @@ self.is_place(base)
                     kind: TExprKind::Binary(BinOp::Le, Box::new(receiver_expr), Box::new(limit)),
                 });
             }
+            // The rest of rustc's ASCII classes over a **byte**: `csv` asks
+            // `first.is_ascii_whitespace()` of the byte a field starts at, and the
+            // whole family is the same table the `char` arm below reads, because
+            // every ASCII class is a subset of 0x00..=0x7f and a `u8` can hold
+            // nothing outside it. The names are rustc's `is_ascii_*` inherent
+            // methods on the integer, so `u8::is_whitespace` (the Unicode property)
+            // is not one of them and stays refused.
+            //
+            // The receiver is bound to a slot of its own first: a class is up to
+            // three ranges, and the byte is read once per range, so
+            // `bytes[i].is_ascii_control()` would ask the index (and any call
+            // behind it) six times where rustc asks once.
+            Ty::Int(busty_store::IntTy::U8) if args.is_empty() && char_class(name).is_some() && name.starts_with("is_ascii_") => {
+                let ranges = char_class(name).unwrap_or(&[]);
+                let mut stmts: Vec<TStmt> = Vec::new();
+                let byte = self.bound_to_a_slot(receiver_expr, span, &mut stmts);
+                let classes = self.int_in_ranges(byte, span, ranges, busty_store::IntTy::U8);
+                return Ok(TExpr {
+                    ty: Ty::Bool,
+                    span,
+                    kind: TExprKind::Block(TBlock { stmts, tail: Some(Box::new(classes)), ty: Ty::Bool, diverges: false }),
+                });
+            }
             // `char::is_ascii`: a Unicode scalar value below 0x80 is ASCII.
             Ty::Char if name == "is_ascii" && args.is_empty() => {
                 let limit = TExpr { ty: Ty::Int(busty_store::IntTy::U32), span, kind: TExprKind::Int(0x7f) };
@@ -25224,11 +25393,11 @@ self.is_place(base)
             // are the ones that are still narrower than rustc's property tables.)
             Ty::Char if args.is_empty() && char_class(name).is_some() => {
                 let ranges = char_class(name).unwrap_or(&[]);
-                return Ok(self.char_in_ranges(receiver_expr, span, ranges));
+                return Ok(self.int_in_ranges(receiver_expr, span, ranges, IntTy::U32));
             }
             // `char::is_control`: the C0 and C1 control blocks.
             Ty::Char if name == "is_control" && args.is_empty() => {
-                return Ok(self.char_in_ranges(receiver_expr, span, &[(0x0, 0x1f), (0x7f, 0x9f)]));
+                return Ok(self.int_in_ranges(receiver_expr, span, &[(0x0, 0x1f), (0x7f, 0x9f)], IntTy::U32));
             }
             // `char::len_utf8` / `len_utf16` and `char::to_digit`: the floor's own
             // arithmetic, called by name.
