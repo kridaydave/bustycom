@@ -30990,6 +30990,30 @@ self.is_place(base)
                 return Ok(Some(view));
             }
         }
+        // `impl AsRef<OsStr>` for the six text types. rustc's answer is a borrowed
+        // `OsStr`, and this build's `OsStr` owns its text, so the one view it can
+        // justify is the receiver's own bytes as a `&str`: the same two words,
+        // borrowed from the place the receiver already lives in, so no copy is
+        // made and nothing has to outlive the statement that asked. A position
+        // that *names* `&OsStr` as the answer is asking for the owning view and is
+        // refused by name — a `&'a str` cannot become a `&'a OsStr` here, and
+        // handing it a `&str` would be answering a type the program did not write.
+        if let Some(prelude) = self.store.prelude {
+            let is_os = |ty: Ty| matches!(ty, Ty::Adt(def) | Ty::Ref { def, .. } if def == prelude.os_str);
+            if is_os(want) {
+                if matches!(self.representative(want), Ty::Ref { .. }) {
+                    refusal(
+                        self.diags,
+                        span,
+                        "`as_ref()` to a `&OsStr`: this build's `OsStr` owns its text, so the view would be a reference to a copy that has to outlive this statement (take the `&str` view, or `to_owned()` for an `OsString`)",
+                    );
+                    return Err(());
+                }
+                if self.is_text_ty(recv_ty) || matches!(recv_ty, Ty::Str | Ty::StrMut | Ty::String) {
+                    return Ok(self.text_view(span, receiver_expr));
+                }
+            }
+        }
         // The trait argument the view names: `&str` is `AsRef<str>`'s `str`,
         // `&Path` is `AsRef<Path>`'s `Path`, a slice keeps its element.
         let target = match want {
