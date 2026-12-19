@@ -411,7 +411,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::BoxUnsize { value: operand, .. }
                     | Rvalue::VecFromSlice(operand)
                     | Rvalue::MakeDyn { value: operand, .. } => vec![operand],
-                    Rvalue::CStrBox(_) | Rvalue::CStrBytes(_) => Vec::new(),
+                    Rvalue::CStrBox(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) => Vec::new(),
                     Rvalue::Binary(_, left, right) => vec![left, right],
                     // An address can also be a call's argument, which is how a
                     // function item is passed to a `fn(..)` parameter.
@@ -3570,6 +3570,30 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} %{first}, i64 %{total}, 1\n"));
                         ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
                     }
+                    // `&CString` where a `&CStr` is wanted: the payload's block
+                    // beside its length plus the terminator, which this build's
+                    // `CString` keeps in its vector's spare capacity. Nothing is
+                    // moved and nothing is emptied — the `CString` keeps owning its
+                    // block, and the pair only borrows it.
+                    Rvalue::CStrRef(place) => {
+                        let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        if ty != Ty::String && !matches!(ty, Ty::Vec { .. }) {
+                            return Err(format!("a `&CStr` from a `{}`, which holds no buffer", ty.name()));
+                        }
+                        let data = temps.next();
+                        ir.push_str(&format!("  %{data} = load ptr, ptr {pointer}\n"));
+                        let length_at = temps.next();
+                        ir.push_str(&format!("  %{length_at} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 1\n"));
+                        let length = temps.next();
+                        irwrite::load_ty(&mut ir, &length, "i64", &irwrite::ssa(&length_at));
+                        let total = temps.next();
+                        ir.push_str(&format!("  %{total} = add i64 %{length}, 1\n"));
+                        let first = temps.next();
+                        ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{data}, 0\n"));
+                        let pair = temps.next();
+                        ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} %{first}, i64 %{total}, 1\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
+                    }
                     // `CStr::to_bytes`: the pair's address beside its length less
                     // the terminator — rustc's `CStr` counts the NUL, a program's
                     // bytes do not.
@@ -5199,6 +5223,28 @@ impl LlvmBackend {
                                         if !irwrite::is_void(item, dest_ty) {
                                             ir.push_str(&format!("  store i1 %{temp}, ptr %l{}\n", dest.0));
                                         }
+                                    }
+                                    Intrinsic::Alternate => {
+                                        let (value, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let temp = temps.next();
+                                        ir.push_str(&format!("  %{temp} = call i1 @busty_fmt_alternate(ptr {value})\n"));
+                                        if !irwrite::is_void(item, dest_ty) {
+                                            ir.push_str(&format!("  store i1 %{temp}, ptr %l{}\n", dest.0));
+                                        }
+                                    }
+                                    Intrinsic::SetAlternate => {
+                                        let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let (on, _) = value_of(item, &args[1], &mut temps, &mut ir)?;
+                                        ir.push_str(&format!("  call void @busty_fmt_set_alternate(ptr {f}, i1 {on})\n"));
+                                    }
+                                    Intrinsic::PrettyIndent => {
+                                        let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        let (delta, _) = value_of(item, &args[1], &mut temps, &mut ir)?;
+                                        ir.push_str(&format!("  call void @busty_fmt_pretty_indent(ptr {f}, i64 {delta})\n"));
+                                    }
+                                    Intrinsic::PrettyBreak => {
+                                        let (f, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
+                                        ir.push_str(&format!("  call void @busty_fmt_pretty_break(ptr {f})\n"));
                                     }
                                     Intrinsic::Close => {
                                         let (value, _) = value_of(item, &args[0], &mut temps, &mut ir)?;
@@ -7435,7 +7481,7 @@ fn type_name_elem(item: &CodegenItem<'_>, elem: ElemTy, out: &mut String) -> Res
     match elem {
         // A container or pointer element is a type of its own in the pointee
         // table, and its text is the text that type has anywhere else.
-        ElemTy::Vec(row) | ElemTy::Option(row) | ElemTy::RefTo(row) | ElemTy::RawPtr { pointee: row, .. } => {
+        ElemTy::Vec(row) | ElemTy::Option(row) | ElemTy::Array(row) | ElemTy::RefTo(row) | ElemTy::RawPtr { pointee: row, .. } => {
             let ty = item
                 .pointees
                 .get(row as usize)
@@ -8513,7 +8559,9 @@ fn elem_ty(item: &CodegenItem<'_>, elem: ElemTy) -> Ty {
     match elem {
         // A container element is the row the module's pointee table holds: a
         // `Vec<T>`'s, or a nested option's `Option<T>`.
-        ElemTy::Vec(id) | ElemTy::Option(id) => item.pointees.get(id as usize).copied().unwrap_or(Ty::Unit),
+        ElemTy::Vec(id) | ElemTy::Option(id) | ElemTy::Array(id) => {
+            item.pointees.get(id as usize).copied().unwrap_or(Ty::Unit)
+        }
         // A reference row and a raw pointer's row are the type itself, so the slot's
         // type is read from the table rather than guessed at.
         ElemTy::RefTo(pointee) | ElemTy::RawPtr { pointee, .. } => {
@@ -8530,6 +8578,11 @@ fn elem_for(item: &CodegenItem<'_>, ty: Ty) -> Option<ElemTy> {
         Ty::Vec { .. } => item.pointees.iter().position(|row| *row == ty).map(|index| ElemTy::Vec(index as u32)),
         Ty::Option { .. } => {
             item.pointees.iter().position(|row| *row == ty).map(|index| ElemTy::Option(index as u32))
+        }
+        // A fixed array is an element by its own row, exactly as a nested option
+        // is: its width is the row's and a copy of one moves all of its bytes.
+        Ty::Array { .. } => {
+            item.pointees.iter().position(|row| *row == ty).map(|index| ElemTy::Array(index as u32))
         }
         // A raw pointer is an element by its own row, which the item already
         // carries: the slot is one word (two for a `no_size` pointee) and the
@@ -13363,6 +13416,29 @@ fn cast_value(
             ir.push_str(text);
             ir.push_str(", null\n");
         }
+        // A trait object's pair renamed: `&dyn T` and `*const dyn T` are the same
+        // two words — the value's address beside its table — so the cast moves
+        // nothing, and a cast that *did* move something would be one of the two
+        // words read as the other.
+        (
+            Ty::Dyn { owned: false, .. } | Ty::RawPtr { elem: busty_store::ElemTy::Dyn { .. }, .. },
+            Ty::Dyn { owned: false, .. } | Ty::RawPtr { elem: busty_store::ElemTy::Dyn { .. }, .. },
+        ) => return Ok(text.to_owned()),
+        // A raw pointer to an object cast to an integer is rustc's E0606, and the
+        // checker refuses it; what is left here is the fat pointer's *data* word,
+        // which is what `p as *const u8` is and what `is_null` asks about.
+        (Ty::RawPtr { elem: busty_store::ElemTy::Dyn { .. }, .. }, Ty::RawPtr { .. } | Ty::PrimRef { .. }) => {
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = extractvalue {{ ptr, ptr }} {text}, 0\n"));
+            return Ok(irwrite::ssa(&data));
+        }
+        (Ty::RawPtr { elem: busty_store::ElemTy::Dyn { .. }, .. }, Ty::Bool) => {
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = extractvalue {{ ptr, ptr }} {text}, 0\n"));
+            let temp = temps.next();
+            ir.push_str(&format!("  %{temp} = icmp ne ptr %{data}, null\n"));
+            return Ok(irwrite::ssa(&temp));
+        }
         // Every pointer is one opaque word here, so these casts move nothing.
         (Ty::RawPtr { .. } | Ty::PrimRef { .. }, Ty::RawPtr { .. } | Ty::PrimRef { .. }) => {
             return Ok(text.to_owned())
@@ -15318,7 +15394,11 @@ fn first_lines(text: &str, count: usize) -> String {
 fn fmt_runtime(used: &[Intrinsic], wide_int: bool) -> String {
     let has = |id: Intrinsic| used.contains(&id);
     let mut out = String::new();
-    out.push_str("%fmt.sink = type { i64, ptr, i64, i64, i64 }\n");
+    // The last two fields are the alternate form's: whether this argument asked
+    // for `{:#?}`, and how many containers the printer is inside. Every pretty
+    // byte after a newline is indentation times four, so the depth has to live
+    // where a `Debug` body and the printer that called it both read it.
+    out.push_str("%fmt.sink = type { i64, ptr, i64, i64, i64, i64, i64 }\n");
     // `malloc` and `realloc` are declared with the rest of the allocator family by
     // the module that needs them; declaring them again here was a redefinition.
     out.push_str("declare i64 @write(i32, ptr, i64)\n");
@@ -15414,6 +15494,20 @@ fn fmt_runtime(used: &[Intrinsic], wide_int: bool) -> String {
     }
     if has(Intrinsic::Failed) {
         out.push_str(FMT_FAILED);
+    }
+    if has(Intrinsic::Alternate) {
+        out.push_str(FMT_ALTERNATE);
+    }
+    if has(Intrinsic::SetAlternate) {
+        out.push_str(FMT_SET_ALTERNATE);
+    }
+    if has(Intrinsic::PrettyIndent) {
+        out.push_str(FMT_PRETTY_INDENT);
+    }
+    if has(Intrinsic::PrettyBreak) {
+        out.push_str("@.fmt.nl = private unnamed_addr constant [2 x i8] c\"\\0A\\00\"\n");
+        out.push_str("@.fmt.pad = private unnamed_addr constant [5 x i8] c\"    \\00\"\n");
+        out.push_str(FMT_PRETTY_BREAK);
     }
     if has(Intrinsic::Append) || has(Intrinsic::WriteStr) {
         out.push_str(FMT_APPEND);
@@ -15671,9 +15765,78 @@ append:
 }
 "#;
 
+/// Whether this argument asked for the alternate form: `rustc`'s
+/// `Formatter::alternate()`, answered from the sink the `#` was recorded in.
+const FMT_ALTERNATE: &str = r#"define internal i1 @busty_fmt_alternate(ptr %f) {
+entry:
+  %h = load i64, ptr %f
+  %sink = inttoptr i64 %h to ptr
+  %altp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 5
+  %alt = load i64, ptr %altp
+  %on = icmp ne i64 %alt, 0
+  ret i1 %on
+}
+"#;
+
+/// Record the flag for the argument about to be written. Every format argument
+/// sets it, so a `{:#?}` followed by a `{:?}` does not pretty-print the second.
+const FMT_SET_ALTERNATE: &str = r#"define internal void @busty_fmt_set_alternate(ptr %f, i1 %on) {
+entry:
+  %h = load i64, ptr %f
+  %sink = inttoptr i64 %h to ptr
+  %word = zext i1 %on to i64
+  %altp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 5
+  store i64 %word, ptr %altp
+  ret void
+}
+"#;
+
+/// One level in or out of the pretty indentation. `rustc` keeps the same depth in
+/// its builders as a `PadAdapter` per nesting level; here it is a counter on the
+/// sink, because the printer and the value's own `Debug` body write through the
+/// same one.
+const FMT_PRETTY_INDENT: &str = r#"define internal void @busty_fmt_pretty_indent(ptr %f, i64 %delta) {
+entry:
+  %h = load i64, ptr %f
+  %sink = inttoptr i64 %h to ptr
+  %p = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 6
+  %old = load i64, ptr %p
+  %new = add i64 %old, %delta
+  store i64 %new, ptr %p
+  ret void
+}
+"#;
+
+/// The line break the alternate form writes: a newline and then one four-space
+/// run per level of depth. Four spaces apiece rather than a buffer address is
+/// what makes the depth arbitrary; the loop runs `depth` times.
+const FMT_PRETTY_BREAK: &str = r#"define internal void @busty_fmt_pretty_break(ptr %f) {
+entry:
+  %at = alloca i64
+  %h = load i64, ptr %f
+  %sink = inttoptr i64 %h to ptr
+  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.nl, i64 1)
+  %indentp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 6
+  %depth = load i64, ptr %indentp
+  store i64 0, ptr %at
+  br label %head
+head:
+  %i = load i64, ptr %at
+  %more = icmp slt i64 %i, %depth
+  br i1 %more, label %pad, label %done
+pad:
+  call void @busty_fmt_append_raw(ptr %f, ptr @.fmt.pad, i64 4)
+  %next = add i64 %i, 1
+  store i64 %next, ptr %at
+  br label %head
+done:
+  ret void
+}
+"#;
+
 const FMT_OPEN: &str = r#"define internal i64 @busty_fmt_open(i64 %kind) {
 entry:
-  %sink = call ptr @malloc(i64 40)
+  %sink = call ptr @malloc(i64 56)
   %kindp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 0
   store i64 %kind, ptr %kindp
   %bufp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 1
@@ -15684,6 +15847,10 @@ entry:
   store i64 0, ptr %capp
   %failedp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 4
   store i64 0, ptr %failedp
+  %altp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 5
+  store i64 0, ptr %altp
+  %indentp = getelementptr inbounds %fmt.sink, ptr %sink, i64 0, i32 6
+  store i64 0, ptr %indentp
   %h = ptrtoint ptr %sink to i64
   ret i64 %h
 }

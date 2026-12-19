@@ -1415,13 +1415,27 @@ pub fn fill(&self) -> char {
 ' '
 }
 /// Whether the `#` flag was written, as a `Display`/`Debug` body reads
-/// it: `anstyle`'s `Style` picks its reset form under `{:#}`. Like
-/// `width`, `align` and `fill` above, this build does not carry a
-/// placeholder's flags down to the sink, so the flag an impl asks about
-/// here always reads `false` — the same named divergence, where a value's
-/// own `fmt` cannot see the spec it was written under.
+/// it: `anstyle`'s `Style` picks its reset form under `{:#}`, and a
+/// derived `Debug` breaks its fields onto indented lines. The flag is
+/// the argument's own: the printer sets it from the placeholder's spec
+/// before the argument's bytes, so the impl a value reaches sees the
+/// spec it was written under and nothing else.
 pub fn alternate(&self) -> bool {
-false
+loop {}
+}
+/// Record the flag the next argument was written under. A leaf, set by
+/// the format string's own lowering, never by source.
+pub fn set_alternate(&mut self, on: bool) {
+loop {}
+}
+/// One level in or out of the alternate form's indentation.
+pub fn pretty_indent(&mut self, delta: i64) {
+loop {}
+}
+/// The alternate form's line break: a newline, then the indentation the
+/// containers entered so far add up to.
+pub fn pretty_break(&mut self) {
+loop {}
 }
 /// Append one Unicode scalar, encoded as UTF-8.
 pub fn write_char(&mut self, c: char) -> Result {
@@ -1515,17 +1529,36 @@ has_fields: bool,
 impl<'a> DebugStruct<'a> {
 /// One `name: value` pair. The first writes the struct's name and
 /// the opening brace; every later one writes the separator.
+///
+/// Under `{:#?}` the shape is rustc's alternate one: a break and one
+/// level of indentation per field, and a comma after each — `S {\n    a:
+/// 1,\n}` — which is what a `PadAdapter` writes for rustc's builder.
 pub fn field<T: Debug>(&mut self, name: &str, value: &T) -> &mut DebugStruct<'a> {
+let pretty = self.f.alternate();
 if !self.has_fields {
 self.has_fields = true;
 self.f.write_str(self.name);
-self.f.write_str(" { ");
+self.f.write_str(" {");
+if pretty {
+self.f.pretty_indent(1);
+} else {
+self.f.write_str(" ");
+}
+} else if pretty {
+self.f.write_str(",");
 } else {
 self.f.write_str(", ");
 }
+if pretty {
+self.f.pretty_break();
+}
 self.f.write_str(name);
 self.f.write_str(": ");
+if pretty {
+write!(self.f, "{:#?}", value);
+} else {
 write!(self.f, "{:?}", value);
+}
 self
 }
 /// Close the struct: a ` }` after the last field, and the bare name
@@ -1533,7 +1566,14 @@ self
 /// struct's derived `Debug`.
 pub fn finish(&mut self) -> Result {
 if self.has_fields {
+if self.f.alternate() {
+self.f.write_str(",");
+self.f.pretty_indent(-1);
+self.f.pretty_break();
+self.f.write_str("}");
+} else {
 self.f.write_str(" }");
+}
 } else {
 self.f.write_str(self.name);
 }
@@ -1547,20 +1587,40 @@ name: &'a str,
 fields: usize,
 }
 impl<'a> DebugTuple<'a> {
+/// One payload. Under `{:#?}` each one is its own indented line with a
+/// trailing comma, rustc's `Some(\n    [\n        1,\n    ],\n)`.
 pub fn field<T: Debug>(&mut self, value: &T) -> &mut DebugTuple<'a> {
+let pretty = self.f.alternate();
 if self.fields == 0 {
 self.f.write_str(self.name);
 self.f.write_str("(");
+if pretty {
+self.f.pretty_indent(1);
+}
+} else if pretty {
+self.f.write_str(",");
 } else {
 self.f.write_str(", ");
 }
 self.fields = self.fields + 1;
+if pretty {
+self.f.pretty_break();
+}
+if pretty {
+write!(self.f, "{:#?}", value);
+} else {
 write!(self.f, "{:?}", value);
+}
 self
 }
 pub fn finish(&mut self) -> Result {
 if self.fields == 0 {
 self.f.write_str(self.name);
+} else if self.f.alternate() {
+self.f.write_str(",");
+self.f.pretty_indent(-1);
+self.f.pretty_break();
+self.f.write_str(")");
 } else {
 self.f.write_str(")");
 }
@@ -1574,13 +1634,26 @@ has_fields: bool,
 }
 impl<'a> DebugList<'a> {
 pub fn entry<T: Debug>(&mut self, value: &T) -> &mut DebugList<'a> {
+let pretty = self.f.alternate();
 if !self.has_fields {
 self.has_fields = true;
 self.f.write_str("[");
+if pretty {
+self.f.pretty_indent(1);
+}
+} else if pretty {
+self.f.write_str(",");
 } else {
 self.f.write_str(", ");
 }
+if pretty {
+self.f.pretty_break();
+}
+if pretty {
+write!(self.f, "{:#?}", value);
+} else {
 write!(self.f, "{:?}", value);
+}
 self
 }
 /// rustc's `DebugList::entries`: one entry per item of an iterator.
@@ -1601,6 +1674,11 @@ self
 }
 pub fn finish(&mut self) -> Result {
 if self.has_fields {
+if self.f.alternate() {
+self.f.write_str(",");
+self.f.pretty_indent(-1);
+self.f.pretty_break();
+}
 self.f.write_str("]");
 } else {
 self.f.write_str("[]");
@@ -7352,6 +7430,15 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     {
         return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
+    // A dependency's signature that names the floor's `Result` was left unbound
+    // while its image was read, because `Result` had no parameters then and an
+    // instantiation would have answered the bare template — the shape that made a
+    // `Result` across a crate boundary a segfault rather than a value. The floor's
+    // table is installed now, so the records settle here, before anything reads a
+    // signature.
+    if !s.diags.has_errors() && !resolution.settle_extern_results(&mut s.store, &mut s.diags) {
+        return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
+    }
     if s.accounting {
         crate::accounting::set_rows(
             busty_syntax::body_bytes(&parsed.items),
@@ -8858,6 +8945,18 @@ fn metadata_image(
             index.structs.push(structure);
         }
     }
+    // The functions and constants a module publishes, by def and path. Collected
+    // before either is spelled, because a signature's spelling borrows the
+    // resolver mutably and the module tree is a borrow of it.
+    //
+    // A `pub const` follows the same surface rule as a function: one whose
+    // initialiser folds to a scalar is written with its value, so a dependent
+    // reads the value where it names the constant — in a `use`, in a path, in a
+    // length. One that does not fold (a float, an aggregate, a constant this
+    // build cannot evaluate) is said out loud and left out, exactly as a function
+    // whose signature cannot be spelled is.
+    let mut fn_candidates: Vec<(DefId, String)> = Vec::new();
+    let mut const_candidates: Vec<(String, busty_resolve::ValueItem)> = Vec::new();
     for (module_id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
         let Some(module_path) = path else { continue };
         // An item inside a private module is not part of the surface, however it
@@ -8873,99 +8972,80 @@ fn metadata_image(
             if shipped_def(store, preludes, def) {
                 continue;
             }
-            if store.defs.get(def as usize).map(|row| row.kind) != Some(busty_store::def_kind::FN) {
+            let kind = store.defs.get(def as usize).map(|row| row.kind);
+            if kind == Some(busty_store::def_kind::CONST) {
+                let Some(item) = res.value_item(def).cloned() else { continue };
+                let Some(name) = store.get_str(entry.name) else { continue };
+                let mut item_path = module_path.clone();
+                item_path.push(name.to_owned());
+                let path = item_path.join("::");
+                // A `static` is a place, not a value: the constant record carries a
+                // folded value, so a dependent could not read the storage the other
+                // crate owns. Withheld by name rather than skipped, because the crate
+                // does export it.
+                if item.is_static {
+                    index.opaque.push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::Static });
+                    continue;
+                }
+                const_candidates.push((path, item));
                 continue;
             }
-            let Some(sig) = res.sig(def) else { continue };
+            if kind != Some(busty_store::def_kind::FN) {
+                continue;
+            }
             let Some(name) = store.get_str(entry.name) else { continue };
             let mut item_path = module_path.clone();
             item_path.push(name.to_owned());
-            let path = item_path.join("::");
-            // A declaration in an `extern "C"` block names the symbol another object
-            // provides, and this crate defines nothing under its own name for one: an
-            // image that published the mangled symbol would name a function no object
-            // holds. A dependent reaches a C function by declaring it itself, which
-            // is the reading this build supports.
-            if res.c_abi.get(def).is_some() {
-                index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Foreign });
-                diags.push(busty_diag::Diagnostic::warning(
-                    None,
-                    Span::DUMMY,
-                    format!(
-                        "the public function `{path}` is not in this crate's metadata image: it is declared in an `extern \"C\"` block, so the symbol it names belongs to another object and a dependent declares it itself"
-                    ),
-                ));
-                continue;
-            }
-            let Some(params) = sig.params.iter().map(|ty| ty_to_meta(*ty, &published_name, store)).collect::<Option<Vec<_>>>() else {
-                index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: withheld_shape(res, def) });
-                diags.push(busty_diag::Diagnostic::warning(
-                    None,
-                    Span::DUMMY,
-                    format!(
-                        "the public function `{path}` is not in this crate's metadata image: a parameter's type is not a type this image can spell, so a dependent cannot call it"
-                    ),
-                ));
-                continue;
-            };
-            let Some(ret) = ty_to_meta(sig.ret, &published_name, store) else {
-                index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: withheld_shape(res, def) });
-                diags.push(busty_diag::Diagnostic::warning(
-                    None,
-                    Span::DUMMY,
-                    format!(
-                        "the public function `{path}` is not in this crate's metadata image: its return type is not a type this image can spell, so a dependent cannot call it"
-                    ),
-                ));
-                continue;
-            };
-            index.fns.push(busty_meta::MetaFn {
-                path,
-                symbol: busty_codegen::item_symbol(&prefix, def),
-                params,
-                ret,
-                unsafety: unsafe_def(store, def),
-            });
+            fn_candidates.push((def, item_path.join("::")));
         }
     }
-    // Public constants, the same surface rule: a `pub const` whose initialiser
-    // folds to a scalar is written with its value, so a dependent reads the
-    // value where it names the constant — in a `use`, in a path, in a length.
-    // One that does not fold (a float, an aggregate, a constant this build
-    // cannot evaluate) is said out loud and left out, exactly as a function
-    // whose signature cannot be spelled is.
-    let mut const_candidates: Vec<(String, busty_resolve::ValueItem)> = Vec::new();
-    for (module_id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
-        let Some(module_path) = path else { continue };
-        if !public_module[module_id] {
+    for (def, path) in fn_candidates {
+        let Some(sig) = res.sig(def).cloned() else { continue };
+        // A declaration in an `extern "C"` block names the symbol another object
+        // provides, and this crate defines nothing under its own name for one: an
+        // image that published the mangled symbol would name a function no object
+        // holds. A dependent reaches a C function by declaring it itself, which
+        // is the reading this build supports.
+        if res.c_abi.get(def).is_some() {
+            index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Foreign });
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!(
+                    "the public function `{path}` is not in this crate's metadata image: it is declared in an `extern \"C\"` block, so the symbol it names belongs to another object and a dependent declares it itself"
+                ),
+            ));
             continue;
         }
-        for entry in &module.values {
-            if !matches!(entry.vis, busty_syntax::Vis::Public) || entry.imported {
-                continue;
-            }
-            let def = entry.def;
-            if shipped_def(store, preludes, def) {
-                continue;
-            }
-            if store.defs.get(def as usize).map(|row| row.kind) != Some(busty_store::def_kind::CONST) {
-                continue;
-            }
-            let Some(item) = res.value_item(def).cloned() else { continue };
-            let Some(name) = store.get_str(entry.name) else { continue };
-            let mut item_path = module_path.clone();
-            item_path.push(name.to_owned());
-            let path = item_path.join("::");
-            // A `static` is a place, not a value: the constant record carries a
-            // folded value, so a dependent could not read the storage the other
-            // crate owns. Withheld by name rather than skipped, because the crate
-            // does export it.
-            if item.is_static {
-                index.opaque.push(busty_meta::MetaOpaque { path, shape: busty_meta::MetaShape::Static });
-                continue;
-            }
-            const_candidates.push((path, item));
-        }
+        let Some(params) = sig.params.iter().map(|ty| signature_ty(res, store, *ty, &published_name)).collect::<Option<Vec<_>>>() else {
+            index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: withheld_shape(res, def) });
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!(
+                    "the public function `{path}` is not in this crate's metadata image: a parameter's type is not a type this image can spell, so a dependent cannot call it"
+                ),
+            ));
+            continue;
+        };
+        let Some(ret) = signature_ty(res, store, sig.ret, &published_name) else {
+            index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: withheld_shape(res, def) });
+            diags.push(busty_diag::Diagnostic::warning(
+                None,
+                Span::DUMMY,
+                format!(
+                    "the public function `{path}` is not in this crate's metadata image: its return type is not a type this image can spell, so a dependent cannot call it"
+                ),
+            ));
+            continue;
+        };
+        index.fns.push(busty_meta::MetaFn {
+            path,
+            symbol: busty_codegen::item_symbol(&prefix, def),
+            params,
+            ret,
+            unsafety: unsafe_def(store, def),
+        });
     }
     for (path, item) in &const_candidates {
         let Some(ty) = ty_to_meta(item.ty, &published_name, store) else {
@@ -9233,29 +9313,16 @@ fn metadata_image(
             if !res.params(method.def).is_empty() {
                 continue;
             }
-            // An associated type in the signature — `fn to_kebab_case(&self) ->
-            // Self::Owned` — is the impl's own binding where the floor answers it:
-            // `<str as ToOwned>::Owned` is `String`, and a projection nothing
-            // answers keeps the method out rather than writing a type it guessed.
-            let mut normalize = |res: &mut busty_resolve::Resolution, store: &mut Store, ty: Ty| -> Option<Ty> {
-                let Ty::Assoc(id) = ty else { return Some(ty) };
-                let row = res.projection_row(id)?;
-                let name = store.get_str(row.name)?.to_owned();
-                let bound = res.assoc_bindings(store, row.self_ty, Some(row.trait_def), &name);
-                match bound.as_slice() {
-                    [one] => Some(*one),
-                    _ => None,
-                }
-            };
             // The receiver's own type is not written: `&self` on `u32` is a
             // `&u32` this image has no spelling for, and the receiver is the self
             // type under a kind the record already carries — the reader rebuilds
             // it, so the two spellings cannot disagree.
-            let written = method.sig.params.iter().skip(usize::from(method.receiver.is_some()));
+            let written = method.sig.params.iter().skip(usize::from(method.receiver.is_some())).copied().collect::<Vec<Ty>>();
+            let sig_ret = method.sig.ret;
             let mut params = Vec::with_capacity(method.sig.params.len());
             let mut spelled = true;
             for param in written {
-                match normalize(res, store, *param).and_then(|ty| ty_to_meta(ty, &published_name, store)) {
+                match signature_ty(res, store, param, &published_name) {
                     Some(meta) => params.push(meta),
                     None => {
                         spelled = false;
@@ -9263,7 +9330,7 @@ fn metadata_image(
                     }
                 }
             }
-            let ret = normalize(res, store, method.sig.ret).and_then(|ty| ty_to_meta(ty, &published_name, store));
+            let ret = signature_ty(res, store, sig_ret, &published_name);
             let Some(ret) = ret.filter(|_| spelled) else { continue };
             index.trait_methods.push(busty_meta::MetaTraitMethod {
                 impl_ix: *record,
@@ -9294,7 +9361,7 @@ fn metadata_image(
     // the types, so it runs once both lists are known.
     let mut method_types: Vec<(DefId, String)> = kept.clone();
     method_types.extend(published.into_iter().filter(|(def, _)| res.adt(*def).is_some()));
-    publish_methods(&mut index, &*store, &*res, &prefix, &shipped_paths, &method_types, diags);
+    publish_methods(&mut index, store, res, &prefix, &shipped_paths, &method_types, diags);
     index.touched_items = index.fns.len() + index.consts.len() + index.structs.len();
     index
 }
@@ -9708,8 +9775,8 @@ fn publish_assoc_const(
 /// are what a free function with the same shape is refused by.
 fn publish_methods(
     index: &mut busty_meta::MetaIndex,
-    store: &Store,
-    res: &busty_resolve::Resolution,
+    store: &mut Store,
+    res: &mut busty_resolve::Resolution,
     prefix: &str,
     shipped_paths: &[(DefId, String)],
     types: &[(DefId, String)],
@@ -9724,12 +9791,17 @@ fn publish_methods(
     };
     for (def, type_path) in types {
         let self_ty = Ty::Adt(*def);
-        for method in res.methods.with_head(self_ty) {
-            if method.trait_def.is_some() || !matches!(method.vis, busty_syntax::Vis::Public) {
-                continue;
-            }
-            let item_path = format!("{type_path}::{}", method.name);
+        // Collected before they are spelled: a signature's spelling borrows the
+        // resolver mutably, and the method table is a borrow of it.
+        let rows: Vec<busty_resolve::Method> = res
+            .methods
+            .with_head(self_ty)
+            .filter(|method| method.trait_def.is_none() && matches!(method.vis, busty_syntax::Vis::Public))
+            .cloned()
+            .collect();
+        for method in rows {
             if !res.params(method.def).is_empty() || !res.params(method.impl_def).is_empty() {
+                let item_path = format!("{type_path}::{}", method.name);
                 diags.push(busty_diag::Diagnostic::warning(
                     None,
                     Span::DUMMY,
@@ -9740,9 +9812,9 @@ fn publish_methods(
                 index.opaque.push(busty_meta::MetaOpaque { path: item_path, shape: busty_meta::MetaShape::Generic });
                 continue;
             }
-            let spell = |ty: Ty| ty_to_meta(ty, &published_name, store);
-            let written = || method.sig.params.iter().map(|ty| spell(*ty)).collect::<Option<Vec<_>>>();
-            let (Some(params), Some(ret)) = (written(), spell(method.sig.ret)) else {
+            let item_path = format!("{type_path}::{}", method.name);
+            let written = method.sig.params.iter().map(|ty| signature_ty(res, store, *ty, &published_name)).collect::<Option<Vec<_>>>();
+            let (Some(params), Some(ret)) = (written, signature_ty(res, store, method.sig.ret, &published_name)) else {
                 index.opaque.push(busty_meta::MetaOpaque {
                     path: item_path.clone(),
                     shape: busty_meta::MetaShape::Unspellable,
@@ -9854,6 +9926,84 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
 /// One type as this compiler's metadata image spells it. `None` is a type the
 /// image has no spelling for — a closure, a generic, a function pointer — which
 /// is a function kept out of the public surface rather than written down wrong.
+/// Spell one type a public signature names.
+///
+/// Two spellings [`ty_to_meta`] cannot give on its own, and both sit on the same
+/// path — a trait method's answer:
+///
+/// - an **associated type** — `fn to_kebab_case(&self) -> Self::Owned` — is the
+///   impl's own binding where the floor answers it: `<str as ToOwned>::Owned` is
+///   `String`. A projection nothing answers keeps the method out of the image
+///   rather than writing a type it guessed.
+/// - the floor's **`Result<A, B>`**: the one generic application this image
+///   names, and it has to be written with its arguments. As an `Adt` path it
+///   would lose them (a bare `Result` is a type that takes two), and every
+///   dependency's `impl FromStr` returns one — `FromStr::from_str` is
+///   `Result<Self, Self::Err>` — so without this spelling the row is dropped and
+///   a dependent's `"4".parse()` silently takes the *integer* parse instead.
+fn signature_ty(
+    res: &mut busty_resolve::Resolution,
+    store: &mut Store,
+    ty: Ty,
+    adt_name: &impl Fn(DefId) -> Option<String>,
+) -> Option<busty_meta::MetaTy> {
+    spell_signature_ty(res, store, ty, adt_name, 0)
+}
+
+/// [`signature_ty`]'s recursion. The bound is not a type's depth but an
+/// associated type's: `type Item = Self::Item` written in an impl is a binding
+/// that answers itself, and a walk without a stop would not return.
+fn spell_signature_ty(
+    res: &mut busty_resolve::Resolution,
+    store: &mut Store,
+    ty: Ty,
+    adt_name: &impl Fn(DefId) -> Option<String>,
+    depth: u32,
+) -> Option<busty_meta::MetaTy> {
+    if depth > 8 {
+        return None;
+    }
+    match ty {
+        Ty::Assoc(id) => {
+            let row = res.projection_row(id)?;
+            let name = store.get_str(row.name)?.to_owned();
+            let bound = res.assoc_bindings(store, row.self_ty, Some(row.trait_def), &name);
+            match bound.as_slice() {
+                [one] => spell_signature_ty(res, store, *one, adt_name, depth + 1),
+                _ => None,
+            }
+        }
+        ty => match result_operands(res, store, ty) {
+            Some((ok, err)) => Some(busty_meta::MetaTy::Result {
+                ok: Box::new(spell_signature_ty(res, store, ok, adt_name, depth + 1)?),
+                err: Box::new(spell_signature_ty(res, store, err, adt_name, depth + 1)?),
+            }),
+            None => ty_to_meta(ty, adt_name, store),
+        },
+    }
+}
+
+/// The two arguments of a `Result<A, B>` this crate instantiated, and nothing for
+/// any other type.
+///
+/// Two spellings ask the same question, because the answer moves: an open
+/// application still decomposes (`Pair<u8>` written in a signature the checker
+/// has not finished), while a *concrete* instantiation is a def whose row the
+/// item pass freed by the time this writer runs — `result_instances` is what
+/// survives it.
+fn result_operands(res: &busty_resolve::Resolution, store: &Store, ty: Ty) -> Option<(Ty, Ty)> {
+    let result = store.prelude?.result;
+    if let Some((template, args)) = res.decompose(ty) {
+        if template == result && args.len() == 2 {
+            return Some((args[0], args[1]));
+        }
+    }
+    match ty {
+        Ty::Adt(def) => res.result_instance(def).filter(|(template, ..)| *template == result).map(|(_, ok, err)| (ok, err)),
+        _ => None,
+    }
+}
+
 fn ty_to_meta(
     ty: Ty,
     adt_name: &impl Fn(DefId) -> Option<String>,
@@ -9897,6 +10047,9 @@ fn ty_to_meta(
             // `Option<Option<T>>` in a signature is one a dependent has to
             // recognise, so it is written down rather than dropped.
             ElemTy::Option(id) => ty_to_meta(*store.pointees.get(id as usize)?, adt_name, store),
+            // A fixed array as an element is the array type the row names, so
+            // `[[u8; 2]; 3]` is written as the nested array it is.
+            ElemTy::Array(id) => ty_to_meta(*store.pointees.get(id as usize)?, adt_name, store),
             // A reference whose pointee is not a struct: `Ty::PrimRef` and
             // `Ty::RefTo` have no spelling in this image either, and writing the
             // pointee alone would record `Vec<&u8>` as `Vec<u8>` — a dependent

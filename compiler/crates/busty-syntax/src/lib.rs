@@ -2359,6 +2359,24 @@ impl FmtSpec {
     /// build printed before it could read a spec, plus the empty `{:}`, which
     /// names nothing at all. The checker asks this to refuse a spec it reads but
     /// cannot print yet, so the two agree on which specs are printable.
+    /// Whether the spec's only flag is `#`: `{:#}` or `{:#?}`, the alternate form
+    /// of a rendering this build already has. It prints the same value as
+    /// `{}`/`{:?}` at the shape the flag selects — a container breaks its elements
+    /// onto indented lines — so nothing about it is refused and nothing about it
+    /// is a width to pad at.
+    pub fn is_alt_only(&self) -> bool {
+        self.width == -1
+            && self.precision == -1
+            && self.fill == b' '
+            && self.align == FmtAlign::None
+            && self.sign == FmtSign::None
+            && self.alt
+            && !self.zero
+            && self.radix == 10
+            && !self.upper
+            && !self.exp
+    }
+
     #[cfg(feature = "syn-frontend")]
     pub fn is_plain(&self) -> bool {
         self.width == -1
@@ -8159,10 +8177,26 @@ fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprK
 /// tree below recurses, and a ~700-term `a + b + …` overflowed this compiler's
 /// stack and aborted with exit 134 and no diagnostic — after it had already
 /// written an object. Refusing by name keeps a source program from crashing the
-/// driver, and 256 is where this build's own margin sits rather than a copy of
-/// rustc's number.
+/// driver, and this bound is where this build's own margin sits rather than a copy
+/// of rustc's number.
+///
+/// **The bound is measured against the stack the compile runs on, not guessed.** For
+/// a chain `f(0u64) ^ f(1u64) ^ …` of N terms, `bustc` on the 64 MiB `COMPILE_STACK`
+/// of `crates/busty-driver/src/main.rs` builds N = 3,328 and aborts with exit 134 at
+/// N = 3,584, so the walk's own ceiling is about 3.45k terms. 2,048 is 1.6x under
+/// that ceiling and 1.44x above the deepest rung the flat ladder needs (the 444k
+/// portable crate's `entry()` chains 1,423 module calls), which is why it is this
+/// number: a program one term past it is refused by name, and a program the ladder
+/// needs is compiled. Raising it further means raising `COMPILE_STACK` first and
+/// re-measuring that boundary — the abort costs real resident pages as well, 79 MB
+/// peak at 3,072 terms against 55 MB at 2,048, because the frames are stack the
+/// process actually touches.
+///
+/// `fast/body.rs` carries the same number and its own copy of this reasoning: the two
+/// front ends must refuse at the same depth, or a program's outcome depends on which
+/// one read its body.
 #[cfg(feature = "syn-frontend")]
-const MAX_EXPR_DEPTH: usize = 256;
+const MAX_EXPR_DEPTH: usize = 2048;
 
 #[cfg(feature = "syn-frontend")]
 thread_local! {
@@ -8432,6 +8466,14 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
         syn::Expr::Reference(reference) => ExprKind::Ref {
             mutable: reference.mutability.is_some(),
             inner: Box::new(expr_tree(&reference.expr, lines, file)),
+        },
+        // `&raw const place` / `&raw mut place`: rustc's raw borrow — a place's
+        // address without a reference in between — is the same tree
+        // `ptr::addr_of!` builds, so the two spellings are one expression and
+        // one lowering.
+        syn::Expr::RawAddr(raw) => ExprKind::AddrOfRaw {
+            mutable: matches!(raw.mutability, syn::PointerMutability::Mut(_)),
+            inner: Box::new(expr_tree(&raw.expr, lines, file)),
         },
         syn::Expr::MethodCall(call) => {
             // `x.format::<u8>(…)` names the method's own parameters: a turbofish
@@ -15028,7 +15070,11 @@ mod tests {
             // `*p` parses now: the checker lowers a dereference as a place read,
             // so the tree carries the operator rather than a named refusal.
             ("fn main() { let x = *p; }", "Unary(Deref"),
-            ("fn main() { let p = 1; let y = &raw const p; }", "a raw borrow (`&raw"),
+            // `&raw const p` / `&raw mut p` parse now, as the tree
+            // `ptr::addr_of!` already built: rustc's raw borrow is the address
+            // of a place without a reference in between, so the tree carries
+            // the operator rather than a named refusal.
+            ("fn main() { let p = 1; let y = &raw const p; }", "AddrOfRaw"),
             // `for (k, v) in …` and `for (a, b, c) in …` both parse now: a `for`
             // head is a pattern and the checker is what holds it to the item.
             ("fn main() { let x = -1i8; }", ""),

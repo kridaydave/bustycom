@@ -33,11 +33,11 @@ sibling_scope.rs	E0425	cannot find value `b` in this scope
 chained_comparison.rs	BUSTY002	because comparison operators cannot be chained,
 constant_overflow_locals.rs	BUSTY003	this arithmetic operation will overflow `i8`
 constant_division_by_zero_local.rs	BUSTY003	this operation will panic at runtime
-deep_expression.rs	BUSTY002	an expression nested more than 256 levels deep
+deep_expression.rs	BUSTY002	an expression nested more than 2048 levels deep
+deep_parens.rs	BUSTY002	a source nested more than 2048 levels deep
 negate_min.rs	BUSTY003	this arithmetic operation will overflow `i8`
 min_division.rs	BUSTY003	this operation will panic at runtime
 min_remainder.rs	BUSTY003	this operation will panic at runtime
-deep_parens.rs	BUSTY002	an expression nested more than 256 levels deep
 deep_blocks.rs	BUSTY002	a block nested more than 12 levels deep
 overflow_after_if.rs	BUSTY003	this arithmetic operation will overflow `i8`
 deep_source_nesting.rs	BUSTY002	a source nested more than 2048 levels deep
@@ -90,7 +90,6 @@ macro_before_definition.rs	BUSTY002	used before its `macro_rules!` definition
 macro_hygiene.rs	BUSTY002	no macro hygiene
 macro_repeat_binding.rs	BUSTY002	a repetition whose transcriber binds `x`
 macro_brace_body.rs	BUSTY002	a macro call in a transcriber whose braces name `n`
-array_of_array.rs	BUSTY002	an array of
 slice_not_borrowed.rs	BUSTY002	a slice that is not borrowed
 indexed_field_assign.rs	BUSTY002	an assignment to a field of an indexed value
 array_second_use.rs	E0382	moved value: `points`

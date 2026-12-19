@@ -34,7 +34,11 @@ use busty_store::{FieldName, FloatTy, IntTy};
 /// the reader wrote rather than naming a chain that is not there.
 pub(crate) const LET_CHAIN_OR_REFUSAL: &str = "a `||` operator beside a `let` in a condition";
 
-const MAX_EXPR_DEPTH: usize = 256;
+/// 2,048, and `MAX_EXPR_DEPTH` in the `syn` front end carries the measurement behind
+/// it: the walk builds a 3,328-term chain and aborts at 3,584 on the driver's 64 MiB
+/// stack, so this is the guard 1.6x under that ceiling and 1.44x above the deepest
+/// rung the portable ladder generates.
+const MAX_EXPR_DEPTH: usize = 2048;
 /// The deepest block this build parses before refusing it (mirrors `MAX_BLOCK_DEPTH`).
 const MAX_BLOCK_DEPTH: usize = 12;
 
@@ -1002,6 +1006,26 @@ impl<'a> Parser<'a> {
         }
         if self.at_punct("&") {
             self.bump();
+            // `&raw const place` / `&raw mut place`: rustc's raw borrow. It is a
+            // distinct form from `&place` — the address without a reference in
+            // between — so it is read as the tree `ptr::addr_of!` builds rather
+            // than as a borrow of a place named `raw`.
+            if self.at_kw("raw") {
+                let after = self.tokens.get(self.pos + 1).filter(|next| next.kind == Kind::Ident).map(|next| self.text(*next).to_owned());
+                if after.as_deref() == Some("const") || after.as_deref() == Some("mut") {
+                    self.bump();
+                    let mutable = self.eat_kw("mut");
+                    if !mutable && !self.eat_kw("const") {
+                        return Err(Refusal {
+                            span: self.span_from(start),
+                            message: "`&raw` without `const` or `mut`".to_owned(),
+                        });
+                    }
+                    let inner = self.unary()?;
+                    let span = self.span_from(start);
+                    return Ok(ExprTree { span, kind: ExprKind::AddrOfRaw { mutable, inner: Box::new(inner) } });
+                }
+            }
             let mutable = self.eat_kw("mut");
             let inner = self.unary()?;
             let span = self.span_from(start);

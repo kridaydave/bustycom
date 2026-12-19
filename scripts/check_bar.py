@@ -62,6 +62,18 @@ portable rungs out of the artifact until 15 Dec, and they are the rungs closest 
 bar. A row is priced only when the compiler under test wrote an artifact (`bytes`) --
 a compiler that exits 0 having produced nothing gets no row, because a peak is only a
 peak of the work the bar is about when the work was done.
+
+**Two classes of row, because one threshold prices two different questions.** Five rungs
+carry the bar itself -- `hello`, `workload`, `tier:10k` and the two portable rungs --
+and so does anything else the artifact holds that clears it. Beside them sit the
+coverage rows -- a real crate at its own size and a rung above 100k in each shape --
+which answer *whether the claim is about real crates and about scale*, not whether this
+change moved the floor. They are `SHORT_START` rows: priced from a reading recorded
+below the bar, printed with their shortfall on every run, and failed only when they fall
+further than the run can resolve. `short` is a verdict, not a pass, and the summary says
+so in words. The alternative was worse in both directions -- priced against the bar, a
+6.76x crate row blocks every landing on a number no landing can move; priced against
+nothing, which is where these two sat for a month.
 """
 
 import argparse
@@ -96,6 +108,28 @@ TIERS = ("10k",)
 # `head_to_head.py` into the sweep's own directory, and on a lib rung the whole tree is
 # the compiler, so the own basis carries them without a link-path caveat.
 PORTABLE = ("2k", "20k")
+
+# The coverage rungs: the sizes and the shape the claim is about that the merge
+# block did not walk. The bar is stated on `hello`, `tier:10k` and the two portable
+# rungs, and on those it holds -- but the ratio falls with size on the flat shape
+# (9.77x at 111k, 9.19x at 444k) and no rung above 20k had ever been priced at all,
+# because the flat generator's join is a `^` chain whose depth is the module count
+# and the parser refuses past 256 modules. `portable:200k` is the first rung above
+# 100k in the flat shape that both compilers build, and `tier:200k` the same size in
+# the fanout shape, so the two shapes are priced at one line count rather than at
+# two. They are measured at their own rep count and on the lane that owns the wide
+# ladder, not on every pull request: the ratchet in `SHORT_START` is what reads them.
+COVER_PORTABLE = ("200k",)
+COVER_TIERS = ("200k",)
+# The real crate the coverage sweep prices. `unicode-ident` 1.0.27 is the smallest crate
+# in the distance tree both compilers build, and its source is the corpus case's own
+# pinned copy (see `CRATE_SOURCES` in `head_to_head.py`).
+CRATES = ("unicode-ident",)
+# The rep count the coverage rungs are measured at. Three, because three is the
+# smallest count whose median is an odd number of pairs and the count the landing
+# sweep uses; ten is what an 8 MB `hello` needs to be judged against a 10.00 bar, and
+# a 200k rung at ten reps is minutes of the scarcest runner for a row nothing merges on.
+COVER_REPS = 3
 
 # The rungs a link-including build's *whole-tree* figure is explained for. This is not
 # an exemption from the bar -- the own basis is asserted for every priced rung -- it is
@@ -147,6 +181,51 @@ NOT_COVERED = {
 # is a statement that a rung *cannot* reach the bar, not that it currently does not.
 EXEMPT = {}
 
+# Rows that are priced but start below the bar, each with the reading it starts from.
+#
+# "Uniformly 10x, no exceptions" is false on two rungs and the gate priced neither:
+# `unicode-ident` at its own size reads 6.74x, and the flat shape falls under 10x
+# above 100k lines (9.33x at 211k, 9.19x at 444k). A row priced against the bar alone
+# blocks every landing, which turns the honest reading into a permanent red; a row
+# priced against nothing is how both stayed invisible for a month. So these rows are
+# priced against their own start instead: every run must measure them, every run
+# prints the shortfall from the bar beside them, and a run fails when a row falls
+# below the value recorded here by more than that run's own spread.
+#
+# The digits belong to the host class and the reference compiler, so a start is one
+# reading **on one class** and a row carries one start per class it has been read on.
+# A run compares itself only with the start whose class and reference it matches; on a
+# class the row has no start for, the row is still priced and printed and the ratchet
+# is reported unverified rather than compared across machines -- recording a new
+# class's start is one measurement. When a row reaches the bar it is retired from this
+# table and priced absolutely like the rest.
+SHORT_START = {
+    "crate:unicode-ident": {
+        "lines": 976,
+        "starts": [
+            {"ratio": 6.74, "bustc_kb": 13596, "rustc_kb": 92616,
+             "host_class": "AMD EPYC", "threads": 2, "rustc": "1.96.1",
+             "binary_md5": "ba92a5860ee9e58723f88f2cdafb827d", "date": "2026-12-18",
+             "reps": 3},
+        ],
+        "why": ("a real crate at its own size: a 976-line crate's fixed floor is a "
+                "far larger share of its peak than a 20k-line fixture's, and its one "
+                "enormous const table is a shape no generated rung has"),
+    },
+    "portable:200k": {
+        "lines": 211543,
+        "starts": [
+            {"ratio": 9.33, "bustc_kb": 71580, "rustc_kb": 668088,
+             "host_class": "AMD EPYC", "threads": 2, "rustc": "1.96.1",
+             "binary_md5": "ba92a5860ee9e58723f88f2cdafb827d", "date": "2026-12-18",
+             "reps": 3},
+        ],
+        "why": ("the flat shape above 100k lines, where the ratio converges on the "
+                "marginal slope between the two floors rather than on 10x; there was "
+                "no row above 20k at all before it"),
+    },
+}
+
 
 def _mb(kb):
     return None if not kb else round(kb / 1000.0, 1)
@@ -185,7 +264,7 @@ def host_class(payload):
     host = (payload or {}).get("host") or {}
     noise = host.get("noise") or {}
     return {"cpu": host.get("cpu"), "kernel": host.get("kernel"),
-            "noise": noise.get("level")}
+            "threads": host.get("threads"), "noise": noise.get("level")}
 
 
 def class_sentence(cls):
@@ -499,6 +578,9 @@ def entry_for(name, root=None):
     elif name.startswith("portable:"):
         entries = h2h.portable_inputs([name.split(":", 1)[1]],
                                       os.path.join(root, "memory", "bar"))
+    elif name.startswith("crate:"):
+        entries = h2h.crate_inputs([name.split(":", 1)[1]],
+                                   os.path.join(root, "memory", "bar"))
     for entry in entries:
         if entry.get("name") == name:
             return entry
@@ -556,6 +638,116 @@ def _base_is_under(change, bar):
     if base_kb and rustc_kb and floor:
         return (rustc_kb / bar - base_kb) <= floor
     return False
+
+
+def _start_matches(row, start):
+    """Whether this run reads the same host class and reference the start was taken on."""
+    cls = row.get("_class") or {}
+    if not start.get("host_class"):
+        return False
+    if (cls.get("cpu") or "").strip() != (start["host_class"] or "").strip():
+        return False
+    threads = (cls.get("threads"), start.get("threads"))
+    if all(isinstance(t, int) for t in threads) and threads[0] != threads[1]:
+        return False
+    reference = row.get("_reference") or ""
+    version = start.get("rustc") or ""
+    return bool(version) and version in reference
+
+
+def start_for(row, entry):
+    """The recorded start this run may be compared with, and why when there is none.
+
+    A start is a reading on one host class, and a row carries one per class it has been
+    read on. The run is compared with the start whose class and reference compiler both
+    match it: a row read on two classes has two numbers and one of them is not the other
+    measurement's judge.
+    """
+    starts = (entry or {}).get("starts") or []
+    for start in starts:
+        if _start_matches(row, start):
+            return start, None
+    return None, starts
+
+
+def _short_start(row, start, starts, own, low, high, bar):
+    """The verdict on a row priced from a recorded start below the bar.
+
+    Three answers, and the difference between them is the whole point of the class:
+
+      `short`    measured, printed with its shortfall from the bar, and inside what
+                 this run can resolve against its recorded start. Not a pass -- the
+                 row does not clear `bar` and the summary says so -- and not a failure,
+                 because the row was already short when it was recorded and the change
+                 under test did not take it there.
+      `failed`   read below its start by more than this run's own spread: the row moved
+                 the wrong way, which is the one thing this class exists to catch.
+      `short`    with the ratchet *unverified*, on a host class or reference compiler
+                 the table has no start for. The row is still measured and printed; a
+                 comparison across two machines would be a delta between machines.
+
+    `low`/`high` is this run's own observed range of the paired ratio, which is the
+    resolution a regression has to beat: a wobble inside it is the instrument.
+    """
+    value = own.get("value")
+    tolerance = (high - low) if (isinstance(high, (int, float))
+                                 and isinstance(low, (int, float))) else 0.0
+    shortfall = ("%.2fx against the %gx bar, and %.1f MB against the %.1f MB a tenth of "
+                 "rustc's %.1f MB would allow" %
+                 (value, bar, (_own_kb(row, "bustc") or 0) / 1000.0,
+                  (_own_kb(row, "rustc") or 0) / 10000.0,
+                  (_own_kb(row, "rustc") or 0) / 1000.0))
+    if start is None:
+        return {"verdict": "short", "clause": "start",
+                "rule": "below the bar, and this host class has no recorded start",
+                "note": ("%s. The starts recorded for this row are %s, and this run is `%s` "
+                         "over %s threads with %s, so the ratchet is unverified here: the row "
+                         "is priced and printed, and nothing is compared across two machines. "
+                         "Record a start for this class from this run's reading "
+                         "(`SHORT_START` in `scripts/check_bar.py`)."
+                         % (shortfall,
+                            ", ".join("%.2fx on `%s` over %s threads with rustc %s"
+                                      % (s.get("ratio") or 0.0,
+                                         s.get("host_class") or "an unrecorded class",
+                                         s.get("threads") or "?",
+                                         s.get("rustc") or "an unrecorded release")
+                                      for s in (starts or [])) or "none",
+                            (row.get("_class") or {}).get("cpu") or "an unrecorded class",
+                            (row.get("_class") or {}).get("threads") or "?",
+                            row.get("_reference") or "an unrecorded rustc")),
+                "problem": None, "shortfall": shortfall}
+    if value >= bar:
+        # A start is a work item, not a permanent class: a row that reaches the bar is
+        # priced absolutely from the next run on, and this one says so.
+        return {"verdict": "pass", "clause": "start",
+                "rule": "reached the bar, so its recorded start is spent",
+                "note": ("%.2fx, at or over the %gx bar, and its recorded start was %.2fx: "
+                         "delete the `%s` entry from `SHORT_START` in `scripts/check_bar.py` "
+                         "so this row is priced absolutely from the next run on"
+                         % (value, bar, start["ratio"], row.get("input"))),
+                "problem": None, "shortfall": shortfall}
+    if value + tolerance < start["ratio"]:
+        return {"verdict": "failed", "clause": "start",
+                "rule": "below the bar, and under its own recorded start",
+                "note": shortfall,
+                "problem": ("%s: **%.2fx** on the compiler's own peak, under the %gx bar, and "
+                            "**below the %.2fx it started from** on this host class (spread "
+                            "%s--%sx over %s reps, so this run resolves %.2fx). A row that is "
+                            "priced from a start below the bar is one that must not fall "
+                            "further, and this one did. %s"
+                            % (row.get("input"), value, bar, start["ratio"], low, high,
+                               own.get("paired_reps") or "?", tolerance, _row_line(row))),
+                "shortfall": shortfall}
+    return {"verdict": "short", "clause": "start",
+            "rule": "below the bar, and no further below its recorded start",
+            "note": ("%s. Its recorded start is %.2fx (%s kB bustc / %s kB rustc, `%s` over %s "
+                     "threads, rustc %s, %s), so this run is %s against it. Nothing merges "
+                     "on this row and nothing may take it lower."
+                     % (shortfall, start["ratio"], start.get("bustc_kb"), start.get("rustc_kb"),
+                        start.get("host_class"), start.get("threads"), start.get("rustc"),
+                        start.get("date"),
+                        "cheaper" if value > start["ratio"] + tolerance else "level")),
+            "problem": None, "shortfall": shortfall}
 
 
 def _inherited(change, own_kb, base_kb, bar):
@@ -710,11 +902,16 @@ def _binary_problems(payload):
                bustc.get("newest_source") or "unrecorded"))
 
 
-def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
+def judge(payload, recorded=None, exempt=None, bar=BAR, against=None, short_start=None):
     """The verdict on one artifact. Pure: no measurement, no filesystem.
 
     Returns `{"ok", "bar", "basis", "priced", "skipped", "problems", "rows"}` --
     the shape a caller can print and a test can assert without a compiler.
+
+    `short_start` is the ratchet: rows priced from a recorded start below the bar
+    instead of from the bar itself (see `SHORT_START`). They are measured like any
+    other row, they carry their shortfall, and they fail only when this run reads
+    them below their start by more than this run can resolve.
 
     `against` carries an interleaved branch-vs-base reading per rung (see
     `paired_change`). It is consulted only where the absolute reading straddles the
@@ -724,6 +921,7 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
     """
     recorded = RECORDED if recorded is None else recorded
     exempt = EXEMPT if exempt is None else exempt
+    short_start = SHORT_START if short_start is None else short_start
     against = against or {}
     rows = (payload or {}).get("rows") or []
     freshness_problem = _binary_problems(payload)
@@ -741,7 +939,10 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
                 # a payload whose noise this check cannot read, and a reader needs both
                 # sentences rather than whichever branch ran first.
                 "problems": _provenance_problems(payload) + [host_problem]}
-    problems = []
+    # A sweep that left a row unpriced says so here: the coverage rows are the ones a
+    # silent absence would hide (see `measure`), so a run that could not take them is
+    # not publishable rather than quietly narrower.
+    problems = list((payload or {}).get("measure_problems") or [])
     skipped = []
     priced = []
     undecided = []
@@ -823,6 +1024,17 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
                 problems.append("%s: an exemption with no reason is an exception nobody "
                                 "can review -- give it one or delete it" % name)
                 verdict = "failed"
+        elif name in short_start:
+            # Priced from its own recorded start rather than from the bar. The row is not
+            # a pass -- `short` is its own verdict and carries the shortfall -- and it
+            # blocks only when it moves the wrong way past what this run can resolve.
+            start, starts = start_for(row, short_start[name])
+            short = _short_start(row, start, starts, own, low, high, bar)
+            verdict, rule, clause = short["verdict"], short["rule"], short["clause"]
+            note = short["note"]
+            if short["problem"]:
+                problems.append(short["problem"])
+                pairable.append(name)
         elif split_ends:
             # Not a shortfall and not a pass: two ends on two classes are two claims, so
             # the row is refused with the sentence that says which classes it saw. This is
@@ -1033,6 +1245,7 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
                          "clause": clause, "note": note,
                          "spread": [low, high], "against": change,
                          "exempt": name in exempt,
+                         "start": short_start.get(name),
                          "children_mb": _children_mb(row),
                          "recorded": recorded.get(name)})
 
@@ -1043,6 +1256,10 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None):
 
     problems = _provenance_problems(payload) + problems
     return {"ok": not problems, "bar": bar, "basis": BASIS, "priced": len(priced),
+            # Rows that are priced and printed and short of the bar from a recorded
+            # start. Counted separately from `priced` so a reader cannot read "every
+            # priced rung clears 10x" over them.
+            "short": [r["input"] for r in out_rows if r["verdict"] == "short"],
             "host_note": _host_note(payload),
             "skipped": skipped, "problems": problems, "rows": out_rows,
             "not_covered": not_covered, "undecided": undecided,
@@ -1133,21 +1350,32 @@ def bench_bins(root):
     return out
 
 
-def measure(root, bustc, bins, tiers, reps, warmup, out_dir, timeout, portable=PORTABLE):
-    """One sweep for every rung, through the harness that owns the measurement.
+def _sweep(root, bustc, bins, tiers, portable, crates, reps, warmup, out_dir, timeout,
+           budget_s=None):
+    """One `head_to_head.py` run, as the artifact it wrote.
 
-    `portable` is a parameter so a caller can measure a narrower set on purpose, and
-    its default is the two rungs the bar is stated on: the sweep this gate reads has to
-    contain the rungs it judges, and until it did, the portable rows were measured by
-    the step beside this one and never priced by the gate.
+    The artifact is removed before the sweep: a run that fails early with last night's
+    file still on disk would otherwise be read as this run's rows, which is a stale
+    reading published under a fresh head -- the class this repo has been bitten by.
+
+    `budget_s` is the sweep's own wall. It is passed as `--budget-s`, one step inside the
+    subprocess timeout, so a slow rung stops the sweep itself (exit 3, artifact written,
+    rows named `budget`) instead of being killed from outside with nothing to read.
     """
+    artifact = os.path.join(out_dir, "head-to-head.json")
+    try:
+        os.unlink(artifact)
+    except OSError:
+        pass
     cmd = [os.path.join(root, "scripts", "head_to_head.py"),
            "--bins", ",".join(b["path"] for b in bins),
            "--tiers", ",".join(tiers), "--portable", ",".join(portable),
+           "--crates", ",".join(crates),
            "--bustc", bustc, "--reps", str(reps), "--warmup", str(warmup),
            "--out", out_dir]
+    if budget_s:
+        cmd += ["--budget-s", str(int(budget_s))]
     done = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=timeout)
-    artifact = os.path.join(out_dir, "head-to-head.json")
     if done.returncode != 0 and not os.path.exists(artifact):
         return None, "head_to_head.py exited %d and wrote no artifact: %s" % (
             done.returncode, (done.stderr or done.stdout)[-400:].strip())
@@ -1156,6 +1384,48 @@ def measure(root, bustc, bins, tiers, reps, warmup, out_dir, timeout, portable=P
             return json.load(f), None
     except (OSError, ValueError) as e:
         return None, "could not read %s: %s" % (artifact, e)
+
+
+def measure(root, bustc, bins, tiers, reps, warmup, out_dir, timeout, portable=PORTABLE,
+            cover=False, cover_reps=COVER_REPS):
+    """One sweep for every rung, through the harness that owns the measurement.
+
+    `portable` is a parameter so a caller can measure a narrower set on purpose, and
+    its default is the two rungs the bar is stated on: the sweep this gate reads has to
+    contain the rungs it judges, and until it did, the portable rows were measured by
+    the step beside this one and never priced by the gate.
+
+    `cover` adds the coverage rungs -- a real crate at its own size and a rung above
+    100k in each shape -- as a **second** sweep at `COVER_REPS`, because a 200k rung at
+    the ten reps the bar's own margin needs is minutes of the scarcest runner for a row
+    nothing merges on. The two artifacts are joined into one payload carrying the first
+    sweep's binary, host and reference, which is the same binary on the same host in the
+    same session. A coverage sweep that wrote nothing is a `not publishable:` problem
+    rather than a silent absence: a row that vanishes from an artifact is how both of
+    these rungs stayed unpriced.
+    """
+    payload, error = _sweep(root, bustc, bins, tiers, portable, (), reps, warmup,
+                            out_dir, timeout)
+    if payload is None or not cover:
+        return payload, error
+    # The coverage sweep gets its own wall, and a longer one. `--timeout` is the bar
+    # sweep's, sized for ten reps of five small rungs; the coverage rungs are two 200k
+    # crates and a real crate at three reps each, which measured 673 s on a two-core box
+    # and could exceed 1800 s on a slower one. A sweep killed from outside writes nothing
+    # and the rows it promised vanish, which is the silent absence this unit removes.
+    cover_wall = max(3600, int(timeout) * 2)
+    extra, extra_error = _sweep(root, bustc, (), COVER_TIERS, COVER_PORTABLE, CRATES,
+                                cover_reps, warmup, os.path.join(out_dir, "cover"),
+                                cover_wall, budget_s=cover_wall - 120)
+    if extra is None:
+        return payload, ("not publishable: the coverage sweep (a real crate and a rung above "
+                         "100k in each shape) wrote nothing, so the rows the claim is about "
+                         "were not priced this run -- %s" % extra_error)
+    payload["rows"] = (payload.get("rows") or []) + (extra.get("rows") or [])
+    payload["inputs"] = (payload.get("inputs") or []) + (extra.get("inputs") or [])
+    payload["coverage"] = {"reps": cover_reps, "tiers": list(COVER_TIERS),
+                           "portable": list(COVER_PORTABLE), "crates": list(CRATES)}
+    return payload, None
 
 
 def _md5(path):
@@ -1179,6 +1449,13 @@ def main(argv=None):
     ap.add_argument("--out", default=os.path.join("memory", "bar"))
     ap.add_argument("--input-timeout", type=int, default=300)
     ap.add_argument("--timeout", type=int, default=1800)
+    ap.add_argument("--cover", choices=("none", "all"), default="none",
+                    help="also price the coverage rungs -- a real crate at its own size and "
+                         "a rung above 100k in each shape -- at `--cover-reps`. The merge "
+                         "block does not walk them: the nightly and a `heavy` row do, and "
+                         "the ratchet in SHORT_START is what reads them")
+    ap.add_argument("--cover-reps", type=int, default=COVER_REPS,
+                    help="reps per arm for the coverage rungs (default %d)" % COVER_REPS)
     ap.add_argument("--against", help="the BASE tree's bustc: on a rung whose absolute "
                                      "reading straddles the bar, measure this change against it "
                                      "interleaved on this host and judge that instead")
@@ -1215,9 +1492,12 @@ def main(argv=None):
         out_dir = os.path.join(ROOT, args.out)
         os.makedirs(out_dir, exist_ok=True)
         payload, error = measure(ROOT, bustc, bins, TIERS, args.reps, args.warmup, out_dir,
-                                 args.timeout)
+                                 args.timeout, cover=args.cover == "all",
+                                 cover_reps=args.cover_reps)
         if payload is None:
             return _report(False, [error], args.text, {"bustc": bustc})
+        if error:
+            payload["measure_problems"] = [error]
 
     verdict = judge(payload)
     # A straddling reading is not decision-grade on its own: answer it with the paired
@@ -1270,6 +1550,9 @@ def main(argv=None):
                                        (row.get("own_mb") or {}).get("rustc") or 0.0),
                      row["verdict"], row.get("rule") or "unread",
                      " (exempt: %s)" % row["exempt"] if row["exempt"] else ""))
+        for row in verdict.get("short") or ():
+            print("short: %s -- priced from a start below the bar; it may not fall further"
+                  % row)
         for row in verdict["rows"]:
             if row.get("note"):
                 print("  %s: %s" % (row["input"], row["note"]))
@@ -1295,7 +1578,8 @@ def main(argv=None):
 
 CLAUSES = {"own": "the own reading", "paired": "the paired window",
            "inherited": "the base it lands on", "exempt": "an exemption",
-           "classes": "a ratio between two host classes"}
+           "classes": "a ratio between two host classes",
+           "start": "a recorded start below the bar"}
 
 
 def _summary(ok, problems, extra):
@@ -1322,6 +1606,11 @@ def _summary(ok, problems, extra):
         clause = CLAUSES.get(row.get("clause") or "own", "the own reading")
         counts[clause] = counts.get(clause, 0) + 1
     decided = ", ".join("%d on %s" % (count, clause) for clause, count in sorted(counts.items()))
+    short = [row.get("input") for row in rows if row.get("verdict") == "short"]
+    if ok and short:
+        return ("every priced rung clears %gx on the compiler's own peak except %s, priced "
+                "from a recorded start below it and not allowed to fall; nothing here passes "
+                "on a short row (%s)" % (BAR, ", ".join(short), decided))
     if ok:
         return "every priced rung clears %gx on the compiler's own peak (%s)" % (BAR, decided)
     failed = ["%s on %s" % (row.get("input"),
