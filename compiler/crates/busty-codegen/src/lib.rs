@@ -6884,7 +6884,7 @@ fn size_answer_has_no_size(item: &CodegenItem<'_>, ty: Ty) -> bool {
         // is the `&str` pair, two words this build lays out at 16, so answering "no
         // size" for it refused `size_of::<&str>()` — a legal one-liner — while the
         // message named a type the program did not contain.
-        Ty::StrPointee => true,
+        Ty::StrPointee | Ty::SlicePointee { .. } => true,
         Ty::Adt(def) => item.layouts.get(def).is_some_and(|layout| layout.no_size),
         Ty::Array { elem: ElemTy::Adt(def), .. } => item.layouts.get(def).is_some_and(|layout| layout.no_size),
         Ty::Array { elem: ElemTy::Str | ElemTy::Bytes, .. } => true,
@@ -7086,6 +7086,11 @@ fn type_id_spelling(item: &CodegenItem<'_>, ty: Ty, out: &mut String) -> Result<
         Ty::Str => out.push_str("strref"),
         Ty::StrMut => out.push_str("strmut"),
         Ty::StrPointee => out.push_str("str"),
+        Ty::SlicePointee { elem } => {
+            out.push_str("slice(");
+            type_id_elem(item, elem, out)?;
+            out.push(')');
+        }
         Ty::Vec { elem } => {
             out.push_str("vec(");
             type_id_elem(item, elem, out)?;
@@ -7333,6 +7338,11 @@ fn type_name_text(item: &CodegenItem<'_>, ty: Ty, out: &mut String) -> Result<()
                 (true, false) => "*const [",
                 (true, true) => "*mut [",
             });
+            type_name_elem(item, elem, out)?;
+            out.push(']');
+        }
+        Ty::SlicePointee { elem } => {
+            out.push('[');
             type_name_elem(item, elem, out)?;
             out.push(']');
         }

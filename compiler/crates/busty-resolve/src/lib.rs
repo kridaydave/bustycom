@@ -3362,7 +3362,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // rustc's E0277 for `fn f<T: Copy>(x: &T)` given a `&str` is about the
             // pointee, not the reference. `&mut str` is an exclusive borrow and is
             // answered with the rest of them below.
-            Ty::StrPointee | Ty::DynPointee { .. } => false,
+            Ty::StrPointee | Ty::DynPointee { .. } | Ty::SlicePointee { .. } => false,
             // A reference answers by its **own** mutability word and never by its
             // pointee's: rustc's builtin `impl<T: ?Sized> Copy for &T` covers the
             // shared borrows alone, because a copy of an exclusive one is two live
@@ -3973,8 +3973,13 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // by the length of the text, so substitution has nothing to rewrite.
             Ty::BoxStr => ty,
             // The object type names its trait and its markers; neither is one of
-            // this list's parameters.
+            // this list's parameters, and a bare slice names only its element.
             Ty::DynPointee { .. } => ty,
+            Ty::SlicePointee { elem } if elem.is_open() => match self.subst_ty(store, elem.ty(store), args) {
+                Some(mapped) => ElemTy::of(store, mapped).map(|elem| Ty::SlicePointee { elem }).unwrap_or(ty),
+                None => ty,
+            },
+            Ty::SlicePointee { .. } => ty,
             // A sequence an adaptor named is a vector's element list with a name:
             // `Bag<T>`'s field `Map<…, fn(u8) -> T>` holds `T` exactly as
             // `Vec<T>` would, so the element goes through the declared-type
@@ -4304,6 +4309,12 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // so they share one head — otherwise an `impl Mk for str` would answer
             // only the spelling its receiver happened to be registered under.
             Ty::Str | Ty::StrMut => Ty::StrPointee,
+            // A bare `[T]` is the slice an impl written `for [T]` is for, and that
+            // block is registered under the value spelling (`Ty::Slice`, which is
+            // what a written `[T]` lowers to in a header). A bound asked of the
+            // unsized spelling — `T: ?Sized + Debug` at `T = [u8]` — has to find the
+            // same impls, so it dispatches under the value's head.
+            Ty::SlicePointee { elem } => Ty::Slice { elem, mutable: false, raw: false },
             // The object itself is what an `impl` for `dyn Trait` is keyed on, and
             // both borrows of it are how a method is reached — the same rule the
             // line above states for `str`. A boxed object is *not*: `Box<dyn T>` is
@@ -14515,7 +14526,7 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         // marker bounds agree, and a `?Sized` field is refused before this.
         // `str` and `dyn Trait` are unsized: neither has a size to copy, and a
         // field of either is refused before this question is asked.
-        Ty::StrMut | Ty::StrPointee | Ty::DynPointee { .. } => FieldCopy::NotCopy,
+        Ty::StrMut | Ty::StrPointee | Ty::DynPointee { .. } | Ty::SlicePointee { .. } => FieldCopy::NotCopy,
         Ty::Opaque(_) => FieldCopy::Unreadable("an opaque `impl Trait` type".to_owned()),
         Ty::Assoc(_) | Ty::AssocRef { .. } => FieldCopy::NotCopy,
         // A shared borrow is a value with no owner; a mutable one is not `Copy` in
@@ -16230,6 +16241,34 @@ fn arg_of(
                 None
             }
         }
+        // A bare `[T]` is a type without a size, so it is a legal type argument
+        // exactly at a slot that relaxed `Sized` — `Cow<'a, [u8]>`, a `Ref<'a, [T]>`
+        // — and rustc's `E0277` at every other, on the same rule as `str` and
+        // `dyn Trait` above. The row it carries is `Ty::SlicePointee`, the unsized
+        // spelling, so `&T` at it is the fat pair and `&T` at `T = &[u8]` (a value,
+        // which arrives as `Ty::Slice`) is one word.
+        TySrc::Slice { bare: true, of, .. } => {
+            if !slot.markers.iter().any(|marker| marker == "?Sized") {
+                diags.error(
+                    Code::TRAIT_NOT_IMPLEMENTED,
+                    span,
+                    format!(
+                        "the size for values of type `[{}]` cannot be known at compilation time: `{}` is `Sized` unless it is written `?Sized`, and `[{}]` is not",
+                        of.spelling(),
+                        slot.name,
+                        of.spelling()
+                    ),
+                );
+                return None;
+            }
+            match ty_of(store, res, module, of, scope, what, span, diags).and_then(|inner| ElemTy::of(store, inner)) {
+                Some(elem) => Some(Ty::SlicePointee { elem }),
+                None => {
+                    refusal(diags, span, &format!("a slice of a type this build cannot name an element of ({what})"));
+                    None
+                }
+            }
+        }
         other => ty_of(store, res, module, other, scope, what, span, diags),
     }
 }
@@ -17938,6 +17977,22 @@ fn ty_of(
                     true => Ty::StrMut,
                     false => Ty::Str,
                 }),
+                // A written reference to a *value* that is itself a fat pointer:
+                // `&&[T]` and `&&dyn Trait`. The value is two words and is a type
+                // with a size, so the reference to it is one thin word — rustc's
+                // `size_of::<&&[u8]>()` is 8, and 8 for `size_of::<&&dyn Trait>()`.
+                // `referenced` cannot answer this one: `Ty::Slice` and `Ty::Dyn` are
+                // the same spelling the *unsized* pointee has (`&T` at a `?Sized`
+                // `T = [u8]` must stay the pair), and only the written form says
+                // which of the two this `&` is over. `&&str` never reaches here —
+                // `Ty::Str` is its own value spelling, and `referenced` already
+                // answers it — and neither does a raw fat pointer, which is a sized
+                // value of its own.
+                Some(value @ (Ty::Slice { raw: false, .. } | Ty::Dyn { owned: false, .. }))
+                    if spells_a_reference(of.as_ref()) =>
+                {
+                    Some(Ty::RefTo { pointee: store.intern_pointee(value), mutable: *mutable })
+                }
                 Some(reference) => Some(reference),
                 None => {
                     refusal(
@@ -18062,7 +18117,8 @@ fn ty_of(
             }
         }
         // A bare `[T]` is read as the slice's pair here because the two are one
-        // shape; the positions that need a size refuse it from the written type,
+        // shape in a value position — a receiver, an `impl` header, a `Deref`
+        // target; the positions that need a size refuse it from the written type,
         // which is the only place that knows the `&` was left off.
         TySrc::Slice { mutable, of, .. } => {
             let inner = ty_of(store, res, module, of, scope, what, span, diags)?;
@@ -18167,16 +18223,26 @@ pub fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
             true => Ty::StrMut,
             false => Ty::Str,
         },
-        // A slice and a trait object have no unsized spelling of their own in this
-        // build — `Ty::Slice` *is* `&[T]` and `Ty::Dyn` *is* `&dyn` — so `&T` at
-        // one is that same fat pair, not a thin word over it. This is the reading
-        // `impl Borrow<[u8]> for Vec<u8>` needs: its `&Borrowed` at
+        // The type with no size a `&T` at a `?Sized` parameter stands for is the
+        // unsized spelling, and the reference to it is the fat pair. This is the
+        // reading `impl Borrow<[u8]> for Vec<u8>` needs: its `&Borrowed` at
         // `Borrowed = [u8]` is the slice the body's `&self[..]` already is.
-        // A raw fat pointer has a sized spelling of its own, so `&` of one is a
-        // thin word naming the pair, not the pair itself.
-        Ty::Slice { elem, raw: false, .. } => Ty::Slice { elem, mutable, raw: false },
-        raw @ Ty::Slice { raw: true, .. } => Ty::RefTo { pointee: store.intern_pointee(raw), mutable },
+        Ty::SlicePointee { elem } => Ty::Slice { elem, mutable, raw: false },
+        // A trait object's value spelling collapses here as a slice's does: `&T`
+        // at the *unsized* `dyn Trait` (`DynPointee`, one arm down) is the pair,
+        // and this is the same pair — a `&*p` over a `*const dyn Trait` is the
+        // reference to the object, not a word over the object pointer. The
+        // reference to the value `&dyn Trait` — `&&dyn Trait` — is answered where
+        // the value is known to be one: a written reference's pointee
+        // (`spells_a_reference`), a place borrow, or a parameter's argument
+        // (`referenced_value`).
         Ty::Dyn { def, owned: false, markers, .. } => Ty::Dyn { def, mutable, owned: false, markers },
+        // The value spelling of a slice is the same fat pair: the unsized `[T]` a
+        // `?Sized` parameter's argument list carries is `Ty::SlicePointee`, and a
+        // `&T` at it is the pair above. This arm is the one a `&T` at a *written*
+        // `&[T]` would otherwise reach, which is why a written reference over a
+        // value is answered before this table — see `ty_of`'s `TySrc::Ref` arm.
+        Ty::Slice { elem, raw: false, .. } => Ty::Slice { elem, mutable, raw: false },
         // The object *type* itself — `type Target = dyn Trait;` — and the
         // reference to it is the same fat pair a written `&dyn Trait` is.
         Ty::DynPointee { def, markers } => Ty::Dyn { def, mutable, owned: false, markers },
@@ -18194,6 +18260,14 @@ pub fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
         // value lives, and the `RefTo` row's pointee is the value's own type, so a
         // deref reads it back whole. `&(&str)` is a pointer to the two-word pair —
         // the bug this replaces read it as the pair.
+        //
+        // A *fat pointer* is a value of exactly that kind: `&[T]`, `*const [T]`
+        // and `&dyn Trait` are two words with a size, so the reference to one is
+        // one thin word. rustc's answer for `size_of::<&&[u8]>()` is 8 and for
+        // `size_of::<&&dyn Trait>()` 8; reading the outer `&` as the pair again
+        // made both 16 and laid out a field of the outer type at twice its width.
+        // The unsized spelling of the pointee is what the pair stands for, and it
+        // has its own arms above.
         Ty::Str
         | Ty::StrMut
         | Ty::Ref { .. }
@@ -18204,7 +18278,6 @@ pub fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
         | Ty::Ptr(_)
         | Ty::Box(_)
         | Ty::BoxSlice { .. }
-        | Ty::Dyn { owned: true, .. }
         | Ty::FnPtr(_)
         | Ty::FnItem(_)
         | Ty::Closure(_) => Ty::RefTo { pointee: store.intern_pointee(arg), mutable },
@@ -18225,6 +18298,31 @@ pub fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
             _ => Ty::RefTo { pointee: store.intern_pointee(other), mutable },
         },
     })
+}
+
+/// The reference a *value* of `arg` has: [`referenced`], except that a fat pointer
+/// is a value with a size, so the reference to it is one thin word.
+///
+/// Read where the caller knows its argument is a value rather than the unsized type
+/// of the same spelling — an instantiation's argument list, where `T = &[u8]`
+/// arrives as `Ty::Slice` and `T = [u8]` arrives as `Ty::SlicePointee`. rustc's
+/// `size_of::<&T>()` inside a `fn f<T: ?Sized>(x: &T)` is 8 at the first and 16 at
+/// the second, and the two spellings are what let both answers be given.
+pub fn referenced_value(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
+    match arg {
+        Ty::Slice { raw: false, .. } | Ty::Dyn { owned: false, .. } => {
+            Some(Ty::RefTo { pointee: store.intern_pointee(arg), mutable })
+        }
+        other => referenced(store, other, mutable),
+    }
+}
+
+/// Whether a written type spells a reference — `&T`, `&mut T`, `*const T`, or the
+/// `&[T]`/`&mut [T]` the parser folds into one slice spelling. A written type that
+/// names one of these is a *value* whose own type is a pointer, which is what tells
+/// `&&[T]` (one thin word) from `&[T]` (the pair): both pointees are `Ty::Slice`.
+pub fn spells_a_reference(ty: &TySrc) -> bool {
+    matches!(ty, TySrc::Ref { .. } | TySrc::Ptr { .. } | TySrc::Slice { bare: false, .. })
 }
 
 pub fn report_instantiation_failure(
