@@ -438,8 +438,16 @@ fn matcher_sequence(stream: TokenStream) -> Result<Vec<Matcher>, String> {
     while at < tokens.len() {
         match &tokens[at] {
             TokenTree::Punct(dollar) if dollar.as_char() == '$' => {
+                // A `$` with nothing after it in the matcher is the **`$` token
+                // itself**, not an unfinished metavariable: rustc's matcher reads a
+                // lone `$` as a literal, and `syn`'s `Token!` writes `[$] => {
+                // $crate::token::Dollar }` among its arms. Refusing the definition
+                // for that one arm refused all 158 of the crate's `Token![…]` field
+                // types with it.
                 let Some(next) = tokens.get(at + 1) else {
-                    return Err("a matcher ends with a `$`".to_owned());
+                    items.push(Matcher::Token(TokenTree::Punct(dollar.clone())));
+                    at += 1;
+                    continue;
                 };
                 match next {
                     TokenTree::Ident(name) => {

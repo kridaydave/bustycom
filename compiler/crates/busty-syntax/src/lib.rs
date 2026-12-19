@@ -11879,6 +11879,7 @@ impl BuiltinExpansion {
                 items[at].scope = Some(self.written_scope());
             }
             self.context = items[at].scope.clone();
+            self.expand_item_field_types(&mut items[at], diags);
             match items[at].kind {
                 ItemKind::MacroDef => {
                     let item = items[at].clone();
@@ -11910,13 +11911,27 @@ impl BuiltinExpansion {
                         at += count;
                         continue;
                     }
-                    let made = self.expand_item(&item, diags, depth, dir, mod_dir);
+                    let mut made = self.expand_item(&item, diags, depth, dir, mod_dir);
+                    // An item a macro *wrote* has its types expanded here, under the
+                    // scope the call was made in: `syn` declares every syntax node with
+                    // `ast_struct!`, so its 158 `Token![…]` field types are all inside
+                    // expansions, and a pass over the written items alone would see
+                    // none of them.
+                    for written in &mut made {
+                        self.expand_item_field_types(written, diags);
+                    }
                     let count = made.len();
                     // The call is replaced by what it wrote, in the place it was
                     // written: an item-level macro inside a module produces items
                     // inside that module.
                     items.splice(at..=at, made);
-                    at += count;
+                    // The spliced items are visited by this same walk rather than
+                    // skipped: `syn`'s `ast_enum_of_structs!` writes `ast_struct!`
+                    // calls, whose own expansions are where the `Token![…]` field
+                    // types finally appear. Re-visiting is safe — an expanded item is
+                    // no longer a call — and the engine's expansion limits bound a
+                    // macro that writes itself.
+                    let _ = count;
                 }
                 ItemKind::Mod => {
                     // A `mod name;` whose file nothing has read yet — one a macro
@@ -12128,6 +12143,86 @@ fn module_dir_of(path: &std::path::Path) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(feature = "syn-frontend")]
+impl BuiltinExpansion {
+    /// A field written with a `macro_rules!` in a **type** position — `Token![#]`.
+    ///
+    /// The type grammar carries a macro invocation as the spelling it was written
+    /// with (`TySrc::Unsupported("the type `Token ! [#]`")`): an item's types are
+    /// read before any `macro_rules!` is registered and no pass expanded them, so
+    /// rustc expands the arm and this build refused the field by name. `syn` writes
+    /// 158 field types this way and they all failed together, because one arm of its
+    /// `Token!` definition had a matcher this build would not read.
+    ///
+    /// It runs **per item inside the walk**, where the item's own scope is current:
+    /// a pass over the finished tree resolves a definition written in `mod token;`
+    /// and used in `mod attr;` against whatever scope the walk ended in, which is
+    /// how the first cut covered the crate root and nothing else.
+    ///
+    /// A macro this pass cannot expand is left exactly as it was, so the refusal
+    /// that names it still fires: a wall that moves is not a wall that fell.
+    fn expand_item_field_types(&mut self, item: &mut ItemTree, diags: &mut Diags) {
+        match &mut item.data {
+            ItemData::Struct(tree) | ItemData::Union(tree) => self.expand_field_types(&mut tree.fields, diags, 0),
+            ItemData::Enum(tree) => {
+                for variant in &mut tree.variants {
+                    self.expand_field_types(&mut variant.fields, diags, 0);
+                }
+            }
+            // A parameter or a return type is the same question: `syn`'s
+            // `Token![…]` is written in `ast_struct!`'s `impl` blocks
+            // (`fn from(token__x: Token![self])`) as well as in fields.
+            ItemData::Fn(tree) => self.expand_fn_types(tree, diags),
+            ItemData::Impl(tree) => {
+                for method in &mut tree.methods {
+                    self.expand_fn_types(method, diags);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// One function's parameter and return types.
+    fn expand_fn_types(&mut self, f: &mut FnTree, diags: &mut Diags) {
+        for param in &mut f.params {
+            self.expand_one_type(&mut param.ty, param.span, diags);
+        }
+        self.expand_one_type(&mut f.ret, f.name_span, diags);
+    }
+
+    /// One written type, replaced by what the macro it names expands to.
+    fn expand_one_type(&mut self, ty: &mut TySrc, span: Span, diags: &mut Diags) {
+        let TySrc::Unsupported(text) = ty else { return };
+        // The grammar carries the refusal's own sentence, `the type `Token ! [#]``,
+        // so the type is what the backticks hold.
+        let written = match (text.find('`'), text.rfind('`')) {
+            (Some(open), Some(close)) if close > open => &text[open + 1..close],
+            _ => text.as_str(),
+        };
+        let Ok(syn::Type::Macro(invocation)) = syn::parse_str::<syn::Type>(written) else { return };
+        let Some(name) = invocation.mac.path.segments.last().map(|segment| segment.ident.to_string()) else {
+            return;
+        };
+        let Some(definition) = self.definition(&name, span).cloned() else { return };
+        let Some(expanded) = self.expand_tokens(&name, &definition, invocation.mac.tokens.clone(), span, 1, diags) else {
+            return;
+        };
+        let Ok(read_syn) = syn::parse2::<syn::Type>(expanded) else { return };
+        let read = ty_src(&read_syn, Some(&self.cfg));
+        if !matches!(read, TySrc::Unsupported(_)) {
+            *ty = read;
+        }
+    }
+
+    /// One field list: every field whose written type is a macro invocation is
+    /// replaced by the type its expansion writes.
+    fn expand_field_types(&mut self, fields: &mut [FieldTree], diags: &mut Diags, depth: usize) {
+        let _ = depth;
+        for field in fields.iter_mut() {
+            self.expand_one_type(&mut field.ty, field.span, diags);
+        }
+    }
+}
+
 impl Expand for BuiltinExpansion {
     fn expand_file(&mut self, items: &mut Vec<ItemTree>, diags: &mut Diags) {
         // Out of the engine for the walk, which takes `&mut self`, and back after:
@@ -12141,6 +12236,7 @@ impl Expand for BuiltinExpansion {
         self.expand_items(items, diags, 0, root.as_deref(), root.as_deref());
         self.root = root;
     }
+
 
     fn exported_macros(&self) -> Vec<(String, String)> {
         self.exported_bodies.clone()
