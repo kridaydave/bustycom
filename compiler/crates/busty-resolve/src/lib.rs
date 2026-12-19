@@ -1541,6 +1541,18 @@ pub struct Resolution {
     /// crate: a call to one is refused by name, because the method it would run
     /// belongs to an impl in the crate that wrote it.
     pub foreign_methods: Vec<(DefId, String, String)>,
+    /// A dependency's generic function, by the def this crate bound its **name**
+    /// to: the path a dependent spells (`libra::ident`) and the crate it came
+    /// from.
+    ///
+    /// The name binds and the call does not. `use dep::ident;` is a program rustc
+    /// runs, and the withheld table alone refused it wherever the name was
+    /// written — the one place a dependency's generic item has to be answerable,
+    /// because importing a name is not calling it. What a dependent cannot do is
+    /// *instantiate* it: no body crosses this build's image, so a value taken from
+    /// the item is refused by name and by crate, with rustc's own answer for the
+    /// shape that gets there.
+    pub generic_fns: Vec<(DefId, String, String)>,
     /// The impls a dependency's image carries with none of their methods, for the
     /// same reason: the only row that could name one is in the other crate.
     pub foreign_impl_heads: Vec<ForeignImplHead>,
@@ -2250,6 +2262,13 @@ impl Resolution {
         self.foreign_methods.iter().find_map(|(trait_def, method, krate)| {
             (method == name && self.trait_in_scope(store, *trait_def, from)).then_some((*trait_def, krate.as_str()))
         })
+    }
+
+    /// The path and crate of a generic function of a dependency, when `def` is one
+    /// this crate bound a name to: a value read from it cannot be instantiated,
+    /// because the image carries no body for a generic item.
+    pub fn generic_fn(&self, def: DefId) -> Option<(&str, &str)> {
+        self.generic_fns.iter().find(|(seen, _, _)| *seen == def).map(|(_, path, krate)| (path.as_str(), krate.as_str()))
     }
 
     /// Record that this crate's spliced surface left `omitted` out: each entry is a
@@ -10216,6 +10235,39 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 None => withheld.push((item.path.clone(), busty_meta::MetaShape::Foreign)),
             }
         }
+        // A generic function's **name** binds, and nothing else about it does.
+        //
+        // `withheld … generic` is refused wherever the name is written, which
+        // refuses `use dep::ident;` — a program rustc runs, and the one shape a
+        // crate meets without ever calling the item (a crate that re-exports a
+        // dependency's generic function fails to compile for a reason that has
+        // nothing to do with what it does). So the name is bound in the value
+        // namespace and the item is remembered: a value taken from it is refused by
+        // name and by crate, because no body crosses this build's image and an
+        // instantiation has nothing to compile.
+        //
+        // Only a path whose module this image **carries** is bound — the crate root,
+        // or a public `mod` record. `Wrap::make` is a withheld method and `Wrap` is a
+        // type, so creating a module for it would shadow the type in the namespace
+        // the path walk uses, which is a wrong answer in place of a refusal.
+        for item in krate.opaque.iter().filter(|item| item.shape == busty_meta::MetaShape::Generic) {
+            let Some((module_path, name)) = split_item_path(&item.path) else { continue };
+            let Some(module) = carried_module(store, res, root, &module_path) else { continue };
+            let kind = store.defs.get(res.modules.modules[module as usize].def.unwrap_or(0) as usize).map(|row| row.kind);
+            let _ = kind;
+            if res.child(store, module, name).is_some() {
+                continue;
+            }
+            let def = push_extern_def(store, name, def_kind::FN);
+            res.modules.modules[module as usize].values.push(Name {
+                name: store.intern_str(name),
+                def,
+                vis: Vis::Public,
+                imported: false,
+                owner: None,
+            });
+            res.generic_fns.push((def, format!("{}::{}", krate.name, item.path), krate.name.clone()));
+        }
         res.extern_images.push(ExternImage {
             krate: krate.name.clone(),
             root,
@@ -10223,6 +10275,17 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             macros: krate.macros.iter().map(|mac| (mac.name.clone(), !mac.body.is_empty())).collect(),
         });
     }
+}
+
+/// The module a path names, when this image already carries every segment of it.
+/// `None` is a path whose head is a type rather than a module — `Wrap::make` — which
+/// a caller must not turn into a module.
+fn carried_module(store: &Store, res: &Resolution, root: ModuleId, segments: &[String]) -> Option<ModuleId> {
+    let mut at = root;
+    for segment in segments {
+        at = res.child(store, at, segment)?.module;
+    }
+    Some(at)
 }
 
 /// Bind one dependency's public re-exports: `pub use crate::ser::Serialize` in
@@ -13247,6 +13310,7 @@ pub fn register(
         self_aliases: Vec::new(),
         reexport_roots: Vec::new(),
         foreign_methods: Vec::new(),
+        generic_fns: Vec::new(),
         foreign_impl_heads: Vec::new(),
         ambiguous: Vec::new(),
         glob_variants: Vec::new(),

@@ -15200,6 +15200,22 @@ self.is_place(base)
                     return false;
                 }
             }
+            // A name bound to a dependency's generic function is refused by name
+            // here, before the generic sentence about a function item: the item is
+            // generic and the *body* is what this build does not have, which is a
+            // different fact from where type arguments are settled.
+            if let Some(def) = checker.try_value_path(callee, at) {
+                if let Some((path, krate)) = checker.res.generic_fn(def).map(|(path, krate)| (path.to_owned(), krate.to_owned())) {
+                    refusal(
+                        checker.diags,
+                        at,
+                        &format!(
+                            "`{path}` is a generic function `{krate}` declares, and this build's metadata carries no body for a dependency's generic item, so the instantiation a written type argument names"
+                        ),
+                    );
+                    return false;
+                }
+            }
             let written = type_args.iter().map(TySrc::describe).collect::<Vec<_>>().join(", ");
             checker.diags.error(
                 Code::UNSUPPORTED,
@@ -16244,6 +16260,20 @@ self.is_place(base)
         }
         if a_value_path_may_carry_them {
             if let Some(def) = self.try_value_path(segments, span) {
+                // A name bound to a dependency's generic function: the arity
+                // question has no answer here — the image carries the item's
+                // *name* and no parameters, because no body crosses — so the
+                // refusal says that instead of "takes 0 generic arguments".
+                if let Some((path, krate)) = self.res.generic_fn(def).map(|(path, krate)| (path.to_owned(), krate.to_owned())) {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "`{path}` is a generic function `{krate}` declares, and this build's metadata carries no body for a dependency's generic item, so the instantiation a written type argument names"
+                        ),
+                    );
+                    return Err(());
+                }
                 if self.res.adt(def).is_none() && self.res.sig(def).is_some() {
                     if self.res.params(def).is_empty() {
                         self.diags.error(
@@ -43345,6 +43375,16 @@ self.function_item_of(segments)
                                     let kind = TExprKind::Struct { def: value, variant: Some(0), inst, fields: Vec::new() };
                                     return Ok(TExpr { ty, span, kind });
                                 }
+                            }
+                            if let Some((path, krate)) = self.res.generic_fn(value).map(|(path, krate)| (path.to_owned(), krate.to_owned())) {
+                                refusal(
+                                    self.diags,
+                                    span,
+                                    &format!(
+                                        "`{path}` is a generic function `{krate}` declares, and this build's metadata carries no body for a dependency's generic item, so a call to it — or a value taken from it —"
+                                    ),
+                                );
+                                return Err(());
                             }
                             refusal(self.diags, span, &format!("using `{written}` as a value (a function pointer)"));
                             return Err(());

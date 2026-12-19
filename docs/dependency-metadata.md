@@ -468,16 +468,24 @@ The reason is the pipeline, and three measurements pin it:
   cannot be named in this one.
 
 So the record is withheld by shape (`withheld … generic`) and a call is refused
-naming the item, which is the honest answer while no body crosses. The cost of that
-choice is measured and stated rather than hidden: a record withheld is refused
-wherever the name is written, so a dependent that only **imports** a dependency's
-generic function — `use dep::ident;` with no call — is refused for a program rustc
-runs, and a call with the wrong number of arguments is told the item is generic
-rather than how many parameters it declares. The alternative, carrying the item's
-name and arity and refusing at the instantiation, is measured in
-`handoffs/BUST-900-cross-crate-generic-bodies.md` (captain's drive) together with the
-design that would let a body cross; it is a format decision, and this paragraph is
-what the format does today.
+naming the item, which is the honest answer while no body crosses.
+
+**The name still binds.** A withheld record is refused wherever it is written, and
+`use dep::ident;` is a program rustc runs — a crate that re-exports a dependency's
+generic function failed to compile for a reason unrelated to anything it does. So a
+withheld `generic` name whose module this image carries is bound in the value
+namespace, and the *value* is what is refused: a call, a turbofish instantiation, or
+the item taken as a function pointer, each naming the item and the crate it came
+from. A path whose head is a **type** rather than a module (`Wrap::make`) is left
+withheld, because a module created for it would shadow the type in the namespace the
+path walk reads — a wrong answer in place of a refusal.
+
+What remains untraded is arity: the image carries no parameter list for a function
+it withholds, so a call with the wrong number of arguments is told the item is
+generic rather than how many parameters it declares. Carrying the item's name and
+arity and refusing at the instantiation is measured in
+`handoffs/BUST-900-cross-crate-generic-bodies.md` (captain's drive), together with
+the design that would let a body cross.
 
 A diagnostic never quotes the placeholder. `Ty::Param` and `Ty::ParamRef` render as
 `{type parameter}` when nothing tells them a name, and that token reached a user's
