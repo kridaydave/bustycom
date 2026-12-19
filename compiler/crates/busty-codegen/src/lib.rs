@@ -6070,10 +6070,10 @@ pub(crate) struct TempCounter {
     /// execution of an enclosing loop and grow the frame each turn.
     scratch: Vec<String>,
     /// The stem these names take. A function body uses `t`, and a helper the
-    /// emitter writes beside it — the unwind cleanup — takes a stem of its own,
-    /// because the store-width check reads the module as text: two `%t7`s in one
-    /// module, one a field of a four-byte struct and one a pointer to a word, make
-    /// a legitimately wide store look like a store into the field.
+    /// emitter writes beside it — the unwind cleanup, a glue — takes a stem of
+    /// its own, because a name says nothing about which body minted it: `%t7` is
+    /// a field of a four-byte struct in one body and a pointer to a word in the
+    /// next, and a reader comparing two dumps by name is reading two variables.
     stem: &'static str,
 }
 
@@ -6177,11 +6177,22 @@ fn allocation_count_offset(item: &CodegenItem<'_>, value: Ty) -> u64 {
     size_of(item, value).next_multiple_of(8)
 }
 
-/// How far into an `Rc`'s allocation the strong and weak counts sit: the strong
+/// How far into an `Arc`'s allocation the strong and weak counts sit: the strong
 /// count past the value at a multiple of eight, the weak count in the word after
 /// it. Two words, so a `Weak` outliving the last `Rc` keeps the block — and the
 /// value's own glue has already run by then.
+///
+/// Only a site about to *write* a block may call this: it answers the layout of a
+/// value the module measures, and a handle over an object does not name that value
+/// any more. Every operation on a block already built asks [`count_offsets`],
+/// which reads the size out of the table the handle carries — this one answers
+/// zero for an object payload, which puts both counts in the value's own first
+/// word. That is what `Rc::clone` over a `dyn` payload used to do.
 fn refcount_offsets(item: &CodegenItem<'_>, value: Ty) -> (u64, u64) {
+    debug_assert!(
+        !matches!(value, Ty::DynPointee { .. }),
+        "an object payload's size is in the table its handle carries, not in its type"
+    );
     let strong_at = allocation_count_offset(item, value);
     (strong_at, strong_at + 8)
 }
@@ -6222,15 +6233,55 @@ fn count_offsets(
 /// sits beside the handle's block address, so `pointer` is the handle's own
 /// address. Slot 0 is the dropper, slot 1 the size, slot 2 the value's destructor.
 fn table_slot(pointer: &str, slot: u64, temps: &mut TempCounter, ir: &mut String) -> String {
-    let at = temps.next();
-    ir.push_str(&format!("  %{at} = getelementptr i8, ptr {pointer}, i64 8\n"));
-    let table = temps.next();
-    irwrite::load_ty(ir, &table, "ptr", &irwrite::ssa(&at));
+    let table = table_word(pointer, temps, ir);
     let entry = temps.next();
     ir.push_str(&format!("  %{entry} = getelementptr ptr, ptr %{table}, i64 {slot}\n"));
     let value = temps.next();
     irwrite::load_ty(ir, &value, "ptr", &irwrite::ssa(&entry));
     value
+}
+
+/// The table a handle carries, as its second word holds it. A handle over an
+/// object is the pair `{data, table}`; a handle over a type the module measures
+/// has no second word and never asks for one.
+fn table_word(pointer: &str, temps: &mut TempCounter, ir: &mut String) -> String {
+    let at = temps.next();
+    ir.push_str(&format!("  %{at} = getelementptr i8, ptr {pointer}, i64 8\n"));
+    let table = temps.next();
+    irwrite::load_ty(ir, &table, "ptr", &irwrite::ssa(&at));
+    table
+}
+
+/// One counted handle's value, from the block address it holds: a handle over an
+/// object is two words, and the second one is the table its counts and its
+/// destructor are found through. A `downgrade` or an `upgrade` that rebuilt the
+/// pair with the data word alone would hand back a handle nothing can count.
+fn handle_value(
+    handle_ty: &str,
+    block: &str,
+    value_ty: Ty,
+    pointer: &str,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> String {
+    if !matches!(value_ty, Ty::DynPointee { .. }) {
+        let word = temps.next();
+        ir.push_str(&format!("  %{word} = insertvalue {handle_ty} undef, ptr {block}, 0\n"));
+        return word;
+    }
+    // A handle over an object holds the pair `{ data, table }` in its one field, so
+    // the second word is the table the counts and the destructor are found through
+    // — `handle_ty` is that field's struct, one word wide otherwise.
+    let pair = temps.next();
+    ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, ptr }} undef, ptr {block}, 0\n"));
+    let table = table_word(pointer, temps, ir);
+    let filled_pair = temps.next();
+    ir.push_str(&format!("  %{filled_pair} = insertvalue {{ ptr, ptr }} %{pair}, ptr %{table}, 1\n"));
+    let word = temps.next();
+    ir.push_str(&format!(
+        "  %{word} = insertvalue {handle_ty} undef, {{ ptr, ptr }} %{filled_pair}, 0\n"
+    ));
+    word
 }
 
 /// The object a counted handle's block holds, released through the table the
@@ -6261,12 +6312,10 @@ fn emit_refcount_release(
     let block = temps.next();
     irwrite::load_ty(ir, &block, "ptr", &pointer);
     if kind == busty_store::BuiltinKind::Weak {
-        // A `Weak` is `impl<T>` for a sized `T`, so its block's value is one the
-        // module measures and the offset is a literal — there is no table to read
-        // one from, which is also why a `Weak::new`'s null block is safe to test
-        // before anything is loaded.
-        let weak_at = refcount_offsets(item, value_ty).1;
-        // A `Weak::new` block is null and owns no count.
+        // A `Weak::new` block is null and owns no count. The count's address is
+        // computed past that test, because a `Weak` over an object carries the
+        // table its block's size is in — and a `Weak::new` carries no table word
+        // to read one from.
         let none = temps.label();
         let dec = temps.label();
         let done = temps.label();
@@ -6274,6 +6323,7 @@ fn emit_refcount_release(
         ir.push_str(&format!("  %{nil} = icmp eq ptr %{block}, null\n"));
         ir.push_str(&format!("  br i1 %{nil}, label %{none}, label %{dec}\n"));
         ir.push_str(&format!("{dec}:\n"));
+        let (_, weak_at) = count_offsets(item, value_ty, &pointer, temps, ir);
         let slot = temps.next();
         let previous = temps.next();
         let last = temps.next();
@@ -7697,15 +7747,15 @@ fn intrinsic_call(
         }
         "__busty_arc_clone" => {
             let (this, this_ty) = argument(0, temps, ir)?;
+            let value_ty = arc_value_ty(item, this_ty);
+            let arc_ty = item.llvm(item.mir.ret);
+            let (count_at, _) = count_offsets(item, value_ty, &this, temps, ir);
             let block = temps.next();
             let count = temps.next();
-            let arc = temps.next();
-            let arc_ty = item.llvm(item.mir.ret);
-            let count_at = allocation_count_offset(item, arc_value_ty(item, this_ty));
             irwrite::load_ty(ir, &block, "ptr", &this);
             ir.push_str(&format!("  %{count} = getelementptr i8, ptr %{block}, i64 {count_at}\n"));
             ir.push_str(&format!("  atomicrmw add ptr %{count}, i64 1 seq_cst\n"));
-            ir.push_str(&format!("  %{arc} = insertvalue {arc_ty} undef, ptr %{block}, 0\n"));
+            let arc = handle_value(&arc_ty, &irwrite::ssa(&block), value_ty, &this, temps, ir);
             store_result(ir, &arc_ty, &irwrite::ssa(&arc));
         }
         "__busty_arc_strong_count" => {
@@ -7713,7 +7763,7 @@ fn intrinsic_call(
             let block = temps.next();
             let slot = temps.next();
             let count = temps.next();
-            let count_at = allocation_count_offset(item, arc_value_ty(item, this_ty));
+            let (count_at, _) = count_offsets(item, arc_value_ty(item, this_ty), &this, temps, ir);
             irwrite::load_ty(ir, &block, "ptr", &this);
             ir.push_str(&format!("  %{slot} = getelementptr i8, ptr %{block}, i64 {count_at}\n"));
             ir.push_str(&format!("  %{count} = load atomic i64, ptr %{slot} seq_cst, align 8\n"));
@@ -7759,7 +7809,7 @@ fn intrinsic_call(
             let (this, this_ty) = argument(0, temps, ir)?;
             let value_ty = arc_value_ty(item, this_ty);
             let rc_ty = item.llvm(item.mir.ret);
-            let (strong_at, _) = refcount_offsets(item, value_ty);
+            let (strong_at, _) = count_offsets(item, value_ty, &this, temps, ir);
             let block = temps.next();
             let slot = temps.next();
             let previous = temps.next();
@@ -7770,17 +7820,23 @@ fn intrinsic_call(
             irwrite::load_ty(ir, &previous, "i64", &irwrite::ssa(&slot));
             ir.push_str(&format!("  %{next} = add i64 %{previous}, 1\n"));
             ir.push_str(&format!("  store i64 %{next}, ptr %{slot}, align 8\n"));
-            ir.push_str(&format!("  %{rc} = insertvalue {rc_ty} undef, ptr %{block}, 0\n"));
+            let rc = handle_value(&rc_ty, &irwrite::ssa(&block), value_ty, &this, temps, ir);
             store_result(ir, &rc_ty, &irwrite::ssa(&rc));
         }
         "__busty_rc_strong_count" | "__busty_weak_strong_count" => {
             let (this, this_ty) = argument(0, temps, ir)?;
             let value_ty = arc_value_ty(item, this_ty);
-            let (strong_at, _) = refcount_offsets(item, value_ty);
             let block = temps.next();
             irwrite::load_ty(ir, &block, "ptr", &this);
-            let count = temps.next();
-            ir.push_str(&format!("  %{count} = getelementptr i8, ptr %{block}, i64 {strong_at}\n"));
+            // The count's address is computed where the block is known to be a
+            // block: a `Weak::new` has no table word for a `dyn` payload to read
+            // its size from, so computing it before the null test would load one.
+            let count_slot = |temps: &mut TempCounter, ir: &mut String| -> String {
+                let (strong_at, _) = count_offsets(item, value_ty, &this, temps, ir);
+                let count = temps.next();
+                ir.push_str(&format!("  %{count} = getelementptr i8, ptr %{block}, i64 {strong_at}\n"));
+                count
+            };
             if name == "__busty_weak_strong_count" {
                 // A `Weak::new` holds no block and no count.
                 let zero = temps.label();
@@ -7793,12 +7849,14 @@ fn intrinsic_call(
                 ir.push_str(&format!("  store i64 0, ptr %l{}\n", dest.0));
                 ir.push_str(&format!("  br label %{done}\n"));
                 ir.push_str(&format!("{load}:\n"));
+                let count = count_slot(temps, ir);
                 let value = temps.next();
                 irwrite::load_ty(ir, &value, "i64", &irwrite::ssa(&count));
                 ir.push_str(&format!("  store i64 %{value}, ptr %l{}\n", dest.0));
                 ir.push_str(&format!("  br label %{done}\n"));
                 ir.push_str(&format!("{done}:\n"));
             } else {
+                let count = count_slot(temps, ir);
                 let value = temps.next();
                 irwrite::load_ty(ir, &value, "i64", &irwrite::ssa(&count));
                 store_result(ir, "i64", &irwrite::ssa(&value));
@@ -7810,7 +7868,6 @@ fn intrinsic_call(
         "__busty_rc_weak_count" | "__busty_arc_weak_count" | "__busty_weak_weak_count" => {
             let (this, this_ty) = argument(0, temps, ir)?;
             let value_ty = arc_value_ty(item, this_ty);
-            let (strong_at, weak_at) = refcount_offsets(item, value_ty);
             let block = temps.next();
             irwrite::load_ty(ir, &block, "ptr", &this);
             let zero = temps.next();
@@ -7822,6 +7879,7 @@ fn intrinsic_call(
                 ir.push_str(&format!("  br i1 %{nil}, label %{count}, label %{count}_live\n"));
                 ir.push_str(&format!("{count}_live:\n"));
             }
+            let (strong_at, weak_at) = count_offsets(item, value_ty, &this, temps, ir);
             let strong_slot = temps.next();
             let strong = temps.next();
             let weak_slot = temps.next();
@@ -7848,12 +7906,11 @@ fn intrinsic_call(
             let (this, this_ty) = argument(0, temps, ir)?;
             let value_ty = arc_value_ty(item, this_ty);
             let weak_ty = item.llvm(item.mir.ret);
-            let (_, weak_at) = refcount_offsets(item, value_ty);
+            let (_, weak_at) = count_offsets(item, value_ty, &this, temps, ir);
             let block = temps.next();
             let slot = temps.next();
             let previous = temps.next();
             let next = temps.next();
-            let weak = temps.next();
             irwrite::load_ty(ir, &block, "ptr", &this);
             ir.push_str(&format!("  %{slot} = getelementptr i8, ptr %{block}, i64 {weak_at}\n"));
             if name == "__busty_arc_downgrade" {
@@ -7865,7 +7922,7 @@ fn intrinsic_call(
                 ir.push_str(&format!("  %{next} = add i64 %{previous}, 1\n"));
                 ir.push_str(&format!("  store i64 %{next}, ptr %{slot}, align 8\n"));
             }
-            ir.push_str(&format!("  %{weak} = insertvalue {weak_ty} undef, ptr %{block}, 0\n"));
+            let weak = handle_value(&weak_ty, &irwrite::ssa(&block), value_ty, &this, temps, ir);
             store_result(ir, &weak_ty, &irwrite::ssa(&weak));
         }
         "__busty_rc_ptr_eq" => {
@@ -7897,7 +7954,6 @@ fn intrinsic_call(
         "__busty_weak_upgrade" => {
             let (this, this_ty) = argument(0, temps, ir)?;
             let value_ty = arc_value_ty(item, this_ty);
-            let (strong_at, _) = refcount_offsets(item, value_ty);
             let parts = option_parts(item, "Weak::upgrade")?;
             let option_ty = parts.ty.clone();
             let block = temps.next();
@@ -7910,6 +7966,9 @@ fn intrinsic_call(
             ir.push_str(&format!("  %{nil} = icmp eq ptr %{block}, null\n"));
             ir.push_str(&format!("  br i1 %{nil}, label %{none}, label %{check}\n"));
             ir.push_str(&format!("{check}:\n"));
+            // A `Weak::new` has no table word, so the count's address is computed
+            // past the null test: a `dyn` payload's size is only in the table.
+            let (strong_at, _) = count_offsets(item, value_ty, &this, temps, ir);
             let count = temps.next();
             let strong = temps.next();
             let zero = temps.next();
@@ -7926,8 +7985,7 @@ fn intrinsic_call(
             ir.push_str(&format!("  atomicrmw sub ptr %{count}, i64 1 seq_cst\n"));
             ir.push_str(&format!("  br label %{none}\n"));
             ir.push_str(&format!("{some_label}:\n"));
-            let rc = temps.next();
-            ir.push_str(&format!("  %{rc} = insertvalue {} undef, ptr %{block}, 0\n", parts.member));
+            let rc = handle_value(&parts.member, &irwrite::ssa(&block), value_ty, &this, temps, ir);
             let value = option_build(item, ir, temps, &parts, Some(&irwrite::ssa(&rc)));
             ir.push_str(&format!("  store {option_ty} {value}, ptr %l{}\n", dest.0));
             ir.push_str(&format!("  br label %{done}\n"));
@@ -7946,7 +8004,7 @@ fn intrinsic_call(
         "__busty_rc_get_mut" | "__busty_arc_get_mut" => {
             let (this, this_ty) = argument(0, temps, ir)?;
             let value_ty = arc_value_ty(item, this_ty);
-            let (strong_at, weak_at) = refcount_offsets(item, value_ty);
+            let (strong_at, weak_at) = count_offsets(item, value_ty, &this, temps, ir);
             let parts = option_parts(item, name)?;
             let option_ty = parts.ty.clone();
             let block = temps.next();

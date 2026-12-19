@@ -45,6 +45,14 @@ and every field in them is read positionally — a record's field count is part 
 the version, which is why adding one is a `BUSTYMETA` bump and never a quiet
 trailing field.
 
+A bump also moves `bustc -vV`, which carries `metadata-format: BUSTYMETA<N>` beside
+the two `runtime:` lines. That line is not documentation: cargo hashes the
+compiler's `-vV` into the fingerprint of everything it builds, so the bump makes
+cargo rebuild every dependency itself, with a new artifact name. A bump that left
+`-vV` byte-identical would be invisible to cargo — the dependency would keep its
+older image, the reader would refuse it with `rebuild the dependency`, and
+`cargo build` would report `Finished` with that image still in place.
+
 A field is `+name=type` for a public field and `-name=type` for a private one,
 joined by `|`: none of `+ - = |` occurs in the type grammar, so a field's type
 (`[i64; 4]`, `geo::Point`, `Vec<u8>`) can never be split inside itself.
@@ -202,7 +210,17 @@ names an item the **compiler ships**: the image cannot carry that declaration, b
 every crate this build compiles is spliced with the same surface, so the record
 carries the absolute path and the dependent walks it in its own tree. That is what
 makes a dependency's `pub use std::result::Result` nameable through the crate that
-re-exported it — serde_core's `__private::Result` is exactly that spelling. A `macro` record is a `#[macro_export]`
+re-exported it — serde_core's `__private::Result` is exactly that spelling.
+
+A `reexport-crate` record is the same shape one rung up: `pub use quote;` gives a
+**whole crate root** a path in this crate's surface (`syn` writes it inside
+`pub mod __private`), and the root is another crate's, so no path in this image
+reaches it. The record carries the crate's name, and the dependent resolves the
+path to that crate — its own `--extern` image when cargo handed it over, and
+otherwise the archive this crate was linked against (the image's `link` records say
+which one, and the reader finds it in the `-L` paths). A re-exported crate the
+dependent cannot find at all is `withheld … foreign`, never a name that resolves to
+a module of the dependent's own. A `macro` record is a `#[macro_export]`
 name and nothing else, because a macro's tokens are not a type or an item.
 
 A `withheld` record is the opposite of a carried item: a public name the crate

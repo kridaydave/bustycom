@@ -3,32 +3,32 @@
   "interface": "cargo build with RUSTC naming bustc, then run both binaries",
   "subject": {
     "corpus": "conformance/corpus",
-    "cases": 2402,
-    "sha256": "86f38162deb18b49913d33cad7ee7a7f4d8f289626e6a91d1364b4b2977c8ae3"
+    "cases": 2416,
+    "sha256": "d2d6f14e21011b20a656e778ce8765c8591ee6f8181ca4eea9769051b217245b"
   },
   "compilers": {
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
     "bustc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustc_sha256": "f23eb8fbb7556958"
+    "bustc_sha256": "0a51dc2b33f8a3f1"
   },
-  "host": "runnervmdxvd2",
+  "host": "ip-10-0-128-165",
   "binary": {
     "path": "compiler/target/debug/bustc",
-    "md5": "72035079ed8b5a6b4bd3a44971c439a7",
-    "written": "2026-12-18T19:17:02Z",
-    "newest_source": "2026-12-18T19:16:49Z",
+    "md5": "e467f7ab035758d1b4fa4ad41127c5c2",
+    "written": "2026-12-18T23:54:22Z",
+    "newest_source": "2026-12-18T23:53:54Z",
     "stale": false
   },
-  "measured_at": "2026-12-18T19:35:28Z",
-  "run_s": 1091.3,
+  "measured_at": "2026-12-19T00:07:54Z",
+  "run_s": 807.2,
   "totals": {
-    "cases": 2402,
-    "passed": 2300,
-    "refused": 102,
+    "cases": 2416,
+    "passed": 2310,
+    "refused": 106,
     "failed": 0,
-    "passed_behaviour": 1795,
-    "passed_diagnostic": 505,
+    "passed_behaviour": 1803,
+    "passed_diagnostic": 507,
     "passed_promoted": 0
   },
   "categories": [
@@ -62,9 +62,9 @@
     },
     {
       "category": "collections",
-      "cases": 33,
+      "cases": 41,
       "passed": 29,
-      "refused": 4,
+      "refused": 12,
       "failed": 0
     },
     {
@@ -76,9 +76,9 @@
     },
     {
       "category": "errors",
-      "cases": 303,
-      "passed": 287,
-      "refused": 16,
+      "cases": 305,
+      "passed": 293,
+      "refused": 12,
       "failed": 0
     },
     {
@@ -104,8 +104,8 @@
     },
     {
       "category": "items",
-      "cases": 659,
-      "passed": 632,
+      "cases": 660,
+      "passed": 633,
       "refused": 27,
       "failed": 0
     },
@@ -160,15 +160,15 @@
     },
     {
       "category": "slice",
-      "cases": 30,
-      "passed": 30,
+      "cases": 31,
+      "passed": 31,
       "refused": 0,
       "failed": 0
     },
     {
       "category": "str",
-      "cases": 71,
-      "passed": 70,
+      "cases": 73,
+      "passed": 72,
       "refused": 1,
       "failed": 0
     },
@@ -1994,6 +1994,110 @@
       }
     },
     {
+      "case": "conformance/corpus/collections/btree_map_option_text_value_refused.rs",
+      "category": "collections",
+      "kind": "refuse",
+      "verdict": "refused",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "1\n",
+        "stdout_sha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+        "exit": 0
+      },
+      "busty": {
+        "status": "refused",
+        "code": "BUSTY002",
+        "codes": [
+          "BUSTY002"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "refusal": "BUSTY002",
+      "refusal_message": "a `BTreeMap` of `Option<String>` values (a value that owns a buffer needs element glue this build does not have) is not implemented in this build"
+    },
+    {
+      "case": "conformance/corpus/collections/btree_map_owned_key_text_value_refused.rs",
+      "category": "collections",
+      "kind": "refuse",
+      "verdict": "refused",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "1\n",
+        "stdout_sha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+        "exit": 0
+      },
+      "busty": {
+        "status": "refused",
+        "code": "BUSTY002",
+        "codes": [
+          "BUSTY002"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "refusal": "BUSTY002",
+      "refusal_message": "a `BTreeMap` of `String` values (a value that owns a buffer needs element glue this build does not have) is not implemented in this build"
+    },
+    {
+      "case": "conformance/corpus/collections/btree_map_projection_text_value_refused.rs",
+      "category": "collections",
+      "kind": "refuse",
+      "verdict": "refused",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "1\n",
+        "stdout_sha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+        "exit": 0
+      },
+      "busty": {
+        "status": "refused",
+        "code": "BUSTY002",
+        "codes": [
+          "BUSTY002"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "refusal": "BUSTY002",
+      "refusal_message": "a `BTreeMap` of `String` values (a value that owns a buffer needs element glue this build does not have) is not implemented in this build"
+    },
+    {
+      "case": "conformance/corpus/collections/btree_map_text_value_refused.rs",
+      "category": "collections",
+      "kind": "refuse",
+      "verdict": "refused",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "1\n",
+        "stdout_sha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+        "exit": 0
+      },
+      "busty": {
+        "status": "refused",
+        "code": "BUSTY002",
+        "codes": [
+          "BUSTY002"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "refusal": "BUSTY002",
+      "refusal_message": "a `BTreeMap` of `String` values (a value that owns a buffer needs element glue this build does not have) is not implemented in this build"
+    },
+    {
       "case": "conformance/corpus/collections/btree_map_values_mut_writes_back.rs",
       "category": "collections",
       "kind": "pass",
@@ -2038,6 +2142,32 @@
       }
     },
     {
+      "case": "conformance/corpus/collections/btree_map_vec_text_value_refused.rs",
+      "category": "collections",
+      "kind": "refuse",
+      "verdict": "refused",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "1\n",
+        "stdout_sha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+        "exit": 0
+      },
+      "busty": {
+        "status": "refused",
+        "code": "BUSTY002",
+        "codes": [
+          "BUSTY002"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "refusal": "BUSTY002",
+      "refusal_message": "a `BTreeMap` of `Vec<String>` values (a value that owns a buffer needs element glue this build does not have) is not implemented in this build"
+    },
+    {
       "case": "conformance/corpus/collections/btree_new_entry_settles_both.rs",
       "category": "collections",
       "kind": "pass",
@@ -2080,6 +2210,32 @@
         "stdout_sha256": "b14b6243c30d5e21c38561326cf2554f1117327a089c5e8434c0dd44018a50ef",
         "exit": 0
       }
+    },
+    {
+      "case": "conformance/corpus/collections/btree_new_open_text_value_refused.rs",
+      "category": "collections",
+      "kind": "refuse",
+      "verdict": "refused",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "1\n",
+        "stdout_sha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+        "exit": 0
+      },
+      "busty": {
+        "status": "refused",
+        "code": "BUSTY002",
+        "codes": [
+          "BUSTY002"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "refusal": "BUSTY002",
+      "refusal_message": "a `BTreeMap` of `String` values (a value that owns a buffer needs element glue this build does not have) is not implemented in this build"
     },
     {
       "case": "conformance/corpus/collections/btree_new_settled_by_a_later_binding.rs",
@@ -2348,6 +2504,32 @@
       }
     },
     {
+      "case": "conformance/corpus/collections/hash_map_text_value_refused.rs",
+      "category": "collections",
+      "kind": "refuse",
+      "verdict": "refused",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "1\n",
+        "stdout_sha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+        "exit": 0
+      },
+      "busty": {
+        "status": "refused",
+        "code": "BUSTY002",
+        "codes": [
+          "BUSTY002"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "refusal": "BUSTY002",
+      "refusal_message": "a `HashMap` of `String` values (a value that owns a buffer needs element glue this build does not have) is not implemented in this build"
+    },
+    {
       "case": "conformance/corpus/collections/hash_new_entry_settles_both.rs",
       "category": "collections",
       "kind": "pass",
@@ -2390,6 +2572,32 @@
         "stdout_sha256": "b14b6243c30d5e21c38561326cf2554f1117327a089c5e8434c0dd44018a50ef",
         "exit": 0
       }
+    },
+    {
+      "case": "conformance/corpus/collections/hash_new_open_text_value_refused.rs",
+      "category": "collections",
+      "kind": "refuse",
+      "verdict": "refused",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "1\n",
+        "stdout_sha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+        "exit": 0
+      },
+      "busty": {
+        "status": "refused",
+        "code": "BUSTY002",
+        "codes": [
+          "BUSTY002"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "refusal": "BUSTY002",
+      "refusal_message": "a `HashMap` of `String` values (a value that owns a buffer needs element glue this build does not have) is not implemented in this build"
     },
     {
       "case": "conformance/corpus/collections/hash_new_padded_key_refused.rs",
@@ -15357,8 +15565,8 @@
     {
       "case": "conformance/corpus/errors/slice_compare_char_refused.rs",
       "category": "errors",
-      "kind": "refuse",
-      "verdict": "refused",
+      "kind": "pass",
+      "verdict": "passed",
       "rustc": {
         "status": "ran",
         "code": null,
@@ -15368,23 +15576,19 @@
         "exit": 0
       },
       "busty": {
-        "status": "refused",
-        "code": "BUSTY002",
-        "codes": [
-          "BUSTY002"
-        ],
-        "stdout": null,
-        "stdout_sha256": null,
-        "exit": null
-      },
-      "refusal": "BUSTY002",
-      "refusal_message": "a comparison of slices whose element is wider than a byte (`&[char]`) is not implemented in this build"
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "false\n",
+        "stdout_sha256": "2ed27c1421e6928dbe13dbfdb5c59e1045b30341fe7ebe05700006bc5ac572c0",
+        "exit": 0
+      }
     },
     {
       "case": "conformance/corpus/errors/slice_compare_i32_prefix_refused.rs",
       "category": "errors",
-      "kind": "refuse",
-      "verdict": "refused",
+      "kind": "pass",
+      "verdict": "passed",
       "rustc": {
         "status": "ran",
         "code": null,
@@ -15394,23 +15598,19 @@
         "exit": 0
       },
       "busty": {
-        "status": "refused",
-        "code": "BUSTY002",
-        "codes": [
-          "BUSTY002"
-        ],
-        "stdout": null,
-        "stdout_sha256": null,
-        "exit": null
-      },
-      "refusal": "BUSTY002",
-      "refusal_message": "a comparison of slices whose element is wider than a byte (`&[i32]`) is not implemented in this build"
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "false\n",
+        "stdout_sha256": "2ed27c1421e6928dbe13dbfdb5c59e1045b30341fe7ebe05700006bc5ac572c0",
+        "exit": 0
+      }
     },
     {
       "case": "conformance/corpus/errors/slice_compare_i32_refused.rs",
       "category": "errors",
-      "kind": "refuse",
-      "verdict": "refused",
+      "kind": "pass",
+      "verdict": "passed",
       "rustc": {
         "status": "ran",
         "code": null,
@@ -15420,23 +15620,19 @@
         "exit": 0
       },
       "busty": {
-        "status": "refused",
-        "code": "BUSTY002",
-        "codes": [
-          "BUSTY002"
-        ],
-        "stdout": null,
-        "stdout_sha256": null,
-        "exit": null
-      },
-      "refusal": "BUSTY002",
-      "refusal_message": "a comparison of slices whose element is wider than a byte (`&[i32]`) is not implemented in this build"
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "false\n",
+        "stdout_sha256": "2ed27c1421e6928dbe13dbfdb5c59e1045b30341fe7ebe05700006bc5ac572c0",
+        "exit": 0
+      }
     },
     {
       "case": "conformance/corpus/errors/slice_compare_u16_refused.rs",
       "category": "errors",
-      "kind": "refuse",
-      "verdict": "refused",
+      "kind": "pass",
+      "verdict": "passed",
       "rustc": {
         "status": "ran",
         "code": null,
@@ -15446,17 +15642,13 @@
         "exit": 0
       },
       "busty": {
-        "status": "refused",
-        "code": "BUSTY002",
-        "codes": [
-          "BUSTY002"
-        ],
-        "stdout": null,
-        "stdout_sha256": null,
-        "exit": null
-      },
-      "refusal": "BUSTY002",
-      "refusal_message": "a comparison of slices whose element is wider than a byte (`&[u16]`) is not implemented in this build"
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "false\n",
+        "stdout_sha256": "2ed27c1421e6928dbe13dbfdb5c59e1045b30341fe7ebe05700006bc5ac572c0",
+        "exit": 0
+      }
     },
     {
       "case": "conformance/corpus/errors/slice_display_unimplemented.rs",
@@ -16288,6 +16480,32 @@
       }
     },
     {
+      "case": "conformance/corpus/errors/type_args_on_a_local_as_a_receiver.rs",
+      "category": "errors",
+      "kind": "error",
+      "verdict": "passed",
+      "rustc": {
+        "status": "refused",
+        "code": "E0109",
+        "codes": [
+          "E0109"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "busty": {
+        "status": "refused",
+        "code": "E0109",
+        "codes": [
+          "E0109"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      }
+    },
+    {
       "case": "conformance/corpus/errors/type_args_on_a_local_borrowed.rs",
       "category": "errors",
       "kind": "error",
@@ -16341,6 +16559,32 @@
     },
     {
       "case": "conformance/corpus/errors/type_args_on_a_local_in_a_format_arg.rs",
+      "category": "errors",
+      "kind": "error",
+      "verdict": "passed",
+      "rustc": {
+        "status": "refused",
+        "code": "E0109",
+        "codes": [
+          "E0109"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "busty": {
+        "status": "refused",
+        "code": "E0109",
+        "codes": [
+          "E0109"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      }
+    },
+    {
+      "case": "conformance/corpus/errors/type_args_on_a_local_written.rs",
       "category": "errors",
       "kind": "error",
       "verdict": "passed",
@@ -44307,6 +44551,28 @@
       }
     },
     {
+      "case": "conformance/corpus/items/slice_scalar_order_widths.rs",
+      "category": "items",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "false false true false\nfalse true false\ntrue false\ntrue false\ntrue false\ntrue false\ntrue false false\ntrue false\ntrue true false\n",
+        "stdout_sha256": "c60da6207f7ea1ea7749bd562f295f1a27503748350a1c69e8eba07d1a2a1ef7",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "false false true false\nfalse true false\ntrue false\ntrue false\ntrue false\ntrue false\ntrue false false\ntrue false\ntrue true false\n",
+        "stdout_sha256": "c60da6207f7ea1ea7749bd562f295f1a27503748350a1c69e8eba07d1a2a1ef7",
+        "exit": 0
+      }
+    },
+    {
       "case": "conformance/corpus/items/slice_view_feeds_fmt_and_compare.rs",
       "category": "items",
       "kind": "pass",
@@ -49639,6 +49905,28 @@
       }
     },
     {
+      "case": "conformance/corpus/slice/rc_reference_len.rs",
+      "category": "slice",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "2 false 2 2 2 2 2\n",
+        "stdout_sha256": "c96811851ed9ab52a550ac6bee8df297a57f122499eec47b72d6407d6f4e6aec",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "2 false 2 2 2 2 2\n",
+        "stdout_sha256": "c96811851ed9ab52a550ac6bee8df297a57f122499eec47b72d6407d6f4e6aec",
+        "exit": 0
+      }
+    },
+    {
       "case": "conformance/corpus/slice/rc_vec_sequence_methods.rs",
       "category": "slice",
       "kind": "pass",
@@ -51311,6 +51599,50 @@
         "codes": [],
         "stdout": "ascii borrowed 2 hi\ntwo borrowed 2 \u00e9\nfour borrowed 4 \ud83d\ude00\ninvalid_lead owned 4 \ufffdA\nbad_second owned 7 \ufffd\ufffd(\nbad_third owned 4 \ufffd(\nbad_fourth owned 4 \ufffd(\noverlong owned 6 \ufffd\ufffd\noverlong_three owned 9 \ufffd\ufffd\ufffd\nsurrogate owned 9 \ufffd\ufffd\ufffd\npast_max owned 12 \ufffd\ufffd\ufffd\ufffd\ncut_two owned 3 \ufffd\ncut_three owned 3 \ufffd\ntail_cut owned 4 A\ufffd\nafter_text owned 5 AB\ufffd\nlone_continuation owned 3 \ufffd\nempty borrowed 0 \n",
         "stdout_sha256": "79c2fc6ad48f6a50cd2e6489a34fe5bd8be9440c0ed6f126022611bbca9da11c",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/str/text_comparison_methods.rs",
+      "category": "str",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "false\ntrue\nLess\nSome(Less)\nEqual\n",
+        "stdout_sha256": "eb584b3514f5efa24071ee2e33a85692dc54ad7a6ab337343e5f9e1cd6ca637e",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "false\ntrue\nLess\nSome(Less)\nEqual\n",
+        "stdout_sha256": "eb584b3514f5efa24071ee2e33a85692dc54ad7a6ab337343e5f9e1cd6ca637e",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/str/text_comparison_through_trait_calls.rs",
+      "category": "str",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "false\nfalse\nLess\nSome(Equal)\nGreater\ntrue\n",
+        "stdout_sha256": "a76e6d31a99776149db04c63145a66e6b95c8c0244516b91b643e012e45d3ae9",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "false\nfalse\nLess\nSome(Equal)\nGreater\ntrue\n",
+        "stdout_sha256": "a76e6d31a99776149db04c63145a66e6b95c8c0244516b91b643e012e45d3ae9",
         "exit": 0
       }
     },
@@ -55543,8 +55875,8 @@
   ],
   "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the status the program's binary reports \u2014 an exit code, or the negative number a run reports for a signal, `-6` for `SIGABRT`. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
-    "min_cases": 2402,
-    "min_passed": 2300,
+    "min_cases": 2416,
+    "min_passed": 2310,
     "slack": {
       "cases": 0,
       "passed": 0

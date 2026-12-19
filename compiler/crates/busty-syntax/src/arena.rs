@@ -569,6 +569,7 @@ impl Tree {
                     place: PlaceTree {
                         base: base.to_owned(),
                         base_span,
+                        type_args: Vec::new(),
                         derefs,
                         fields,
                         span: place_span,

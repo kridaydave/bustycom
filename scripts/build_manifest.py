@@ -25,9 +25,13 @@ So the build writes a manifest beside the tree it packages:
                   download.
 
 `write` refuses a binary older than any source it read — the stale-binary check,
-run where the build is, before anything is packaged. `verify` is the lane's half:
-the manifest's HEAD and source digest against this checkout, the binary's digest
-against the manifest, and the recorded mtime order.
+run where the build is, before anything is packaged — and records `wall_s` when the
+caller measured the compile. `verify` is the lane's half: the manifest's HEAD and
+source digest against this checkout, the binary's digest against the manifest, and
+the recorded mtime order. `describe` is the lane's instrument rather than its check:
+it prints the head, the source digest, the build's own wall and when it was built,
+so a lane that judged a compiler from an older tree is visible in the log instead of
+inferred from two jobs' timings compared by hand.
 
   ./scripts/build_manifest.py write --target compiler/target --out compiler/target/build-manifest.json \\
       --binary debug/bustc --binary release/bustc
@@ -117,7 +121,7 @@ def binary_record(target, rel):
             "mtime": int(os.stat(path).st_mtime)}
 
 
-def write(target, out, binaries):
+def write(target, out, binaries, wall=None):
     entries = sources()
     if not entries:
         raise ManifestError("%s holds no build input, so this manifest would describe nothing"
@@ -137,6 +141,11 @@ def write(target, out, binaries):
         "tool": "scripts/build_manifest.py",
         "head_sha": head(),
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        # How long the compile itself took, when the caller measured it. It is the number a
+        # reader compares between two runs: a build that took a minute where its sibling took
+        # six did not compile the same thing, and the wall is the only place that is visible
+        # without timing a lane by hand.
+        "wall_s": wall,
         "sources": {"root": SOURCE_ROOT, "files": len(entries), "sha256": digest_of(entries),
                     "newest": newest_source},
         "binaries": records,
@@ -191,11 +200,44 @@ def verify(manifest_path, target, binaries):
             problems.append("%s was written before %s, the newest source the build read: this is the override binary "
                             "the stale check exists to refuse"
                             % (rel, (recorded.get("newest") or {}).get("path")))
-        print("%s: sha256 %s, %d bytes, built from sources %s (%s)"
+        print("%s: sha256 %s, %d bytes, built from sources %s (%s)%s"
               % (rel, str(record.get("sha256"))[:16], record.get("bytes", 0), live[:16],
-                 manifest.get("built_at")))
+                 manifest.get("built_at"), wall_clause(manifest)))
     if problems:
         raise ManifestError("; ".join(problems))
+    return manifest
+
+
+def wall_clause(manifest):
+    """`, compiled in N s` when the build measured it, and nothing when it did not."""
+    wall = manifest.get("wall_s")
+    return ", compiled in %s s" % wall if isinstance(wall, (int, float)) else ""
+
+
+def describe(manifest_path, binaries):
+    """Say which tree the binary a lane is about to run is a build of, and how long it took.
+
+    The check `verify` makes answers "is this the tree I checked out"; this answers "what is
+    this and when was it built", which is the question a reader has when a lane is red. A
+    lane that judged an older compiler reads as an ordinary red otherwise, and the only way
+    to tell used to be comparing two jobs' walls by hand.
+    """
+    try:
+        with open(manifest_path, encoding="utf-8") as f:
+            manifest = json.load(f)
+    except (OSError, ValueError) as error:
+        raise ManifestError("%s: %s" % (repo_path(manifest_path), error))
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("binaries"), list):
+        raise ManifestError("%s is not a build manifest: it carries no `binaries` list"
+                            % repo_path(manifest_path))
+    known = {record.get("path"): record for record in manifest["binaries"] if isinstance(record, dict)}
+    recorded = manifest.get("sources") or {}
+    for rel in binaries:
+        record = known.get(rel) or {}
+        print("this lane's %s: sha256 %s, %d bytes, head %s, compiler sources %s, built %s%s"
+              % (rel, str(record.get("sha256"))[:16], record.get("bytes", 0),
+                 str(manifest.get("head_sha"))[:12], str(recorded.get("sha256"))[:16],
+                 manifest.get("built_at"), wall_clause(manifest)))
     return manifest
 
 
@@ -208,22 +250,41 @@ def main(argv=None):
     writer.add_argument("--out", required=True, help="where to write the manifest")
     writer.add_argument("--binary", action="append", default=[], metavar="REL",
                         help="a binary in the tree to record, relative to --target (repeatable)")
+    writer.add_argument("--wall", type=float, default=None, metavar="SECONDS",
+                        help="how long the compile took, as the caller measured it")
     reader = what.add_parser("verify", help="hold a lane's checkout and artifact to one manifest")
     reader.add_argument("--manifest", required=True)
     reader.add_argument("--target", required=True)
     reader.add_argument("--binary", action="append", default=[], metavar="REL",
                         help="a binary this lane is about to run, relative to --target (repeatable)")
+    sayer = what.add_parser("describe", help="say which tree the binary a lane runs is a build of, "
+                                             "and how long the build took")
+    sayer.add_argument("--manifest", required=True)
+    sayer.add_argument("--binary", action="append", default=[], metavar="REL",
+                       help="a binary this lane is about to run (repeatable)")
     args = ap.parse_args(argv)
     if not args.binary:
         return fail("no `--binary` was named: a manifest that records no binary proves nothing about the one "
                     "this lane runs")
     try:
         if args.mode == "write":
-            manifest = write(args.target, args.out, args.binary)
-            print("%s: %d sources, sha256 %s, %d binaries, head %s"
+            manifest = write(args.target, args.out, args.binary, wall=args.wall)
+            print("%s: %d sources, sha256 %s, %d binaries, head %s%s"
                   % (repo_path(args.out), manifest["sources"]["files"],
                      manifest["sources"]["sha256"][:16], len(manifest["binaries"]),
-                     manifest["head_sha"][:12]))
+                     manifest["head_sha"][:12], wall_clause(manifest)))
+            return 0
+        if args.mode == "describe":
+            # An instrument, not a gate: a tree with no manifest beside it is a lane that
+            # cannot name its binary, which is a fact to print and not a check to fail. The
+            # `::error::` annotation belongs to `verify`, which is the check; a plain line
+            # keeps this out of a red lane's failure list when the lane is red for its own
+            # reason.
+            try:
+                describe(args.manifest, args.binary)
+            except ManifestError as error:
+                print(str(error), file=sys.stderr)
+                return 4
             return 0
         manifest = verify(args.manifest, args.target, args.binary)
         print("manifest %s verified: head %s, sources %s"

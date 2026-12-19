@@ -183,8 +183,11 @@ pub enum ItemData {
     Union(StructTree),
     /// `extern crate name;`, with the name it binds in this crate: `krate` is the
     /// crate named, `bind` the name a `use` reaches it through (the same, unless
-    /// the item writes `extern crate name as alias;`).
-    ExternCrate { krate: String, bind: String },
+    /// the item writes `extern crate name as alias;`). `krate` is `self` for the
+    /// item that names the crate being compiled, which rustc accepts only with a
+    /// rename. `vis` is the item's own, because the name it binds is an item of the
+    /// declaring module: `mod m { extern crate std as s; }` is `E0603` outside it.
+    ExternCrate { krate: String, bind: String, vis: Vis },
     /// Every other item: one row in the store, refused by name if a body needs it.
     Other,
 }
@@ -2472,6 +2475,11 @@ impl Default for FmtSpec {
 pub struct PlaceTree {
     pub base: String,
     pub base_span: Span,
+    /// Written type arguments on the base: `f::<u8> = 4`. A place is storage and
+    /// an instantiation of a function is not, so the door that writes refuses
+    /// them, with rustc's `E0109`. The tree keeps them rather than dropping them
+    /// at the name, which is what let the write door accept the program.
+    pub type_args: Vec<TySrc>,
     /// Leading `*`s: `*b = v` writes the value `b` points at, and `(*b).x` its
     /// field. A box and a reference both dereference this way.
     pub derefs: u32,
@@ -6294,7 +6302,7 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
             syn::Item::ExternCrate(extern_crate) => {
                 let krate = extern_crate.ident.to_string();
                 let bind = extern_crate.rename.as_ref().map(|(_, alias)| alias.to_string()).unwrap_or_else(|| krate.clone());
-                ItemData::ExternCrate { krate, bind }
+                ItemData::ExternCrate { krate, bind, vis: vis_of(&extern_crate.vis) }
             }
             _ => ItemData::Other,
         },
@@ -9042,15 +9050,28 @@ fn place_tree<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Optio
     }
     loop {
         match cursor {
-            syn::Expr::Path(path)
-                if path.qself.is_none()
-                    && path.path.segments.len() == 1
-                    && matches!(path.path.segments[0].arguments, syn::PathArguments::None) =>
-            {
+            syn::Expr::Path(path) if path.qself.is_none() && path.path.segments.len() == 1 => {
+                // Written type arguments are kept, not dropped: `f::<u8> = 4` is a
+                // place this layer reads and the write door refuses (rustc's
+                // `E0109`). Reading past them is what let the write door accept it.
+                let mut type_args: Vec<TySrc> = Vec::new();
+                match &path.path.segments[0].arguments {
+                    syn::PathArguments::None => {}
+                    syn::PathArguments::AngleBracketed(written) => {
+                        for arg in &written.args {
+                            match arg {
+                                syn::GenericArgument::Lifetime(_) => {}
+                                _ => type_args.push(generic_arg_src(arg, None)?),
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
                 fields.reverse();
                 return Some(PlaceTree {
                     base: path.path.segments[0].ident.to_string(),
                     base_span: lines.span_of(path.span(), file),
+                    type_args,
                     derefs,
                     fields,
                     span: lines.span_of(expr.span(), file),
@@ -10072,7 +10093,7 @@ impl BuiltinExpansion {
         for item in items {
             match item.kind {
                 ItemKind::ExternCrate => {
-                    let ItemData::ExternCrate { krate, bind } = &item.data else { continue };
+                    let ItemData::ExternCrate { krate, bind, .. } = &item.data else { continue };
                     if bind != krate
                         && !self.crate_aliases.iter().any(|(bound, _)| bound == bind)
                     {
