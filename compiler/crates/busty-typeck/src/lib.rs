@@ -6067,6 +6067,59 @@ impl<'a> Checker<'a> {
         self.res.variant_binding(module, name)
     }
 
+    /// A tuple struct's or a tuple variant's constructor in a *value* position:
+    /// `Bytes` where `.map(Bytes)` or `let f: fn(&[u8]) -> Bytes = Bytes` writes it,
+    /// and `E::V` the same way. rustc gives the bare name a function item with no
+    /// written declaration; this build emits the address of a def or of a closure it
+    /// synthesised, and it has no symbol for a constructor — so the constructor
+    /// becomes a closure that captures nothing and answers the struct,
+    /// `|__a0, __a1| Ctor(__a0, __a1)`. A closure with no captures *is* the value a
+    /// function pointer is, so one helper answers every position: a `map` step, a
+    /// `fn(..)` slot, and a call through a binding.
+    fn constructor_value(&mut self, path: Vec<String>, adt_def: DefId, variant: u32, span: Span, expected: Option<Ty>, refusal_text: String) -> Result<TExpr, ()> {
+        let Some(declared) = self.res.adt(adt_def).and_then(|adt| adt.variants.get(variant as usize)).cloned() else { return Err(()) };
+        // A constructor with **no** fields is `fn() -> Self` — a value that takes
+        // nothing — and this build has no function item to give it: the closure that
+        // stands in for one is built per field, and a zero-arity one is a value the
+        // corpus pins as refused (`tuple_struct_as_value`, `paren_variant_as_value`).
+        // Refusing it here keeps those assertions true; the shapes a crate actually
+        // passes to an adapter take at least one field.
+        if declared.fields.is_empty() {
+            refusal(self.diags, span, &refusal_text);
+            return Err(());
+        }
+        let params = self.res.params(adt_def).len();
+        // The instantiation: the expected type when it names this struct, and
+        // otherwise one open parameter per generic, which the position settles — the
+        // rule a generic unit struct's value already follows.
+        let inst: Vec<Ty> = match expected.map(|ty| self.decompose(self.representative(ty))) {
+            Some(Some((want, args))) if want == adt_def && args.len() == params => args,
+            _ => (0..params).map(|_| self.fresh_generic(span)).collect(),
+        };
+        let mut want = FnSig { unsafety: false, params: Vec::with_capacity(declared.fields.len()), ret: Ty::Unit };
+        let mut ctor_params = Vec::with_capacity(declared.fields.len());
+        let mut ctor_args = Vec::with_capacity(declared.fields.len());
+        for field in &declared.fields {
+            let name = format!("__a{}", ctor_args.len());
+            want.params.push(self.res.subst_ty(self.store, field.ty, &inst).unwrap_or(field.ty));
+            ctor_params.push(busty_syntax::ClosureParamTree {
+                pattern: PatTree::Binding { name: name.clone(), mutable: false, by_ref: None, span },
+                ty: None,
+                span,
+            });
+            ctor_args.push(ExprTree {
+                span,
+                kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name], type_args: Vec::new(), span })),
+            });
+        }
+        want.ret = if inst.is_empty() { Ty::Adt(adt_def) } else { self.res.app(adt_def, inst) };
+        let body = ExprTree {
+            span,
+            kind: ExprKind::Call(Box::new(CallExpr { callee: path, callee_span: span, type_args: Vec::new(), args: ctor_args })),
+        };
+        self.check_closure(span, &ctor_params, &body, false, &None, Some(&want))
+    }
+
     /// A unit variant read as a value, which is the one shape of a variant that is
     /// a value rather than a function item: a tuple variant is a constructor (and a
     /// function pointer here) and a struct variant is not a value at all.
@@ -6085,8 +6138,15 @@ impl<'a> Checker<'a> {
         }
         let tuple = declared.as_ref().is_some_and(|variant| variant.tuple);
         if tuple || declared.as_ref().is_some_and(|variant| !variant.fields.is_empty()) {
-            refusal(self.diags, span, &format!("a variant constructor used as a value (`{written}`, a function pointer)"));
-            return Err(());
+            // A tuple variant at a value position is rustc's constructor function
+            // item (`fn(..) -> E`), which this build answers with a closure that
+            // captures nothing — see [`Checker::constructor_value`].
+            let path: Vec<String> = written.split("::").map(str::to_owned).collect();
+            let value = self.constructor_value(path, variant_enum, variant, span, None, format!("a variant constructor used as a value (`{written}`, a function pointer)"))?;
+            let TExprKind::Closure { id, captures } = value.kind else {
+                return Err(());
+            };
+            return Ok((value.ty, TExprKind::Closure { id, captures }));
         }
         Ok((
             Ty::Adt(variant_enum),
@@ -45871,9 +45931,15 @@ self.function_item_of(segments)
                                         && adt.variants.first().is_some_and(|variant| variant.tuple)
                                 })
                             });
-                        if ctor.is_some() {
-                            refusal(self.diags, span, &format!("using `{written}` as a value (a function pointer)"));
-                            return Err(());
+                        if let Some(ctor) = ctor {
+                            return self.constructor_value(
+                                segments.clone(),
+                                ctor,
+                                0,
+                                span,
+                                expected,
+                                format!("using `{written}` as a value (a function pointer)"),
+                            );
                         }
                         // A variant a module bound by a `use` is a value under that
                         // module: `pub use core::result::Result::Err;` in a private
@@ -46056,15 +46122,27 @@ self.function_item_of(segments)
                         );
                         return Err(());
                     }
-                    if !fields.is_empty() || tuple {
-                        refusal(
-                            self.diags,
-                            span,
-                            &format!("a variant constructor used as a value (`{def}::{name}`, a function pointer)"),
-                        );
-                        return Err(());
-                    }
-                    (self.res.app(adt_def, inst.clone()), TExprKind::Struct { def: adt_def, inst, variant: Some(variant), fields: Vec::new() })
+                    let value = match !fields.is_empty() || tuple {
+                        // rustc's constructor function item: a closure that
+                        // captures nothing, in [`Checker::constructor_value`].
+                        true => {
+                            let value = self.constructor_value(
+                                segments.clone(),
+                                adt_def,
+                                variant,
+                                span,
+                                expected,
+                                format!("a variant constructor used as a value (`{}`, a function pointer)", segments.join("::")),
+                            )?;
+                            let TExprKind::Closure { id, captures } = value.kind else { return Err(()) };
+                            (value.ty, TExprKind::Closure { id, captures })
+                        }
+                        false => (
+                            self.res.app(adt_def, inst.clone()),
+                            TExprKind::Struct { def: adt_def, inst, variant: Some(variant), fields: Vec::new() },
+                        ),
+                    };
+                    value
                 } else {
                     let name = segments.first().cloned().unwrap_or_default();
                     if let Some(local) = self.lookup_local(&name) {
@@ -46111,12 +46189,17 @@ self.function_item_of(segments)
                             .first()
                             .is_some_and(|variant| variant.fields.is_empty() && !variant.tuple);
                         if !unit {
-                            refusal(
-                                self.diags,
+                            // A tuple struct's constructor is a function item in
+                            // rustc, and this build has no symbol for one — see
+                            // [`Checker::constructor_value`].
+                            return self.constructor_value(
+                                vec![name.clone()],
+                                adt_def,
+                                0,
                                 span,
-                                &format!("using `{name}` as a value (a function pointer)"),
+                                expected,
+                                format!("using `{name}` as a value (a function pointer)"),
                             );
-                            return Err(());
                         }
                         // A generic unit struct's value is an instantiation whose
                         // arguments the context supplies: `let m: PhantomData<&[u8]>
