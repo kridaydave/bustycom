@@ -23,7 +23,6 @@ import argparse
 import importlib.util
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,6 +32,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 EXP = os.path.join(ROOT, "experiments", "mono-window")
 TIERS = (250000, 500000, 1000000)
 sys.path.insert(0, ROOT)
+
+from harness.tests import scratch  # noqa: E402
 
 # The fixture as published: its 10,000-line render, and its 250,000-line render —
 # the second is the tree the front-end map measured (tree digest `a44cd17a…`), so
@@ -79,16 +80,16 @@ class MonoSplitTest(unittest.TestCase):
             rep["ledger"]["window_kb"] += 50000
             moved = True
         self.assertTrue(moved, "the 1M tiny arm has no reps to move")
-        with tempfile.TemporaryDirectory() as tmp:
+        with scratch.scratch() as tmp:
             for name in ("cells-12k.json", "cells-types.json", "cells-types5.json"):
-                shutil.copy(os.path.join(EXP, name), tmp)
+                scratch.copy_whole(os.path.join(EXP, name), os.path.join(tmp, name))
             for tier in TIERS:
                 src = os.path.join(EXP, "cells-tier-%d.json" % tier)
+                dst = os.path.join(tmp, "cells-tier-%d.json" % tier)
                 if tier == 1000000:
-                    with open(os.path.join(tmp, "cells-tier-%d.json" % tier), "w") as f:
-                        json.dump(cells, f)
+                    scratch.write_json(dst, cells)
                 else:
-                    shutil.copy(src, tmp)
+                    scratch.copy_whole(src, dst)
             changed = mod.build(tmp)
         self.assertNotEqual(changed["tiers"]["1000000"]["set_mb"],
                             _committed()["tiers"]["1000000"]["set_mb"])
@@ -107,14 +108,13 @@ class MonoSplitTest(unittest.TestCase):
         """
         mod = _module()
         committed = _committed()
-        with tempfile.TemporaryDirectory() as cells:
+        with scratch.scratch() as cells:
             self._fresh(cells)
             with open(os.path.join(cells, "cells-tier-1000000.json")) as f:
                 data = json.load(f)
             for rep in data["arms"]["tiny"]["reps"]:
                 rep["ledger"]["window_kb"] += 50000
-            with open(os.path.join(cells, "cells-tier-1000000.json"), "w") as f:
-                json.dump(data, f)
+            scratch.write_json(os.path.join(cells, "cells-tier-1000000.json"), data)
             changed = mod.build(cells)
         self.assertNotEqual(changed["tiers"]["1000000"]["set_mb"],
                             committed["tiers"]["1000000"]["set_mb"],
@@ -132,26 +132,24 @@ class MonoSplitTest(unittest.TestCase):
         mod = _module()
         for old, new in (("| 451.09 | 45.40% |", "| 415.09 | 45.40% |"),
                          ("**994.43 MB**", "**994.93 MB**")):
-            with tempfile.TemporaryDirectory() as tmp:
-                shutil.copy(os.path.join(EXP, "split.json"), tmp)
+            with scratch.scratch() as tmp:
+                scratch.copy_whole(os.path.join(EXP, "split.json"),
+                                   os.path.join(tmp, "split.json"))
                 text = _readme()
                 edited = text.replace(old, new, 1)
                 self.assertNotEqual(edited, text, "the page changed shape: %r" % old)
-                with open(os.path.join(tmp, "README.md"), "w") as f:
-                    f.write(edited)
+                scratch.write_whole(os.path.join(tmp, "README.md"), edited)
                 run = subprocess.run(
                     [sys.executable, os.path.join(EXP, "scripts", "split.py"),
                      "--out", tmp, "--cells", EXP, "--check"], capture_output=True, text=True)
                 self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
 
     def test_an_edited_artifact_fails_the_check(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with scratch.scratch() as tmp:
             split = _committed()
             split["tiers"]["1000000"]["clones_mb"] = 999.0
-            with open(os.path.join(tmp, "split.json"), "w") as f:
-                json.dump(split, f)
-            with open(os.path.join(tmp, "README.md"), "w") as f:
-                f.write(_readme())
+            scratch.write_json(os.path.join(tmp, "split.json"), split)
+            scratch.write_whole(os.path.join(tmp, "README.md"), _readme())
             run = subprocess.run(
                 [sys.executable, os.path.join(EXP, "scripts", "split.py"),
                  "--out", tmp, "--cells", EXP, "--check"], capture_output=True, text=True)
@@ -160,24 +158,25 @@ class MonoSplitTest(unittest.TestCase):
     def test_a_missing_tier_artifact_is_an_error_not_a_skip(self):
         mod = _module()
         with self.assertRaises(SystemExit):
-            with tempfile.TemporaryDirectory() as tmp:
+            with scratch.scratch() as tmp:
                 for name in ("cells-12k.json", "cells-types.json", "cells-types5.json"):
-                    shutil.copy(os.path.join(EXP, name), tmp)
-                shutil.copy(os.path.join(EXP, "cells-tier-250000.json"), tmp)
-                shutil.copy(os.path.join(EXP, "cells-tier-500000.json"), tmp)
+                    scratch.copy_whole(os.path.join(EXP, name), os.path.join(tmp, name))
+                scratch.copy_whole(os.path.join(EXP, "cells-tier-250000.json"),
+                                   os.path.join(tmp, "cells-tier-250000.json"))
+                scratch.copy_whole(os.path.join(EXP, "cells-tier-500000.json"),
+                                   os.path.join(tmp, "cells-tier-500000.json"))
                 mod.build(tmp)
 
     def _fresh(self, tmp, move_kb=0):
         for name in ("cells-12k.json", "cells-types.json", "cells-types5.json"):
-            shutil.copy(os.path.join(EXP, name), tmp)
+            scratch.copy_whole(os.path.join(EXP, name), os.path.join(tmp, name))
         for tier in TIERS:
             with open(os.path.join(EXP, "cells-tier-%d.json" % tier)) as f:
                 data = json.load(f)
             if tier == 250000 and move_kb:
                 for rep in data["arms"]["tiny"]["reps"]:
                     rep["ledger"]["window_kb"] += move_kb
-            with open(os.path.join(tmp, "cells-tier-%d.json" % tier), "w") as f:
-                json.dump(data, f)
+            scratch.write_json(os.path.join(tmp, "cells-tier-%d.json" % tier), data)
 
     def test_the_fresh_check_passes_a_faithful_run_and_fails_a_moved_window(self):
         """`reproduce.sh` compares the fresh run at the noise the host can hold.
@@ -187,7 +186,7 @@ class MonoSplitTest(unittest.TestCase):
         must fail.
         """
         for move_kb, want in ((0, 0), (40000, 2)):
-            with tempfile.TemporaryDirectory() as cells:
+            with scratch.scratch() as cells:
                 self._fresh(cells, move_kb)
                 run = subprocess.run(
                     [sys.executable, os.path.join(EXP, "scripts", "split.py"),
@@ -199,26 +198,24 @@ class MonoSplitTest(unittest.TestCase):
     def test_a_flipped_claimability_changes_the_page(self):
         """can_claim_differences is a reading: flipping one must move the page."""
         mod = _module()
-        with tempfile.TemporaryDirectory() as cells:
+        with scratch.scratch() as cells:
             self._fresh(cells)
             with open(os.path.join(cells, "cells-tier-250000.json")) as f:
                 data = json.load(f)
             data["arms"]["tiny"]["runtime_noise"]["claimable"] = True
-            with open(os.path.join(cells, "cells-tier-250000.json"), "w") as f:
-                json.dump(data, f)
+            scratch.write_json(os.path.join(cells, "cells-tier-250000.json"), data)
             changed = mod.build(cells)
         self.assertNotEqual(mod.page(changed), mod.page(_committed()))
 
     def test_the_cell_counts_in_the_page_are_derived(self):
         """The artifacts table's counts come from the cells, not from a literal."""
         mod = _module()
-        with tempfile.TemporaryDirectory() as cells:
+        with scratch.scratch() as cells:
             self._fresh(cells)
             with open(os.path.join(cells, "cells-types.json")) as f:
                 data = json.load(f)
             data["cells"].append(dict(data["cells"][0], label=data["cells"][0]["label"] + "-copy"))
-            with open(os.path.join(cells, "cells-types.json"), "w") as f:
-                json.dump(data, f)
+            scratch.write_json(os.path.join(cells, "cells-types.json"), data)
             changed = mod.build(cells)
         index = {e["file"]: e["what"] for e in changed["artifact_index"]}
         self.assertIn("7 cells", index["cells-types.json"])
@@ -228,7 +225,7 @@ class MonoSplitTest(unittest.TestCase):
     def test_the_three_arms_are_the_same_crate(self):
         """Same lines, same leaves, same items — or the subtraction is a category error."""
         from harness.core import fixture
-        with tempfile.TemporaryDirectory() as tmp:
+        with scratch.scratch() as tmp:
             sizes = {}
             for name, generic in (("generic", True), ("tiny", "tiny"), ("nongen", False)):
                 got = fixture.generate(ROOT, None, lines=10000,
@@ -239,7 +236,7 @@ class MonoSplitTest(unittest.TestCase):
 
     def test_the_fixture_default_path_is_unchanged(self):
         from harness.core import fixture
-        with tempfile.TemporaryDirectory() as tmp:
+        with scratch.scratch() as tmp:
             got = fixture.generate(ROOT, None, lines=10000, dest_dir=os.path.join(tmp, "t"))
         self.assertEqual(got["lines"], 10000)
         self.assertTrue(got["sha256"].startswith(FIXTURE_10K),
@@ -253,7 +250,7 @@ class MonoSplitTest(unittest.TestCase):
         carried window would describe a crate this directory never measured.
         """
         from harness.core import fixture
-        with tempfile.TemporaryDirectory() as tmp:
+        with scratch.scratch() as tmp:
             for lines, want in ((250000, FIXTURE_250K), (1000000, FIXTURE_1M)):
                 got = fixture.generate(ROOT, None, lines=lines,
                                        dest_dir=os.path.join(tmp, str(lines)))
@@ -261,7 +258,7 @@ class MonoSplitTest(unittest.TestCase):
 
     def test_a_twin_combination_that_is_not_rendered_is_a_refusal(self):
         from harness.core import fixture
-        with tempfile.TemporaryDirectory() as tmp:
+        with scratch.scratch() as tmp:
             with self.assertRaises(SystemExit):
                 fixture.generate(ROOT, None, lines=1000,
                                  dest_dir=os.path.join(tmp, "t"),
