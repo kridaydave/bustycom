@@ -35,7 +35,7 @@
 mod iter;
 
 use busty_diag::{Code, Diags, Diagnostic, Label};
-use busty_resolve::{ModuleId, Namespace, Resolution};
+use busty_resolve::{trait_provided_members, ModuleId, Namespace, Resolution};
 use busty_span::{Footprint, Span};
 use busty_store::{
     def_sig, AdtDef, AdtKind, CallKind, Capture, DefId, ElemTy, FieldName, FloatTy, FnSig, IntTy, Store, Ty,
@@ -18437,6 +18437,32 @@ self.is_place(base)
                 return Err(());
             }
         }
+        // A provided member an `impl` writes for itself has no slot in the object's
+        // table: `vtable_methods` walks the *declaration*, and the modelled
+        // `io::Write` relates `write_all` to `write` in a table beside the trait
+        // rather than as a member the declaration carries. A call through the
+        // object therefore runs this build's walk over the required member and the
+        // override is gone — silently, which is the one thing an accepted override
+        // must never be. Refused here because this is the last place the concrete
+        // type is still named; the non-overriding object is untouched, and its call
+        // through the same table is what the trait's walk is for.
+        let trait_name = self.res.trait_name(self.store, trait_def);
+        if let Some(name) = trait_provided_members(&trait_name).iter().find(|name| {
+            self.res.vtable_slot(trait_def, name).is_none()
+                && self.res.impl_method_in(self.store, concrete, trait_def, name).is_some_and(|(def, _)| {
+                    self.res.methods.iter().any(|row| row.def == def && row.provided.is_none())
+                })
+        }) {
+            let ty_name = self.shown(concrete);
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "`&dyn {trait_name}` over the type `{ty_name}`, which writes its own `{name}`: this build's table for `dyn {trait_name}` carries the trait's declared members and no slot for a provided one, so a call to `{name}` through the object would run the trait's own walk instead of that `impl`'s body"
+                ),
+            );
+            return Err(());
+        }
         let _ = concrete;
         Ok(TExpr { ty: expected, kind: TExprKind::MakeDyn { value: Box::new(found), trait_def, vtable: NO_VTABLE }, span })
     }
@@ -19557,6 +19583,17 @@ self.is_place(base)
                 if let Some(call) = self.probe_without_moving(|c| c.into_call(&args[0], span, Some(want)))? {
                     return Ok(call);
                 }
+            }
+            // The path *wrote* the trait, and rustc's scope rule is about a method
+            // call: a `Trait::item(…)` needs no `use` of the trait, because the path
+            // is the import. `check_assoc_on` reaches the impl by the bare name,
+            // which does apply that rule, so the impl this trait's own path names is
+            // asked for first. serde_json writes `de::Error::invalid_type(…)` for
+            // `serde_core`'s trait, which no `use` in that file brings in — and the
+            // bare lookup then reported the name missing from a type that has it
+            // through exactly this trait.
+            if let Some(call) = self.trait_item_call(want, trait_def, item, args, span, callee_span)? {
+                return Ok(call);
             }
             return self.check_assoc_on(want, &trait_name, item, callee_span, args, hint, span, &[]);
         };
@@ -30700,6 +30737,18 @@ self.is_place(base)
         });
         let Ok(probed) = probed else { return Ok(None) };
         let receiver_ty = self.representative(probed);
+        // An `impl` that writes its own `write_all` is that body's call: the walk
+        // below is what an impl that *omits* the member gets, and read first it
+        // would take the member away from the one that declared it. serde_json's
+        // `WriterFormatter` is the shape that makes this an answer rather than a
+        // preference — its `write` calls `write_all`, so lowering the call from
+        // `write` walked back into `write` — and `None` here leaves the ordinary
+        // lookup, which finds the impl's row, to make the call.
+        if self.res.impl_method(base_of_auto_deref(receiver_ty), write_trait, "write_all").is_some_and(|(def, _)| {
+            self.res.methods.iter().any(|row| row.def == def && row.provided.is_none())
+        }) {
+            return Ok(None);
+        }
         // The helper's name, and the argument standing for `&mut self`: a receiver
         // that is already a `&mut` is one, and a place of a writer is borrowed.
         let (helper, receiver_arg) = match receiver_ty {
@@ -48596,6 +48645,19 @@ fn derived_order(res: &Resolution, def: DefId) -> Option<DefId> {
         && method.sig.params.len() == 2
         && borrowed_self;
     shaped.then_some(method.def)
+}
+
+/// The type a method is looked up on when the receiver is a reference: the
+/// pointee's own type, or an applied type's template. This is the step
+/// `check_method_call` takes before the three letters of `base_ty` above, and the
+/// one a caller asking about an `impl`'s own member has to take too — the table
+/// files a method under the implementing type, never under a borrow of it.
+fn base_of_auto_deref(ty: Ty) -> Ty {
+    match ty {
+        Ty::Ref { def, .. } => Ty::Adt(def),
+        Ty::AppRef { app, .. } => Ty::App(app),
+        other => other,
+    }
 }
 
 fn has_table(concrete: Ty) -> bool {
