@@ -39355,6 +39355,22 @@ self.is_place(base)
         self.holds_buffer(ty)
     }
 
+    /// Whether this read borrows the place rather than using its value, and the
+    /// one position that does it of a value the statement built: a method's
+    /// receiver. rustc reads the field where it lies, so nothing is taken out of
+    /// the temporary that holds it and that temporary's own glue releases the
+    /// field, in declaration order, where the statement ends. Every other position
+    /// — a `let`, an argument handed over by value, a format argument, a `match`'s
+    /// scrutinee — is the partial move the caller decides about.
+    ///
+    /// **A format argument is the move this build cannot make into a view yet.**
+    /// MIR lowers a format argument by copying the value into the statement's
+    /// slot, so the copy would own what the temporary also releases; the receiver
+    /// is the position MIR already walks as a place.
+    fn read_borrows_the_place(&self) -> bool {
+        self.receiver_borrow > 0
+    }
+
     /// Whether a value of this type can be *cut* out of the place that holds it:
     /// the copy becomes the new owner and the slot it came from is zeroed, so
     /// whatever glue runs over that place afterwards releases nothing through it.
@@ -49205,7 +49221,7 @@ self.function_item_of(segments)
                         }
                         return Ok(TExpr { ty, span, kind: TExprKind::ReadField { base: Box::new(base), deref, index } });
                     }
-                    if self.owns_a_read_value(ty) && !(smart.is_some() && self.receiver_borrow > 0) {
+                    if self.owns_a_read_value(ty) && !self.read_borrows_the_place() {
                         // rustc reads a field of a temporary as a place of it and
                         // moves the field out; what the temporary still holds is
                         // released at the end of the statement (E0509 refuses only
@@ -49213,6 +49229,17 @@ self.function_item_of(segments)
                         // here when the slot it leaves can be emptied, which is what
                         // promises the temporary's own glue that the field is no
                         // longer its to release.
+                        //
+                        // A read that *borrows* the field is not a move at all: a
+                        // method's receiver reads where the field lies, so the
+                        // temporary keeps it and its own glue releases it in
+                        // declaration order at the end of the statement. Reading it
+                        // as a move released the field first:
+                        // `Grp { id: Id(4), args: vec![…] }.args.len()` printed
+                        // `drop 1 drop 2 drop 3 drop 4` where rustc prints
+                        // `drop 4 drop 1 drop 2 drop 3`, and a temporary whose type
+                        // implements `Drop` was refused `E0509` for a read rustc
+                        // compiles.
                         //
                         // The `Drop` rule is the same one a named place meets: a
                         // temporary whose type implements `Drop` runs its
