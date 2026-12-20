@@ -17,8 +17,9 @@ The mirror case is a record that trails the corpus being read as master's on a h
 that is not master. Both are one mistake: the revision the gate reads is not the
 revision the run is about. `HEAD^1` of a merge ref is that revision exactly, and this
 file holds the gate to it in both directions — and holds it to `origin/master` again
-on a push to master, where a record behind the corpus is a writer that has not run and
-that check must keep firing.
+on a push to master, where a record behind the corpus is *reported* rather than failed
+for (the lane is not the writer's and can close nothing), while a case that failed, a
+deleted case and a floor under the record's own census still fail it.
 
 The fixture is a real git repository with a real history (a base, a branch that adds a
 case, master that adds another, the merge ref GitHub would build, and a master commit
@@ -164,16 +165,43 @@ class Fixture:
         self.git("checkout", "-q", name)
         self.git("update-ref", "refs/remotes/origin/master", origin_master)
 
-    def shard(self):
+    def push_with_a_lowered_floor(self):
+        """A trunk commit whose floor sits under the census its own scoreboard counts.
+
+        `min_cases` is lowered by one and nothing else moves, so the record still
+        counts every case it counted and the two files — which the writer writes in one
+        commit — now disagree. Returns the commit, with `origin/master` on it.
+        """
+        self.git("checkout", "-q", "-B", "trunk", self.push)
+        path = os.path.join(self.root, "conformance", "floor.json")
+        with open(path, encoding="utf-8") as f:
+            floor = json.load(f)
+        # Both rungs, because the floor refuses `min_passed` above `min_cases` before
+        # any agreement rule is asked — a lower floor is lower in both.
+        floor["min_cases"] = floor["min_cases"] - 1
+        floor["min_passed"] = floor["min_passed"] - 1
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(floor, f, indent=1)
+        self.commit("the trunk lowers a rung under its own record")
+        tip = self.rev("HEAD")
+        self.checkout(tip, tip)
+        return tip
+
+    def shard(self, failed=None):
         """A `--shard 0/1` record of this tree, as the lane's own shard would write.
 
         The gate is decided on records that carry no rung (`--gate --union`), which is
         what lets this test exercise the whole gate — record, floor, row set, the
-        branch-or-master rule — without compiling a corpus.
+        branch-or-master rule — without compiling a corpus. `failed` names one case the
+        record reports as failed, which is how the falsifier below moves exactly one
+        thing: a case that actually failed.
         """
         corpus = self.corpus()
-        rows = [{"case": path, "category": "expr", "kind": "pass", "verdict": "passed",
-                 "rustc": {"status": "ok"}, "busty": {"status": "ok"}}
+        rows = [{"case": path, "category": "expr", "kind": "pass",
+                 "verdict": "failed" if path == failed else "passed",
+                 "reason": "stdout-mismatch" if path == failed else None,
+                 "rustc": {"status": "ok"},
+                 "busty": {"status": "failed" if path == failed else "ok"}}
                 for path in corpus["cases"]]
         record = {"tool": "conformance", "interface": "gate",
                   "subject": {"corpus": "conformance/corpus", "cases": len(rows),
@@ -190,10 +218,20 @@ class Fixture:
             json.dump(record, f, indent=1)
         return "shard-0.json"
 
-    def gate(self, *args):
+    def gate(self, *args, event=None, failed=None):
+        """The whole `--gate --union` path, under the event a lane would run it as.
+
+        `event` is what `GITHUB_EVENT_NAME` holds in the lane; the inherited value is
+        removed first, so a test run inside a real `push` job cannot make a
+        pull-request-shaped case pass for the wrong reason.
+        """
+        env = dict(os.environ)
+        env.pop("GITHUB_EVENT_NAME", None)
+        if event is not None:
+            env["GITHUB_EVENT_NAME"] = event
         done = subprocess.run([sys.executable, "scripts/conformance.py", "--gate", "--union",
-                               self.shard(), "--text"] + list(args),
-                              cwd=self.root, capture_output=True, text=True)
+                               self.shard(failed=failed), "--text"] + list(args),
+                              cwd=self.root, capture_output=True, text=True, env=env)
         return done.returncode, done.stdout + done.stderr
 
 
@@ -209,7 +247,9 @@ class PinnedBase(unittest.TestCase):
         # exactly the window the lane runs in.
         self.assertNotEqual(f.base, f.live)
         self.assertEqual(cf.judged_master_ref(root=f.root), f.base)
-        code, out = f.gate()
+        # Run as the lane does, under the event it runs on: this path is unchanged by
+        # `trunk_push` and must say so rather than being read as "not a push".
+        code, out = f.gate(event="pull_request")
         self.assertEqual(code, 0, out)
         self.assertIn("ok", out)
         # The case master landed after the merge ref was built is the writer's row on
@@ -229,18 +269,77 @@ class PinnedBase(unittest.TestCase):
         self.assertIn("four.rs", out)
         self.assertIn("a case was deleted while the record that counts it stayed", out)
 
-    def test_a_push_run_on_master_still_fails_a_record_behind_its_corpus(self):
+    def test_a_push_run_on_master_reports_a_record_behind_its_corpus(self):
+        """A landing that grew the corpus is a writer's debt, not a red lane.
+
+        The same tree and the same record as the pull request above, judged as a push
+        instead: the record trails the corpus by one case, and this lane can close
+        nothing by failing. At twenty landings an hour the trunk was red within minutes
+        of every one, and a required check that is always red is not a signal. So the
+        count is a line and the exit is 0 — and the debt is still named.
+        """
         f = self.fixture
         f.checkout(f.push, f.push)
         self.assertEqual(f.rev("HEAD"), f.rev("refs/remotes/origin/master"))
         # One tree, two verdicts: the bytes under test are the merge ref's.
         self.assertEqual(f.rev("HEAD^{tree}"), f.rev(f.merge + "^{tree}"))
         self.assertEqual(cf.judged_master_ref(root=f.root), "origin/master")
-        code, out = f.gate()
+        code, out = f.gate(event="push")
+        self.assertEqual(code, 0, out)
+        self.assertIn("ok", out)
+        self.assertIn("unrecorded: 1 case", out)
+        self.assertIn("three.rs", out)
+        self.assertIn("the writer still owes the row", out)
+        self.assertIn("does not fail the lane for it", out)
+        self.assertNotIn("a writer that has not run", out)
+        self.assertIn("base: origin/master", out)
+
+    def test_the_same_push_tree_still_fails_a_trunk_run_that_is_not_a_push(self):
+        """The falsifier: the tolerance is the event's, not the tree's.
+
+        Byte for byte the same commit, run as the nightly or by hand (no
+        `GITHUB_EVENT_NAME`), keeps the rule it always had. A fix that tolerated the
+        excess everywhere would pass this and reopen `#999`.
+        """
+        f = self.fixture
+        f.checkout(f.push, f.push)
+        code, out = f.gate(event="schedule")
         self.assertEqual(code, 2, out)
         self.assertIn("three.rs", out)
         self.assertIn("a writer that has not run", out)
-        self.assertIn("base: origin/master", out)
+
+    def test_a_push_run_with_one_failed_case_still_fails_the_lane(self):
+        """`failed: 0` is the gate on every event, and this is the proof of it."""
+        f = self.fixture
+        f.checkout(f.push, f.push)
+        case = f.corpus()["cases"][0]
+        code, out = f.gate(event="push", failed=case)
+        self.assertEqual(code, 2, out)
+        self.assertIn("%s fails" % case, out)
+        self.assertIn("the floor exempts no failure of that case", out)
+        # The lag line is still printed beside the red: the two facts are separate.
+        self.assertIn("unrecorded: 1 case", out)
+
+    def test_a_push_run_with_a_floor_under_its_own_record_still_fails_the_lane(self):
+        """A floor that went down is a regression, and the lag's tolerance cannot hide it.
+
+        The trunk commit lowers `min_cases` by one under the census its own scoreboard
+        counts — the shape a hand-lowered rung takes — and the floor is read from the
+        same revision the record is. Only the agreement rule between those two files
+        can see it, so a change set that skipped the gate to tolerate a lagging record
+        would let a lowered floor through.
+        """
+        f = self.fixture
+        tip = f.push_with_a_lowered_floor()
+        f.checkout(tip, tip)
+        self.assertEqual(cf.judged_master_ref(root=f.root), "origin/master")
+        code, out = f.gate(event="push")
+        self.assertEqual(code, 2, out)
+        self.assertIn("holds `min_cases` = 1", out)
+        self.assertIn("one of them was edited alone", out)
+        # The record still trails the corpus here, and it is still only a line: the red
+        # above is the floor's, which is what the brief asks to keep.
+        self.assertIn("unrecorded: 1 case", out)
 
 
 if __name__ == "__main__":

@@ -1327,6 +1327,43 @@ class GateTest(unittest.TestCase):
         self.assertIn("the 2 cases the record does not name are measured and no rule holds them", joined, problems)
         self.assertIn("this head is the revision the writer records", joined, problems)
 
+    def test_a_push_to_the_trunk_reports_the_gap_rather_than_failing_it(self):
+        """The same numbers, one lane further in: the trunk's `push` reports, it does not fail.
+
+        A `push` to master is not the writer's lane either, so failing it for a row no
+        change set can add reddened the required check within minutes of every landing —
+        a red that meant "the norm" rather than "a signal". The count stays in the
+        artifact as `unrecorded`, and the rule the change set *can* break keeps failing:
+        the same call without `lag_fails` is red, which is what every other event gets.
+        """
+        live = self.artifact([self.row("a"), self.row("b"), self.row("c")])
+        committed = self.artifact([self.row("a")])
+        floor = self.floor(committed)
+        problems = conformance.gate(live, committed, floor, fresh=False, on_master=True, lag_fails=False)
+        self.assertEqual(problems, [], problems)
+        self.assertEqual(conformance.unrecorded_cases(live, committed), ["b", "c"])
+        self.assertTrue(conformance.gate(live, committed, floor, fresh=False, on_master=True))
+
+    def test_the_push_lane_is_read_from_the_event_and_not_from_the_tree(self):
+        """`GITHUB_EVENT_NAME` is the lane; absent, the stricter rule holds.
+
+        A push to master and a checkout of master are the same commits, so the tree
+        cannot answer this — and a person running the gate by hand must not inherit a
+        tolerance it was never granted.
+        """
+        real = os.environ.get("GITHUB_EVENT_NAME")
+        try:
+            for event, expected in (("push", True), ("pull_request", False), ("schedule", False), (None, False)):
+                if event is None:
+                    os.environ.pop("GITHUB_EVENT_NAME", None)
+                else:
+                    os.environ["GITHUB_EVENT_NAME"] = event
+                self.assertIs(conformance.trunk_push(), expected, event)
+        finally:
+            os.environ.pop("GITHUB_EVENT_NAME", None)
+            if real is not None:
+                os.environ["GITHUB_EVENT_NAME"] = real
+
     def test_the_master_red_says_whose_it_is_and_names_the_open_record(self):
         """The trunk's `record_covers_corpus` red is the writer's, and it says so.
 

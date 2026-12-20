@@ -303,17 +303,26 @@ branch may not write the record and may not raise a rung, so on 2026-12-15, the 
 master's record reached exact parity (1,840 rows, 1,840 cases), `#1044` and four other
 case-adding heads failed `selftest` on that one line and nothing else, where `#1034` —
 the only head of the hour that added no case — was green. So the rule splits by head.
-A **case added** and not recorded is a failure on master, which is where the writer
-raises the record, so a stalled writer is still visible and `#999`'s silence stays
-closed; on a branch the same cases are `unrecorded` in the artifact and fail nothing,
-because the row they wait on is the writer's and arrives after they land. A **case
+A **case added** and not recorded is a failure on master that is read as master, which
+is where the writer raises the record, so a stalled writer is still visible and
+`#999`'s silence stays closed; on a branch the same cases are `unrecorded` in the
+artifact and fail nothing, because the row they wait on is the writer's and arrives
+after they land. A **push** to the trunk is the branch's case read on master: the lane
+is not the writer's and can close nothing, so since 20 Dec the count is reported
+(`unrecorded`) and does not fail it — at twenty landings an hour the record trailed
+the corpus within minutes of every one, and the required check was red in its normal
+state rather than as a signal. What a landing can produce still fails there: a case
+deleted while the record counts it, a case that failed, and a floor under the record's
+own census. A **case
 deleted** while the record still counts it fails on every head — that is the
 anti-shrink direction, and a branch falling behind master is the same shape. The
 comparison is over *sets of cases*, not counts, so the message can name the case.
 `conformance.py::on_masters_history` decides the head by `git` (`HEAD` equal to, or an
 ancestor of, `origin/master`), and refuses rather than guesses when it cannot: it is
 deliberately not the `--writer` exemption, which admits `capy/derive`'s own pull
-request — a branch, judged like one.
+request — a branch, judged like one. `conformance.py::trunk_push` then decides whether
+the lane that is asking is the one that reports the gap instead of failing it, from
+`GITHUB_EVENT_NAME`; absent, the rule is the stricter one it always was.
 
 **A branch writes none of them, and its gate does not read them either.** Three files
 are master-only — `conformance/scoreboard.json`, `conformance/floor.json`,

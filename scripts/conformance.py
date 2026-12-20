@@ -90,9 +90,15 @@ Two of those rules are about the record rather than about a row, and they are wh
 make the rest mean anything. The record must *be* the corpus: a corpus holding a case
 master's scoreboard has no row for fails the gate with both counts named, because a
 row-based comparison cannot see a case no row names and a minimum cannot see a corpus
-that grew. And the compiler that ran must be the compiler the record names: the
-reference rustc is compared rather than printed, so a host whose rustc differs from
-the record's fails with both versions and the rows it reaches. Neither rule names a
+that grew. That gap is a failure on a pull request read as master and on every trunk
+run that is not a `push`; a `push` reports the count (`unrecorded`) instead, because
+no change set in that lane can add the row and a trunk red within minutes of every
+landing made the required check mean nothing. What a landing *can* produce still
+fails there — a recorded case the corpus no longer holds, a case that failed, and a
+floor under the record's own census. And the compiler that ran must be the compiler
+the record names: the reference rustc is compared rather than printed, so a host
+whose rustc differs from the record's fails with both versions and the rows it
+reaches. Neither rule names a
 repair: the writer records the corpus and raises the rungs, and re-recording under a
 new reference or pinning the recorded one is a decision somebody makes.
 
@@ -2490,7 +2496,7 @@ def lost_cases(artifact, committed):
 
 
 def record_covers_corpus(artifact, committed, corpus=CORPUS, ref="origin/master", record=ARTIFACT,
-                         on_master=False, writer=None):
+                         on_master=False, writer=None, lag_fails=True):
     """The one rule stated over the *set* of cases rather than over a row.
 
     Every other rule here is stated over a row: `regressions()` iterates the record's
@@ -2516,6 +2522,15 @@ def record_covers_corpus(artifact, committed, corpus=CORPUS, ref="origin/master"
     owes. `on_masters_history` decides which head this is, and it is not a scoping of
     the `--writer` exemption: that exemption admits `capy/derive`'s own pull request,
     which is a branch and is judged like one.
+
+    `lag_fails` is the same split one lane further in: on a `push` to the trunk the
+    excess is *reported* rather than failed for, because that lane is not the writer's
+    and nothing in it can close the gap — the trunk reddened within minutes of every
+    landing, and a red `selftest` on master stopped meaning anything. The direction a
+    change set *can* produce keeps failing there: a recorded case the corpus no longer
+    holds, a case that failed, and a floor under the record's own census. A pull
+    request and an operator's local run keep `lag_fails=True`, which is the behaviour
+    a branch already had (the excess is `unrecorded`, which no rule fails).
     """
     problems = []
     name = _label(record, "conformance/scoreboard.json")
@@ -2532,7 +2547,7 @@ def record_covers_corpus(artifact, committed, corpus=CORPUS, ref="origin/master"
                         % (repo_path(corpus), cases_said, name, ref, rows_said, len(lost),
                            "case" if one else "cases", ", ".join(lost[:6]) + (", …" if len(lost) > 6 else "")))
     missing = unrecorded_cases(artifact, committed)
-    if missing and on_master:
+    if missing and on_master and lag_fails:
         one = len(missing) == 1
         # Whose red this is, in the message rather than in a reader's head. The trunk
         # went red on the six cases this names for six hours on 18 Dec and three
@@ -2770,7 +2785,7 @@ def union_of(paths, corpus=CORPUS):
 
 
 def gate(artifact, committed, floor, floor_path=FLOOR, fresh=True, tight=False, page_text=None, corpus=CORPUS,
-         ref="origin/master", record=ARTIFACT, on_master=False, writer=None):
+         ref="origin/master", record=ARTIFACT, on_master=False, writer=None, lag_fails=True):
     """The live run against the floor, and — for the writer — against the record.
 
     Two modes, because they ask two questions and only one of them can be asked on a
@@ -2795,12 +2810,15 @@ def gate(artifact, committed, floor, floor_path=FLOOR, fresh=True, tight=False, 
     ask the second, because a record's provenance is not a property of who is
     asking. The first splits by head — a case the record does not name fails here if
     `on_master`, and is the writer's queue otherwise — because a branch may not write
-    the record and master is where it is raised.
+    the record and master is where it is raised. `lag_fails=False` is a `push` to the
+    trunk: there the head is master, but the lane is not the writer's either, so the
+    same excess is reported and not failed for.
     """
     problems = list(stale_records(artifact, committed)) if fresh else []
     problems.extend(reference_problems(artifact, committed, ref, record))
     if not fresh:
-        problems.extend(record_covers_corpus(artifact, committed, corpus, ref, record, on_master, writer))
+        problems.extend(record_covers_corpus(artifact, committed, corpus, ref, record, on_master, writer,
+                                             lag_fails))
     if not fresh and page_text is not None:
         # Not the run against the record — that is the writer's — but the record
         # against what it publishes, which no branch may make untrue.
@@ -2939,10 +2957,21 @@ def report(ok, problems, artifact=None, mutations_caught=None, text=False, extra
             print("base: %s — the floor and scoreboard this verdict was judged against" % extra["base"])
         if (extra or {}).get("unrecorded"):
             owed = extra["unrecorded"]
-            print("unrecorded: %d %s this head measured and the record does not name (%s) — the writer adds the "
-                  "row%s on master, where the same gap fails the gate; on this head it fails nothing"
-                  % (len(owed), "case" if len(owed) == 1 else "cases", ", ".join(owed),
-                     "" if len(owed) == 1 else "s"))
+            if (extra or {}).get("lag_reported"):
+                # A push to the trunk: the gap is the writer's queue, not this lane's
+                # verdict. It is said as a count with the debt named, because the one
+                # thing this line may not do is read as "nothing is owed".
+                print("unrecorded: %d %s this head measured and the record does not name (%s) — the writer still "
+                      "owes the row%s (`./scripts/conformance.py --write --as-writer` on master). A push reports "
+                      "the count and does not fail the lane for it; a case that failed, a case the corpus no "
+                      "longer holds, and a floor under the record's own census still do"
+                      % (len(owed), "case" if len(owed) == 1 else "cases", ", ".join(owed),
+                         "" if len(owed) == 1 else "s"))
+            else:
+                print("unrecorded: %d %s this head measured and the record does not name (%s) — the writer adds "
+                      "the row%s on master, where the same gap fails the gate; on this head it fails nothing"
+                      % (len(owed), "case" if len(owed) == 1 else "cases", ", ".join(owed),
+                         "" if len(owed) == 1 else "s"))
         if not ok:
             # The summary names `problems[0]` and printed it; repeating it here read as
             # two problems where there was one.
@@ -3028,10 +3057,10 @@ def judged_master_ref(asked=None, root=ROOT):
     base, and the only ref that moves under the gate is the one nobody pinned.
 
     A push to master is not a merge checkout and keeps `origin/master`: there the
-    record and the corpus must be one tree, and a record behind the corpus is a writer
-    that has not run — `record_covers_corpus` fails it on a push run and tolerates it
-    on a branch, so reading a revision that is not this head would take the check out
-    of the only place it can fire.
+    record and the corpus are one tree, and a record behind the corpus is a writer
+    that has not run — `record_covers_corpus` reports that count on a push run
+    (`lag_fails`) and tolerates it on a branch, so reading a revision that is not
+    this head would take the comparison out of the only place it can be made.
     """
     if asked:
         return asked
@@ -3128,6 +3157,22 @@ def writer_pull_request(ref="origin/master"):
     return "#%s on `%s`" % (number, head[:9]) if head else "#%s" % number
 
 
+def trunk_push():
+    """Whether this run is a `push` — the one lane a record behind the corpus is reported on.
+
+    Asked of the event rather than of the tree, because the tree cannot tell the two
+    apart: a push to master and a checkout of master are the same commits, and the
+    difference is which lane is running. GitHub sets `GITHUB_EVENT_NAME` for every
+    step of every job; absent (a person running the gate by hand), this is not a push
+    and the record rule applies exactly as it always has.
+
+    A push to another branch needs no exclusion: `on_masters_history` answers False on
+    every head that is not master's history, and the tolerance is only ever asked of
+    a head that is.
+    """
+    return os.environ.get("GITHUB_EVENT_NAME") == "push"
+
+
 def on_masters_history(ref="origin/master"):
     """Whether this checkout is the revision the writer records: master, or behind it.
 
@@ -3135,9 +3180,12 @@ def on_masters_history(ref="origin/master"):
     record does not name — and the difference is who is able to fix it. A branch that
     adds a case trails the record by exactly one and may write neither the record nor
     a rung, so failing it there failed every case-adding pull request for being one
-    (`#1044`, on nothing else). Master is where the writer raises the record, so there
-    the same gap is a writer that has not run and is a failure, which is the silence
-    `#999` closed and this keeps.
+    (`#1044`, on nothing else). Master is where the writer raises the record, so a
+    gate run that names master is asked the question the branch is not — and on a
+    `push` to the trunk `trunk_push` narrows the answer to "reported", because that
+    lane cannot write the record either and a trunk red on it read as the normal
+    state rather than as a signal (`#999`'s silence is what `lag_fails` keeps for
+    every other event).
 
     Asked of git rather than of a flag, because the question is about the tree and not
     about who invoked the gate: an ancestor of `origin/master` is master for this
@@ -3425,10 +3473,17 @@ def main(argv=None):
                 # a branch. The writer's own mode asks the record directly and never
                 # needs the answer.
                 on_master = False if args.as_writer else on_masters_history(args.master_ref)
+                # A `push` to the trunk is not the writer's lane and can close nothing:
+                # the record it would have to add is the writer's. So the same gap is a
+                # count here rather than a red — see `trunk_push`. Everything a change
+                # set or a landing *can* produce keeps failing on it: a lost case, a
+                # failed case, and a floor under the record's own census.
+                lag_fails = not (on_master and trunk_push())
                 problems += gate(artifact, committed, floor, args.floor, fresh=args.as_writer,
                                  tight=args.as_writer, page_text=page_text, corpus=args.corpus,
                                  ref=args.master_ref, record=args.artifact, on_master=on_master,
-                                 writer=writer_pull_request(args.master_ref) if on_master else None)
+                                 writer=writer_pull_request(args.master_ref) if on_master and lag_fails else None,
+                                 lag_fails=lag_fails)
                 if not args.as_writer:
                     # A branch is judged on master's guarantees rather than on its
                     # own copies of the artifacts: the record in its tree is its
@@ -3456,7 +3511,8 @@ def main(argv=None):
                                   extra={"reference": artifact["reference"],
                                          "binary": artifact.get("binary"),
                                          "base": args.master_ref,
-                                         "unrecorded": artifact.get("unrecorded") or []})
+                                         "unrecorded": artifact.get("unrecorded") or [],
+                                         "lag_reported": not lag_fails})
                 print(json.dumps(artifact, indent=2))
                 return 0 if not problems else 2
             if args.text:
