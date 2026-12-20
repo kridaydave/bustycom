@@ -14002,6 +14002,16 @@ self.is_place(base)
                     return Some(Ok((Ty::Bool, kind)));
                 }
             }
+            // A reference behind the reference: rustc's blanket impl is
+            // `impl<A: ?Sized, B: ?Sized> PartialEq<&B> for &A where A: PartialEq<B>`,
+            // so `&&b == &&true` is `&b == &true` asked again and only its bottom
+            // layer is an instruction. A pointee with a comparison of its own was
+            // answered above — a struct's `eq`, a `Vec`'s walk — so what reaches
+            // here is only the pair above could not answer, which was `E0277` on a
+            // program rustc runs.
+            if self.reference_pointee(pointee).is_some() {
+                return self.reference_comparison(op, left, right, span);
+            }
             return None;
         }
         // The pointee owns its bytes: compare the storage the references name.
