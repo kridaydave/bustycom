@@ -509,9 +509,10 @@ pub fn instantiate(
                 let Some(self_ty) = res.subst_ty(store, *self_ty, args_types) else {
                     return Err(format!("a call's dispatch type `{}` does not settle at this instantiation", self_ty.name()));
                 };
-                let (callee, inst) = res.impl_method_in(store, self_ty, *trait_def, method).ok_or_else(|| {
-                    format!("a call the declaration promised (`{method}`) has no impl for `{}` in the crate that declared it", self_ty.name())
-                })?;
+                let (callee, inst) = match res.impl_method_in(store, self_ty, *trait_def, method) {
+                    Some(found) => found,
+                    None => return Err(absent_call_reason(res, store, self_ty, *trait_def, method)),
+                };
                 // An impl that declares parameters of its own, or one whose method
                 // the declaration *provides*, needs an instantiation of a body this
                 // format did not carry: refused by name rather than compiled from
@@ -618,6 +619,38 @@ fn borrowed_mutability(ty: Ty) -> Option<bool> {
         | Ty::ParamRef { mutable, .. }
         | Ty::RefTo { mutable, .. } => Some(mutable),
         _ => None,
+    }
+}
+
+/// Why a call a declared bound promised runs nothing here — in the words of the
+/// **absent thing**, because the reader is looking at the crate that declared the
+/// impl and has to be told which file to open.
+///
+/// The two shapes are different defects and they used to share one sentence that
+/// blamed an impl that was right there: the impl exists and the trait writes a body
+/// the impl does not override (a **default** body, which this format carries for no
+/// trait), or there is no impl at all.
+fn absent_call_reason(
+    res: &busty_resolve::Resolution,
+    store: &Store,
+    self_ty: Ty,
+    trait_def: DefId,
+    method: &str,
+) -> String {
+    let trait_name = res.trait_name(store, trait_def);
+    // A header whose self type *is* the dispatch type: an imported impl is registered
+    // as one of these from the image's `trait-impl` row, so an impl the declaring crate
+    // wrote is visible here even when it writes no method.
+    let implemented = res.impls_of(trait_def).any(|header| header.self_ty == self_ty);
+    match implemented {
+        true => format!(
+            "`{method}` is a method the trait `{trait_name}` writes a body for, and the impl for `{}` does not write its own: a default body is not carried across a crate boundary, so this call has no body to run",
+            self_ty.name()
+        ),
+        false => format!(
+            "there is no impl of the trait `{trait_name}` for `{}` in the crate that declared it, so the call to `{method}` has no body to run",
+            self_ty.name()
+        ),
     }
 }
 
