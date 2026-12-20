@@ -618,7 +618,7 @@ nobody instantiated had no checked form to send. Running it here, on the public
 generic surface only, is what makes the file exist; a body that fails it stays a
 refusal at the dependent's call, with the same sentence the withheld path gives.
 
-**What the format spells.** `BUSTYBODY2` is a symbolic body: types are the image's
+**What the format spells.** `BUSTYBODY4` is a symbolic body: types are the image's
 own spellings (`param:<pos>` for one the declaration's parameters fill), places are
 local indices, and the statements are one vocabulary:
 
@@ -646,7 +646,10 @@ three blocks it lowers to plus the join both arms jump to. Every jump names a bl
 of the same body and every `switch` names a local; the reader refuses a file where
 either is out of range, because an instantiation that indexed past its own blocks
 would crash the compiler over a corrupt side file. A `BUSTYBODY2` file still reads:
-it is one block, and its `return` is that block's terminator.
+it is one block, and its `return` is that block's terminator. A **`BUSTYBODY3`** file
+is refused as stale and named as such: its `call` record's third field is an
+*argument* list where this version reads a *type-argument* list, so reading it by a
+heuristic would misparse every call that has an argument.
 
 `bound` is a call to a method a **declared bound** promised — `fn f<T: A>(x: T)`
 calling `x.m()`, where `A::m` is a row in `A`'s declaration and no `impl` in the

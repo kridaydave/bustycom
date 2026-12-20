@@ -222,7 +222,7 @@ fn the_side_body_file_carries_what_the_image_withholds() {
     let side = out.join("libdep.bmeta");
     assert!(side.exists(), "the side body file is written beside the image: {}", side.display());
     let text = std::fs::read_to_string(&side).expect("readable");
-    assert!(text.starts_with("BUSTYBODY3\n"), "the file names its own format and version: {text}");
+    assert!(text.starts_with("BUSTYBODY4\n"), "the file names its own format and version: {text}");
     assert!(text.contains("body\tident\t1\tparam:0"), "a carried body, with its parameter list: {text}");
     assert!(text.contains("body\ttake\t2\tparam:0"), "and one with two value parameters: {text}");
     assert!(text.contains("block\t0\n"), "every body is blocks, in index order: {text}");

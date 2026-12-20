@@ -2382,13 +2382,26 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// the trait's path and the method's name and the type the dispatch is made at is
 /// carried as the body's own parameter.
 ///
+/// `BUSTYBODY4` is `BUSTYBODY3` with a `call` record that carries the type
+/// arguments its callee is instantiated at. **`BUSTYBODY3` is refused as stale and
+/// not read**: its `call` record's third field is an *argument* list, which sits
+/// exactly where this version reads a *type-argument* list, so a reader heuristic
+/// would misparse every call that has an argument — and a guess that usually works
+/// is the wrong-answer class.
+///
 /// `BUSTYBODY3` is a body of **blocks**: each block's statements are followed by
 /// its terminator — a return, a jump, or the two-way branch an `if` lowers to — so
 /// a body with a branch is carried rather than withheld, and the block control
 /// converges on is the one more than one jump names. A `BUSTYBODY2` file still
 /// reads, as the single block it was: its statements and its `return` are block 0,
 /// which is the same body this version spells with an explicit `block 0` record.
-pub const BODY_MAGIC: &str = "BUSTYBODY3";
+pub const BODY_MAGIC: &str = "BUSTYBODY4";
+
+/// The version whose `call` record is ambiguous with this one's: refused **as
+/// stale**, naming both, rather than read by a heuristic. A record written before
+/// type arguments crossed has three fields, and the third is an argument list where
+/// this version reads a type-argument list.
+const BODY_MAGIC_AMBIGUOUS: &str = "BUSTYBODY3";
 
 /// The side body file's previous magic: one block, one trailing return. Read, never
 /// written.
@@ -2829,7 +2842,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
 }
 
 /// The block a statement record belongs to, opened implicitly for a one-block file
-/// and never for this version: a `BUSTYBODY3` statement before its `block` record
+/// and never for this version: a `BUSTYBODY4` statement before its `block` record
 /// is a file whose blocks this reader cannot place.
 fn current<'a>(
     open: &'a mut Option<BodyBuilder>,
@@ -2855,6 +2868,11 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
     let one_block = match magic {
         BODY_MAGIC => false,
         BODY_MAGIC_ONE_BLOCK => true,
+        BODY_MAGIC_AMBIGUOUS => {
+            return Err(MetaError::Record(format!(
+                "the file is `{BODY_MAGIC_AMBIGUOUS}`, written before a call's type arguments crossed, and this reader is `{BODY_MAGIC}`: its `call` record's argument list sits where this version reads a type-argument list, so it is refused as stale rather than guessed at"
+            )))
+        }
         _ => return Err(MetaError::Corrupt),
     };
     let mut file = BodyFile::default();
@@ -2955,23 +2973,23 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     .and_then(|text| text.parse::<u32>().ok())
                     .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let path = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
-                // A record written before type arguments crossed has three fields and
-                // no `-` in the fourth: it reads as the monomorphic call it was, and
-                // this is the same one-block file the previous version wrote.
-                let (type_args, listed) = match parts.next() {
-                    Some(field) if field == "-" => (Vec::new(), parts.next().unwrap_or("")),
+                // `-` for a monomorphic callee. A three-field record is a
+                // `BUSTYBODY3` file's, and that magic is refused before this reader
+                // ever sees one: the field is an argument list there.
+                let mut type_args = Vec::new();
+                match parts.next() {
+                    Some("-") => {}
                     Some(field) => {
-                        let mut typed = Vec::new();
                         for text in field.split(',') {
                             if text.is_empty() {
                                 continue;
                             }
-                            typed.push(MetaTy::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
+                            type_args.push(MetaTy::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
                         }
-                        (typed, parts.next().unwrap_or(""))
                     }
-                    None => (Vec::new(), ""),
-                };
+                    None => return Err(MetaError::Record(format!("line {line_no}: {line}"))),
+                }
+                let listed = parts.next().unwrap_or("");
                 let mut args = Vec::new();
                 for text in listed.split(',') {
                     if text.is_empty() {
@@ -3188,7 +3206,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let mut bytes = write_bodies(&BodyFile::default());
-        assert_eq!(&bytes[..11], b"BUSTYBODY3\n");
+        assert_eq!(&bytes[..11], b"BUSTYBODY4\n");
         bytes[9] = b'1';
         assert!(read_bodies(&bytes).is_err());
     }
@@ -3359,18 +3377,31 @@ mod tests {
         assert_eq!(read.bodies, vec![body]);
     }
 
+    /// A file written before a `call`'s type arguments crossed is refused **as
+    /// stale**, naming both versions: its third field is an argument list where this
+    /// version reads a type-argument list, and guessing which it is would be the
+    /// wrong-answer class.
+    #[test]
+    fn a_file_from_the_version_before_type_arguments_is_refused_as_stale() {
+        let text = "BUSTYBODY3\nbody\tf\t2\tu64\nlocal\tparam:0\nlocal\tu64\nblock\t0\ncall\t1\tadd_one\ti1:u8\nreturn\tcopy\t1\n";
+        let why = read_bodies(text.as_bytes()).expect_err("a stale file is refused");
+        let said = why.to_string();
+        assert!(said.contains("BUSTYBODY3") && said.contains("BUSTYBODY4"), "both versions are named: {said}");
+        assert!(said.contains("stale"), "and that it is stale rather than broken: {said}");
+    }
+
     /// A record the reader cannot place refuses the **file**, so the sentence has
     /// to say which record and where: from a dependent's side a body written by a
     /// newer compiler and a body this build misreads are the same bare refusal, and
     /// the item it names is not the cause.
     #[test]
     fn a_record_the_reader_cannot_place_names_its_line() {
-        let text = "BUSTYBODY3\nbody\tf\t1\tparam:0\nlocal\tparam:0\nblocc\t0\n";
+        let text = "BUSTYBODY4\nbody\tf\t1\tparam:0\nlocal\tparam:0\nblocc\t0\n";
         let why = read_bodies(text.as_bytes()).expect_err("an unknown record refuses the file");
         let said = why.to_string();
         assert!(said.contains("line 4"), "the sentence names the physical line: {said}");
         assert!(said.contains("blocc"), "and quotes the record: {said}");
-        let unterminated = "BUSTYBODY3\nbody\tf\t1\tparam:0\nlocal\tparam:0\nblock\t0\n";
+        let unterminated = "BUSTYBODY4\nbody\tf\t1\tparam:0\nlocal\tparam:0\nblock\t0\n";
         let why = read_bodies(unterminated.as_bytes()).expect_err("an unterminated block refuses the file");
         assert!(why.to_string().contains("body `f`"), "and a body names itself: {why}");
     }
@@ -3397,13 +3428,13 @@ mod tests {
     /// blocks, which crashes the compiler over a corrupt file.
     #[test]
     fn a_block_without_a_terminator_or_with_a_bad_target_is_refused() {
-        let unterminated = "BUSTYBODY3\n\
+        let unterminated = "BUSTYBODY4\n\
                             body\tf\t1\tparam:0\n\
                             local\tparam:0\n\
                             block\t0\n\
                             copy\t0\t0\n";
         assert!(read_bodies(unterminated.as_bytes()).is_err(), "a block with no terminator is not a body");
-        let bad_target = "BUSTYBODY3\n\
+        let bad_target = "BUSTYBODY4\n\
                           body\tf\t1\tparam:0\n\
                           local\tparam:0\n\
                           block\t0\n\
