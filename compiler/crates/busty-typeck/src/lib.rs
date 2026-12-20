@@ -21861,19 +21861,39 @@ self.is_place(base)
         // A `&T` names the parameter, so the receiver emitted is the value behind
         // the borrow: its type is one the image can spell, and the borrow the
         // method's own receiver asks for is `autoref`'s job below.
-        let (receiver, index) = match self.representative(receiver.ty) {
-            Ty::Param(index) => (receiver, index),
+        let (receiver, bounds) = match self.representative(receiver.ty) {
+            Ty::Param(index) => {
+                let Some(param) = self.res.params(self.param_owner).get(index as usize).cloned() else { return Ok(None) };
+                let bounds: Vec<DefId> = self.res.param_bounds(&param).into_iter().map(|(bound, _)| bound).collect();
+                (receiver, bounds)
+            }
             Ty::ParamRef { index, .. } => {
                 let ty = Ty::Param(index);
+                let Some(param) = self.res.params(self.param_owner).get(index as usize).cloned() else { return Ok(None) };
+                let bounds = self.res.param_bounds(&param).into_iter().map(|(bound, _)| bound).collect();
                 let deref = TExpr { ty, span: receiver.span, kind: TExprKind::Deref(Box::new(receiver)) };
-                (deref, index)
+                (deref, bounds)
+            }
+            // A method on an **associated type** comes from that type's own declared
+            // bound: `<I as IntoIterator>::IntoIter` is `Iterator` because
+            // `IntoIterator` writes `type IntoIter: Iterator`, and `next` is that
+            // trait's. The projection's row names the trait that declared it and the
+            // name it declared, so the bound is read from the declaration rather than
+            // guessed from the impls of anything.
+            Ty::Assoc(id) | Ty::AssocRef { assoc: id, .. } => {
+                let Some(row) = self.res.projection_row(id) else { return Ok(None) };
+                let name = self.store.get_str(row.name).unwrap_or_default().to_owned();
+                let trait_def = row.trait_def;
+                let Some(declared) = self.res.trait_of(trait_def) else { return Ok(None) };
+                let Some(assoc) = declared.assoc_types.iter().find(|assoc| assoc.name == name) else { return Ok(None) };
+                let bounds: Vec<DefId> = assoc.bounds.iter().map(|bound| bound.def).collect();
+                (receiver, bounds)
             }
             _ => return Ok(None),
         };
-        let Some(param) = self.res.params(self.param_owner).get(index as usize).cloned() else { return Ok(None) };
         let mut found: Option<(DefId, u32, busty_resolve::TraitMethod)> = None;
         let mut declaring = 0usize;
-        for (bound, _written) in self.res.param_bounds(&param) {
+        for bound in bounds {
             let Some(declared) = self.res.trait_of(bound) else { continue };
             let Some(slot) = declared.methods.iter().position(|method| method.name == name) else { continue };
             let Some(method) = self.res.trait_method(bound, slot as u32).cloned() else { continue };

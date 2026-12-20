@@ -78,6 +78,34 @@ fn a_call_on_a_parameter_is_its_declared_bound() {
     );
 }
 
+/// A method on an **associated type** comes from that type's own declared bound:
+/// `IntoIterator` writes `type IntoIter: Iterator`, so `next` is `Iterator`'s. The
+/// evidence is the call itself: the row now reports a type it could not equate
+/// (`expected `u8`, found `{associated type}``) where it used to report that no
+/// method of the name existed.
+#[test]
+fn a_call_on_an_associated_type_is_its_declared_bound() {
+    let text = side_body(
+        "assoc-type",
+        "pub fn first<I: IntoIterator<Item = u8>>(it: I) -> u8 {\n\
+             let mut i = it.into_iter();\n\
+             match i.next() {\n\
+                 Some(x) => x,\n\
+                 None => 0,\n\
+             }\n\
+         }\n",
+    );
+    let withheld = row(&text, "first");
+    assert!(
+        !withheld.contains("no method named `next`"),
+        "`next` is `Iterator`'s, promised by `IntoIterator::IntoIter`'s own bound: {withheld}"
+    );
+    assert!(
+        withheld.contains("associated type") && withheld.contains("expected"),
+        "and the call happened, so the row reports what it returned: {withheld}"
+    );
+}
+
 /// The other direction: a parameter that declares **no** bound is not answered by
 /// the rule, so a call on it still refuses and its body is still withheld — the rule
 /// reads a declaration and never invents one.
