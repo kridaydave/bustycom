@@ -5509,6 +5509,29 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// impl. Where two impls of one trait are both candidates for a receiver
     /// (`impl Borrow<str> for String` beside the blanket `impl<T> Borrow<T> for T`)
     /// this is what picks between them.
+    /// Every argument list `ty` implements one generic trait at, each written with
+    /// **concrete** arguments — `impl Extend<TokenTree> for TokenStream` beside
+    /// `impl Extend<TokenStream> for TokenStream` answers `[[TokenTree],
+    /// [TokenStream]]`. An impl whose header writes a parameter (`impl Extend<u8>
+    /// for Wrap<T>`) is left out: its argument list is not a value anyone can
+    /// compare a call's argument against until the parameter is settled, and a
+    /// question this function cannot answer is not one it should guess.
+    pub fn trait_arg_lists(&self, ty: Ty, trait_def: DefId) -> Vec<Vec<Ty>> {
+        let ty = ty_matched(self, ty);
+        let mut out = Vec::new();
+        for header in self.impls_of(trait_def) {
+            if self.header_binds(header, ty).is_none() {
+                continue;
+            }
+            let args = header.trait_args();
+            if args.iter().any(|arg| matches!(arg, Ty::Param(_) | Ty::ParamRef { .. })) {
+                continue;
+            }
+            out.push(args.to_vec());
+        }
+        out
+    }
+
     pub fn method_at_trait_args(&self, store: &Store, ty: Ty, trait_def: DefId, name: &str, want: &[Ty]) -> Option<(Method, Vec<Ty>)> {
         let ty = ty_matched(self, ty);
         for header in self.impls_of(trait_def) {
