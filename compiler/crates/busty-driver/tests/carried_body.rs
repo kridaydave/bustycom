@@ -106,6 +106,22 @@ pub fn pick_pair<T: Copy>(flag: bool, a: T, b: T) -> T {
     y
 }
 
+pub fn twice(n: u64) -> u64 {
+    n + n
+}
+
+pub fn via<T: Pick>(v: T) -> u64 {
+    twice(v.yes())
+}
+
+pub fn identity<T>(v: T) -> T {
+    v
+}
+
+pub fn calls_a_template<T: Pick>(v: T) -> u64 {
+    identity(v.yes())
+}
+
 pub struct Wall(pub u64);
 
 impl core::iter::Extend<u8> for Wall {
@@ -299,6 +315,53 @@ fn a_program_calls_a_dependencys_generic_function_that_returns_early() {
     );
     assert_eq!(code, Some(0), "the two-local shape builds and runs:\n{stderr}");
     assert_eq!(stdout, "3 4\n", "which is what rustc prints for it");
+}
+
+/// A **plain call** as an rvalue crosses: almost every real body calls a free
+/// function, and a format that carried a call only when a declared bound promised
+/// it carried a fraction of what the library writes.
+///
+/// It is a different record from a bound call — that one names a row of a trait's
+/// declaration and no `DefId` at all, while this one names the path the image
+/// publishes and the dependent resolves it to the def the image registers.
+#[test]
+fn a_program_calls_a_dependencys_generic_function_that_calls_a_plain_function() {
+    let dir = scratch("plain-call");
+    let out = dependency(&dir);
+    let side = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
+    assert!(
+        side.lines().any(|line| line.starts_with("body\tvia\t")),
+        "a body that calls an ordinary function is carried, not withheld: {side}"
+    );
+    assert!(side.contains("call\t"), "and the call is a record of its own: {side}");
+    assert!(side.contains("\ttwice\t"), "naming the callee's published path: {side}");
+    let (code, stdout, stderr) = program(&dir, &out, "fn main() {\n    println!(\"{}\", dep::via(3u8));\n}\n");
+    assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
+    assert_eq!(stdout, "22\n", "which is what rustc prints for it");
+}
+
+/// The wall beside it, named rather than discovered: a call whose callee is a
+/// **template** needs an instantiation this format does not mint, so the body is
+/// withheld and a call to it is refused by name with that reason.
+#[test]
+fn a_body_that_calls_a_template_is_withheld_by_its_callee() {
+    let dir = scratch("template-call");
+    let out = dependency(&dir);
+    let side = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
+    let withheld = side
+        .lines()
+        .find(|line| line.starts_with("withheld\tcalls_a_template\t"))
+        .unwrap_or_else(|| panic!("the body is withheld by name: {side}"));
+    assert!(
+        withheld.contains("instantiation of a template") || withheld.contains("type parameters of its own"),
+        "and by the callee, not the call: {withheld}"
+    );
+    let (code, stdout, stderr) = program(&dir, &out, "fn main() {\n    println!(\"{}\", dep::calls_a_template(3u8));\n}\n");
+    assert_ne!(code, Some(0), "the call is refused, not answered: {stdout}");
+    assert!(
+        stderr.contains("`dep::calls_a_template` is a generic function"),
+        "the refusal names the item and the crate:\n{stderr}"
+    );
 }
 
 /// The neighbour: a body this format does not spell is refused **by name** at the

@@ -2445,6 +2445,15 @@ pub enum BodyOp {
     /// `self_local`, so the reader forms the borrow at the instantiated type rather
     /// than carrying a reference local this format has no spelling for.
     BoundCall { to: u32, self_local: u32, trait_path: String, method: String, self_ty: MetaTy, autoref: Option<bool>, args: Vec<u32> },
+    /// `to = <path>(<args…>)`: a call to an ordinary function the declaring crate
+    /// publishes. The callee is named by the path its image publishes — the same
+    /// spelling a local type carries — and its arguments are operands, so a
+    /// dependent resolves the path in the declaring crate and calls the symbol the
+    /// image already carries.
+    ///
+    /// A **bound** call is the other record: that one names a row of a trait's
+    /// declaration and nothing in the image, because no `impl` wrote a body for it.
+    Call { to: u32, path: String, args: Vec<MetaOperand> },
     /// `to = ()`: the value an `if` without an `else` assigns on the arm that
     /// falls through. It is the row a **bare `return` inside an arm** leaves
     /// behind — `if flag { return a; } b` — and the value owns nothing, so it is
@@ -2593,6 +2602,16 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&listed.join(","));
                     out.push('\n');
                 }
+                BodyOp::Call { to, path, args } => {
+                    out.push_str("call\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(path);
+                    out.push('\t');
+                    let listed: Vec<String> = args.iter().map(MetaOperand::encode).collect();
+                    out.push_str(&listed.join(","));
+                    out.push('\n');
+                }
                 BodyOp::Unit { to } => {
                     out.push_str("unit\t");
                     out.push_str(&to.to_string());
@@ -2625,7 +2644,7 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 // A return operand is a local, and the reader only ever writes
                 // those two shapes; anything else is a body this writer should
                 // not have been handed.
-                BodyOp::BoundCall { .. } | BodyOp::Binary { .. } | BodyOp::Unit { .. } => "",
+                BodyOp::BoundCall { .. } | BodyOp::Binary { .. } | BodyOp::Unit { .. } | BodyOp::Call { .. } => "",
             });
             out.push('\t');
             out.push_str(&op_from(op).to_string());
@@ -2658,7 +2677,7 @@ fn op_from(op: &BodyOp) -> u32 {
         BodyOp::Copy { from, .. } | BodyOp::Move { from, .. } => *from,
         // `op_from` is asked about a return operand, which this writer only ever
         // spells as a copy or a move.
-        BodyOp::BoundCall { .. } | BodyOp::Binary { .. } | BodyOp::Unit { .. } => u32::MAX,
+        BodyOp::BoundCall { .. } | BodyOp::Binary { .. } | BodyOp::Unit { .. } | BodyOp::Call { .. } => u32::MAX,
     }
 }
 
@@ -2690,7 +2709,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
             BodyTerm::Return(None) | BodyTerm::Unreachable => true,
             BodyTerm::Return(Some(op)) => match op {
                 BodyOp::Copy { from, .. } | BodyOp::Move { from, .. } => *from < locals,
-                BodyOp::BoundCall { .. } | BodyOp::Binary { .. } | BodyOp::Unit { .. } => false,
+                BodyOp::BoundCall { .. } | BodyOp::Binary { .. } | BodyOp::Unit { .. } | BodyOp::Call { .. } => false,
             },
             BodyTerm::Goto(bb) => *bb < count,
             BodyTerm::Switch { cond, then_bb, else_bb } => *cond < locals && *then_bb < count && *else_bb < count,
@@ -2820,6 +2839,22 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     true => BodyOp::Copy { to, from },
                     false => BodyOp::Move { to, from },
                 });
+            }
+            Some("call") => {
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?.to_owned();
+                let mut args = Vec::new();
+                for text in parts.next().unwrap_or("").split(',') {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    args.push(MetaOperand::decode(text).ok_or_else(|| MetaError::Record(line.to_owned()))?);
+                }
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::Call { to, path, args });
             }
             Some("unit") => {
                 let to = parts
@@ -3012,6 +3047,44 @@ mod tests {
         for record in ["block\t0\n", "block\t1\n", "switch\t2\t1\t2\n", "goto\t3\n", "return\tcopy\t3\n"] {
             assert!(text.contains(record), "the file spells `{record}`: {text}");
         }
+        let read = read_bodies(&written).expect("round trip");
+        assert_eq!(read.bodies, vec![body]);
+    }
+
+    /// A call to an ordinary function round-trips with its path and its operands,
+    /// and it is a different record from a bound call: that one names a row of a
+    /// trait's declaration and no `DefId` at all.
+    #[test]
+    fn a_call_round_trips_with_its_path_and_its_operands() {
+        let body = CarriedBody {
+            path: "via".to_owned(),
+            params: 1,
+            ret: MetaTy::Primitive("u64".to_owned()),
+            locals: vec![MetaTy::Param(0), MetaTy::Primitive("u64".to_owned()), MetaTy::Primitive("u64".to_owned())],
+            blocks: vec![CarriedBlock {
+                ops: vec![
+                    BodyOp::Call {
+                        to: 1,
+                        path: "twice".to_owned(),
+                        args: vec![MetaOperand::Local(0)],
+                    },
+                    BodyOp::Call {
+                        to: 2,
+                        path: "inner::scale".to_owned(),
+                        args: vec![MetaOperand::Local(1), MetaOperand::Int { value: 3, ty: MetaTy::Primitive("u64".to_owned()) }],
+                    },
+                ],
+                term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 2 })),
+            }],
+        };
+        let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
+        let written = write_bodies(&file);
+        let text = String::from_utf8(written.clone()).expect("text");
+        assert!(text.contains("call\t1\ttwice\tl0\n"), "the record names the callee and its operand: {text}");
+        assert!(
+            text.contains("call\t2\tinner::scale\tl1,i3:u64\n"),
+            "and a path may be qualified, with a constant operand: {text}"
+        );
         let read = read_bodies(&written).expect("round trip");
         assert_eq!(read.bodies, vec![body]);
     }
