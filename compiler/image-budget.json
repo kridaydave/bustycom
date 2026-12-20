@@ -18,6 +18,12 @@
       "reason": "the qualified-path comparison rule: measured 6,048 B of .text growth against the 4,096 B a landing gets, so this tops the allowance to 6,144 and leaves 96 B for the drift a re-merge of master moves (the same rule paired 6,032 B before the merge and 6,048 B after it, one host). Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "typeck/qualified-path-reference-subject",
       "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
+    },
+    {
+      "bytes": 6144,
+      "reason": "the comparison traits' provided members: 9,728 B of .text growth against the 4,096 B a landing gets, measured against the base this lands on (eb272f44). The same patch paired 11,824 B against 6ef13977 before #1661 moved the base's image by ~6 kB, so a waiver must be measured against the base it lands on and not the one it was first measured against. The spend is one mechanism -- the four operators answered from partial_cmp, Ord's min/max/clamp from cmp, and the trait-qualified route -- with #1661's builtin eq/ne route kept for the scalar shapes it owns.",
+      "ref": "bust-partial-ord-defaults",
+      "repay": "the ItemData side-table cut"
     }
   ]
 }
