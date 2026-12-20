@@ -22169,11 +22169,17 @@ self.is_place(base)
     /// impls is not automatically ambiguous. Each attempt's diagnostics and
     /// inference state are taken back, so only the winners survive.
     fn candidates_by_args(&mut self, ty: Ty, name: &str, args: &[ExprTree], span: Span, needs_receiver: bool) -> Vec<busty_resolve::Method> {
-        if let Some(arg_types) = self.argument_types(args) {
-            if arg_types.iter().all(|arg| self.argument_type_is_settled(*arg)) {
-                let named = self.candidates_by_input(ty, name, &arg_types, needs_receiver, span);
-                if !named.is_empty() {
-                    return named;
+        // A call that writes no argument gives this question nothing to read, and
+        // an ambiguous one is about the receiver's type rather than any argument:
+        // `count()` on an `Iterator` whose type is still a parameter has two
+        // candidates and neither is a conversion of anything written here.
+        if !args.is_empty() {
+            if let Some(arg_types) = self.argument_types(args) {
+                if arg_types.iter().all(|arg| self.argument_type_is_settled(*arg)) {
+                    let named = self.candidates_by_input(ty, name, &arg_types, needs_receiver, span);
+                    if !named.is_empty() {
+                        return named;
+                    }
                 }
             }
         }
