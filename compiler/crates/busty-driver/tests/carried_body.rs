@@ -146,6 +146,19 @@ pub fn through_generic_method<T: Pick>(pair: &Pair, v: T) -> u64 {
     pair.keep_it(v.yes())
 }
 
+pub fn literal<T: Copy>(v: T) -> u64 {
+    let _ = v;
+    7
+}
+
+pub fn early_literal<T: Copy>(flag: bool, v: T) -> u64 {
+    let _ = v;
+    if flag {
+        return 1;
+    }
+    2
+}
+
 pub struct Wall(pub u64);
 
 impl core::iter::Extend<u8> for Wall {
@@ -429,6 +442,32 @@ fn a_program_calls_a_dependencys_generic_function_that_calls_a_method() {
     );
     assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
     assert_eq!(stdout, "33 11\n", "which is what rustc prints for it");
+}
+
+/// A body that **returns a constant** crosses — `let x = 5;`, `return 7` — which
+/// is ordinary code in every crate: the value is spelled with its type, so a reader
+/// cannot default it to something the library did not write.
+#[test]
+fn a_program_calls_a_dependencys_generic_function_that_returns_a_constant() {
+    let dir = scratch("constant");
+    let out = dependency(&dir);
+    let side = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
+    for item in ["literal", "early_literal"] {
+        assert!(
+            side.lines().any(|line| line.starts_with(&format!("body\t{item}\t"))),
+            "a body whose return is a constant is carried, not withheld: {side}"
+        );
+    }
+    assert!(side.contains("const\t"), "and the constant is a record of its own: {side}");
+    let (code, stdout, stderr) = program(
+        &dir,
+        &out,
+        "fn main() {\n\
+             println!(\"{} {} {}\", dep::literal(1u8), dep::early_literal(true, 1u8), dep::early_literal(false, 1u8));\n\
+         }\n",
+    );
+    assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
+    assert_eq!(stdout, "7 1 2\n", "which is what rustc prints for it");
 }
 
 /// The neighbour: a body this format does not spell is refused **by name** at the

@@ -1641,11 +1641,13 @@ fn a_generic_trait_method_of_a_dependency_is_refused_by_name() {
 #[test]
 fn a_generic_free_function_of_a_dependency_is_refused_by_name() {
     let dir = scratch("generic-free-fn");
-    // The body is one this build's body format does not spell — a literal assigned
-    // to a local — so what this test pins is the withheld refusal. A generic body
-    // the format spells crosses and is *called*: `tests/carried_body.rs` is that
-    // acceptance, and its program prints rustc's bytes.
-    compile_dependency(&dir, "pub fn id<T>(x: T) -> T { let _at: u8 = 0; x }\npub fn three() -> u8 { 3 }\n");
+    // The body is one this build's body format does not spell — a tuple, whose
+    // local type no image carries — so what this test pins is the withheld refusal.
+    // A generic body the format spells crosses and is *called*: `tests/carried_body.rs`
+    // is that acceptance, and its program prints rustc's bytes. The fixture used to
+    // be `let _at: u8 = 0;`, a literal assigned to a local, until the format learned
+    // to carry a constant.
+    compile_dependency(&dir, "pub fn id<T>(x: T) -> T { let _ = (0u8, 1u8); x }\npub fn three() -> u8 { 3 }\n");
     let (code, stderr) = compile_dependent(&dir, "fn main() { println!(\"{}\", dep::id(3u8)); }\n");
     assert_ne!(code, Some(0), "an uninstantiated generic has no body to link:\n{stderr}");
     assert!(stderr.contains("error[BUSTY002]"), "it is a named refusal:\n{stderr}");

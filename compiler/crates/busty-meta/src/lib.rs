@@ -2470,6 +2470,10 @@ pub enum BodyOp {
     ///
     /// `type_args` are the method's own arguments, observed as a `call`'s are.
     MethodCall { to: u32, self_local: u32, self_ty: MetaTy, method: String, type_args: Vec<MetaTy>, autoref: Option<bool>, args: Vec<MetaOperand> },
+    /// `to = <constant>`: a value a statement spells without a local — `let x = 5;`
+    /// — or the value a **return** carries, which is what `return 7` is. It is the
+    /// same operand an operator's constant side uses, so it keeps its type.
+    Const { to: u32, value: i128, ty: MetaTy },
     /// `to = ()`: the value an `if` without an `else` assigns on the arm that
     /// falls through. It is the row a **bare `return` inside an arm** leaves
     /// behind — `if flag { return a; } b` — and the value owns nothing, so it is
@@ -2638,6 +2642,15 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&listed.join(","));
                     out.push('\n');
                 }
+                BodyOp::Const { to, value, ty } => {
+                    out.push_str("const\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&value.to_string());
+                    out.push('\t');
+                    out.push_str(&ty.encode());
+                    out.push('\n');
+                }
                 BodyOp::MethodCall { to, self_local, self_ty, method, type_args, autoref, args } => {
                     out.push_str("methodcall\t");
                     out.push_str(&to.to_string());
@@ -2692,6 +2705,10 @@ fn write_term(out: &mut String, term: &BodyTerm) {
         BodyTerm::Return(None) => out.push_str("return\t-\n"),
         BodyTerm::Return(Some(op)) => {
             out.push_str("return\t");
+            if let BodyOp::Const { value, ty, .. } = op {
+                out.push_str(&format!("const\t{value}:{}\n", ty.encode()));
+                return;
+            }
             out.push_str(match op {
                 BodyOp::Copy { .. } => "copy",
                 BodyOp::Move { .. } => "move",
@@ -2702,7 +2719,8 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::Binary { .. }
                 | BodyOp::Unit { .. }
                 | BodyOp::Call { .. }
-                | BodyOp::MethodCall { .. } => "",
+                | BodyOp::MethodCall { .. }
+                | BodyOp::Const { .. } => "",
             });
             out.push('\t');
             out.push_str(&op_from(op).to_string());
@@ -2739,7 +2757,8 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::Binary { .. }
         | BodyOp::Unit { .. }
         | BodyOp::Call { .. }
-        | BodyOp::MethodCall { .. } => u32::MAX,
+        | BodyOp::MethodCall { .. }
+        | BodyOp::Const { .. } => u32::MAX,
     }
 }
 
@@ -2771,6 +2790,8 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
             BodyTerm::Return(None) | BodyTerm::Unreachable => true,
             BodyTerm::Return(Some(op)) => match op {
                 BodyOp::Copy { from, .. } | BodyOp::Move { from, .. } => *from < locals,
+                // A constant names no local, so there is no range to check.
+                BodyOp::Const { .. } => true,
                 BodyOp::BoundCall { .. }
                 | BodyOp::Binary { .. }
                 | BodyOp::Unit { .. }
@@ -2975,6 +2996,19 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::MethodCall { to, self_local, self_ty, method, type_args, autoref, args });
             }
+            Some("const") => {
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let value = parts
+                    .next()
+                    .and_then(|text| text.parse::<i128>().ok())
+                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::Const { to, value, ty });
+            }
             Some("unit") => {
                 let to = parts
                     .next()
@@ -3002,6 +3036,13 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let term = match kind {
                     "return" => match parts.next().unwrap_or("-") {
                         "-" => BodyTerm::Return(None),
+                        "const" => {
+                            let field = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                            let (value, ty) = field.split_once(':').ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                            let value = value.parse::<i128>().map_err(|_| MetaError::Record(line.to_owned()))?;
+                            let ty = MetaTy::decode(ty).ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                            BodyTerm::Return(Some(BodyOp::Const { to: 0, value, ty }))
+                        }
                         copy @ ("copy" | "move") => {
                             let from = parts
                                 .next()

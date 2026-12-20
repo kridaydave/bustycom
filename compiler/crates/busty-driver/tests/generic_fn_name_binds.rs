@@ -39,12 +39,12 @@ fn scratch(name: &str) -> PathBuf {
 /// the one that fires. A body the format does spell crosses and is called: that is
 /// `tests/carried_body.rs`, and its acceptance is a program printing rustc's bytes.
 const DEP: &str = r#"
-pub fn ident<T>(v: T) -> T { let _at: u8 = 0; v }
+pub fn ident<T>(v: T) -> T { let _ = (0u8, 1u8); v }
 
 pub fn plain(v: u32) -> u32 { v + 1 }
 
 pub mod geo {
-    pub fn wide<T>(v: T) -> T { let _at: u8 = 0; v }
+    pub fn wide<T>(v: T) -> T { let _ = (0u8, 1u8); v }
 }
 "#;
 

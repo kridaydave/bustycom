@@ -260,6 +260,14 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             }
             Ok(Some(busty_meta::BodyOp::Call { to: ctx.at(to.0)?, path, type_args, args: carried }))
         }
+        // `dest = <constant>`: a literal the body binds, spelled with its type so a
+        // reader cannot default it.
+        Rvalue::Use(Operand::Int(value, ty)) => {
+            let Some(spelled) = spell(*ty, ctx.name, ctx.store) else {
+                return Err(format!("a constant of type `{}` that the image cannot spell", ty.name()));
+            };
+            Ok(Some(busty_meta::BodyOp::Const { to: ctx.at(to.0)?, value: *value, ty: spelled }))
+        }
         // `dest = ()`: the arm an `if` without an `else` falls through with, which
         // is what a bare `return` inside an arm leaves behind. The value owns
         // nothing, so it crosses as itself rather than as a dropped statement.
@@ -529,12 +537,18 @@ pub fn encode_body(
         }
         let term = match &block.terminator {
             Some(Terminator::Return(None)) => busty_meta::BodyTerm::Return(None),
-            Some(Terminator::Return(Some(operand))) => {
-                let Some(from) = whole_local(operand) else {
-                    return Err("a return of something that is not a local".to_owned());
-                };
-                busty_meta::BodyTerm::Return(Some(busty_meta::BodyOp::Copy { to: 0, from: ctx.at(from)? }))
-            }
+            Some(Terminator::Return(Some(operand))) => match operand {
+                Operand::Copy(from) => busty_meta::BodyTerm::Return(Some(busty_meta::BodyOp::Copy { to: 0, from: ctx.at(from.0)? })),
+                // `return 7`: the value is a constant, and it keeps its type for the
+                // reason a call's argument does — the reader must not default it.
+                Operand::Int(value, ty) => {
+                    let Some(spelled) = spell(*ty, ctx.name, ctx.store) else {
+                        return Err(format!("a return of a constant of type `{}` that the image cannot spell", ty.name()));
+                    };
+                    busty_meta::BodyTerm::Return(Some(busty_meta::BodyOp::Const { to: 0, value: *value, ty: spelled }))
+                }
+                other => return Err(format!("a return of {} (only a local or an integer constant is carried)", operand_kind(other))),
+            },
             Some(Terminator::Goto(bb)) => busty_meta::BodyTerm::Goto(*bb),
             Some(Terminator::Switch { cond, then_bb, else_bb }) => {
                 let Some(cond) = whole_local(cond) else {
@@ -756,6 +770,12 @@ pub fn instantiate(
                     Rvalue::Call { callee: busty_mir::Callee::Func(callee), args: operands },
                 ));
             }
+            busty_resolve::ImportedOp::Const { to, value, ty } => {
+                let Some(ty) = res.subst_ty(store, *ty, args_types) else {
+                    return Err(format!("a constant's type `{}` does not settle at this instantiation", ty.name()));
+                };
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::Int(*value, ty))));
+            }
             busty_resolve::ImportedOp::Unit { to } => {
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::Unit)));
             }
@@ -781,7 +801,15 @@ pub fn instantiate(
     }
     block.terminator = Some(match &carried.term {
         busty_resolve::ImportedTerm::Return(None) => Terminator::Return(None),
-        busty_resolve::ImportedTerm::Return(Some(from)) => Terminator::Return(Some(Operand::Copy(Local(*from)))),
+        busty_resolve::ImportedTerm::Return(Some(busty_resolve::ImportedOperand::Local(from))) => {
+            Terminator::Return(Some(Operand::Copy(Local(*from))))
+        }
+        busty_resolve::ImportedTerm::Return(Some(busty_resolve::ImportedOperand::Int { value, ty })) => {
+            let Some(ty) = res.subst_ty(store, *ty, args_types) else {
+                return Err(format!("a returned constant's type `{}` does not settle at this instantiation", ty.name()));
+            };
+            Terminator::Return(Some(Operand::Int(*value, ty)))
+        }
         busty_resolve::ImportedTerm::Goto(bb) => Terminator::Goto(*bb),
         busty_resolve::ImportedTerm::Switch { cond, then_bb, else_bb } => {
             Terminator::Switch { cond: Operand::Copy(Local(*cond)), then_bb: *then_bb, else_bb: *else_bb }
@@ -810,7 +838,7 @@ pub fn instantiate(
 fn returned_local(imported: &ImportedBody) -> Option<u32> {
     let mut seen: Option<u32> = None;
     for block in &imported.blocks {
-        let busty_resolve::ImportedTerm::Return(Some(from)) = &block.term else { continue };
+        let busty_resolve::ImportedTerm::Return(Some(busty_resolve::ImportedOperand::Local(from))) = &block.term else { continue };
         match seen {
             None => seen = Some(*from),
             Some(previous) if previous == *from => {}
