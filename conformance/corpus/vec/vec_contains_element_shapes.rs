@@ -16,11 +16,12 @@
 // which is what makes `Id`, whose words are not its text, answer correctly —
 // comparing its bytes would match two different ids that share a layout.
 //
-// The sequence's element may still be open when the call is checked: `let mut
-// args = vec![]; … args.contains(n)` is `clap_builder`'s `unroll_args_in_group`
-// (src/builder/command.rs:5068, the wall this case answers), and the needle's
-// type is what settles it, exactly as a `push` argument does. The negative beside
-// this file is an element with no `PartialEq` to reach.
+// The sequence's element may still be open when the call is checked, which is
+// `clap_builder`'s `unroll_args_in_group` (`src/builder/command.rs:5068`, the wall
+// this case answers): it binds `let mut args = vec![]` and then asks
+// `args.contains(n)`, and the needle's type is what settles the element — exactly
+// as a `push` argument does. The negative beside this file is an element with no
+// `PartialEq` to reach.
 // ---
 use std::borrow::Borrow;
 
