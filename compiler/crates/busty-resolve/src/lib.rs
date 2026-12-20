@@ -19405,6 +19405,24 @@ fn ty_of(
     span: Span,
     diags: &mut Diags,
 ) -> Option<Ty> {
+    // A written `_` asks to be inferred from a body, and every type this function
+    // answers is an item's: a signature is what the item's users are checked
+    // against, so there is no body here to infer it from. rustc refuses it as
+    // `E0121` and names the kind of signature it sits in, which the two kinds
+    // this reads — a function's parameters and its return — are exactly.
+    if busty_syntax::names_a_hole(ty) {
+        let of = match what.starts_with("the return type") {
+            true => " for return types",
+            false if what.starts_with("the type of parameter") => " for functions",
+            false => "",
+        };
+        diags.error(
+            Code::PLACEHOLDER_IN_SIGNATURE,
+            span,
+            format!("the placeholder `_` is not allowed within types on item signatures{of}"),
+        );
+        return None;
+    }
     match ty {
         TySrc::Unit => Some(Ty::Unit),
         // `!` is a value no expression produces: a body ending in `process::exit`
