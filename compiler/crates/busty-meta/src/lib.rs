@@ -280,6 +280,21 @@ pub enum MetaError {
     Record(String),
 }
 
+/// What a refusal to read a file *is*, in one sentence a dependent (or a person)
+/// can act on. A record the reader cannot place carries the line it was on and the
+/// text it held, because from the dependent's side a body written by a newer
+/// compiler and a body this build misreads look identical.
+impl std::fmt::Display for MetaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MetaError::NotBuilt => write!(f, "this reader is not written yet"),
+            MetaError::Version { found } => write!(f, "the file was written by `{found}`, not this reader"),
+            MetaError::Corrupt => write!(f, "the bytes are not this format"),
+            MetaError::Record(text) => write!(f, "{text}"),
+        }
+    }
+}
+
 /// A type as our image spells it. It is deliberately not [`busty_store::Ty`]:
 /// the store's ids mean nothing in another compilation, so an image carries
 /// names and the reader builds local types from them.
@@ -2781,11 +2796,14 @@ struct BodyBuilder {
 /// and a compiler that crashes on a dependency is worse than one that refuses it.
 fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaError> {
     let Some(builder) = open.take() else { return Ok(()) };
+    let path = builder.path.clone();
+    let block_count = builder.blocks.len();
+    let broken = |why: &str| MetaError::Record(format!("body `{path}` ({block_count} blocks): {why}"));
     let count = builder.blocks.len() as u32;
     let locals = builder.locals.len() as u32;
     let mut blocks = Vec::with_capacity(builder.blocks.len());
     for (ops, term) in builder.blocks {
-        let term = term.ok_or(MetaError::Corrupt)?;
+        let term = term.ok_or_else(|| broken("a block whose terminator never arrives"))?;
         let placed = match &term {
             BodyTerm::Return(None) | BodyTerm::Unreachable => true,
             BodyTerm::Return(Some(op)) => match op {
@@ -2802,7 +2820,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
             BodyTerm::Switch { cond, then_bb, else_bb } => *cond < locals && *then_bb < count && *else_bb < count,
         };
         if !placed {
-            return Err(MetaError::Corrupt);
+            return Err(broken("a jump or a branch that names a block or a local this body does not have"));
         }
         blocks.push(CarriedBlock { ops, term });
     }
@@ -2841,7 +2859,11 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
     };
     let mut file = BodyFile::default();
     let mut open: Option<BodyBuilder> = None;
+    // The physical line, so a reader looking at the file finds it: the magic is
+    // line 1 and an empty line still advances the count.
+    let mut line_no = 1usize;
     for line in lines {
+        line_no += 1;
         if line.is_empty() {
             continue;
         }
@@ -2849,36 +2871,36 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
         match parts.next() {
             Some("withheld") => {
                 seal(&mut open, &mut file)?;
-                let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let path = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let why = parts.next().unwrap_or("").to_owned();
                 file.withheld.push(WithheldBody { path: path.to_owned(), why });
             }
             Some("body") => {
                 seal(&mut open, &mut file)?;
-                let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let path = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let params = parts
                     .next()
                     .and_then(|text| text.parse::<u32>().ok())
-                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
-                let ret = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let ret = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 open = Some(BodyBuilder { path: path.to_owned(), params, ret, locals: Vec::new(), blocks: Vec::new() });
             }
             Some("local") => {
-                let body = open.as_mut().ok_or_else(|| MetaError::Record(line.to_owned()))?;
-                let ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let body = open.as_mut().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 body.locals.push(ty);
             }
             Some("block") => {
                 let at = parts
                     .next()
                     .and_then(|text| text.parse::<u32>().ok())
-                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
-                let body = open.as_mut().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let body = open.as_mut().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 // Blocks are written in index order and never skip one: a file
                 // that names block 3 as its second block has blocks this reader
                 // cannot place.
                 if at as usize != body.blocks.len() {
-                    return Err(MetaError::Record(line.to_owned()));
+                    return Err(MetaError::Record(format!("line {line_no}: {line}")));
                 }
                 body.blocks.push((Vec::new(), None));
             }
@@ -2887,18 +2909,18 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let mut parts = line.split('\t');
                 parts.next();
                 let number = |parts: &mut std::str::Split<'_, char>, line: &str| {
-                    parts.next().and_then(|text| text.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(line.to_owned()))
+                    parts.next().and_then(|text| text.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
                 };
                 let to = number(&mut parts, line)?;
                 let self_local = number(&mut parts, line)?;
-                let trait_path = field(&mut parts).ok_or_else(|| MetaError::Record(line.to_owned()))?;
-                let method = field(&mut parts).ok_or_else(|| MetaError::Record(line.to_owned()))?;
-                let self_ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let trait_path = field(&mut parts).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let method = field(&mut parts).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let self_ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let autoref = match parts.next().unwrap_or("") {
                     "-" => None,
                     "&" => Some(false),
                     "&mut" => Some(true),
-                    _ => return Err(MetaError::Record(line.to_owned())),
+                    _ => return Err(MetaError::Record(format!("line {line_no}: {line}"))),
                 };
                 let listed = parts.next().unwrap_or("");
                 let mut args = Vec::new();
@@ -2906,7 +2928,7 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     if text.is_empty() {
                         continue;
                     }
-                    args.push(text.parse::<u32>().map_err(|_| MetaError::Record(line.to_owned()))?);
+                    args.push(text.parse::<u32>().map_err(|_| MetaError::Record(format!("line {line_no}: {line}")))?);
                 }
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::BoundCall { to, self_local, trait_path, method, self_ty, autoref, args });
@@ -2916,11 +2938,11 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let to = parts
                     .next()
                     .and_then(|text| text.parse::<u32>().ok())
-                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let from = parts
                     .next()
                     .and_then(|text| text.parse::<u32>().ok())
-                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(match copy {
                     true => BodyOp::Copy { to, from },
@@ -2931,8 +2953,8 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let to = parts
                     .next()
                     .and_then(|text| text.parse::<u32>().ok())
-                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
-                let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?.to_owned();
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let path = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
                 // A record written before type arguments crossed has three fields and
                 // no `-` in the fourth: it reads as the monomorphic call it was, and
                 // this is the same one-block file the previous version wrote.
@@ -2944,7 +2966,7 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                             if text.is_empty() {
                                 continue;
                             }
-                            typed.push(MetaTy::decode(text).ok_or_else(|| MetaError::Record(line.to_owned()))?);
+                            typed.push(MetaTy::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
                         }
                         (typed, parts.next().unwrap_or(""))
                     }
@@ -2955,19 +2977,19 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     if text.is_empty() {
                         continue;
                     }
-                    args.push(MetaOperand::decode(text).ok_or_else(|| MetaError::Record(line.to_owned()))?);
+                    args.push(MetaOperand::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
                 }
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::Call { to, path, type_args, args });
             }
             Some("methodcall") => {
                 let number = |parts: &mut std::str::Split<'_, char>| {
-                    parts.next().and_then(|text| text.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(line.to_owned()))
+                    parts.next().and_then(|text| text.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
                 };
                 let to = number(&mut parts)?;
                 let self_local = number(&mut parts)?;
-                let self_ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(line.to_owned()))?;
-                let method = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?.to_owned();
+                let self_ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let method = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
                 let mut type_args = Vec::new();
                 match parts.next().unwrap_or("-") {
                     "-" => {}
@@ -2976,7 +2998,7 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                             if text.is_empty() {
                                 continue;
                             }
-                            type_args.push(MetaTy::decode(text).ok_or_else(|| MetaError::Record(line.to_owned()))?);
+                            type_args.push(MetaTy::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
                         }
                     }
                 }
@@ -2984,14 +3006,14 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     "-" => None,
                     "&" => Some(false),
                     "&mut" => Some(true),
-                    _ => return Err(MetaError::Record(line.to_owned())),
+                    _ => return Err(MetaError::Record(format!("line {line_no}: {line}"))),
                 };
                 let mut args = Vec::new();
                 for text in parts.next().unwrap_or("").split(',') {
                     if text.is_empty() {
                         continue;
                     }
-                    args.push(MetaOperand::decode(text).ok_or_else(|| MetaError::Record(line.to_owned()))?);
+                    args.push(MetaOperand::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
                 }
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::MethodCall { to, self_local, self_ty, method, type_args, autoref, args });
@@ -3000,12 +3022,12 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let to = parts
                     .next()
                     .and_then(|text| text.parse::<u32>().ok())
-                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let value = parts
                     .next()
                     .and_then(|text| text.parse::<i128>().ok())
-                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
-                let ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::Const { to, value, ty });
             }
@@ -3013,20 +3035,20 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let to = parts
                     .next()
                     .and_then(|text| text.parse::<u32>().ok())
-                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::Unit { to });
             }
             Some("binary") => {
                 let number = |parts: &mut std::str::Split<'_, char>| {
-                    parts.next().and_then(|text| text.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(line.to_owned()))
+                    parts.next().and_then(|text| text.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
                 };
                 let to = number(&mut parts)?;
-                let op = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?.to_owned();
-                let left = MetaOperand::decode(parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?)
-                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
-                let right = MetaOperand::decode(parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?)
-                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let op = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
+                let left = MetaOperand::decode(parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?)
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let right = MetaOperand::decode(parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?)
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::Binary { to, op, left, right });
             }
@@ -3037,17 +3059,17 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     "return" => match parts.next().unwrap_or("-") {
                         "-" => BodyTerm::Return(None),
                         "const" => {
-                            let field = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
-                            let (value, ty) = field.split_once(':').ok_or_else(|| MetaError::Record(line.to_owned()))?;
-                            let value = value.parse::<i128>().map_err(|_| MetaError::Record(line.to_owned()))?;
-                            let ty = MetaTy::decode(ty).ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                            let field = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                            let (value, ty) = field.split_once(':').ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                            let value = value.parse::<i128>().map_err(|_| MetaError::Record(format!("line {line_no}: {line}")))?;
+                            let ty = MetaTy::decode(ty).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                             BodyTerm::Return(Some(BodyOp::Const { to: 0, value, ty }))
                         }
                         copy @ ("copy" | "move") => {
                             let from = parts
                                 .next()
                                 .and_then(|text| text.parse::<u32>().ok())
-                                .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                                .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                             // The target of a return operand is the frame's own
                             // value, so its index is whatever the reader gives it:
                             // the shape records only where the value comes from.
@@ -3057,38 +3079,38 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                             };
                             BodyTerm::Return(Some(operand))
                         }
-                        _ => return Err(MetaError::Record(line.to_owned())),
+                        _ => return Err(MetaError::Record(format!("line {line_no}: {line}"))),
                     },
                     "unreachable" => BodyTerm::Unreachable,
                     "goto" => {
                         let bb = parts
                             .next()
                             .and_then(|text| text.parse::<u32>().ok())
-                            .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                            .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                         BodyTerm::Goto(bb)
                     }
                     _ => {
                         let cond = parts
                             .next()
                             .and_then(|text| text.parse::<u32>().ok())
-                            .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                            .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                         let then_bb = parts
                             .next()
                             .and_then(|text| text.parse::<u32>().ok())
-                            .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                            .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                         let else_bb = parts
                             .next()
                             .and_then(|text| text.parse::<u32>().ok())
-                            .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                            .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                         BodyTerm::Switch { cond, then_bb, else_bb }
                     }
                 };
                 let (_, open_term) = current(&mut open, one_block, line)?;
                 if open_term.replace(term).is_some() {
-                    return Err(MetaError::Record(line.to_owned()));
+                    return Err(MetaError::Record(format!("line {line_no}: {line}")));
                 }
             }
-            Some(_) => return Err(MetaError::Record(line.to_owned())),
+            Some(_) => return Err(MetaError::Record(format!("line {line_no}: {line}"))),
             None => {}
         }
     }
@@ -3335,6 +3357,22 @@ mod tests {
         assert!(text.contains("binary\t2\t>\tl0\ti5:i64\n"), "the record spells both sides: {text}");
         let read = read_bodies(&written).expect("round trip");
         assert_eq!(read.bodies, vec![body]);
+    }
+
+    /// A record the reader cannot place refuses the **file**, so the sentence has
+    /// to say which record and where: from a dependent's side a body written by a
+    /// newer compiler and a body this build misreads are the same bare refusal, and
+    /// the item it names is not the cause.
+    #[test]
+    fn a_record_the_reader_cannot_place_names_its_line() {
+        let text = "BUSTYBODY3\nbody\tf\t1\tparam:0\nlocal\tparam:0\nblocc\t0\n";
+        let why = read_bodies(text.as_bytes()).expect_err("an unknown record refuses the file");
+        let said = why.to_string();
+        assert!(said.contains("line 4"), "the sentence names the physical line: {said}");
+        assert!(said.contains("blocc"), "and quotes the record: {said}");
+        let unterminated = "BUSTYBODY3\nbody\tf\t1\tparam:0\nlocal\tparam:0\nblock\t0\n";
+        let why = read_bodies(unterminated.as_bytes()).expect_err("an unterminated block refuses the file");
+        assert!(why.to_string().contains("body `f`"), "and a body names itself: {why}");
     }
 
     /// A **`BUSTYBODY2`** file still reads: its statements are block 0 and its

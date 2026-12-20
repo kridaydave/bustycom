@@ -638,9 +638,12 @@ fn the_side_file_is_read_only_when_an_instantiation_needs_it() {
     // refusal by name rather than a body compiled from nothing.
     let (code, stdout, stderr) = program(&dir, &out, "fn main() {\n    println!(\"{}\", dep::ident(3u64));\n}\n");
     assert_ne!(code, Some(0), "the call needs the file and says so: {stdout}");
+    // The file is refused **by name, with the file's path and what was wrong with
+    // it**: one unreadable record refuses the whole file, so a sentence naming the
+    // item it happened to be reading would send its reader to the wrong place.
     assert!(
-        stderr.contains("carries no body for it"),
-        "the refusal names the item and the file that did not carry it:\n{stderr}"
+        stderr.contains("side body file") && stderr.contains("libdep.bmeta") && stderr.contains("cannot be read"),
+        "the refusal names the file and that it could not be read:\n{stderr}"
     );
 }
 
