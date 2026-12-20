@@ -628,7 +628,7 @@ local   <ty>                      # one per local, parameters first
 block   <index>                   # opens a block; blocks are in index order
 copy    <to> <from>               # a whole-local assignment
 unit    <to>                      # `to = ()`: the arm an `if` without an `else` falls through with
-call    <to> <path> <args,...>     # a call to an ordinary function; args are l<local> or i<value>:<ty>
+call    <to> <path> <tys> <args,...>   # tys: `-` or the type arguments; args are l<local> or i<value>:<ty>
 bound   <to> <self> <trait> <method> <self_ty> <autoref> <args,...>
 binary  <to> <op> <left> <right>   # an operator; each side is l<local> or i<value>:<ty>
 goto    <bb>                      # the block control continues at

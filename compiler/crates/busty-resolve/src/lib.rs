@@ -993,7 +993,7 @@ pub enum ImportedOp {
     BoundCall { to: u32, self_local: u32, trait_def: DefId, method: String, self_ty: Ty, autoref: Option<bool>, args: Vec<u32> },
     /// `to = <path>(<args…>)`: a call to an ordinary function the declaring crate
     /// publishes, resolved here to the def its image registers.
-    Call { to: u32, def: DefId, args: Vec<ImportedOperand> },
+    Call { to: u32, def: DefId, type_args: Vec<Ty>, args: Vec<ImportedOperand> },
     /// `to = ()`: the arm an `if` without an `else` falls through with.
     Unit { to: u32 },
     /// `to = <left> <op> <right>`, with `op` still the symbol the file spells: a
@@ -2250,7 +2250,7 @@ impl Resolution {
             match op {
                 busty_meta::BodyOp::Copy { to, from } => ops.push(ImportedOp::Copy { to: *to, from: *from }),
                 busty_meta::BodyOp::Move { to, from } => ops.push(ImportedOp::Move { to: *to, from: *from }),
-                busty_meta::BodyOp::Call { to, path, args } => {
+                busty_meta::BodyOp::Call { to, path, type_args, args } => {
                     // The callee is resolved from the *declaring* crate's root, the
                     // same walk a local type takes: a path the dependency publishes
                     // is a name this crate does not share.
@@ -2270,7 +2270,12 @@ impl Resolution {
                         };
                         carried.push(arg);
                     }
-                    ops.push(ImportedOp::Call { to: *to, def, args: carried })
+                    let mut typed = Vec::with_capacity(type_args.len());
+                    for ty in type_args {
+                        let Some(ty) = resolve_meta_ty(store, self, ty, &paths, &mut opaques) else { return false };
+                        typed.push(ty);
+                    }
+                    ops.push(ImportedOp::Call { to: *to, def, type_args: typed, args: carried })
                 }
                 busty_meta::BodyOp::Unit { to } => ops.push(ImportedOp::Unit { to: *to }),
                 busty_meta::BodyOp::Binary { to, op, left, right } => {

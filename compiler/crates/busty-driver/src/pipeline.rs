@@ -8003,6 +8003,13 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                         return finish(s, inv, input_path.as_deref());
                     }
                 };
+                // An imported body that calls a template mints the instantiation
+                // here, and its body is lowered by the same work list a local call's
+                // is: the side file that named it is read the way it is for the
+                // calling template itself.
+                if !queue_instances(s, &mut resolution, &body_of, &mut work) {
+                    return finish(s, inv, input_path.as_deref());
+                }
                 if position == 0 {
                     s.stamps.stamp(Phase::Typeck, &s.store, &s.preludes());
                     s.stamps.stamp(Phase::Mir, &s.store, &s.preludes());

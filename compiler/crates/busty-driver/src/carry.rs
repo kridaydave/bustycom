@@ -168,23 +168,39 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
         // compilation could produce. Both are refused by name so the reason is the
         // callee and not the call.
         Rvalue::Call { callee: Callee::Func(def), args } => {
-            if ctx.res.instance(*def).is_some() {
-                return Err("a call to an instantiation of a template, which this format does not mint".to_owned());
-            }
-            if !ctx.res.params(*def).is_empty() {
+            // A call whose callee declares type parameters of its own is checked
+            // here at an *instantiation* of the callee, and the type arguments that
+            // instantiation was made at are what the file carries. They are
+            // observed and not guessed: the declaring crate's checker settled them
+            // before the body was carried, so an argument that settles nothing was
+            // already a refusal there.
+            let (template, typed) = match ctx.res.instance(*def) {
+                Some(row) => (row.template, row.args.as_ref()),
+                None => (*def, &[][..]),
+            };
+            // A template is carried *at* the arguments the call was checked at; one
+            // reached with no instantiation row is a call this format cannot place.
+            if typed.is_empty() && !ctx.res.params(template).is_empty() {
                 return Err("a call to a function that declares type parameters of its own".to_owned());
             }
-            let Some(path) = (ctx.name)(*def) else {
+            let Some(path) = (ctx.name)(template) else {
                 return Err(format!(
                     "a call to `{}`, whose path this image does not publish",
-                    ctx.store.def_name(*def).unwrap_or("?")
+                    ctx.store.def_name(template).unwrap_or("?")
                 ));
             };
+            let mut type_args = Vec::with_capacity(typed.len());
+            for ty in typed {
+                let Some(spelled) = spell(*ty, ctx.name, ctx.store) else {
+                    return Err(format!("a call's type argument `{}` that the image cannot spell", ty.name()));
+                };
+                type_args.push(spelled);
+            }
             let mut carried = Vec::with_capacity(args.len());
             for arg in args {
                 carried.push(carried_operand(arg, ctx)?);
             }
-            Ok(Some(busty_meta::BodyOp::Call { to: ctx.at(to.0)?, path, args: carried }))
+            Ok(Some(busty_meta::BodyOp::Call { to: ctx.at(to.0)?, path, type_args, args: carried }))
         }
         // `dest = ()`: the arm an `if` without an `else` falls through with, which
         // is what a bare `return` inside an arm leaves behind. The value owns
@@ -575,7 +591,7 @@ pub fn instantiate(
                 }
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Call { callee: busty_mir::Callee::Func(callee), args: operands }));
             }
-            busty_resolve::ImportedOp::Call { to, def, args } => {
+            busty_resolve::ImportedOp::Call { to, def, type_args, args } => {
                 let mut operands = Vec::with_capacity(args.len());
                 for arg in args {
                     operands.push(match arg {
@@ -588,9 +604,31 @@ pub fn instantiate(
                         }
                     });
                 }
+                // A monomorphic callee is the def itself; a template is minted at
+                // the types this instantiation substitutes into its arguments, and
+                // the clone joins the work list the same way a local generic call's
+                // does, so its body is lowered here.
+                let callee = match type_args.is_empty() {
+                    true => *def,
+                    false => {
+                        let mut concrete = Vec::with_capacity(type_args.len());
+                        for ty in type_args {
+                            let Some(ty) = res.subst_ty(store, *ty, args_types) else {
+                                return Err(format!("a call's type argument `{}` does not settle at this instantiation", ty.name()));
+                            };
+                            concrete.push(ty);
+                        }
+                        res.instantiate(store, *def, &concrete).ok_or_else(|| {
+                            format!(
+                                "a call to `{}` cannot be instantiated at this instantiation",
+                                store.def_name(*def).unwrap_or("?")
+                            )
+                        })?
+                    }
+                };
                 block.statements.push(Statement::Assign(
                     Local(*to),
-                    Rvalue::Call { callee: busty_mir::Callee::Func(*def), args: operands },
+                    Rvalue::Call { callee: busty_mir::Callee::Func(callee), args: operands },
                 ));
             }
             busty_resolve::ImportedOp::Unit { to } => {
