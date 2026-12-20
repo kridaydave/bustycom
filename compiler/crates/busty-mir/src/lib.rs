@@ -5396,6 +5396,7 @@ impl Builder<'_> {
             }
             // `o.into_iter()`: a vector of one, or an empty one.
             TExprKind::OptionMap { option, f } => self.lower_option_map(expr, option, f),
+            TExprKind::OptionOr { this, other } => self.lower_option_or(expr, this, other),
             TExprKind::OptionAndThen { option, f } => self.lower_option_and_then(expr, option, f),
             TExprKind::OptionOkOr { option, err } => self.lower_option_ok_or(expr, option, err),
             TExprKind::ResultAndThen { value, f } => self.lower_result_and_then(expr, value, f),
@@ -7084,6 +7085,44 @@ impl Builder<'_> {
         let stale = self.temp(in_args[1]);
         self.assign(stale, Rvalue::Read(Place { local, projections: vec![Projection::Field(err_slot)] }));
         self.drop_value(stale, in_args[1]);
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `o.or(optb)`: a whole-option selection, not a payload read. Both operands
+    /// are taken by value; the answer is the receiver when its tag is set and
+    /// `optb` otherwise. `optb` is built before the tag is read, so its side
+    /// effects run on the `Some` path too — the whole difference from `or_else`,
+    /// whose body runs only where there is no payload.
+    ///
+    /// The value that is not the answer is still owned here: on the `Some` path
+    /// `held_other` is dead, so it is registered for the statement's own drop and
+    /// released once; on the `None` path it is moved into the answer and its flag
+    /// is cleared so that drop frees nothing a second time. This build models a
+    /// whole option as `{ tag, payload }` for `Ty::Option` and as the niche'd
+    /// `{ tag, address }` for `Option<&T>`, and `dest` carries whichever operand
+    /// won with a plain `Use`.
+    fn lower_option_or(&mut self, expr: &TExpr, this: &TExpr, other: &TExpr) -> Result<Operand, ()> {
+        let other_val = self.lower_expr(other)?;
+        let held_other = self.temp(other.ty);
+        self.assign(held_other, Rvalue::Use(other_val));
+        self.defer_temp_drop(held_other);
+        let this_val = self.lower_expr(this)?;
+        let held_this = self.temp(this.ty);
+        self.assign(held_this, Rvalue::Use(this_val));
+        let (some_bb, none_bb, join) = (self.new_block(), self.new_block(), self.new_block());
+        let dest = self.temp(expr.ty);
+        let tag = self.temp(Ty::Bool);
+        self.assign(tag, Rvalue::OptionTag { value: Place::of(held_this), negated: false });
+        self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
+        self.switch_to(some_bb);
+        self.assign(dest, Rvalue::Use(Operand::Copy(held_this)));
+        self.set_flag(held_this, false);
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(none_bb);
+        self.assign(dest, Rvalue::Use(Operand::Copy(held_other)));
+        self.set_flag(held_other, false);
         self.terminate(Terminator::Goto(join));
         self.switch_to(join);
         Ok(Operand::Copy(dest))

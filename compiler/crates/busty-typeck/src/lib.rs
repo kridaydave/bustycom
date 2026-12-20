@@ -187,8 +187,7 @@ const UNIMPLEMENTED_TEXT_METHODS: [&str; 16] = [
 /// these are named so a call is `BUSTY002`, "not built yet" — which a build system
 /// reads as a gap — rather than `E0599`, which would say no such method exists on
 /// a type that has it in rustc's library.
-const UNIMPLEMENTED_OPTION_METHODS: [&str; 11] = [
-    "or",
+const UNIMPLEMENTED_OPTION_METHODS: [&str; 10] = [
     "filter_map",
     "flatten",
     "replace",
@@ -941,6 +940,11 @@ pub enum TExprKind {
     ResultMapErr { value: Box<TExpr>, f: Box<TExpr> },
     /// `o.and_then(f)`: `f(payload)` where there is a payload, else `None`.
     OptionAndThen { option: Box<TExpr>, f: Box<TExpr> },
+    /// `o.or(optb)`: the option itself when its tag is set, `optb` otherwise —
+    /// a whole-option selection, never a payload read. `optb` is a *value* and is
+    /// taken eagerly (the loser is released), which is the whole difference from
+    /// `or_else`'s closure.
+    OptionOr { this: Box<TExpr>, other: Box<TExpr> },
     /// `o.ok_or(e)`: `Ok(payload)` where there is a payload, else `Err(e)`.
     OptionOkOr { option: Box<TExpr>, err: Box<TExpr> },
     /// `r.and_then(f)`: `f(value)` where `Ok`, else the `Err` carried through.
@@ -3502,6 +3506,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(f);
         }
         TExprKind::OptionAndThen { option, f } => { shift_expr(option); shift_expr(f); }
+        TExprKind::OptionOr { this, other } => { shift_expr(this); shift_expr(other); }
         TExprKind::OptionOkOr { option, err } => { shift_expr(option); shift_expr(err); }
         TExprKind::ResultAndThen { value, f } | TExprKind::ResultUnwrapOrElse { value, f } => {
             shift_expr(value); shift_expr(f);
@@ -26573,6 +26578,20 @@ self.is_place(base)
                     };
                     return Ok(TExpr { ty, span, kind: TExprKind::OptionAndThen { option: Box::new(receiver_expr), f: Box::new(f) } });
                 }
+                // `o.or(optb)`: the option itself when its tag is set, `optb`
+                // otherwise. rustc's signature is `fn or(self, optb: Option<T>) ->
+                // Option<T>` on one `T`, so the argument is exactly `Option<T>` —
+                // never coerced, so a different element type is the usual
+                // mismatched-types error. `optb` is a *value*, evaluated at the
+                // call whichever way the tag goes, which is why this is a
+                // selection over two options and not `or_else`'s deferred body.
+                if let ("or", 1) = (name, args.len()) {
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
+                    let want = Ty::Option { elem };
+                    let other = self.check_expr_temp_ok(&args[0], Some(want))?;
+                    let _ = self.expect(span, want, Some(other.ty))?;
+                    return Ok(TExpr { ty: want, span, kind: TExprKind::OptionOr { this: Box::new(receiver_expr), other: Box::new(other) } });
+                }
                 // `o.ok_or(e)`: `Ok(payload)` where there is a payload, else `Err(e)`.
                 if let ("ok_or", 1) = (name, args.len()) {
                     let Some(prelude) = self.store.prelude else { return Err(()) };
@@ -27113,6 +27132,21 @@ self.is_place(base)
                             ty: opt_ty,
                             span,
                             kind: TExprKind::OptionOrElse { option: Box::new(receiver_expr), closure: Box::new(closure) },
+                        });
+                    }
+                    // `o.or(optb)` on `Option<&T>`: the eager sibling of `or_else`.
+                    // Both options are the niche'd `{ tag, address }`, and the
+                    // answer is whichever holds a payload — so the whole option is
+                    // selected, and nothing on either side owns bytes. The argument
+                    // is exactly `Option<&T>`, never coerced.
+                    ("or", 1) => {
+                        let opt_ty = Ty::OptRef { elem, mutable, raw };
+                        let other = self.check_expr_temp_ok(&args[0], Some(opt_ty))?;
+                        let _ = self.expect(span, opt_ty, Some(other.ty))?;
+                        return Ok(TExpr {
+                            ty: opt_ty,
+                            span,
+                            kind: TExprKind::OptionOr { this: Box::new(receiver_expr), other: Box::new(other) },
                         });
                     }
                     // `o.copied()` / `o.cloned()`: rustc's `map(|x| *x)` and
@@ -53005,6 +53039,7 @@ impl Finalize<'_> {
                 self.expr(f, false);
             }
             TExprKind::OptionAndThen { option, f } => { self.expr(option, false); self.expr(f, false); }
+            TExprKind::OptionOr { this, other } => { self.expr(this, false); self.expr(other, false); }
             TExprKind::OptionOkOr { option, err } => { self.expr(option, false); self.expr(err, false); }
             TExprKind::ResultAndThen { value, f } | TExprKind::ResultUnwrapOrElse { value, f } => {
                 self.expr(value, false); self.expr(f, false);
