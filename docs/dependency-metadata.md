@@ -625,11 +625,23 @@ local indices, and the statements are one vocabulary:
 ```
 body    <path> <value-parameter count> <return ty>
 local   <ty>                      # one per local, parameters first
+block   <index>                   # opens a block; blocks are in index order
 copy    <to> <from>               # a whole-local assignment
 bound   <to> <self> <trait> <method> <self_ty> <autoref> <args,...>
-return  copy <from> | -           # what the body returns
+goto    <bb>                      # the block control continues at
+switch  <cond> <then> <else>      # a two-way branch on a local
+return  copy <from> | -           # leaves the frame
+unreachable                       # a block no path reaches
 withheld <path> <reason>
 ```
+
+A body is **blocks**, each ending in exactly one terminator — `return`, `goto`,
+`switch` or `unreachable` — so the `if`/`else` a body contains is carried as the
+three blocks it lowers to plus the join both arms jump to. Every jump names a block
+of the same body and every `switch` names a local; the reader refuses a file where
+either is out of range, because an instantiation that indexed past its own blocks
+would crash the compiler over a corrupt side file. A `BUSTYBODY2` file still reads:
+it is one block, and its `return` is that block's terminator.
 
 `bound` is a call to a method a **declared bound** promised — `fn f<T: A>(x: T)`
 calling `x.m()`, where `A::m` is a row in `A`'s declaration and no `impl` in the
@@ -653,8 +665,8 @@ name is rustc's `E0034` and abstains rather than choosing — `X: Pub` where
 `Pub: Base` and both declare `v` is refused by rustc, so it is not answered here.
 
 Everything else — an arithmetic step, a field or an index, a borrow that is not a
-bound call's receiver, a drop, a second block, a closure — is **withheld**, never
-dropped: a body that lost a
+bound call's receiver, a drop, a closure, a call to an item that is not a declared
+bound's method — is **withheld**, never dropped: a body that lost a
 statement would compile a shorter function than the library wrote and a program
 built from it would print something rustc does not. Two caps keep the worst case
 stated rather than open-ended: 64 KiB of encoded body per item and 4096 items per
@@ -691,7 +703,10 @@ replaced by garbage, and the dependent that calls nothing still compiles.
 
 **One rule the format cannot express, and refuses instead.** There is no release in
 this vocabulary, so a carried body may only leave a value behind if that value owns
-no storage. An instantiation at an argument type that *does* own — `dep::keep(…)` at
+no storage. One local is exempt — the one every `return` leaves the frame with —
+because the caller takes that value; a body whose returns disagree leaves a first
+arm's value behind on the second path, so for it no local is exempt and the
+instantiation is refused. An instantiation at an argument type that *does* own — `dep::keep(…)` at
 `String` over `pub fn keep<T>(v: T)` — is refused at the instantiation
 (`BUSTY002`, naming the item), where the concrete type is known. The alternative is a
 frame that leaks the library's buffer, which is a wrong answer where rustc runs.

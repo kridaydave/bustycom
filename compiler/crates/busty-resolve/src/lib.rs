@@ -953,8 +953,25 @@ pub struct ImportedBody {
     pub params: u32,
     pub ret: Ty,
     pub locals: Vec<Ty>,
+    pub blocks: Vec<ImportedBlock>,
+}
+
+/// One block of an imported body: its statements, and where control goes after
+/// them — a return of a local, a jump, or the two-way branch an `if` lowers to.
+#[derive(Clone, Debug)]
+pub struct ImportedBlock {
     pub ops: Vec<ImportedOp>,
-    pub ret_value: Option<busty_meta::BodyOp>,
+    pub term: ImportedTerm,
+}
+
+#[derive(Clone, Debug)]
+pub enum ImportedTerm {
+    /// Leave the frame with this local's value, or with `()`.
+    Return(Option<u32>),
+    Goto(u32),
+    /// `cond` is a local holding the condition the block's statements computed.
+    Switch { cond: u32, then_bb: u32, else_bb: u32 },
+    Unreachable,
 }
 
 /// One statement of a carried body, with the names the declaring crate wrote
@@ -1637,7 +1654,7 @@ fn extern_method_params(
 ///
 /// The shape says which mechanism withheld the item; the writer's own reason, when
 /// it wrote one, says which statement of the body stopped it — `a \`for\` loop over
-/// \`{type parameter}\``, `a body that ends in a branch`. A generic item withheld for
+/// \`{type parameter}\``, `an rvalue of shape binary`. A generic item withheld for
 /// its body is described by that reason and not by the shape, because "generic, and
 /// this build's metadata carries no generic items" stopped being true the day a
 /// generic item's body began to cross.
@@ -2205,8 +2222,10 @@ impl Resolution {
             }
         }
         let Some(ret) = resolve_meta_ty(store, self, &body.ret, &paths, &mut opaques) else { return false };
-        let mut ops = Vec::with_capacity(body.ops.len());
-        for op in &body.ops {
+        let mut blocks = Vec::with_capacity(body.blocks.len());
+        for block in &body.blocks {
+        let mut ops = Vec::with_capacity(block.ops.len());
+        for op in &block.ops {
             match op {
                 busty_meta::BodyOp::Copy { to, from } => ops.push(ImportedOp::Copy { to: *to, from: *from }),
                 busty_meta::BodyOp::Move { to, from } => ops.push(ImportedOp::Move { to: *to, from: *from }),
@@ -2232,12 +2251,23 @@ impl Resolution {
                 }
             }
         }
-        // A return operand is a local: only those two shapes are one.
-        let ret_value = match &body.ret_value {
-            Some(busty_meta::BodyOp::Copy { .. } | busty_meta::BodyOp::Move { .. }) | None => body.ret_value.clone(),
-            Some(busty_meta::BodyOp::BoundCall { .. }) => return false,
+        let term = match &block.term {
+            // A return operand is a local: those two shapes are the only ones the
+            // file spells. The block it leaves is the reader's own index.
+            busty_meta::BodyTerm::Return(None) => ImportedTerm::Return(None),
+            busty_meta::BodyTerm::Return(Some(busty_meta::BodyOp::Copy { from, .. } | busty_meta::BodyOp::Move { from, .. })) => {
+                ImportedTerm::Return(Some(*from))
+            }
+            busty_meta::BodyTerm::Return(Some(busty_meta::BodyOp::BoundCall { .. })) => return false,
+            busty_meta::BodyTerm::Goto(bb) => ImportedTerm::Goto(*bb),
+            busty_meta::BodyTerm::Switch { cond, then_bb, else_bb } => {
+                ImportedTerm::Switch { cond: *cond, then_bb: *then_bb, else_bb: *else_bb }
+            }
+            busty_meta::BodyTerm::Unreachable => ImportedTerm::Unreachable,
         };
-        self.foreign_bodies.insert(def, ImportedBody { params: body.params, ret, locals, ops, ret_value });
+        blocks.push(ImportedBlock { ops, term });
+        }
+        self.foreign_bodies.insert(def, ImportedBody { params: body.params, ret, locals, blocks });
         true
     }
 

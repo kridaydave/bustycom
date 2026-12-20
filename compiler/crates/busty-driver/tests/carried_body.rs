@@ -66,6 +66,22 @@ impl Tagged for Tag {
     fn tagged<T>(&self, value: T) -> T { value }
 }
 
+pub trait Pick {
+    fn flag(&self) -> bool;
+    fn yes(&self) -> u64;
+    fn no(&self) -> u64;
+}
+
+impl Pick for u8 {
+    fn flag(&self) -> bool { *self == 11u8 }
+    fn yes(&self) -> u64 { 11 }
+    fn no(&self) -> u64 { 0 }
+}
+
+pub fn choose<T: Pick>(v: T) -> u64 {
+    if v.flag() { v.yes() } else { v.no() }
+}
+
 pub struct Wall(pub u64);
 
 impl core::iter::Extend<u8> for Wall {
@@ -129,9 +145,10 @@ fn the_side_body_file_carries_what_the_image_withholds() {
     let side = out.join("libdep.bmeta");
     assert!(side.exists(), "the side body file is written beside the image: {}", side.display());
     let text = std::fs::read_to_string(&side).expect("readable");
-    assert!(text.starts_with("BUSTYBODY2\n"), "the file names its own format and version: {text}");
+    assert!(text.starts_with("BUSTYBODY3\n"), "the file names its own format and version: {text}");
     assert!(text.contains("body\tident\t1\tparam:0"), "a carried body, with its parameter list: {text}");
     assert!(text.contains("body\ttake\t2\tparam:0"), "and one with two value parameters: {text}");
+    assert!(text.contains("block\t0\n"), "every body is blocks, in index order: {text}");
     let withheld = text
         .lines()
         .find(|line| line.starts_with("withheld\tmake_pair\t"))
@@ -162,6 +179,34 @@ fn a_program_calls_a_dependencys_generic_function() {
     );
     assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
     assert_eq!(stdout, "3 7\nhello\n", "which is what rustc prints for it");
+}
+
+/// A body with a **branch** crosses and runs: `if` lowers to blocks, a switch and a
+/// join, and those three are what the side file spells now — so a body with control
+/// flow is carried instead of withheld.
+///
+/// This is `zmij`'s `Buffer::format` shape: `if cond { a } else { b }` where both
+/// arms call a method a declared bound promised and the join returns the value.
+#[test]
+fn a_program_calls_a_dependencys_generic_function_with_a_branch() {
+    let dir = scratch("branch");
+    let out = dependency(&dir);
+    let side = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
+    let carried = side
+        .lines()
+        .find(|line| line.starts_with("body\tchoose\t"))
+        .unwrap_or_else(|| panic!("a body with a branch is carried, not withheld: {side}"));
+    assert_eq!(carried, "body\tchoose\t1\tu64", "with its parameter list and its return type: {side}");
+    assert!(side.contains("switch\t"), "and the branch it takes is a record: {side}");
+    let (code, stdout, stderr) = program(
+        &dir,
+        &out,
+        "fn main() {\n\
+             println!(\"{} {}\", dep::choose(11u8), dep::choose(3u8));\n\
+         }\n",
+    );
+    assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
+    assert_eq!(stdout, "11 0\n", "which is what rustc prints for it");
 }
 
 /// The neighbour: a body this format does not spell is refused **by name** at the

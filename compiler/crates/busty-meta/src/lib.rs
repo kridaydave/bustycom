@@ -2362,12 +2362,22 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// body that lost a statement would compile a shorter function than the library
 /// wrote and print something rustc does not.
 ///
-/// `BUSTYBODY2` adds the `bound` operation: `x.m()` where `x: T: A` calls a row of
+/// `BUSTYBODY2` added the `bound` operation: `x.m()` where `x: T: A` calls a row of
 /// `A`'s declaration rather than any body an `impl` emitted, so the row is named by
 /// the trait's path and the method's name and the type the dispatch is made at is
-/// carried as the body's own parameter. A `BUSTYBODY1` reader meets the record kind
-/// it does not know and answers it as the withheld shape it is for this format.
-pub const BODY_MAGIC: &str = "BUSTYBODY2";
+/// carried as the body's own parameter.
+///
+/// `BUSTYBODY3` is a body of **blocks**: each block's statements are followed by
+/// its terminator — a return, a jump, or the two-way branch an `if` lowers to — so
+/// a body with a branch is carried rather than withheld, and the block control
+/// converges on is the one more than one jump names. A `BUSTYBODY2` file still
+/// reads, as the single block it was: its statements and its `return` are block 0,
+/// which is the same body this version spells with an explicit `block 0` record.
+pub const BODY_MAGIC: &str = "BUSTYBODY3";
+
+/// The side body file's previous magic: one block, one trailing return. Read, never
+/// written.
+const BODY_MAGIC_ONE_BLOCK: &str = "BUSTYBODY2";
 
 /// One generic item's body, as much of it as this format spells.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2380,10 +2390,39 @@ pub struct CarriedBody {
     pub ret: MetaTy,
     /// One entry per local, in index order, parameters first.
     pub locals: Vec<MetaTy>,
-    /// The straight-line statements of the body's one block.
+    /// The body's blocks, in index order, block 0 first. Every block ends in a
+    /// [`BodyTerm`], so which blocks exist and how control reaches each is the
+    /// whole of the body's shape.
+    pub blocks: Vec<CarriedBlock>,
+}
+
+/// One block of a carried body: its statements, and where control goes after
+/// them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarriedBlock {
     pub ops: Vec<BodyOp>,
-    /// What the body returns: `None` is `()`.
-    pub ret_value: Option<BodyOp>,
+    pub term: BodyTerm,
+}
+
+/// Where a carried block goes when its statements are done.
+///
+/// This is the vocabulary a body with more than one block needs: a block that
+/// hands control to another, a block that picks between two by a condition the
+/// body has already computed into a local, and the block control converges on —
+/// which is not a record of its own but the block more than one `Goto` names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BodyTerm {
+    /// Leave the frame with this operand, or with `()` for `None`.
+    Return(Option<BodyOp>),
+    Goto(u32),
+    /// `if cond { then } else { else }`: `cond` is a local holding the condition,
+    /// which the block's own statements computed.
+    Switch { cond: u32, then_bb: u32, else_bb: u32 },
+    /// A block no path reaches — `panic!`'s block, or a branch whose arms both
+    /// leave. The reader emits it as the terminator it says it is rather than as
+    /// a return, because a body that claimed to return there would print a value
+    /// the library never computes.
+    Unreachable,
 }
 
 /// One operation a carried body spells: a value moved or copied from a local into
@@ -2461,8 +2500,21 @@ pub fn write_bodies(file: &BodyFile) -> Vec<u8> {
             out.push_str(&local.encode());
             out.push('\n');
         }
-        for op in &body.ops {
-            match op {
+        for (at, block) in body.blocks.iter().enumerate() {
+            out.push_str("block\t");
+            out.push_str(&at.to_string());
+            out.push('\n');
+            write_ops(&mut out, &block.ops);
+            write_term(&mut out, &block.term);
+        }
+    }
+    out.into_bytes()
+}
+
+/// One block's statements, in the order they run.
+fn write_ops(out: &mut String, ops: &[BodyOp]) {
+    for op in ops {
+        match op {
                 BodyOp::Copy { to, from } | BodyOp::Move { to, from } => {
                     out.push_str(match op_is_move(op) {
                         true => "move\t",
@@ -2495,27 +2547,44 @@ pub fn write_bodies(file: &BodyFile) -> Vec<u8> {
                     out.push_str(&listed.join(","));
                     out.push('\n');
                 }
-            }
-        }
-        match body.ret_value.as_ref() {
-            None => out.push_str("return\t-\n"),
-            Some(op) => {
-                out.push_str("return\t");
-                out.push_str(match op {
-                    BodyOp::Copy { .. } => "copy",
-                    BodyOp::Move { .. } => "move",
-                    // A return operand is a local, and the reader only ever writes
-                    // those two shapes; anything else is a body this writer should
-                    // not have been handed.
-                    BodyOp::BoundCall { .. } => return Vec::new(),
-                });
-                out.push('\t');
-                out.push_str(&op_from(op).to_string());
-                out.push('\n');
-            }
         }
     }
-    out.into_bytes()
+}
+
+/// Where the block goes, in the one record kind it is.
+fn write_term(out: &mut String, term: &BodyTerm) {
+    match term {
+        BodyTerm::Return(None) => out.push_str("return\t-\n"),
+        BodyTerm::Return(Some(op)) => {
+            out.push_str("return\t");
+            out.push_str(match op {
+                BodyOp::Copy { .. } => "copy",
+                BodyOp::Move { .. } => "move",
+                // A return operand is a local, and the reader only ever writes
+                // those two shapes; anything else is a body this writer should
+                // not have been handed.
+                BodyOp::BoundCall { .. } => "",
+            });
+            out.push('\t');
+            out.push_str(&op_from(op).to_string());
+            out.push('\n');
+        }
+        BodyTerm::Goto(bb) => {
+            out.push_str("goto\t");
+            out.push_str(&bb.to_string());
+            out.push('\n');
+        }
+        BodyTerm::Switch { cond, then_bb, else_bb } => {
+            out.push_str("switch\t");
+            out.push_str(&cond.to_string());
+            out.push('\t');
+            out.push_str(&then_bb.to_string());
+            out.push('\t');
+            out.push_str(&else_bb.to_string());
+            out.push('\n');
+        }
+        BodyTerm::Unreachable => out.push_str("unreachable\n"),
+    }
 }
 
 fn op_is_move(op: &BodyOp) -> bool {
@@ -2531,13 +2600,79 @@ fn op_from(op: &BodyOp) -> u32 {
     }
 }
 
+/// One body while its records are being read: its blocks are pairs until the body
+/// ends, because a block whose terminator never arrives is a body this reader must
+/// refuse rather than one it can hand a reader a block for.
+struct BodyBuilder {
+    path: String,
+    params: u32,
+    ret: MetaTy,
+    locals: Vec<MetaTy>,
+    blocks: Vec<(Vec<BodyOp>, Option<BodyTerm>)>,
+}
+
+/// End the body being read: every block has its terminator, and every terminator
+/// names a block and a local this body has.
+///
+/// The ranges are checked here rather than at the instantiation because a reader
+/// that indexed past its own tables would crash the compiler over a corrupt file,
+/// and a compiler that crashes on a dependency is worse than one that refuses it.
+fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaError> {
+    let Some(builder) = open.take() else { return Ok(()) };
+    let count = builder.blocks.len() as u32;
+    let locals = builder.locals.len() as u32;
+    let mut blocks = Vec::with_capacity(builder.blocks.len());
+    for (ops, term) in builder.blocks {
+        let term = term.ok_or(MetaError::Corrupt)?;
+        let placed = match &term {
+            BodyTerm::Return(None) | BodyTerm::Unreachable => true,
+            BodyTerm::Return(Some(op)) => match op {
+                BodyOp::Copy { from, .. } | BodyOp::Move { from, .. } => *from < locals,
+                BodyOp::BoundCall { .. } => false,
+            },
+            BodyTerm::Goto(bb) => *bb < count,
+            BodyTerm::Switch { cond, then_bb, else_bb } => *cond < locals && *then_bb < count && *else_bb < count,
+        };
+        if !placed {
+            return Err(MetaError::Corrupt);
+        }
+        blocks.push(CarriedBlock { ops, term });
+    }
+    file.bodies.push(CarriedBody { path: builder.path, params: builder.params, ret: builder.ret, locals: builder.locals, blocks });
+    Ok(())
+}
+
+/// The block a statement record belongs to, opened implicitly for a one-block file
+/// and never for this version: a `BUSTYBODY3` statement before its `block` record
+/// is a file whose blocks this reader cannot place.
+fn current<'a>(
+    open: &'a mut Option<BodyBuilder>,
+    one_block: bool,
+    line: &str,
+) -> Result<&'a mut (Vec<BodyOp>, Option<BodyTerm>), MetaError> {
+    let body = open.as_mut().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+    if body.blocks.is_empty() {
+        if !one_block {
+            return Err(MetaError::Record(line.to_owned()));
+        }
+        body.blocks.push((Vec::new(), None));
+    }
+    Ok(body.blocks.last_mut().expect("a block was just opened"))
+}
+
 pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
     let text = std::str::from_utf8(bytes).map_err(|_| MetaError::Corrupt)?;
     let mut lines = text.lines();
-    if lines.next() != Some(BODY_MAGIC) {
-        return Err(MetaError::Corrupt);
-    }
+    let magic = lines.next().ok_or(MetaError::Corrupt)?;
+    // The previous version's file is one block whose statements and `return` this
+    // reader still spells exactly: it is the same body with `block 0` left implicit.
+    let one_block = match magic {
+        BODY_MAGIC => false,
+        BODY_MAGIC_ONE_BLOCK => true,
+        _ => return Err(MetaError::Corrupt),
+    };
     let mut file = BodyFile::default();
+    let mut open: Option<BodyBuilder> = None;
     for line in lines {
         if line.is_empty() {
             continue;
@@ -2545,23 +2680,39 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
         let mut parts = line.split('\t');
         match parts.next() {
             Some("withheld") => {
+                seal(&mut open, &mut file)?;
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let why = parts.next().unwrap_or("").to_owned();
                 file.withheld.push(WithheldBody { path: path.to_owned(), why });
             }
             Some("body") => {
+                seal(&mut open, &mut file)?;
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let params = parts
                     .next()
                     .and_then(|text| text.parse::<u32>().ok())
                     .ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let ret = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(line.to_owned()))?;
-                file.bodies.push(CarriedBody { path: path.to_owned(), params, ret, locals: Vec::new(), ops: Vec::new(), ret_value: None });
+                open = Some(BodyBuilder { path: path.to_owned(), params, ret, locals: Vec::new(), blocks: Vec::new() });
             }
             Some("local") => {
-                let body = file.bodies.last_mut().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let body = open.as_mut().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 body.locals.push(ty);
+            }
+            Some("block") => {
+                let at = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let body = open.as_mut().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                // Blocks are written in index order and never skip one: a file
+                // that names block 3 as its second block has blocks this reader
+                // cannot place.
+                if at as usize != body.blocks.len() {
+                    return Err(MetaError::Record(line.to_owned()));
+                }
+                body.blocks.push((Vec::new(), None));
             }
             Some("bound") => {
                 let field = |parts: &mut std::str::Split<'_, char>| parts.next().map(str::to_owned);
@@ -2589,8 +2740,8 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     }
                     args.push(text.parse::<u32>().map_err(|_| MetaError::Record(line.to_owned()))?);
                 }
-                let body = file.bodies.last_mut().ok_or_else(|| MetaError::Record(line.to_owned()))?;
-                body.ops.push(BodyOp::BoundCall { to, self_local, trait_path, method, self_ty, autoref, args });
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::BoundCall { to, self_local, trait_path, method, self_ty, autoref, args });
             }
             Some("copy") | Some("move") => {
                 let copy = line.starts_with("copy");
@@ -2602,37 +2753,68 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     .next()
                     .and_then(|text| text.parse::<u32>().ok())
                     .ok_or_else(|| MetaError::Record(line.to_owned()))?;
-                let body = file.bodies.last_mut().ok_or_else(|| MetaError::Record(line.to_owned()))?;
-                body.ops.push(match copy {
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(match copy {
                     true => BodyOp::Copy { to, from },
                     false => BodyOp::Move { to, from },
                 });
             }
-            Some("return") => {
-                let body = file.bodies.last_mut().ok_or_else(|| MetaError::Record(line.to_owned()))?;
-                let kind = parts.next().unwrap_or("-");
-                body.ret_value = match kind {
-                    "-" => None,
-                    "copy" | "move" => {
-                        let from = parts
+            // The four terminators. Each closes its block, and a block closes once:
+            // a second terminator is a file whose control flow cannot be read.
+            Some(kind @ ("return" | "goto" | "switch" | "unreachable")) => {
+                let term = match kind {
+                    "return" => match parts.next().unwrap_or("-") {
+                        "-" => BodyTerm::Return(None),
+                        copy @ ("copy" | "move") => {
+                            let from = parts
+                                .next()
+                                .and_then(|text| text.parse::<u32>().ok())
+                                .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                            // The target of a return operand is the frame's own
+                            // value, so its index is whatever the reader gives it:
+                            // the shape records only where the value comes from.
+                            let operand = match copy {
+                                "copy" => BodyOp::Copy { to: 0, from },
+                                _ => BodyOp::Move { to: 0, from },
+                            };
+                            BodyTerm::Return(Some(operand))
+                        }
+                        _ => return Err(MetaError::Record(line.to_owned())),
+                    },
+                    "unreachable" => BodyTerm::Unreachable,
+                    "goto" => {
+                        let bb = parts
                             .next()
                             .and_then(|text| text.parse::<u32>().ok())
                             .ok_or_else(|| MetaError::Record(line.to_owned()))?;
-                        // The target of a return operand is the frame's own value,
-                        // so its index is whatever the reader gives it: the shape
-                        // records only where the value comes from.
-                        match kind {
-                            "copy" => Some(BodyOp::Copy { to: 0, from }),
-                            _ => Some(BodyOp::Move { to: 0, from }),
-                        }
+                        BodyTerm::Goto(bb)
                     }
-                    _ => return Err(MetaError::Record(line.to_owned())),
+                    _ => {
+                        let cond = parts
+                            .next()
+                            .and_then(|text| text.parse::<u32>().ok())
+                            .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                        let then_bb = parts
+                            .next()
+                            .and_then(|text| text.parse::<u32>().ok())
+                            .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                        let else_bb = parts
+                            .next()
+                            .and_then(|text| text.parse::<u32>().ok())
+                            .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                        BodyTerm::Switch { cond, then_bb, else_bb }
+                    }
                 };
+                let (_, open_term) = current(&mut open, one_block, line)?;
+                if open_term.replace(term).is_some() {
+                    return Err(MetaError::Record(line.to_owned()));
+                }
             }
             Some(_) => return Err(MetaError::Record(line.to_owned())),
             None => {}
         }
     }
+    seal(&mut open, &mut file)?;
     Ok(file)
 }
 
@@ -2651,8 +2833,7 @@ mod tests {
             params: 1,
             ret: MetaTy::Param(0),
             locals: vec![MetaTy::Param(0)],
-            ops: Vec::new(),
-            ret_value: Some(BodyOp::Copy { to: 0, from: 0 }),
+            blocks: vec![CarriedBlock { ops: Vec::new(), term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 0 })) }],
         };
         let file = BodyFile {
             bodies: vec![body.clone()],
@@ -2680,16 +2861,18 @@ mod tests {
             params: 1,
             ret: MetaTy::Primitive("u8".to_owned()),
             locals: vec![MetaTy::Param(0), MetaTy::Primitive("u8".to_owned())],
-            ops: vec![BodyOp::BoundCall {
-                to: 1,
-                self_local: 0,
-                trait_path: "A".to_owned(),
-                method: "m".to_owned(),
-                self_ty: MetaTy::Param(0),
-                autoref: Some(false),
-                args: vec![0],
+            blocks: vec![CarriedBlock {
+                ops: vec![BodyOp::BoundCall {
+                    to: 1,
+                    self_local: 0,
+                    trait_path: "A".to_owned(),
+                    method: "m".to_owned(),
+                    self_ty: MetaTy::Param(0),
+                    autoref: Some(false),
+                    args: vec![0],
+                }],
+                term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 1 })),
             }],
-            ret_value: Some(BodyOp::Copy { to: 0, from: 1 }),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -2705,9 +2888,85 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let mut bytes = write_bodies(&BodyFile::default());
-        assert_eq!(&bytes[..11], b"BUSTYBODY2\n");
+        assert_eq!(&bytes[..11], b"BUSTYBODY3\n");
         bytes[9] = b'1';
         assert!(read_bodies(&bytes).is_err());
+    }
+
+    /// A body with a branch is blocks, a switch and a jump, and it round-trips as
+    /// exactly that: the arm that leaves on each side and the block they converge on.
+    ///
+    /// The shape is the one `zmij`'s `Buffer::format` is — `if cond { a } else { b }`
+    /// where both arms compute into the same local and the join returns it.
+    #[test]
+    fn a_body_with_a_branch_round_trips_with_its_blocks_and_its_switch() {
+        let body = CarriedBody {
+            path: "format".to_owned(),
+            params: 2,
+            ret: MetaTy::Str,
+            locals: vec![MetaTy::Param(0), MetaTy::Param(1), MetaTy::Bool, MetaTy::Str],
+            blocks: vec![
+                CarriedBlock {
+                    ops: vec![BodyOp::BoundCall {
+                        to: 2,
+                        self_local: 1,
+                        trait_path: "Float".to_owned(),
+                        method: "is_nonfinite".to_owned(),
+                        self_ty: MetaTy::Param(1),
+                        autoref: None,
+                        args: Vec::new(),
+                    }],
+                    term: BodyTerm::Switch { cond: 2, then_bb: 1, else_bb: 2 },
+                },
+                CarriedBlock { ops: Vec::new(), term: BodyTerm::Goto(3) },
+                CarriedBlock { ops: Vec::new(), term: BodyTerm::Goto(3) },
+                CarriedBlock { ops: Vec::new(), term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 3 })) },
+            ],
+        };
+        let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
+        let written = write_bodies(&file);
+        let text = String::from_utf8(written.clone()).expect("text");
+        for record in ["block\t0\n", "block\t1\n", "switch\t2\t1\t2\n", "goto\t3\n", "return\tcopy\t3\n"] {
+            assert!(text.contains(record), "the file spells `{record}`: {text}");
+        }
+        let read = read_bodies(&written).expect("round trip");
+        assert_eq!(read.bodies, vec![body]);
+    }
+
+    /// A **`BUSTYBODY2`** file still reads: its statements are block 0 and its
+    /// `return` is that block's terminator. A dependent compiled against an older
+    /// library's side file meets the body it always had, not a refusal.
+    #[test]
+    fn a_one_block_file_from_the_previous_version_reads_as_one_block() {
+        let text = "BUSTYBODY2\n\
+                    body\tident\t1\tparam:0\n\
+                    local\tparam:0\n\
+                    copy\t0\t0\n\
+                    return\tcopy\t0\n";
+        let read = read_bodies(text.as_bytes()).expect("a one-block file reads");
+        let body = read.body("ident").expect("carried");
+        assert_eq!(body.blocks.len(), 1);
+        assert_eq!(body.blocks[0].ops, vec![BodyOp::Copy { to: 0, from: 0 }]);
+        assert_eq!(body.blocks[0].term, BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 0 })));
+    }
+
+    /// A block whose terminator never arrives, and a jump that names no block, are
+    /// refused: the alternative is an instantiation that indexes past its own
+    /// blocks, which crashes the compiler over a corrupt file.
+    #[test]
+    fn a_block_without_a_terminator_or_with_a_bad_target_is_refused() {
+        let unterminated = "BUSTYBODY3\n\
+                            body\tf\t1\tparam:0\n\
+                            local\tparam:0\n\
+                            block\t0\n\
+                            copy\t0\t0\n";
+        assert!(read_bodies(unterminated.as_bytes()).is_err(), "a block with no terminator is not a body");
+        let bad_target = "BUSTYBODY3\n\
+                          body\tf\t1\tparam:0\n\
+                          local\tparam:0\n\
+                          block\t0\n\
+                          goto\t4\n";
+        assert!(read_bodies(bad_target.as_bytes()).is_err(), "a jump past the last block is not a body");
     }
 
     fn function(path: &str) -> MetaFn {
