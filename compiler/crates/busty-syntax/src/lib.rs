@@ -7666,6 +7666,17 @@ fn ty_src(ty: &syn::Type, cfg: Option<&CfgSet>) -> TySrc {
         // own in rustc either.
         syn::Type::Paren(inner) => ty_src(&inner.elem, cfg),
         syn::Type::Never(_) => TySrc::Never,
+        // `_`, which an inferred type argument is written with
+        // (`collect::<Vec<_>>()`, `let x: &_ = &v;`), is carried as the *name*
+        // `_`: a hole is not a type, and the one position that settles a hole
+        // reads exactly this spelling — the type checker's `names_a_hole` ("`_`,
+        // or a name with one inside") is what makes a written
+        // `collect::<Vec<_>>()` demand nothing from the chain and settle from the
+        // position instead. Reading it as `Unsupported` refused every program
+        // that wrote one, which is a program rustc runs and the flat body parser
+        // already runs; the two front ends disagreeing about this node is the
+        // divergence this arm closes.
+        syn::Type::Infer(_) => TySrc::Named("_".to_owned()),
         // `<T as Trait>::Item`: a qualified path naming an associated type.
         syn::Type::Path(path) if path.qself.is_some() => {
             let qself = path.qself.as_ref().expect("a qualified path");
