@@ -326,3 +326,76 @@ fn main() {{
         "this is rustc's refusal, not this build's unimplemented surface:\n{ours}"
     );
 }
+
+/// A field of a temporary read through a **method's receiver** is a borrow, not a
+/// move: nothing leaves the temporary, so the `Drop` question never arises and rustc
+/// compiles it. This build refused it `E0509` — the code for the by-value move —
+/// which was a wrong refusal on ordinary code.
+#[test]
+fn a_receiver_read_of_a_drop_parents_temporary_is_not_a_move() {
+    let source = format!(
+        r#"{NOISY}
+struct Parent {{
+    value: Noisy,
+    tail: Vec<u8>,
+}}
+
+impl Drop for Parent {{
+    fn drop(&mut self) {{
+        println!("parent");
+    }}
+}}
+
+fn make() -> Parent {{
+    Parent {{ value: Noisy("held"), tail: vec![1u8, 2] }}
+}}
+
+fn main() {{
+    println!("{{}}", make().tail.len());
+    println!("end");
+}}
+"#
+    );
+    let out = same_as_rustc(&source, "receiver-borrow");
+    assert_eq!(out, "2\nparent\ndrop held\nend\n");
+}
+
+/// `E0509` still answers the *by-value* use of the same field: the destructor would
+/// run over the hole the move leaves. The temporary spelling refuses in rustc's own
+/// code, exactly as the named-place spelling above does.
+#[test]
+fn a_drop_parent_still_refuses_a_temporary_field_move() {
+    let source = format!(
+        r#"{NOISY}
+struct Parent {{
+    value: Noisy,
+}}
+
+impl Drop for Parent {{
+    fn drop(&mut self) {{
+        println!("parent");
+    }}
+}}
+
+fn make() -> Parent {{
+    Parent {{ value: Noisy("held") }}
+}}
+
+fn main() {{
+    let n = make().value;
+    println!("{{}}", n.0);
+}}
+"#
+    );
+    let (ours, theirs) = refuse_both_ways(&source, "e0509-temporary");
+    assert!(theirs.contains("error[E0509]"), "rustc's answer is E0509:\n{theirs}");
+    assert!(ours.contains("error[E0509]"), "the parent's `Drop` is rustc's own code:\n{ours}");
+    assert!(
+        !ours.contains("BUSTY002"),
+        "this is rustc's refusal, not this build's unimplemented surface:\n{ours}"
+    );
+    assert!(
+        !ours.contains("which is behind a reference"),
+        "the temporary spelling is not the reference one:\n{ours}"
+    );
+}
