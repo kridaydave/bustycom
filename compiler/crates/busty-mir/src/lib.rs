@@ -364,6 +364,11 @@ pub enum Rvalue {
     /// [`Ty::BoxUnsized`] local holds. The vector's own words are emptied in the
     /// same step, so the one block has one owner and no release runs over it.
     CStrBox(Place),
+    /// `String::into_bytes(self)`: the string's three words — buffer, length,
+    /// capacity — are the three words a `Vec<u8>` is, moved out where they sit.
+    /// The string's header is emptied in the same step so the buffer has one
+    /// owner and nothing is copied.
+    StrIntoBytes(Place),
     /// `&CString` where a `&CStr` is wanted: the payload's block beside its length
     /// *plus the terminator* — the pair a `&CStr` local holds — read off a
     /// `CString` that keeps its vector. The same words `CStrBox` builds, with
@@ -718,7 +723,7 @@ pub fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         | Rvalue::VecFromSlice(operand) => {
             vec![operand]
         }
-        Rvalue::CStrBox(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) => Vec::new(),
+        Rvalue::CStrBox(_) | Rvalue::StrIntoBytes(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) => Vec::new(),
         Rvalue::MakeDyn { value, .. } => vec![value],
         Rvalue::Cast { value, .. } => vec![value],
         Rvalue::ElementGet { index, .. } => vec![index],
@@ -6331,6 +6336,14 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::CStrBox(place));
                 Ok(Operand::Copy(temp))
             }
+            // `String::into_bytes`: the string's three words, read as the
+            // `Vec<u8>` they already are.
+            TExprKind::StrIntoBytes { place } => {
+                let place = self.place(place);
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::StrIntoBytes(place));
+                Ok(Operand::Copy(temp))
+            }
             // `&CString` where a `&CStr` is wanted: the payload's block beside its
             // length plus the terminator, read off a `CString` that keeps its
             // vector.
@@ -10216,7 +10229,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         | Rvalue::VecFromSlice(operand)
                         | Rvalue::MakeDyn { value: operand, .. } => read.extend(operand_local(operand)),
                         Rvalue::MakeStr(place) => read.push(place.local),
-                        Rvalue::CStrBox(place) | Rvalue::CStrRef(place) | Rvalue::CStrBytes(place) => read.push(place.local),
+                        Rvalue::CStrBox(place) | Rvalue::StrIntoBytes(place) | Rvalue::CStrRef(place) | Rvalue::CStrBytes(place) => read.push(place.local),
                         Rvalue::StrCharStep { base, .. } => read.push(base.local),
                         Rvalue::StringNew => {}
                         Rvalue::StringWithCapacity(cap) => read.extend(operand_local(cap)),

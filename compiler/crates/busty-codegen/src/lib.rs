@@ -411,7 +411,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::BoxUnsize { value: operand, .. }
                     | Rvalue::VecFromSlice(operand)
                     | Rvalue::MakeDyn { value: operand, .. } => vec![operand],
-                    Rvalue::CStrBox(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) => Vec::new(),
+                    Rvalue::CStrBox(_) | Rvalue::StrIntoBytes(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) => Vec::new(),
                     Rvalue::Binary(_, left, right) => vec![left, right],
                     // An address can also be a call's argument, which is how a
                     // function item is passed to a `fn(..)` parameter.
@@ -3588,6 +3588,19 @@ impl LlvmBackend {
                         let pair = temps.next();
                         ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} %{first}, i64 %{total}, 1\n"));
                         ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
+                    }
+                    // `String::into_bytes`: the string's three words are a
+                    // `Vec<u8>`'s three words, so the vector's header is the
+                    // string's own, read here and emptied there in one step.
+                    Rvalue::StrIntoBytes(place) => {
+                        let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        if ty != Ty::String {
+                            return Err(format!("a `Vec<u8>` from a `{}`, which holds no buffer", ty.name()));
+                        }
+                        let words = temps.next();
+                        ir.push_str(&format!("  %{words} = load {{ ptr, i64, i64 }}, ptr {pointer}\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr {pointer}\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64, i64 }} %{words}, ptr %l{}\n", dest.0));
                     }
                     // `&CString` where a `&CStr` is wanted: the payload's block
                     // beside its length plus the terminator, which this build's

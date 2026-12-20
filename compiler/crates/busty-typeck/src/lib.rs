@@ -1339,6 +1339,11 @@ pub enum TExprKind {
     /// the terminator — the pair a `Box<CStr>` is — moved out of the `CString`,
     /// whose own words are emptied in the same step so one block has one owner.
     CStrBox { place: TPlace },
+    /// `String::into_bytes(self) -> Vec<u8>`: the string's buffer, length and
+    /// capacity are the three words a `Vec<u8>` is, so the vector is the string's
+    /// own header moved out — nothing is copied and the string's emptied words
+    /// release nothing.
+    StrIntoBytes { place: TPlace },
     /// `&CString` where a `&CStr` is wanted: rustc's `Deref`, whose target this
     /// build cannot declare a body for — the payload is a `Vec<u8>` field and no
     /// signature here views one as a `CStr`. The pair a `&CStr` is — the payload's
@@ -3103,6 +3108,7 @@ fn shift_expr(expr: &mut TExpr) {
         | TExprKind::Move { place }
         | TExprKind::Borrow { place, .. }
         | TExprKind::CStrBox { place }
+        | TExprKind::StrIntoBytes { place }
         | TExprKind::CStrRef { place }
         | TExprKind::CStrBytes { place } => shift_place(place),
         TExprKind::Assign { place, value } => {
@@ -26774,6 +26780,36 @@ self.is_place(base)
                     }
                 };
                 match (name, args.len()) {
+                    // `String::into_bytes(self) -> Vec<u8>`: the header's three
+                    // words are exactly a `Vec<u8>`'s, so the vector is the
+                    // string's own words moved out — the buffer is not copied and
+                    // the string's emptied header releases nothing. A temporary is
+                    // bound to a slot so its header has a place to move from.
+                    ("into_bytes", 0) => {
+                        let vec_ty = Ty::Vec { elem: ElemTy::Int(IntTy::U8) };
+                        let kind = match view_of(&receiver_expr) {
+                            Some(place) => TExprKind::StrIntoBytes { place },
+                            None => {
+                                let mut stmts = Vec::new();
+                                let bound = self.bound_to_a_slot(receiver_expr, span, &mut stmts);
+                                let place = match view_of(&bound) {
+                                    Some(place) => place,
+                                    None => {
+                                        refusal(
+                                            self.diags,
+                                            span,
+                                            "`into_bytes` on a `String` whose buffer has no place to move from",
+                                        );
+                                        return Err(());
+                                    }
+                                };
+                                let tail = TExpr { ty: vec_ty, span, kind: TExprKind::StrIntoBytes { place } };
+                                TExprKind::Block(TBlock { stmts, tail: Some(Box::new(tail)), ty: vec_ty, diverges: false })
+                            }
+                        };
+                        let ty = self.expect(span, vec_ty, expected)?;
+                        return Ok(TExpr { ty, span, kind });
+                    }
                     ("len", 0) => {
                         return Ok(TExpr {
                             ty: usize_ty,
@@ -53907,6 +53943,7 @@ impl Finalize<'_> {
             | TExprKind::VecClear(_)
             | TExprKind::Char(_)
             | TExprKind::CStrBox { .. }
+            | TExprKind::StrIntoBytes { .. }
             | TExprKind::CStrRef { .. }
             | TExprKind::CStrBytes { .. } => {}
             TExprKind::IndexTemporary { base, index, .. } => {
