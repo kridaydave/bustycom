@@ -4989,6 +4989,13 @@ struct Checker<'a> {
     /// mark behind. A value built inside the argument is not a place and moves
     /// what it takes.
     borrow_place: bool,
+    /// The span of the expression that *is* a formatting argument, while that one
+    /// expression is being checked. A value the formatter copies and then releases
+    /// is the argument's own expression; a field read one step inside it — a
+    /// receiver (`v[0].v.len()`), an index base (`v[0].v[0]`) — is read where it
+    /// lies and owns nothing, so the two are told apart by the span they were
+    /// written at.
+    format_arg_span: Option<Span>,
     owner_name: String,
     ret: Ty,
     /// `?` uses whose enclosing return type was still an open variable when the
@@ -5285,9 +5292,10 @@ struct Checker<'a> {
     materialised: Option<Span>,
     /// How many field reads are currently checking their base because the base is
     /// a place they will project into. An index of a container whose element owns
-    /// a buffer is not a value to copy there — rustc projects it in place — and
-    /// this build has no indexed place, so the read is refused with that reason
-    /// rather than with the move code rustc would give a program it refuses.
+    /// a buffer is not a value to copy there — rustc projects it in place — so the
+    /// element is borrowed where the sequence holds it (`IndexRef`) and the field
+    /// read above either reads through that borrow or refuses the move with
+    /// rustc's `E0507`.
     place_base: u32,
     /// Set when this body is a closure's. Its captures are places inside the
     /// environment, and a name that is not a local of this body is one of them.
@@ -6164,6 +6172,7 @@ impl<'a> Checker<'a> {
             module,
             borrow_element: false,
             lowering_index: false,
+            format_arg_span: None,
             owner_name,
             ret,
             open_try_slots: Vec::new(),
@@ -23332,7 +23341,9 @@ self.is_place(base)
         // a place path is place-shaped.
         let place_arg = self.is_place(expr);
         let outer = std::mem::replace(&mut self.borrow_place, place_arg);
+        let outer_span = std::mem::replace(&mut self.format_arg_span, Some(expr.span));
         let checked = self.check_borrowed(expr, None);
+        self.format_arg_span = outer_span;
         self.borrow_place = outer;
         checked
     }
@@ -38285,6 +38296,7 @@ self.is_place(base)
             module: self.module,
             borrow_element: false,
             lowering_index: false,
+            format_arg_span: None,
             owner_name: name.clone(),
             ret: ret_hint.unwrap_or(Ty::Unit),
             out_of_frame_join: false,
@@ -49201,6 +49213,37 @@ self.function_item_of(segments)
                     // (`E0507`), which is the same question the place case above
                     // answers, in the same words.
                     if through_reference && self.owns_a_read_value(ty) {
+                        // The sequence an indexed element was read out of, when
+                        // this field read is one projection past that index.
+                        let indexed_sequence = match &base.kind {
+                            TExprKind::IndexRef { base: place, .. } => {
+                                self.place_ty(place).map(|ty| self.fmt_subject(ty))
+                            }
+                            _ => None,
+                        };
+                        // A formatting argument copies the value it prints into a
+                        // temporary the statement releases: `println!("{}", v[0].name)`
+                        // read the field, printed it, and then freed the buffer the
+                        // vector's element still owns — the second release aborted in
+                        // `free`. A receiver, an index base and a written `&` read the
+                        // field where it lies; this build's formatter has no path that
+                        // reads the field of an indexed element without copying it, so
+                        // that one spelling is still refused by name. rustc prints it.
+                        if self.format_arg_span == Some(span) {
+                            if let Some(sequence) = indexed_sequence {
+                                refusal(
+                                    self.diags,
+                                    span,
+                                    &format!(
+                                        "a field read through an index of `{}`, whose element owns a buffer: \
+                                         a formatting argument copies the field out of the element, and the copy \
+                                         would release what the element still owns",
+                                        self.shown(sequence)
+                                    ),
+                                );
+                                return Err(());
+                            }
+                        }
                         if !self.match_scrutinee
                             && self.receiver_borrow == 0
                             && !self.borrow_place
@@ -49208,6 +49251,20 @@ self.function_item_of(segments)
                             && !self.borrow_element
                             && self.place_base == 0
                         {
+                            // An element of a sequence is refused the way rustc
+                            // refuses it — against the sequence the index reads,
+                            // which is what the program wrote — rather than as a
+                            // move out of a reference the program never spelled:
+                            // `let v = g.items[0].args;` is E0507 "cannot move out
+                            // of index of `Vec<Item>`".
+                            if let Some(sequence) = indexed_sequence {
+                                self.diags.error(
+                                    Code::MOVE_OUT_OF_REF,
+                                    span,
+                                    format!("cannot move out of index of `{}`", self.shown(sequence)),
+                                );
+                                return Err(());
+                            }
                             self.diags.error(
                                 Code::MOVE_OUT_OF_REF,
                                 span,
@@ -50358,7 +50415,19 @@ self.function_item_of(segments)
                 // rustc's `&v[0]`, and with an element that owns a buffer a copy
                 // would be two owners of one allocation. The flag is consumed so
                 // that one borrow is one site.
-                if (self.owns_a_read_value(elem.ty(self.store)) || open_element) && self.place_base == 0 && std::mem::take(&mut self.borrow_element) {
+                //
+                // A field read of an indexed element — `g.items[0].args.len()`,
+                // `cmd.groups[0].args[1]` — is the same borrow one projection
+                // further on: rustc projects the index in place, reads the field
+                // out of the element's own storage, and the element lives in the
+                // sequence's allocation as long as the sequence does. `place_base`
+                // is that projection, so the element is borrowed here and the field
+                // read below either reads where it lies (a borrow context) or
+                // refuses the move with `E0507`, which is rustc's answer to a field
+                // read that is not one.
+                if (self.owns_a_read_value(elem.ty(self.store)) || open_element)
+                    && (self.place_base > 0 || std::mem::take(&mut self.borrow_element))
+                {
                     let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
                     // A borrow of an element whose type is the body's own parameter
                     // is the `&T` a signature writes, spelled the same way: the
@@ -50417,18 +50486,6 @@ self.function_item_of(segments)
                     }
                 }
                 if self.owns_a_read_value(elem.ty(self.store)) || open_element {
-                    if self.place_base > 0 {
-                        refusal(
-                            self.diags,
-                            span,
-                            &format!(
-                                "a field read through an index of `{}`, whose element owns a buffer: \
-                                 an indexed place this build does not project",
-                                self.shown(sequence)
-                            ),
-                        );
-                        return Err(());
-                    }
                     match sequence {
                         Ty::Array { .. } => self.diags.error(
                             Code::MOVE_OUT_OF_ARRAY,
