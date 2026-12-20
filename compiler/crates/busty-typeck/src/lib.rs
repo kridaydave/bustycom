@@ -22315,16 +22315,70 @@ self.is_place(base)
         self.generic = saved_generic;
         self.vars = saved_vars;
         self.locals = saved_locals;
-        let arg_ty = self.representative(checked?);
+        let adapted = self.adapted_item(arg);
+        let arg_ty = checked.map(|checked| self.representative(checked));
         let mut matching: Vec<Vec<Ty>> = Vec::new();
         for list in self.res.trait_arg_lists(ty, trait_def) {
             let [item] = list.as_slice() else { continue };
-            if self.argument_iterates_as(arg_ty, *item) {
+            let item = *item;
+            let by_source = arg_ty.is_some_and(|arg_ty| self.argument_iterates_as(arg_ty, item));
+            let by_adaptor = adapted.is_some_and(|handed| self.representative(handed) == self.representative(item));
+            if by_source || by_adaptor {
                 matching.push(list);
             }
         }
         match matching.len() {
             1 => matching.pop(),
+            _ => None,
+        }
+    }
+
+    /// The item an adaptor chain at a call's argument hands over, when the chain
+    /// is a `map` and the thing it maps with has a return type this build knows:
+    /// rustc's `Map<I, F>: Iterator<Item = F::Output>`.
+    ///
+    /// `None` for every other argument, and for a mapper whose return is still an
+    /// inference variable — an item nothing names is left to the refusal the call
+    /// already has. `proc_macro2`'s
+    /// `streams.into_iter().map(TokenStream::unwrap_stable)` is the shape: the item
+    /// is `fallback::TokenTree`, while the parameter's own `I::Item` is
+    /// `fallback::TokenStream` — the two disagree, and only the adaptor names the
+    /// one rustc uses.
+    fn adapted_item(&mut self, arg: &ExprTree) -> Option<Ty> {
+        let ExprKind::MethodCall(call) = &arg.kind else { return None };
+        if call.name != "map" || call.args.len() != 1 {
+            return None;
+        }
+        // Only a chain: `map`'s receiver is another adapter call (`into_iter`,
+        // `iter`, another `map`), which is what makes this the iterator's `map`.
+        if !matches!(call.receiver.kind, ExprKind::MethodCall(_)) {
+            return None;
+        }
+        let mark = self.diags.checkpoint();
+        let saved_generic = self.generic.clone();
+        let saved_vars = self.vars.clone();
+        let saved_locals = self.locals.clone();
+        let mapped = self.check_expr(&call.args[0], None).ok().map(|expr| expr.ty);
+        self.diags.rewind(mark);
+        self.generic = saved_generic;
+        self.vars = saved_vars;
+        self.locals = saved_locals;
+        let ret = self.callable_ret(self.representative(mapped?))?;
+        // An answer still open is no answer: `|x| x + 0`'s return settles at the
+        // instantiation, and a bound asked of a variable would hold for every impl.
+        match self.representative(ret) {
+            Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_) | Ty::Param(_) => None,
+            other => Some(other),
+        }
+    }
+
+    /// The type a value of `ty` returns when called: a function item's declared
+    /// return, or a closure's. Anything else (a `FnPtr`, whose signature is already
+    /// a type, or a type that is not callable) answers `None`.
+    fn callable_ret(&self, ty: Ty) -> Option<Ty> {
+        match ty {
+            Ty::FnItem(def) => self.sig_of(def).map(|sig| sig.ret),
+            Ty::Closure(row) => self.store.closures.get(row as usize).map(|row| row.sig.ret),
             _ => None,
         }
     }
