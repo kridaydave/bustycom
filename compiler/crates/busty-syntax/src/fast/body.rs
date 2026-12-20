@@ -1004,8 +1004,19 @@ impl<'a> Parser<'a> {
             let span = self.span_from(start);
             return Ok(ExprTree { span, kind: ExprKind::Unary(UnOp::Deref, Box::new(inner)) });
         }
-        if self.at_punct("&") {
-            self.bump();
+        if self.at_punct("&") || self.at_punct("&&") {
+            // `&&e` is `&(&e)` — rustc's reading of the pair, and `syn`'s. The
+            // lexer reads the joint pair as one token, so this arm opens both
+            // layers itself, exactly as `ty` and `pattern_single` already do for
+            // `&&T` and `&&P`, and hands the inner one on as a lone `&` would.
+            // What follows the pair belongs to the inner reference: `&&mut m` is
+            // a shared reference over a mutable one, and `&&raw const a` is
+            // `&(&raw const a)`.
+            let joint = self.at_punct("&&");
+            let amp = self.bump();
+            // The inner layer starts at the second `&` — the joint token's last
+            // byte — which is the span `syn` gives it.
+            let lo = if joint { amp.lo.saturating_add(1) } else { amp.lo };
             // `&raw const place` / `&raw mut place`: rustc's raw borrow. It is a
             // distinct form from `&place` — the address without a reference in
             // between — so it is read as the tree `ptr::addr_of!` builds rather
@@ -1022,16 +1033,27 @@ impl<'a> Parser<'a> {
                         });
                     }
                     let inner = self.unary()?;
-                    let span = self.span_from(start);
-                    return Ok(ExprTree { span, kind: ExprKind::AddrOfRaw { mutable, inner: Box::new(inner) } });
+                    return Ok(self.borrow_layer(ExprKind::AddrOfRaw { mutable, inner: Box::new(inner) }, lo, joint));
                 }
             }
             let mutable = self.eat_kw("mut");
             let inner = self.unary()?;
-            let span = self.span_from(start);
-            return Ok(ExprTree { span, kind: ExprKind::Ref { mutable, inner: Box::new(inner) } });
+            return Ok(self.borrow_layer(ExprKind::Ref { mutable, inner: Box::new(inner) }, lo, joint));
         }
         self.postfix()
+    }
+
+    /// One `&` layer over the operand just read, spanning from byte `lo` to the
+    /// last token consumed. When the token that opened it was a joint `&&`, the
+    /// outer shared reference rustc and `syn` read around it is built here too.
+    fn borrow_layer(&self, kind: ExprKind, lo: u32, joint: bool) -> ExprTree {
+        let hi = self.tokens[self.pos.saturating_sub(1)].hi;
+        let layer = ExprTree { span: self.span_between(lo, hi), kind };
+        if !joint {
+            return layer;
+        }
+        let span = self.span_between(lo.saturating_sub(1), hi);
+        ExprTree { span, kind: ExprKind::Ref { mutable: false, inner: Box::new(layer) } }
     }
 
     fn postfix(&mut self) -> Result<ExprTree, Refusal> {
