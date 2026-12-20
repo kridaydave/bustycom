@@ -274,3 +274,4 @@ trait_assoc_fn_by_path.rs	E0790	cannot call associated function on trait without
 write_through_a_live_borrow.rs	E0502	cannot borrow `v` as mutable because it is also borrowed as immutable
 mem_take_of_struct.rs	E0277	`Counter: Default` is not satisfied
 max_of_unordered.rs	E0277	the trait bound
+retain_shared_write.rs	E0596	as it is behind a `&` reference
