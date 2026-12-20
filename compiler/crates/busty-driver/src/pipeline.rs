@@ -577,9 +577,10 @@ Err(Error),
 /// rustc's `fmt::Result` is `Result<(), fmt::Error>` — the language's own
 /// `Result` at one instantiation — so the whole of `Result`'s surface answers on
 /// it. This build's is a *nominal* type of its own (so an `io::Result` can never
-/// satisfy it, which is the point), and these are the two questions a caller asks
-/// of it without matching: `anyhow`'s `ensure` renders a value and branches on
-/// `fmt::write(…).is_ok()`.
+/// satisfy it, which is the point), and the methods below are the part of that
+/// surface a caller reaches without matching: `anyhow`'s `ensure` renders a value
+/// and branches on `fmt::write(…).is_ok()`, and `write!(…).unwrap()` — clap's
+/// usage and help builders, six times — reads the `Ok` payload back out.
 impl Result {
 pub fn is_ok(&self) -> bool {
 match self {
@@ -591,6 +592,16 @@ pub fn is_err(&self) -> bool {
 match self {
 Result::Ok(()) => false,
 Result::Err(_) => true,
+}
+}
+/// `unwrap` on `Result<(), fmt::Error>`: the unit payload, and rustc's panic on
+/// the `Err` side. The message names what `fmt::Error`'s `Debug` prints (`Error`,
+/// the unit struct's own name) rather than formatting the value, because the
+/// `Debug` impls are a floor fragment a crate that never formats does not splice.
+pub fn unwrap(self) -> () {
+match self {
+Result::Ok(()) => (),
+Result::Err(_) => panic!("called `Result::unwrap()` on an `Err` value: Error"),
 }
 }
 }
