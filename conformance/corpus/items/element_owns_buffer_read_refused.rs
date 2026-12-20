@@ -17,6 +17,12 @@
 // What is left here is the one spelling with no path to a formatter that does not
 // copy: rustc prints it, this build refuses it by name.
 //
+// The refusal is load-bearing, measured on an accepting build (the guard disabled and
+// nothing else changed): this program prints `elem 5` and then exits 134 with
+// `free(): double free detected in tcache 2`, valgrind naming the invalid free in the
+// element's glue of a block `main` had already freed. Lifting it needs a formatter
+// path that reads the field where it lies, not a wider guard.
+//
 // A vector of such an element is still usable through `len`, `push` and a
 // by-value `for`, which is what `struct_field_owns_buffer_drop` exercises.
 
