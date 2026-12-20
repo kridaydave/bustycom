@@ -4398,6 +4398,18 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// Whether a type is settled: no parameter and no inference variable anywhere
     /// inside it. `Cell<?0>` is not, however concrete its head is, and a bound over
     /// it has to wait for the argument rather than be judged against the variable.
+    ///
+    /// **This match is total over [`Ty`] and has no `_` arm, deliberately.** A
+    /// fallthrough here answers `false` for every shape nobody listed, and four were
+    /// swallowed that way — `String`, `str`, `Dyn`, then `PrimRef`, each found only
+    /// by a crate refusing a projection rustc decides (BUST-934's
+    /// `<vec::IntoIter<&u8> as Iterator>::Item`, where a settled `&u8` read as open
+    /// and every instantiation holding one was refused). `false` is not a shrug: it
+    /// is a refusal of the program that holds the shape, so a shape arriving here
+    /// unlisted costs two walls — the crate that met it, and the next one. `is_copy`
+    /// beside it is total over `Ty` for the same reason, and with no arm to fall
+    /// into, a variant added to the enum is a compile error in both until somebody
+    /// answers it.
     pub fn is_closed(&self, ty: Ty) -> bool {
         match ty {
             Ty::Bool | Ty::Char | Ty::Unit | Ty::Never | Ty::Int(_) | Ty::Float(_) => true,
@@ -4454,7 +4466,43 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // A projection is never a settled type: it stands for a binding an
             // `impl` supplies, and it reaches one only where the self type does.
             Ty::Assoc(_) | Ty::AssocRef { .. } => false,
-            _ => false,
+            // The shapes below are the ones the fallthrough used to answer for. Each
+            // keeps that answer with the reason it is the right one, so the next
+            // reader inherits a decision instead of a silence.
+            //
+            // An inference variable: the checker has not settled it, and an
+            // obligation on one waits for the argument that does.
+            Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) => false,
+            // A parameter, and the references whose pointee only an instantiation
+            // names: what they stand for is written at a call site, not here.
+            Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenRef { .. } => false,
+            // `[T; N]` whose `N` is the const parameter at `param`: open in the
+            // same sense `Ty::Param` is, and no pass may guess the length.
+            Ty::ArrayParam { .. } => false,
+            // A const parameter standing in an argument slot the instantiation
+            // fills, and a written constant (`Cell<Mark, 3>`) in that same slot:
+            // this build reads a type carrying either as unsettled today —
+            // `<Cell<u8, 3> as Pick>::Out` refuses — and settling the written one
+            // would be an acceptance change owing its own measurement, not a side
+            // effect of closing this match.
+            Ty::ConstParam(_) | Ty::Const(_) => false,
+            // `[T]` bare: an unsized slice is a pointee or a `?Sized` argument, and
+            // no bound is decided from one here. A case that finds one should answer
+            // from the element the way `Ty::Slice` does above.
+            Ty::SlicePointee { .. } => false,
+            // The owned boxes: what one owns is a row in the store's pointee table,
+            // which this method does not receive — the same reason `Ty::RefTo` above
+            // can answer `true` only because a reference's pointee is substituted at
+            // instantiation.
+            Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::BoxStr => false,
+            // `impl Trait` between registration and the settle of the body that
+            // answers it: the concrete type is not written anywhere yet.
+            Ty::Opaque(_) => false,
+            // A sequence an *adaptor* named: a `Vec`'s layout, but its name is a
+            // chain's label and no projection is asked of one. `Ty::Vec`'s element
+            // test would answer for it; no program has reached this arm to say
+            // whether that is the acceptance this shape should have.
+            Ty::ChainSeq { .. } => false,
         }
     }
 
@@ -25981,6 +26029,88 @@ mod tests {
     /// parameter inside it, so `impl<T> AsRef<Local> for (T, u8)` is legal while the
     /// same header `for &T` is rustc's E0210. Coherence's accept and refuse
     /// directions are in the corpus; this pins the reading the rule is built on.
+    /// `is_closed` answers for every [`Ty`] variant, and its answer is the
+    /// decision a program feels: `false` means "this instantiation is not settled"
+    /// and meets `BUSTY002` wherever a projection is asked of it.
+    ///
+    /// The match itself has no `_` arm, so a variant added to `Ty` is a compile
+    /// error there until somebody answers it; this test is the other half — the
+    /// answers, in the two directions a regression moves. Four shapes (`String`,
+    /// `str`, `Dyn`, then `PrimRef`) were once answered by a fallthrough, and each
+    /// refused a program rustc builds, so the settled shapes are asserted here
+    /// beside the unsettled ones rather than only the ones that refuse.
+    #[test]
+    fn every_type_shape_answers_whether_it_is_settled() {
+        let res = Resolution::default();
+        let markers = busty_store::AutoTraits::default();
+        let u8_int = busty_store::ElemTy::Int(busty_store::IntTy::U8);
+
+        // Settled: the scalar and text families, the shapes whose element or
+        // pointee is written inside the type, and the concrete item types.
+        for ty in [
+            Ty::Bool,
+            Ty::Char,
+            Ty::Unit,
+            Ty::Never,
+            Ty::Int(busty_store::IntTy::U8),
+            Ty::Float(busty_store::FloatTy::F64),
+            Ty::String,
+            Ty::Str,
+            Ty::StrMut,
+            Ty::StrPointee,
+            Ty::PrimRef { elem: u8_int, mutable: false },
+            Ty::PrimRef { elem: u8_int, mutable: true },
+            Ty::Slice { elem: u8_int, mutable: false, raw: false },
+            Ty::Vec { elem: u8_int },
+            Ty::Option { elem: u8_int },
+            Ty::Array { elem: u8_int, len: 3 },
+            Ty::Tuple(0),
+            Ty::RawPtr { elem: u8_int, mutable: true },
+            Ty::OptRef { elem: u8_int, mutable: false, raw: false },
+            Ty::RefTo { pointee: 0, mutable: false },
+            Ty::Closure(0),
+            Ty::Ptr(0),
+            Ty::FnPtr(0),
+            Ty::FnItem(0),
+            Ty::Dyn { def: 7, mutable: false, owned: false, markers },
+            Ty::DynPointee { def: 7, markers },
+        ] {
+            assert!(res.is_closed(ty), "{ty:?} is settled");
+        }
+
+        // Unsettled: everything whose type is supplied later, is still being
+        // inferred, is owned behind a row this method cannot read, or is a binding
+        // an `impl` has not given yet.
+        for ty in [
+            Ty::IntVar(0),
+            Ty::FloatVar(0),
+            Ty::GenVar(0),
+            Ty::Param(0),
+            Ty::ParamRef { index: 0, mutable: false },
+            Ty::GenRef { var: 0, mutable: false },
+            Ty::ArrayParam { elem: u8_int, param: 0 },
+            Ty::ConstParam(0),
+            Ty::Const(3),
+            Ty::SlicePointee { elem: u8_int },
+            Ty::Box(0),
+            Ty::BoxUnsized(0),
+            Ty::BoxSlice { elem: u8_int },
+            Ty::BoxStr,
+            Ty::Opaque(0),
+            Ty::ChainSeq { elem: u8_int },
+            Ty::Assoc(0),
+            Ty::AssocRef { assoc: 0, mutable: false },
+        ] {
+            assert!(!res.is_closed(ty), "{ty:?} is not settled");
+        }
+
+        // A container answers for its element: the same `Vec` over an open element
+        // is not settled, which is the direction that laid an instantiation out
+        // from a projection nothing had bound.
+        assert!(!res.is_closed(Ty::Vec { elem: busty_store::ElemTy::Param(0) }));
+        assert!(!res.is_closed(Ty::Slice { elem: busty_store::ElemTy::Assoc(1), mutable: false, raw: false }));
+    }
+
     #[test]
     fn a_parameter_is_uncovered_bare_and_behind_a_reference_but_not_inside_a_tuple() {
         let store = Store::default();

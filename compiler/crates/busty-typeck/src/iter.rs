@@ -224,9 +224,16 @@ impl Chain {
     /// whatever buffer that pointer names, which is the element's own business — a
     /// `Vec<&Command>`'s slots hold pointers, and what they point at belongs to
     /// whoever owns those `Command`s.
-    fn hands_the_sources_address(&self) -> bool {
+    /// `nested` widens the item question to an address held inside a pair, which is
+    /// what `iter().enumerate()`'s `(usize, &T)` is; see
+    /// `item_could_name_the_sources_slots`.
+    fn hands_the_sources_address(&self, store: &Store, nested: bool) -> bool {
         let item = self.elem();
-        if !item.is_reference() {
+        let carries = match nested {
+            true => self.item_carries_an_address(store, item, 0),
+            false => item.is_reference(),
+        };
+        if !carries {
             return false;
         }
         // A sequence whose own element is an address hands what its slot *held*
@@ -243,6 +250,79 @@ impl Chain {
         // — the walk's own `&T` and a `map`'s `&x.key` alike — names a slot of that
         // buffer.
         true
+    }
+
+    /// Whether the item, or a member of an aggregate item, is an address. It is
+    /// [`ElemTy::is_reference`] one shape wider: `iter().enumerate()`'s item is the
+    /// pair `(usize, &T)`, and the address in it names the sequence's slot as
+    /// plainly as a bare `&T` does — `vec![1u8, 2].iter().enumerate()` collected
+    /// into a vector printed `[(0, 91), (1, 40)]`, the values of freed heap, where
+    /// rustc refuses the same program. A shape this walk cannot see answers `false`
+    /// only past four layers, so a pair of pairs is still read.
+    fn item_carries_an_address(&self, store: &Store, item: ElemTy, depth: u32) -> bool {
+        if item.is_reference() {
+            return true;
+        }
+        if depth > 4 {
+            return false;
+        }
+        match item {
+            ElemTy::Tuple(index) => match store.tuple_of(index) {
+                Some(members) => {
+                    let members: Vec<Ty> = members.to_vec();
+                    members.iter().any(|member| self.ty_carries_an_address(store, *member, depth + 1))
+                }
+                None => false,
+            },
+            // A container or an option is an element by its row, and what the
+            // sequence hands is what the row's own members hold: `Vec<&T>` is a
+            // sequence of addresses, `Option<(usize, &T)>` an optional one.
+            ElemTy::Vec(row) | ElemTy::Option(row) | ElemTy::Array(row) => match store.pointees.get(row as usize) {
+                Some(ty) => match ty {
+                    Ty::Vec { elem } | Ty::Option { elem } | Ty::Array { elem, .. } => self.ty_carries_an_address(store, elem.ty(store), depth + 1),
+                    _ => false,
+                },
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The same question at a written type: a tuple's members, an option's payload
+    /// and a container's element, all read for the reference an element could hand
+    /// out of the temporary they sit in.
+    fn ty_carries_an_address(&self, store: &Store, ty: Ty, depth: u32) -> bool {
+        if ty.is_reference() {
+            return true;
+        }
+        if depth > 4 {
+            return false;
+        }
+        match ty {
+            Ty::Tuple(index) => store
+                .tuple_of(index)
+                .map(|members| {
+                    let members: Vec<Ty> = members.to_vec();
+                    members.iter().any(|member| self.ty_carries_an_address(store, *member, depth + 1))
+                })
+                .unwrap_or(false),
+            Ty::Option { elem } | Ty::Vec { elem } | Ty::Array { elem, .. } => self.ty_carries_an_address(store, elem.ty(store), depth + 1),
+            _ => false,
+        }
+    }
+
+    /// The temporary this chain's block declares, when [`Self::escapes`] found one:
+    /// its type and the span it was written at.
+    fn source_temporary(&self) -> Option<(Ty, Span)> {
+        let value = match &self.source {
+            Source::Slice { value, .. } => value,
+            _ => return None,
+        };
+        let TExprKind::MakeSlice { place, .. } = &value.kind else { return None };
+        self.prelude.iter().find_map(|stmt| match stmt {
+            TStmt::Let { local, init } if *local == place.local => init.as_ref().map(|init| (init.ty, init.span)),
+            _ => None,
+        })
     }
 
     /// The item types the chain passes through: one before the first step and one
@@ -2728,8 +2808,8 @@ match name.as_str() {
     ///
     /// Conservative in the one direction that matters: an answer that might name
     /// the slot keeps the refusal.
-    fn item_could_name_the_sources_slots(&self, chain: &Chain) -> bool {
-        if !chain.hands_the_sources_address() {
+    fn item_could_name_the_sources_slots(&self, chain: &Chain, nested: bool) -> bool {
+        if !chain.hands_the_sources_address(self.store, nested) {
             return false;
         }
         // A view — `&str`, `&[u8]`, a slice — reads its words out of the slot and
@@ -2878,12 +2958,32 @@ match name.as_str() {
                 // the slot, while `|id| self.find(id).expect(..)` — clap's
                 // `command.rs` — answers an address from somewhere the walk never
                 // read, which dies with nobody.
-                if chain.escapes() && self.item_could_name_the_sources_slots(&chain) {
-                    refusal(
-                        self.diags,
-                        span,
-                        "a chain over a temporary sequence that hands `&T` (the sequence is a temporary this chain's own block declares, so its elements' addresses do not outlive the block: bind the sequence to a name, or take the values out with `copied()`/`cloned()` first)",
-                    );
+                // rustc promotes an array of plain data into read-only memory, so a
+                // chain over one reads what outlives every block — every one of the
+                // expensive halves below is about a buffer a statement *frees*.
+                let temporary = chain.source_temporary();
+                let promotable = temporary.is_some_and(|(ty, _)| source_is_promotable(self.store, ty));
+                if chain.escapes() && self.item_could_name_the_sources_slots(&chain, !promotable) {
+                    match (promotable, temporary) {
+                        // A vector, a `String` or a call's answer owns a buffer the
+                        // statement frees, and rustc's own answer to every one of
+                        // those is this sentence: the temporary dies while the value
+                        // the chain built still borrows it. `let it =
+                        // vec![7u8].iter().enumerate();` — which this build used to
+                        // accept and then read `48` out of freed heap — is rustc's
+                        // E0716 reported at the temporary.
+                        (false, Some((_, at))) => {
+                            self.diags.error(Code::TEMPORARY_DROPPED, at, "temporary value dropped while borrowed".to_owned());
+                        }
+                        // A promoted array, or a source this walk cannot name: the
+                        // shape is one this build does not implement, and saying so
+                        // is true of a program rustc builds.
+                        _ => refusal(
+                            self.diags,
+                            span,
+                            "a chain over a temporary sequence that hands `&T` (the sequence is a temporary this chain's own block declares, so its elements' addresses do not outlive the block: bind the sequence to a name, or take the values out with `copied()`/`cloned()` first)",
+                        ),
+                    }
                     return Err(());
                 }
                 // rustc builds a collection only from items the collection accepts:
@@ -3992,6 +4092,20 @@ fn orders(store: &Store, ty: Ty) -> bool {
 /// `ty` with every reference layer read through, which is where an ordering is
 /// asked of it: `&u32` is ordered because `u32` is, and `Ty::Str` is its own
 /// value rather than a pointer to one.
+/// Whether rustc keeps this temporary where it was written instead of freeing it
+/// with the statement: an array of plain data is rvalue-promoted into read-only
+/// memory, so `[1u8, 2].iter().collect::<Vec<_>>()` builds. A vector, a `String`,
+/// a call's answer and an array of anything that owns a buffer are not.
+fn source_is_promotable(store: &Store, ty: Ty) -> bool {
+    match ty {
+        Ty::Array { elem, .. } => match elem.ty(store) {
+            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Unit => true,
+            inner => source_is_promotable(store, inner),
+        },
+        _ => false,
+    }
+}
+
 fn through_references(store: &Store, ty: Ty) -> Ty {
     let mut ty = ty;
     while let Some(layer) = busty_store::reference_layer(ty, &store.pointees) {
