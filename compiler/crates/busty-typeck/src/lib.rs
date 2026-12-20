@@ -15856,7 +15856,12 @@ self.is_place(base)
         let right = match (&dispatched, left_ty) {
             (Some(_), _) if by_operand => self.check_expr(right, None)?,
             (Some(_), _) => self.check_expr(right, argument_ty.flatten())?,
-            (None, Ty::Option { .. }) => self.check_expr(right, Some(left_ty))?,
+            // A bare `None` on the left names the right side only when its own
+            // payload is settled. `None == o` with an `o: Option<&OsStr>` is the
+            // niched pair the option block above settles, and asking `o` to be an
+            // `Option<{generic}>` refused it as a type error about a type the
+            // program never wrote.
+            (None, Ty::Option { elem }) if !elem.is_open() => self.check_expr(right, Some(left_ty))?,
             // A settled integer on the left names what the right one is: `n < 1 <<
             // 83` on a `u128` is a `u128` shift, and the literal on either side
             // takes the other's width rather than the fallback. A shift's count is
@@ -16264,6 +16269,32 @@ self.is_place(base)
                                 ));
                             }
                         }
+                    }
+                }
+            }
+            // `Option<&OsStr> == None`: the niched pair beside a bare `None`, whose
+            // payload is still an open element. `None` is `Option<{generic}>` here
+            // — the payload stays open until the other side names it — so the two
+            // shapes above pair neither side, and the settled payload is the
+            // niched option both operands then have. Only the prelude's `OsStr`
+            // payload is answered, the same limit the pair-pair arm above states:
+            // every other `Option<&T>` payload is refused by name rather than
+            // compared at its address.
+            if matches!(op, BinOp::Eq | BinOp::Ne) {
+                let mixed = match (left_ty, right_ty) {
+                    (Ty::OptRef { elem, mutable, raw: false }, Ty::Option { elem: open })
+                    | (Ty::Option { elem: open }, Ty::OptRef { elem, mutable, raw: false }) => Some((elem, mutable, open)),
+                    _ => None,
+                };
+                if let Some((elem, mutable, open)) = mixed {
+                    if let Some(elem) = self.unify_elem(elem, open).filter(|elem| self.option_payload_is_os_str(*elem)) {
+                        let option = Ty::OptRef { elem, mutable, raw: false };
+                        let left = TExpr { ty: option, span: left.span, kind: left.kind.clone() };
+                        let right = TExpr { ty: option, span: right.span, kind: right.kind.clone() };
+                        return Ok((
+                            Ty::Bool,
+                            TExprKind::OptionEq { left: Box::new(left), right: Box::new(right), negated: op == BinOp::Ne },
+                        ));
                     }
                 }
             }
