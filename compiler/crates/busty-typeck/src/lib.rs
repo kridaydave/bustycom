@@ -2195,10 +2195,11 @@ fn uncovered_value(
                 // A struct has no variants to enumerate, and a `_` arm covers it.
                 // Its arms narrow *fields*, though — `W { o: Some(..) }` beside
                 // `W { o: None }` covers `W` — so the one variant's fields are the
-                // columns of a product, the same question a tuple asks. An arm that
-                // names fewer fields than the shape has (`W { o: Some(..), .. }`)
-                // takes a column with it, and the walk answers that shape the way it
-                // always has: uncovered.
+                // columns of a product, the same question a tuple asks. A field an
+                // arm leaves to a binding or elides with `..` matches its whole
+                // column, so only the fields it writes as patterns narrow anything:
+                // `W { e: E::A, n: x }` narrows the first column and matches the
+                // second whole.
                 let fields: Vec<Ty> = adt.variants.first().map(|variant| variant.fields.iter().map(|field| field.ty).collect())?;
                 let members: Vec<Ty> = fields.into_iter().map(|field| res.subst_shape(store, field, &instantiation)).collect();
                 return product_covers(res, store, covered, &members);
@@ -2326,29 +2327,92 @@ fn uncovered_value(
 /// Each column is enumerated only where its values are finitely nameable — an
 /// enum's variants, an `Option`'s two tags, a `bool`'s two values — and a column
 /// nothing can enumerate is asked about its own covers, which is how a `_` field and
-/// a field written as a pattern are told apart. A product this walk cannot carry
-/// (too many combinations, or an arm naming fewer columns than the shape has) is
-/// answered as uncovered rather than guessed at: the program is refused, never
-/// accepted wrongly.
+/// a field written as a pattern are told apart. An arm is read column by column
+/// at the slot the *type* gives each field, so an element that binds, a `_` and a
+/// field `..` elides all match their whole column:
+/// `Some((E::A, x))` beside `Some((E::B(v), x))` covers `Some` of an `(E, u8)`,
+/// where reading only the elements written as patterns left one arm per variant
+/// and the other column unnamed. A product this walk cannot carry (too many
+/// combinations) is answered as uncovered rather than guessed at: the program is
+/// refused, never accepted wrongly.
 fn product_covers(
     res: &mut busty_resolve::Resolution,
     store: &mut busty_store::Store,
     covered: &[Cover],
     members: &[Ty],
 ) -> Option<String> {
-    // The arms as written, one cover-set per column each. A `_` arm or a tuple of
-    // bindings covers the whole type and took the early return.
-    let arms: Vec<&Vec<Vec<Cover>>> = covered
-        .iter()
-        .filter_map(|cover| match cover {
-            Cover::Tuple(columns) => Some(columns),
-            _ => None,
-        })
-        .collect();
     // A column whose element is a reference is read through, the same rule the
     // pattern peel follows: `match (self, other)` over `(&Span, Span)` asks the
     // first column about `Span`'s variants, not about a pointer.
-    let members: Vec<Ty> = members.iter().map(|member| peel_reference(res, store, *member)).collect();
+    let mut members: Vec<Ty> = members.iter().map(|member| peel_reference(res, store, *member)).collect();
+    // The arms as written, one cover-set per column each. A `_` arm, or a tuple
+    // whose every element binds, covers the whole type and took the early return;
+    // the slots an arm leaves out are the columns it matches whatever it is given.
+    let mut arms: Vec<Vec<(u32, Vec<Cover>)>> = covered
+        .iter()
+        .filter_map(|cover| match cover {
+            Cover::Tuple(columns) => Some(columns.clone()),
+            _ => None,
+        })
+        .collect();
+    // A column whose type has exactly one constructor — a tuple, or a struct this
+    // build reads as its one variant's fields — is that constructor's own product,
+    // so the walk takes it apart instead of asking whether any one arm covers it
+    // whole. `Some(((E::A, x), f))` beside `Some(((E::B(v), x), f))` is two arms
+    // that between them cover `E` inside a tuple inside an option: no arm covers
+    // the inner tuple alone, and both together do. Splitting is sound because a
+    // single-constructor type has no values but those columns.
+    //
+    // Only a column some arm writes a pattern for is split: a column every arm
+    // leaves whole is a column every arm admits, and taking it apart would add
+    // nothing but combinations to enumerate.
+    for _ in 0..32 {
+        let position = members.iter().enumerate().position(|(slot, member)| {
+            arms.iter().any(|columns| columns.iter().any(|(at, _)| *at == slot as u32))
+                && single_constructor(res, store, *member).is_some()
+        });
+        let Some(position) = position else { break };
+        let elements = single_constructor(res, store, members[position]).unwrap_or_default();
+        let width = elements.len() as u32;
+        members.splice(position..=position, elements.into_iter().map(|element| peel_reference(res, store, element)));
+        if members.len() > 64 {
+            return Some("_".to_owned());
+        }
+        let mut kept: Vec<Vec<(u32, Vec<Cover>)>> = Vec::with_capacity(arms.len());
+        for columns in arms {
+            let mut mapped: Vec<(u32, Vec<Cover>)> = Vec::with_capacity(columns.len() + width as usize);
+            let mut carried = true;
+            for (slot, covers) in columns {
+                match slot.cmp(&(position as u32)) {
+                    std::cmp::Ordering::Less => mapped.push((slot, covers)),
+                    std::cmp::Ordering::Greater => mapped.push((slot - 1 + width, covers)),
+                    std::cmp::Ordering::Equal => match covers.as_slice() {
+                        // The arm writes the element as a pattern: its own columns
+                        // are this column's, at the slots the element's type gives.
+                        [Cover::Tuple(inner)] => {
+                            mapped.extend(inner.iter().map(|(inner_slot, inner_covers)| {
+                                (position as u32 + inner_slot, inner_covers.clone())
+                            }));
+                        }
+                        // A wildcard column — `_`, an `@` name, `&_` — matches
+                        // every column the element splits into.
+                        _ if covers.iter().all(|cover| matches!(cover, Cover::All)) => {}
+                        // Nothing else describes a one-constructor column's inside;
+                        // an arm this walk cannot take apart covers nothing rather
+                        // than being read as covering it whole.
+                        _ => {
+                            carried = false;
+                            break;
+                        }
+                    },
+                }
+            }
+            if carried {
+                kept.push(mapped);
+            }
+        }
+        arms = kept;
+    }
     let mut atoms: Vec<Vec<Option<u32>>> = Vec::with_capacity(members.len());
     let mut total: usize = 1;
     for member in &members {
@@ -2363,13 +2427,17 @@ fn product_covers(
     loop {
         let mut admitted = false;
         for columns in &arms {
-            if columns.len() != members.len() {
-                continue;
-            }
             let mut all = true;
             for (position, value) in combination.iter().enumerate() {
+                // A slot this arm does not name — a binding element, a `_`, a
+                // field `..` elides — matches whatever the column holds. A slot
+                // the type does not have cannot arrive: every shape is checked
+                // against its own field count before its covers are noted.
+                let Some((_, covers)) = columns.iter().find(|(slot, _)| *slot == position as u32) else {
+                    continue;
+                };
                 let atom = atoms[position][*value];
-                if !column_admits(res, store, &columns[position], members[position], atom) {
+                if !column_admits(res, store, covers, members[position], atom) {
                     all = false;
                     break;
                 }
@@ -2466,6 +2534,31 @@ fn peel_reference(res: &busty_resolve::Resolution, store: &busty_store::Store, t
     ty
 }
 
+/// The columns of one type that has a single constructor: a tuple's elements, or
+/// a struct's fields — a struct is its one variant's product, the same shape a
+/// tuple writes. `None` for a type whose values have to be asked about whole: an
+/// enum names several constructors, and a scalar or a width this build cannot
+/// enumerate hands back to the column's own covers.
+fn single_constructor(
+    res: &mut busty_resolve::Resolution,
+    store: &mut busty_store::Store,
+    ty: Ty,
+) -> Option<Vec<Ty>> {
+    match ty {
+        Ty::Tuple(index) => store.tuple_of(index).map(|members| members.to_vec()),
+        Ty::Adt(_) | Ty::App(_) => {
+            let (def, instantiation) = res.decompose(ty)?;
+            let adt = res.adt(def)?;
+            if adt.kind == AdtKind::Enum {
+                return None;
+            }
+            let fields: Vec<Ty> = adt.variants.first()?.fields.iter().map(|field| field.ty).collect();
+            Some(fields.into_iter().map(|field| res.subst_shape(store, field, &instantiation)).collect())
+        }
+        _ => None,
+    }
+}
+
 /// The values of one tuple column this build can name, as variant indices: an
 /// enum's live variants, an `Option`'s two tags, a `bool`'s two values. `None` is
 /// a column nothing here enumerates — an integer, a text, a struct — and such a
@@ -2508,6 +2601,24 @@ fn column_admits(
     }
 }
 
+/// One tuple or struct pattern's product columns, keyed by the slot the type
+/// gives each field. Only a field the pattern writes *as structure* covers
+/// anything narrower than its whole column: a binding and a `_` alike match
+/// whatever they are given, and so does a field `..` elides, so those slots are
+/// left out and the product walk reads them as wildcards. Naming the slot is what
+/// lets `(x, E::A)` be multiplied at all — the binding is written first and the
+/// variant second, and the product is over the type's positions, not the arm's.
+fn product_columns(nested: &[VariantField]) -> Vec<(u32, Vec<Cover>)> {
+    let mut columns: Vec<(u32, Vec<Cover>)> = Vec::with_capacity(nested.len());
+    for field in nested {
+        let mut column = Vec::new();
+        note_cover(&mut column, &field.inner);
+        columns.push((field.slot, column));
+    }
+    columns.sort_unstable_by_key(|(slot, _)| *slot);
+    columns
+}
+
 /// What one pattern covers, for the exhaustiveness check: the arm's covers are
 /// pushed in the order its alternatives are written, so an or-pattern covers the
 /// union of its alternatives and nothing more.
@@ -2521,19 +2632,12 @@ fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
         TPat::Variant { tagged: false, nested, .. } if nested.iter().all(|field| field.covers_all) => {
             covered.push(Cover::All)
         }
-        // A tuple pattern whose fields do not each cover their whole column is
-        // covered by the columns taken together: one cover-set per column, which
-        // `uncovered_value` walks as a product.
+        // A tuple pattern — or a struct's, which has one shape — whose fields do
+        // not each cover their whole column is covered by the columns taken
+        // together: one cover-set per column, which `uncovered_value` walks as a
+        // product.
         TPat::Variant { tagged: false, nested, .. } => {
-            let columns = nested
-                .iter()
-                .map(|field| {
-                    let mut column = Vec::new();
-                    note_cover(&mut column, &field.inner);
-                    column
-                })
-                .collect();
-            covered.push(Cover::Tuple(columns));
+            covered.push(Cover::Tuple(product_columns(nested)));
         }
         TPat::Variant { variant, nested, .. } if nested.iter().all(|field| field.covers_all) => {
             covered.push(Cover::Variant(*variant))
@@ -4173,7 +4277,10 @@ fn clone_cover(cover: &Cover) -> Cover {
         Cover::Bool(value) => Cover::Bool(*value),
         Cover::Nested { variant, inner } => Cover::Nested { variant: *variant, inner: inner.iter().map(clone_cover).collect() },
         Cover::Tuple(columns) => Cover::Tuple(
-            columns.iter().map(|column| column.iter().map(clone_cover).collect()).collect(),
+            columns
+                .iter()
+                .map(|(slot, column)| (*slot, column.iter().map(clone_cover).collect()))
+                .collect(),
         ),
         Cover::Slice { least, more } => Cover::Slice { least: *least, more: *more },
     }
@@ -4190,12 +4297,17 @@ enum Cover {
     /// beside `Ok((c, 0))` covers `Ok(_)` when the two union to it. This is the
     /// `Some(Ok(v))`/`Some(Err(()))` shape, where per-arm covers cannot answer.
     Nested { variant: u32, inner: Vec<Cover> },
-    /// One arm's tuple pattern, one cover-set per column: `match (a, b)` over an
-    /// `(E, E)` is exhaustive only when every *combination* of the two columns is
-    /// an arm's, so the columns stay apart. Unioning them into one list — the
-    /// shape a one-field variant takes — would read `(A, A)` and `(B, B)` as
-    /// covering `(A, B)`.
-    Tuple(Vec<Vec<Cover>>),
+    /// One arm's tuple or struct pattern, one cover-set per column *slot*:
+    /// `match (a, b)` over an `(E, E)` is exhaustive only when every
+    /// *combination* of the two columns is an arm's, so the columns stay apart.
+    /// Unioning them into one list — the shape a one-field variant takes — would
+    /// read `(A, A)` and `(B, B)` as covering `(A, B)`.
+    ///
+    /// The slot is carried because the pattern writes its fields in any order —
+    /// `(x, E::A)` names column one second — and because a slot the pattern does
+    /// not write (`_`, a binding, a field `..` elides) matches whatever the column
+    /// holds and so is not listed at all.
+    Tuple(Vec<(u32, Vec<Cover>)>),
     /// A slice pattern's lengths: `[a, b]` covers exactly `least` and nothing else
     /// (`more` false), and `[a, b, ..]` covers every length from `least` up. The
     /// arm's elements are bindings or wilds by construction, so the length is the
