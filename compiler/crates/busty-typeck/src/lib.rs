@@ -470,6 +470,15 @@ pub struct TExpr {
     pub kind: TExprKind,
 }
 
+/// Which deref-coercion site is checking its value: a `let`'s initialiser or a
+/// return's value. They walk one chain and differ in exactly one question — see
+/// [`Typeck::deref_site_checks`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CoercionSite {
+    Let,
+    Return,
+}
+
 /// What the checked trees cost per node, in the basis the parse census uses.
 ///
 /// `bustc` holds three trees per body — the parsed one, this one, and the MIR —
@@ -5056,13 +5065,12 @@ struct Checker<'a> {
     /// there. Without the split, `let a = r; let b = r;` compiled into two live
     /// `&mut` naming one place.
     reborrow_read: bool,
-    /// The span of the expression a `let`'s annotation is checking, while that
-    /// expression is the one being checked: a `let` annotation is a deref-coercion
-    /// site, so the type error at that one node is [`Self::coerce_let`]'s to
-    /// report rather than [`Self::expect`]'s to refuse. Every sub-expression has
-    /// a span of its own, so this never loosens a position inside the
-    /// initialiser.
-    let_init_span: Option<Span>,
+    /// The value a deref-coercion site is checking, while that value is the one
+    /// being checked, and which site it is: a `let`'s initialiser or a return's
+    /// value. The type error at that node is the site's chain
+    /// ([`Self::coerce_let`], [`Self::coerce_return`]) to report rather than
+    /// [`Self::expect`]'s to refuse.
+    coerce_site: Option<(Span, CoercionSite)>,
     /// The `let`s whose initialiser is a call that names no receiver type, with
     /// the block each was written in. A block settles its own when it closes;
     /// see [`DeferredLet`].
@@ -5928,7 +5936,7 @@ impl<'a> Checker<'a> {
             bound_failure: None,
             no_move: false,
             reborrow_read: false,
-            let_init_span: None,
+            coerce_site: None,
             deferred_lets: Vec::new(),
             deferred_just: None,
             named_settles: Vec::new(),
@@ -8268,32 +8276,50 @@ impl<'a> Checker<'a> {
                         Ty::Opaque(id) if !self.owes_opaque(id) => Ok(Ty::Opaque(id)),
                         _ => Ok(self.representative(joined)),
                     },
-                    // The one node a `let`'s annotation is checking: the
-                    // annotation is a deref-coercion site, and the chain
-                    // [`Self::coerce_let`] walks is longer than the one step every
-                    // other position takes, so the type error is that site's to
-                    // report and not this one's.
-                    None if self.let_annotation_checks(span, ty) => Ok(self.representative(ty)),
+                    // The one node a deref-coercion site is checking: a `let`'s
+                    // annotation and a return's type are the same site, and the
+                    // chain [`Self::coerce_let`] walks is longer than the one step
+                    // every other position takes, so the type error is that site's
+                    // to report and not this one's.
+                    None if self.deref_site_checks(span, expected, ty) => Ok(self.representative(ty)),
                     None => self.mismatch(span, expected, ty),
                 }
             }
         }
     }
 
-    /// Whether the type error at `span` is one a `let` annotation's coercion
-    /// decides: true for the initialiser's own node, where the value is a
-    /// reference spelling [`Self::coerce_let`] can walk a chain from. A binding
-    /// whose initialiser is not a reference — an owned `Vec` written where `&[T]`
-    /// is wanted — is refused here, as it is in rustc.
-    fn let_annotation_checks(&self, span: Span, ty: Ty) -> bool {
+    /// Whether the type error at `span` is one a deref-coercion site's chain
+    /// decides: true for the site's own node — a `let`'s initialiser, a return's
+    /// value — where the value is a reference spelling [`Self::coerce_let`] can
+    /// walk a chain from. A value that is not a reference — an owned `Vec`
+    /// written where `&[T]` is wanted — is refused here, as it is in rustc.
+    ///
+    /// A **return** defers one shape fewer than a `let`: the chain only ever
+    /// answers a reference, so a return type that is not one is a question this
+    /// site does not answer. `{}` of a `&char` is the shape that says why — the
+    /// formatting machinery expects the `char` itself, and deferring the pair
+    /// left a formatting part whose argument had the wrong type, which type-checks
+    /// and then has no MIR.
+    fn deref_site_checks(&self, span: Span, expected: Ty, ty: Ty) -> bool {
         // Not while a call's candidates are being tried: a candidate is rejected
         // by the argument's type not fitting its parameter, and an unify failure
         // kept open here would leave every `from` that names the type applicable
         // (`OsString::from("alpha")` then answers `E0034` instead of the impl the
         // argument selects). The position's coercion happens after resolution.
-        if self.probing_candidates || self.let_init_span != Some(span) {
+        let Some((at, site)) = self.coerce_site else { return false };
+        if self.probing_candidates || at != span || !self.walks_a_deref_chain(ty) {
             return false;
         }
+        match site {
+            CoercionSite::Let => true,
+            CoercionSite::Return => self.walks_a_deref_chain(expected),
+        }
+    }
+
+    /// Whether `ty` is a reference spelling [`Self::deref_walk`] can be walked
+    /// from, which is the one question [`Self::deref_site_checks`] asks about a
+    /// value and the one [`Self::coerce_return`] asks after its chain declined.
+    fn walks_a_deref_chain(&self, ty: Ty) -> bool {
         matches!(
             self.representative(ty),
             Ty::Str
@@ -10958,7 +10984,7 @@ self.is_place(base)
         let tail = match &block.tail {
             None => None,
             Some(tail) => {
-                let checked = match self.check_expr(tail, expected) {
+                let checked = match self.check_coercion_site(tail, expected, CoercionSite::Return) {
                     Ok(checked) => checked,
                     Err(()) => {
                         self.use_scopes.pop();
@@ -18161,6 +18187,17 @@ self.is_place(base)
     /// out of the friendlier shape a call argument passes — a `String`, a
     /// `&String` or a `&OsString` answering a `-> &str`.
     fn coerce_return(&mut self, span: Span, want: Ty, value: TExpr) -> Result<TExpr, ()> {
+        // The chain a `let` annotation and a call argument walk, at the third
+        // position rustc applies it: csv 1.4.0's `fn kind(&self) -> &ErrorKind {
+        // &self.0 }` over a `Box<ErrorKind>` field is `&Box<T>` where `&T` is
+        // declared, and rustc's `&*self.0`. The chain answers the shapes the two
+        // narrow ones below do not — a `Box` deref, a `Vec` of references — and
+        // the value that is a reference spelling still standing after it is the
+        // site's own `E0308`, which is [`Self::expect`]'s to skip there and this
+        // one's to report.
+        if let Some(converted) = self.coerce_chain(span, want, value.clone()) {
+            return Ok(converted);
+        }
         // A body answering `&str` from a `String`, a `&String` or a `&OsString`
         // is the same view the call-argument path builds: one thin reference to
         // the text's two words, read through the reference. Answering the value
@@ -18181,10 +18218,26 @@ self.is_place(base)
         // the signature promises a `*const T`: the same address, and a type the
         // caller then writes through.
         let retyped = self.raw_pointer_from_reference(want, value.ty).is_some();
-        match view || self.unsizes_a_box(want, value.ty) || retyped {
-            true => self.coerce(span, want, value),
-            false => Ok(value),
+        if view || self.unsizes_a_box(want, value.ty) || retyped {
+            return self.coerce(span, want, value);
         }
+        // No step of the chain is the return type, and no other coercion reaches
+        // it: a value that is a reference spelling the chain walks from is the
+        // refusal rustc reports here — `&Box<Kind>` written where `&Other` is
+        // declared — and one that is not was decided by the position's own check
+        // (a safe function pointer at an `unsafe fn` one) and stands as it is.
+        // A return type that is `!` is a sibling arm's divergence and not a
+        // promise about this value — `Err(_) => return true, Ok(s) => s` checks
+        // the second arm against the first one's `!` — and a still-open one is
+        // the caller's to settle. Neither refuses anything, so neither reports.
+        let unconstrained = matches!(
+            self.representative(want),
+            Ty::Never | Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)
+        );
+        if !unconstrained && self.walks_a_deref_chain(value.ty) {
+            return self.mismatch(span, want, value.ty);
+        }
+        Ok(value)
     }
 
     /// Whether a value of `have` is a `Box<[T; N]>` that the position's `Box<[T]>`
@@ -18375,10 +18428,19 @@ self.is_place(base)
     /// [`Self::expect`] keeps this one node's type open for the chain
     /// [`Self::coerce_let`] walks, and every sub-expression is checked as usual.
     fn check_let_initializer(&mut self, expr: &ExprTree, declared: Option<Ty>) -> Result<TExpr, ()> {
-        let saved = self.let_init_span;
-        self.let_init_span = declared.map(|_| expr.span);
-        let answer = self.check_expr(expr, declared);
-        self.let_init_span = saved;
+        self.check_coercion_site(expr, declared, CoercionSite::Let)
+    }
+
+    /// The value a deref-coercion site is checking, with the site's span set:
+    /// [`Self::expect`] keeps the value's own type there rather than refusing a
+    /// coercion the site's chain can make, and the chain reports the type error
+    /// when it cannot. A position that declares no type has nothing to coerce to
+    /// and checks as usual.
+    fn check_coercion_site(&mut self, expr: &ExprTree, want: Option<Ty>, site: CoercionSite) -> Result<TExpr, ()> {
+        let saved = self.coerce_site;
+        self.coerce_site = want.map(|_| (expr.span, site));
+        let answer = self.check_expr(expr, want);
+        self.coerce_site = saved;
         answer
     }
 
@@ -18397,13 +18459,10 @@ self.is_place(base)
     /// wanted reaches `&String` and no further — `&str` is not what dereferencing
     /// a `String` gives — which is rustc's `E0308` too.
     ///
-    /// Arguments and returns keep the one-step rule: this is the `let` site's
-    /// coercion, and widening those two positions is a separate wall.
+    /// A call argument ([`Self::coerce_argument`]) and a return
+    /// ([`Self::coerce_return`]) are the same site and walk the same chain.
     fn coerce_let(&mut self, span: Span, want: Ty, found: TExpr) -> Result<TExpr, ()> {
-        if let Some(converted) = self.coerce_step(span, want, found.clone()) {
-            return Ok(converted);
-        }
-        if let Some(converted) = self.deref_walk(span, want, found.clone(), 0) {
+        if let Some(converted) = self.coerce_chain(span, want, found.clone()) {
             return Ok(converted);
         }
         // No step of the chain is the annotated type: `coerce` reports the
@@ -18451,10 +18510,7 @@ self.is_place(base)
         if self.settled(found.ty) == self.settled(want) {
             return Ok(found);
         }
-        if let Some(converted) = self.coerce_step(span, want, found.clone()) {
-            return Ok(converted);
-        }
-        if let Some(converted) = self.deref_walk(span, want, found.clone(), 0) {
+        if let Some(converted) = self.coerce_chain(span, want, found.clone()) {
             return Ok(converted);
         }
         // No step of the chain is the parameter's type: the coercion reports the
@@ -18490,6 +18546,19 @@ self.is_place(base)
                 }
             }
         }
+    }
+
+    /// The deref-coercion chain every site that has one walks: the one-step
+    /// shapes [`Self::coerce`] answers, then rustc's whole dereference chain from
+    /// [`Self::deref_walk`]. A `let`'s annotation, a call argument and a return's
+    /// type are one rule — `&Box<T>` is a `&T` in all three, and a chain that
+    /// ends nowhere is the site's own type error — so they ask this one question
+    /// rather than each spelling the walk out.
+    fn coerce_chain(&mut self, span: Span, want: Ty, found: TExpr) -> Option<TExpr> {
+        if let Some(converted) = self.coerce_step(span, want, found.clone()) {
+            return Some(converted);
+        }
+        self.deref_walk(span, want, found, 0)
     }
 
     /// The `coerce` at one step of [`Self::coerce_let`]'s chain, kept only when it
@@ -36972,9 +37041,9 @@ self.is_place(base)
             bound_failure: None,
             no_move: false,
             reborrow_read: false,
-            // A closure body is written in the body that holds it, and the node a
-            // `let`'s annotation is checking is not one of its sub-expressions.
-            let_init_span: None,
+            // A closure body is written in the body that holds it, and the value a
+            // deref-coercion site is checking is not one of its sub-expressions.
+            coerce_site: None,
             // A closure body is a body of its own: the block that holds its
             // `let`s is one of its own, and it settles them.
             deferred_lets: Vec::new(),
@@ -40499,7 +40568,7 @@ self.is_place(base)
                     decl.moved_paths.retain(|(_, at)| *at != scrutinee.span);
                 }
             }
-            let body = match self.check_expr(&arm.body, expected.or(result_ty)) {
+            let body = match self.check_coercion_site(&arm.body, expected.or(result_ty), CoercionSite::Return) {
                 Ok(body) => body,
                 Err(()) => {
                     self.scopes.pop();
@@ -49678,7 +49747,7 @@ self.function_item_of(segments)
                         return Err(());
                     }
                     Some(value) => {
-                        let checked = self.check_expr(value, Some(ret))?;
+                        let checked = self.check_coercion_site(value, Some(ret), CoercionSite::Return)?;
                         Some(Box::new(self.coerce_return(span, ret, checked)?))
                     }
                 };
