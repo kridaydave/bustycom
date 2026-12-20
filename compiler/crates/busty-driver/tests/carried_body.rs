@@ -122,6 +122,10 @@ pub fn calls_a_template<T: Pick>(v: T) -> u64 {
     identity(v.yes())
 }
 
+pub fn relay<T>(v: T) -> T {
+    identity(v)
+}
+
 pub struct Wall(pub u64);
 
 impl core::iter::Extend<u8> for Wall {
@@ -340,28 +344,39 @@ fn a_program_calls_a_dependencys_generic_function_that_calls_a_plain_function() 
     assert_eq!(stdout, "22\n", "which is what rustc prints for it");
 }
 
-/// The wall beside it, named rather than discovered: a call whose callee is a
-/// **template** needs an instantiation this format does not mint, so the body is
-/// withheld and a call to it is refused by name with that reason.
+/// A call whose callee is a **template** crosses: the file carries the type
+/// arguments the callee is instantiated at, and the dependent mints the clone the
+/// way it mints one for a local generic call.
+///
+/// The type arguments are **observed, not guessed** — the declaring crate's checker
+/// settled them when it checked the body, so no argument here has to be inferred at
+/// the instantiation, and nothing can pick a default.
 #[test]
-fn a_body_that_calls_a_template_is_withheld_by_its_callee() {
+fn a_program_calls_a_dependencys_generic_function_that_calls_a_template() {
     let dir = scratch("template-call");
     let out = dependency(&dir);
     let side = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
-    let withheld = side
+    assert!(
+        side.lines().any(|line| line.starts_with("body\tcalls_a_template\t")),
+        "a body that calls a template is carried, not withheld: {side}"
+    );
+    let call = side
         .lines()
-        .find(|line| line.starts_with("withheld\tcalls_a_template\t"))
-        .unwrap_or_else(|| panic!("the body is withheld by name: {side}"));
-    assert!(
-        withheld.contains("instantiation of a template") || withheld.contains("type parameters of its own"),
-        "and by the callee, not the call: {withheld}"
-    );
+        .find(|line| line.starts_with("call\t") && line.contains("\tidentity\t"))
+        .unwrap_or_else(|| panic!("the call names the callee's path: {side}"));
+    assert!(call.contains("u64"), "and the type it is instantiated at: {call}");
     let (code, stdout, stderr) = program(&dir, &out, "fn main() {\n    println!(\"{}\", dep::calls_a_template(3u8));\n}\n");
-    assert_ne!(code, Some(0), "the call is refused, not answered: {stdout}");
+    assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
+    assert_eq!(stdout, "11\n", "which is what rustc prints for it");
+    // The type argument may be one of the body's own parameters: here the call is
+    // `identity::<T>` and the dependent substitutes its instantiation's argument.
     assert!(
-        stderr.contains("`dep::calls_a_template` is a generic function"),
-        "the refusal names the item and the crate:\n{stderr}"
+        side.lines().any(|line| line.starts_with("body\trelay\t")),
+        "a call at the body's own parameter is carried too: {side}"
     );
+    let (code, stdout, stderr) = program(&dir, &out, "fn main() {\n    println!(\"{}\", dep::relay(5u64));\n}\n");
+    assert_eq!(code, Some(0), "the parameter-typed call builds and runs:\n{stderr}");
+    assert_eq!(stdout, "5\n", "which is what rustc prints for it");
 }
 
 /// The neighbour: a body this format does not spell is refused **by name** at the

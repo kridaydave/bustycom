@@ -2453,7 +2453,14 @@ pub enum BodyOp {
     ///
     /// A **bound** call is the other record: that one names a row of a trait's
     /// declaration and nothing in the image, because no `impl` wrote a body for it.
-    Call { to: u32, path: String, args: Vec<MetaOperand> },
+    ///
+    /// `type_args` are the arguments the callee is instantiated at, spelled the
+    /// body's own way — `param:0` where one of the body's parameters fills the
+    /// slot, `prim:u64` where the declaring crate's checker settled a concrete one.
+    /// They are **observed, never guessed**: the call was checked in the declaring
+    /// crate before it was carried, so a type argument that settles nothing was
+    /// already rustc's `E0282` there. An empty list is a monomorphic callee.
+    Call { to: u32, path: String, type_args: Vec<MetaTy>, args: Vec<MetaOperand> },
     /// `to = ()`: the value an `if` without an `else` assigns on the arm that
     /// falls through. It is the row a **bare `return` inside an arm** leaves
     /// behind — `if flag { return a; } b` — and the value owns nothing, so it is
@@ -2602,11 +2609,21 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&listed.join(","));
                     out.push('\n');
                 }
-                BodyOp::Call { to, path, args } => {
+                BodyOp::Call { to, path, type_args, args } => {
                     out.push_str("call\t");
                     out.push_str(&to.to_string());
                     out.push('\t');
                     out.push_str(path);
+                    out.push('\t');
+                    // `-` for a monomorphic callee: the same spelling a body with no
+                    // parameters uses, so a reader never meets an empty field.
+                    match type_args.is_empty() {
+                        true => out.push('-'),
+                        false => {
+                            let typed: Vec<String> = type_args.iter().map(MetaTy::encode).collect();
+                            out.push_str(&typed.join(","));
+                        }
+                    }
                     out.push('\t');
                     let listed: Vec<String> = args.iter().map(MetaOperand::encode).collect();
                     out.push_str(&listed.join(","));
@@ -2846,15 +2863,32 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     .and_then(|text| text.parse::<u32>().ok())
                     .ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?.to_owned();
+                // A record written before type arguments crossed has three fields and
+                // no `-` in the fourth: it reads as the monomorphic call it was, and
+                // this is the same one-block file the previous version wrote.
+                let (type_args, listed) = match parts.next() {
+                    Some(field) if field == "-" => (Vec::new(), parts.next().unwrap_or("")),
+                    Some(field) => {
+                        let mut typed = Vec::new();
+                        for text in field.split(',') {
+                            if text.is_empty() {
+                                continue;
+                            }
+                            typed.push(MetaTy::decode(text).ok_or_else(|| MetaError::Record(line.to_owned()))?);
+                        }
+                        (typed, parts.next().unwrap_or(""))
+                    }
+                    None => (Vec::new(), ""),
+                };
                 let mut args = Vec::new();
-                for text in parts.next().unwrap_or("").split(',') {
+                for text in listed.split(',') {
                     if text.is_empty() {
                         continue;
                     }
                     args.push(MetaOperand::decode(text).ok_or_else(|| MetaError::Record(line.to_owned()))?);
                 }
                 let (ops, _) = current(&mut open, one_block, line)?;
-                ops.push(BodyOp::Call { to, path, args });
+                ops.push(BodyOp::Call { to, path, type_args, args });
             }
             Some("unit") => {
                 let to = parts
@@ -3066,11 +3100,13 @@ mod tests {
                     BodyOp::Call {
                         to: 1,
                         path: "twice".to_owned(),
+                        type_args: Vec::new(),
                         args: vec![MetaOperand::Local(0)],
                     },
                     BodyOp::Call {
                         to: 2,
                         path: "inner::scale".to_owned(),
+                        type_args: vec![MetaTy::Primitive("u64".to_owned())],
                         args: vec![MetaOperand::Local(1), MetaOperand::Int { value: 3, ty: MetaTy::Primitive("u64".to_owned()) }],
                     },
                 ],
@@ -3080,10 +3116,10 @@ mod tests {
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
         let text = String::from_utf8(written.clone()).expect("text");
-        assert!(text.contains("call\t1\ttwice\tl0\n"), "the record names the callee and its operand: {text}");
+        assert!(text.contains("call\t1\ttwice\t-\tl0\n"), "the record names the callee and its operand: {text}");
         assert!(
-            text.contains("call\t2\tinner::scale\tl1,i3:u64\n"),
-            "and a path may be qualified, with a constant operand: {text}"
+            text.contains("call\t2\tinner::scale\tu64\tl1,i3:u64\n"),
+            "and a path may be qualified, with a type argument and a constant operand: {text}"
         );
         let read = read_bodies(&written).expect("round trip");
         assert_eq!(read.bodies, vec![body]);
