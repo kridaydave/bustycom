@@ -4439,6 +4439,14 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 !matches!(elem, ElemTy::Assoc(_) | ElemTy::Param(_) | ElemTy::GenVar(_))
             }
             Ty::Tuple(_) | Ty::RawPtr { .. } | Ty::OptRef { .. } => true,
+            // A `&u8` is `PrimRef` and its element is written inside the type, so
+            // this one is settled outright rather than at the store: `PrimRef` is
+            // only ever built for a pointee that is already settled. Without the
+            // arm, a settled reference read as open and every instantiation
+            // holding one read with it — `IntoIter<&u8>`'s `Item` is as decidable
+            // as `IntoIter<&dyn StdError>`'s above, and refusing it is what held
+            // csv 1.4.0 at its derived `Clone` over a `Vec<u8>` field.
+            Ty::PrimRef { .. } => true,
             // The pointee's row lives in the store, which this method cannot read;
             // a reference to a container is settled as far as a bound is concerned,
             // and the container's own arguments are substituted at instantiation.
