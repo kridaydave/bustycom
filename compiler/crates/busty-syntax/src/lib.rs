@@ -1512,6 +1512,26 @@ impl TySrc {
     }
 }
 
+/// Whether a written type leaves a hole: `_`, or a name with one inside
+/// (`Vec<_>`, `(&str, _)`). A hole is not a demand — rustc infers it from the
+/// position or the body — so every position that has to decide what a written
+/// type asks asks this one question: the turbofish consumer that settles nothing
+/// for a `collect::<Vec<_>>()`, the body annotation that answers an inference
+/// variable for `let v: Vec<_> = vec![1u8]`, and an item signature, which is
+/// where rustc refuses a hole instead (`E0121`).
+pub fn names_a_hole(src: &TySrc) -> bool {
+    match src {
+        TySrc::Named(name) => name == "_",
+        TySrc::Path(segments) => segments.iter().any(|segment| segment == "_"),
+        TySrc::App { args, .. } | TySrc::Tuple(args) => args.iter().any(names_a_hole),
+        TySrc::Ref { of, .. } | TySrc::Slice { of, .. } | TySrc::Ptr { of, .. } => names_a_hole(of),
+        TySrc::Array { elem, .. } => names_a_hole(elem),
+        TySrc::Fn { params, ret, .. } => params.iter().any(names_a_hole) || names_a_hole(ret),
+        TySrc::Qualified { self_ty, trait_args, .. } => names_a_hole(self_ty) || trait_args.iter().any(names_a_hole),
+        _ => false,
+    }
+}
+
 /// One parameter: its name, its declared type, and the pattern's span.
 #[derive(Clone, Debug)]
 pub struct ParamTree {

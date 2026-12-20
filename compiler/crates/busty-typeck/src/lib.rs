@@ -11409,13 +11409,7 @@ self.is_place(base)
                 // pattern is read against, which is why `let None: Option<u8> = a;`
                 // is the same `E0005` and `let mut None: Option<u8> = a;` the same
                 // `E0530` as their unannotated spellings.
-                let declared = match ty {
-                    None => None,
-                    Some(ty) => match self.ty_of(ty, stmt.span) {
-                        Some(ty) => Some(ty),
-                        None => return Err(()),
-                    },
-                };
+                let declared = self.demanded_annotation(ty.as_ref(), stmt.span)?;
                 match self.let_head_pattern(name) {
                     // A name a binding may not take at all — a tuple variant,
                     // a tuple struct, a built-in constructor — and a `mut`
@@ -11678,13 +11672,7 @@ self.is_place(base)
                 // initialiser's, and a bare pattern head reaches here with one:
                 // `let None: Option<u8> = a;` matches against the annotation, not
                 // against whatever `a` happens to be.
-                let declared = match ty {
-                    None => None,
-                    Some(ty) => match self.ty_of(ty, stmt.span) {
-                        Some(ty) => Some(ty),
-                        None => return Err(()),
-                    },
-                };
+                let declared = self.demanded_annotation(ty.as_ref(), stmt.span)?;
                 let wildcard = matches!(pattern, PatTree::Wild);
                 let before = self.move_flags();
                 let init = self.check_let_initializer(init, declared)?;
@@ -12127,6 +12115,28 @@ self.is_place(base)
         None
     }
 
+    /// The type a `let` head's written annotation *demands*, or `None` when it
+    /// demands nothing.
+    ///
+    /// A bare `_` is a request that the position be inferred rather than a type
+    /// to look up, so `let x: _ = 7u8;` is `let x = 7u8;` to rustc and takes the
+    /// initialiser's type. Dropping the demand is what makes the two spellings
+    /// one program for every question the statement then asks — the coercion
+    /// site, the deferred `Self`, and the codes a body with nothing to infer is
+    /// refused with (`let x: _ = Default::default();` is rustc's E0790,
+    /// `let v: Vec<_> = Vec::new();` its E0282).
+    ///
+    /// A hole *inside* a written type is a different question: `Vec<_>`,
+    /// `Option<_>` and `&_` demand their outer shape and leave the argument to
+    /// the initialiser, which is `ty_of`'s inference variable.
+    fn demanded_annotation(&mut self, ty: Option<&TySrc>, span: Span) -> Result<Option<Ty>, ()> {
+        match ty {
+            None => Ok(None),
+            Some(ty) if names_only_a_hole(ty) => Ok(None),
+            Some(ty) => self.ty_of(ty, span).map(Some).ok_or(()),
+        }
+    }
+
     fn ty_of(&mut self, ty: &TySrc, span: Span) -> Option<Ty> {
         match ty {
             // An opaque type named in a body (a `let` annotation, a cast):
@@ -12267,6 +12277,19 @@ self.is_place(base)
                     None => None,
                 }
             },
+            // A written `_` in a body's type position is a request that the
+            // position be *inferred*, not a name to look up: `let x: _ = 7u8`,
+            // `let v: Vec<_> = vec![1u8]`, `let r: Option<_> = Some(1u8)`, and
+            // the closure behind a hole. rustc answers a fresh inference
+            // variable here and refuses the body with E0282 when nothing
+            // settles it (`let v: Vec<_> = Vec::new();`), which is what
+            // finalisation already does with an open one — the same answer the
+            // turbofish argument gets from `names_a_hole`.
+            //
+            // A signature's `_` never reaches this arm: rustc's E0121 for a
+            // return type is registration's, since a signature is settled before
+            // any body is read.
+            TySrc::Named(name) if name == "_" => Some(self.fresh_generic(span)),
             TySrc::Named(name) => {
                 // A parameter of the item this body belongs to stands for the
                 // instantiation's argument, which is what makes a generic body
@@ -12557,6 +12580,15 @@ self.is_place(base)
                 pointee
             } {
                 Some(Ty::Adt(def)) => Some(Ty::Ref { def, mutable: *mutable }),
+                // `&_`: the pointee is the initialiser's to settle, and which
+                // word the reference is — a `PrimRef` over a scalar, the
+                // `RefTo` row a container needs, or a `Ref` to a struct — is a
+                // question only its answer can put. It is held as the reference
+                // the checker *settles when it meets one*, which is the shape
+                // `&T` at a parameter already has; naming it a `PrimRef` here
+                // made `let x: &_ = &r;` an `E0308` against a pointee rustc
+                // infers.
+                Some(Ty::GenVar(var)) => Some(Ty::GenRef { var, mutable: *mutable }),
                 // Every other pointee is the reference `referenced` names — the
                 // one recursive answer a written `&T`, a place borrow and a `&T`
                 // substitution share, so a pointee that is itself a reference
@@ -18779,8 +18811,16 @@ self.is_place(base)
         // conversion and is reported here as the type error it is.
         let mark = self.diags.checkpoint();
         match self.coerce(span, want, found.clone()) {
-            Ok(converted) if self.settled(converted.ty) == self.settled(want) => Ok(converted),
-            Ok(_) => {
+            Ok(converted) => {
+                let (held, asked) = (self.settled(converted.ty), self.settled(want));
+                // The same type written with a hole the initialiser has settled:
+                // `let v: Vec<Vec<_>> = vec![vec![1u8]];` binds the inner
+                // variable, and `settled` does not look inside a container, so
+                // the two spellings read different there and are one type to
+                // `unify`. A pair that does not unify keeps the refusal.
+                if held == asked || self.unify(held, asked).is_some() {
+                    return Ok(converted);
+                }
                 self.diags.rewind(mark);
                 self.mismatch(span, want, found.ty)
             }
@@ -53775,6 +53815,18 @@ impl Finalize<'_> {
 /// The span a diagnostic about a pattern points at: the pattern's own, or its
 /// first element's when the pattern is a tuple (a tuple pattern has no span of its
 /// own in this tree).
+
+/// Whether a written type is a hole and nothing else — `_`, the spelling a `let`
+/// head asks a position to be inferred with. A hole *inside* a written type is
+/// not one: the `Vec` of a `Vec<_>` is a demand, and only its argument is left
+/// open.
+fn names_only_a_hole(ty: &TySrc) -> bool {
+    match ty {
+        TySrc::Named(name) => name == "_",
+        TySrc::Path(segments) => segments.len() == 1 && segments.first().is_some_and(|segment| segment == "_"),
+        _ => false,
+    }
+}
 
 /// Whether a field chain bottoms out in an index (`a[0].b`): a place this build's
 /// tree does not carry.
