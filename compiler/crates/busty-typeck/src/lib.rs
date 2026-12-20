@@ -24053,6 +24053,15 @@ self.is_place(base)
         Ok(Some(self.in_operand_slots(stmts, answer, span)))
     }
 
+    /// One comparison operand read as the `&str` view of its own bytes: the
+    /// coercion `&OsStr`, `&String`, `&Path` and `&[u8]`'s text already take at
+    /// a `&str` position, applied to the argument a trait-qualified comparison
+    /// wrote rather than to a parameter the checker was handed.
+    fn text_argument(&mut self, expr: &ExprTree, span: Span) -> Result<TExpr, ()> {
+        let checked = self.check_expr_temp_ok(expr, None)?;
+        self.coerce(span, Ty::Str, checked)
+    }
+
     /// `PartialEq::eq(a, b)`, `PartialEq::ne(a, b)`, `Ord::cmp(a, b)` and
     /// `PartialOrd::partial_cmp(a, b)` over text, the trait-qualified spellings
     /// [`Self::text_cmp_answer`] answers for the method forms.
@@ -24096,6 +24105,38 @@ self.is_place(base)
                 (receiver.clone(), rest[0].clone())
             }
             Ty::Str | Ty::StrMut => (through(receiver), through(&rest[0])),
+            // The prelude's `OsStr` is the other two-word text view, so a
+            // comparison it is the subject of is the same byte walk — rustc's
+            // `impl PartialEq<str> for OsStr` and the `PartialOrd` beside it
+            // compare the bytes too. A crate that writes its own text type's
+            // comparisons spells them exactly this way
+            // (`PartialEq::eq(self.as_os_str(), other)`), which is clap_builder's
+            // `src/builder/os_str.rs`; the subject-only impl lookup answered the
+            // identity row there and refused the `&str` operand of a program
+            // rustc compiles.
+            Ty::Adt(def) if self.store.prelude.is_some_and(|prelude| def == prelude.os_str) => {
+                let left = match self.text_argument(&through(receiver), span) {
+                    Ok(left) => left,
+                    Err(()) => {
+                        self.diags.rewind(unobserved);
+                        return Ok(None);
+                    }
+                };
+                let right = match self.text_argument(&through(&rest[0]), span) {
+                    Ok(right) => right,
+                    Err(()) => {
+                        self.diags.rewind(unobserved);
+                        return Ok(None);
+                    }
+                };
+                return match self.text_cmp_answer(name, left, right, span)? {
+                    Some(call) => Ok(Some(call)),
+                    None => {
+                        self.diags.rewind(unobserved);
+                        Ok(None)
+                    }
+                };
+            }
             _ => return Ok(None),
         };
         let left = match self.check_borrowed(&left_expr, Some(Ty::Str)) {
