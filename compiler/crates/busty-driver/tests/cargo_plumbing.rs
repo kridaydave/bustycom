@@ -1593,7 +1593,21 @@ fn a_generic_trait_method_of_a_dependency_is_refused_by_name() {
         assert_ne!(code, Some(0), "{what} is not answerable across the boundary:\n{stderr}");
         assert!(stderr.contains("error[BUSTY002]"), "{what} is a named refusal:\n{stderr}");
         assert!(stderr.contains(sentence), "{what} names the method, the type, the trait and the crate:\n{stderr}");
-        assert!(!stderr.contains("no method named"), "{what} does not claim the method is missing:\n{stderr}");
+        // The claim is a **by-name refusal**, so it is read as one rather than by what
+        // the text lacks: the first error line is that diagnostic, in full, and its
+        // reason is the statement that stopped the abstract check. A chain over a
+        // parameter puts its own wall inside that reason (`no method named \`count\`
+        // found for {associated type}`), so an absence check on the whole of stderr
+        // would forbid the very sentence this test exists to allow.
+        let first_error =
+            stderr.lines().find(|line| line.starts_with("error[")).unwrap_or_else(|| panic!("{what} reports an error:\n{stderr}"));
+        let named = "error[BUSTY002]: `dep` exports `S::extend`, which is a generic item whose side body file carries no body for it: ";
+        assert!(first_error.starts_with(named), "{what} names the method, the type, the trait and the crate:\n{stderr}");
+        let reason = &first_error[named.len()..];
+        assert!(
+            reason.len() > 20 && !reason.starts_with("no method named `extend`"),
+            "{what} names the statement that stopped it, and never claims `extend` is missing:\n{stderr}"
+        );
         assert!(
             !stderr.contains("no function or associated item named"),
             "{what} does not claim the associated item is missing:\n{stderr}"
