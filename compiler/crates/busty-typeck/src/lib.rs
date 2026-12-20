@@ -22081,14 +22081,14 @@ self.is_place(base)
         all.then_some(types)
     }
 
-    /// The candidates whose written input types the arguments' own types unify
-    /// with, split into the ones that name their input (`impl From<OsString>`) and
-    /// the blanket ones that take a parameter (`impl<T> From<T>`). Both lists are
-    /// read on a probe, so a rejected candidate leaves the inference state exactly
-    /// as it was.
-    fn candidates_by_input(&mut self, ty: Ty, name: &str, arg_types: &[Ty], needs_receiver: bool, span: Span) -> (Vec<busty_resolve::Method>, Vec<busty_resolve::Method>) {
+    /// The candidates whose **written** input types the arguments' own types unify
+    /// with — `impl From<OsString>` for an `OsString` argument. A candidate that
+    /// takes a parameter (`impl<T> From<T>`) is not one of them: it unifies with
+    /// everything and names nothing, which is the fallback the per-candidate pass
+    /// below already reads. Every unification is made on a probe, so a rejected
+    /// candidate leaves the inference state exactly as it was.
+    fn candidates_by_input(&mut self, ty: Ty, name: &str, arg_types: &[Ty], needs_receiver: bool, span: Span) -> Vec<busty_resolve::Method> {
         let mut named = Vec::new();
-        let mut blanket = Vec::new();
         for method in self.res.candidates(ty, name) {
             if method.receiver.is_some() != needs_receiver || method.trait_def.is_none() {
                 continue;
@@ -22096,32 +22096,48 @@ self.is_place(base)
             let vars: Vec<Ty> = method.impl_params().iter().map(|_| self.fresh_generic(span)).collect();
             let shape = self.shape_of_sig(&method.sig, &vars);
             let params = if needs_receiver { shape.params.get(1..).unwrap_or(&[]) } else { shape.params.as_slice() };
-            if params.len() != arg_types.len() {
+            if params.len() != arg_types.len() || params.iter().any(|param| self.names_open_parameter(*param)) {
                 continue;
             }
-            let open = params.iter().any(|param| self.names_open_parameter(*param));
             let saved_generic = self.generic.clone();
             let saved_vars = self.vars.clone();
             let fits = params.iter().zip(arg_types.iter()).all(|(param, arg)| self.unify(*param, *arg).is_some());
             self.generic = saved_generic;
             self.vars = saved_vars;
-            if !fits {
-                continue;
-            }
-            match open {
-                true => {
-                    if !blanket.iter().any(|seen: &busty_resolve::Method| seen.def == method.def) {
-                        blanket.push(method);
-                    }
-                }
-                false => {
-                    if !named.iter().any(|seen: &busty_resolve::Method| seen.def == method.def) {
-                        named.push(method);
-                    }
-                }
+            if fits && !named.iter().any(|seen: &busty_resolve::Method| seen.def == method.def) {
+                named.push(method);
             }
         }
-        (named, blanket)
+        named
+    }
+
+    /// Whether a type names no inference variable and no bare type parameter
+    /// anywhere — the argument types the question above may be asked of.
+    ///
+    /// A type that still holds a variable is not evidence for it: `S { v: 1i64 }`
+    /// is `S<?>` until a candidate's parameter settles the argument, and
+    /// `pick()`'s answer is a bare `?T`, so both impls of one trait unify with it
+    /// and asking there would call two conversions equally applicable that the
+    /// per-candidate pass tells apart.
+    fn argument_type_is_settled(&self, ty: Ty) -> bool {
+        match self.representative(ty) {
+            Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) | Ty::Param(_) | Ty::Assoc(_) | Ty::ArrayParam { .. } => false,
+            Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } | Ty::BoxSlice { elem } => {
+                self.argument_type_is_settled(elem.ty(self.store))
+            }
+            Ty::PrimRef { elem, .. } | Ty::OptRef { elem, .. } | Ty::RawPtr { elem, .. } => self.argument_type_is_settled(elem.ty(self.store)),
+            Ty::Ptr(pointee) | Ty::Box(pointee) | Ty::RefTo { pointee, .. } => {
+                self.store.pointee_of(pointee).is_some_and(|inner| self.argument_type_is_settled(inner))
+            }
+            Ty::Tuple(index) => self
+                .store
+                .tuple_of(index)
+                .is_some_and(|elements| elements.iter().all(|element| self.argument_type_is_settled(*element))),
+            other => match self.decompose(other) {
+                Some((_, args)) => args.iter().all(|arg| self.argument_type_is_settled(*arg)),
+                None => true,
+            },
+        }
     }
 
     /// The candidates whose parameters the written arguments fit, and the ones
@@ -22154,13 +22170,11 @@ self.is_place(base)
     /// inference state are taken back, so only the winners survive.
     fn candidates_by_args(&mut self, ty: Ty, name: &str, args: &[ExprTree], span: Span, needs_receiver: bool) -> Vec<busty_resolve::Method> {
         if let Some(arg_types) = self.argument_types(args) {
-            let argument_open = arg_types.iter().any(|arg| self.names_open_parameter(*arg));
-            let (named, blanket) = self.candidates_by_input(ty, name, &arg_types, needs_receiver, span);
-            if !named.is_empty() {
-                return named;
-            }
-            if argument_open {
-                return blanket;
+            if arg_types.iter().all(|arg| self.argument_type_is_settled(*arg)) {
+                let named = self.candidates_by_input(ty, name, &arg_types, needs_receiver, span);
+                if !named.is_empty() {
+                    return named;
+                }
             }
         }
         let mut fitting = Vec::new();
