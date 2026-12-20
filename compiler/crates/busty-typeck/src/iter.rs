@@ -197,16 +197,28 @@ impl Chain {
     /// Whether the buffer the chain reads is a temporary this chain's own block
     /// declares. `vec![1, 2, 3].iter()` and `[1, 2, 3].iter()` are; a binding, a
     /// borrow of one and a `&[T]` parameter are not.
+    ///
+    /// A prelude local is not the answer by itself. The pointer a field read goes
+    /// through is declared in this block too — `self.groups.iter().find(..)
+    /// .expect(..).args.iter()`, clap's `command.rs:5059` — and the buffer the
+    /// chain walks belongs to the pointee, not to that local. Only a place that
+    /// reads the buffer itself declares storage that dies here.
     fn escapes(&self) -> bool {
         let value = match &self.source {
             Source::Slice { value, .. } => value,
             _ => return false,
         };
         match &value.kind {
-            TExprKind::MakeSlice { place, .. } => self
-                .prelude
-                .iter()
-                .any(|stmt| matches!(stmt, TStmt::Let { local, .. } if *local == place.local)),
+            // A `Deref` in the place is a read through a pointer, so the storage
+            // it names belongs to the pointee — `temp_place` leaves the field read
+            // where it lies for exactly that reason — and not to this block.
+            TExprKind::MakeSlice { place, .. } => {
+                !place.projections.iter().any(|projection| matches!(projection, TProjection::Deref))
+                    && self
+                        .prelude
+                        .iter()
+                        .any(|stmt| matches!(stmt, TStmt::Let { local, .. } if *local == place.local))
+            }
             // A borrow read out of a place or handed back by a call is somebody
             // else's buffer — `arg.as_bytes()`, a `&[T]` parameter — and outlives
             // the chain. Only a local this chain's own block declared dies with it.
@@ -1467,10 +1479,32 @@ match name.as_str() {
     /// The place a value is read from: its own when it is a place, and a temporary
     /// holding it otherwise. A temporary is declared where it is minted, so the
     /// block that declares the chain's names has to be the one that is being built.
+    ///
+    /// A field read **through a pointer** is the place it names, not a temporary of
+    /// its own: `self.groups.iter().find(..).expect(..).args.iter()` — clap's
+    /// `command.rs:5059` — is a sequence owned by the pointee, and copying the
+    /// vector out of the reference would make this block's temporary a second owner
+    /// of a buffer the pointee still frees. Only the pointer's own value is
+    /// declared here (a reference owns nothing), and the place projects the
+    /// dereference and the field through it.
     fn temp_place(&mut self, prelude: &mut Vec<TStmt>, value: TExpr, span: Span) -> Result<TPlace, ()> {
         match &value.kind {
             TExprKind::Read { place } => Ok(place.clone()),
             TExprKind::Local(local) => Ok(place(*local)),
+            TExprKind::FieldMove { base, deref: true, index } | TExprKind::ReadField { base, deref: true, index } => {
+                let mut place = match &base.kind {
+                    TExprKind::Read { place } => place.clone(),
+                    TExprKind::Local(local) => place(*local),
+                    _ => {
+                        let local = self.mint(base.ty, false, span);
+                        prelude.push(TStmt::Let { local, init: Some((**base).clone()) });
+                        place(local)
+                    }
+                };
+                place.projections.push(TProjection::Deref);
+                place.projections.push(TProjection::Field(*index));
+                Ok(place)
+            }
             _ => {
                 let local = self.mint(value.ty, false, span);
                 prelude.push(TStmt::Let { local, init: Some(value) });
