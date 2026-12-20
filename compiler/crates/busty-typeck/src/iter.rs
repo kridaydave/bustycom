@@ -2355,7 +2355,7 @@ match name.as_str() {
             }
             return Ok(None);
         };
-        if names_a_hole(one) {
+        if busty_syntax::names_a_hole(one) {
             return Ok(None);
         }
         match self.ty_of(one, span) {
@@ -4106,24 +4106,6 @@ fn is_iter_name(name: &str) -> bool {
         || CONSUMERS.contains(&name)
         || name == "iter_mut"
         || name == "enumerate"
-}
-
-/// Whether a written type leaves a hole: `_`, or a name with one inside
-/// (`Vec<_>`, `(&str, _)`). A hole is not a demand — rustc infers it from the
-/// position or the body — so a `collect::<Vec<_>>()` settles nothing here and
-/// the chain answers what the position asked for, exactly as before the
-/// turbofish was read at all.
-fn names_a_hole(src: &TySrc) -> bool {
-    match src {
-        TySrc::Named(name) => name == "_",
-        TySrc::Path(segments) => segments.iter().any(|segment| segment == "_"),
-        TySrc::App { args, .. } | TySrc::Tuple(args) => args.iter().any(names_a_hole),
-        TySrc::Ref { of, .. } | TySrc::Slice { of, .. } | TySrc::Ptr { of, .. } => names_a_hole(of),
-        TySrc::Array { elem, .. } => names_a_hole(elem),
-        TySrc::Fn { params, ret, .. } => params.iter().any(names_a_hole) || names_a_hole(ret),
-        TySrc::Qualified { self_ty, trait_args, .. } => names_a_hole(self_ty) || trait_args.iter().any(names_a_hole),
-        _ => false,
-    }
 }
 
 /// The names a chain applies as a step over the sequence it is walking. `iter_mut`

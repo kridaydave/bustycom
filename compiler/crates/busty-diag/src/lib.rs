@@ -283,6 +283,13 @@ impl Code {
     /// rustc tells a name in the wrong namespace apart from a name that is not
     /// there at all.
     pub const TYPE_NOT_FOUND: Code = Code("E0425");
+    /// A written `_` in an item's signature: rustc refuses it as "the
+    /// placeholder `_` is not allowed within types on item signatures", because
+    /// a hole asks to be inferred from a body and an item's type is what its
+    /// users are checked against. It is not [`TYPE_NOT_FOUND`]: `_` is not a
+    /// name that could have been declared, and the two sentences send a reader
+    /// to different lines of thought.
+    pub const PLACEHOLDER_IN_SIGNATURE: Code = Code("E0121");
     /// A value — a constant, a static, a function — written where a type is
     /// expected. rustc's "cannot find type `C` in this scope", with a note that
     /// a constant named `C` exists in another namespace; this build carries one

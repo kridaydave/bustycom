@@ -1195,6 +1195,23 @@ fn is_object_pair(ty: Ty) -> bool {
     }
 }
 
+/// Whether the value an expression reads is *someone else's* storage: a field of
+/// a pointee, reached through a reference the expression does not hold in a place
+/// of its own.
+///
+/// The copy such a read makes is a read-only view of the pointee's words, so it is
+/// never registered for release — a `Vec` field read this way printed `[]` on the
+/// second print and then aborted in `free`, because the first print released a
+/// buffer the group still owned.
+fn reads_through_a_reference(expr: &TExpr) -> bool {
+    match &expr.kind {
+        TExprKind::ReadField { base, deref: true, .. } => {
+            matches!(base.ty, Ty::Ref { .. } | Ty::RefTo { .. } | Ty::PrimRef { .. })
+        }
+        _ => false,
+    }
+}
+
 fn owns_something(store: &Store, ty: Ty) -> bool {
     match ty {
         Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::Adt(_) | Ty::Array { .. } | Ty::Dyn { owned: true, .. } => true,
@@ -2333,7 +2350,12 @@ impl Builder<'_> {
                 // tcache 2`, and the `&Option<String>` and `&(String, i32)` shapes
                 // the same way. The copy is read-only here and its flag says so,
                 // exactly as the tuple payload arm's copy does.
-                if self.place_of_expr(expr).is_some() {
+                // A field read through a reference is the pointee's storage, not
+                // this statement's: `println!("{:?}", find(..).unwrap().args)`
+                // copied the vector's words and then released them, freeing the
+                // buffer the group still names — the second print of that field
+                // read freed memory and the program aborted in `free`.
+                if self.place_of_expr(expr).is_some() || reads_through_a_reference(expr) {
                     self.set_flag(temp, false);
                     return Ok((Operand::Copy(temp), None));
                 }

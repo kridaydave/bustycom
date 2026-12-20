@@ -11456,13 +11456,7 @@ self.is_place(base)
                 // pattern is read against, which is why `let None: Option<u8> = a;`
                 // is the same `E0005` and `let mut None: Option<u8> = a;` the same
                 // `E0530` as their unannotated spellings.
-                let declared = match ty {
-                    None => None,
-                    Some(ty) => match self.ty_of(ty, stmt.span) {
-                        Some(ty) => Some(ty),
-                        None => return Err(()),
-                    },
-                };
+                let declared = self.demanded_annotation(ty.as_ref(), stmt.span)?;
                 match self.let_head_pattern(name) {
                     // A name a binding may not take at all — a tuple variant,
                     // a tuple struct, a built-in constructor — and a `mut`
@@ -11725,13 +11719,7 @@ self.is_place(base)
                 // initialiser's, and a bare pattern head reaches here with one:
                 // `let None: Option<u8> = a;` matches against the annotation, not
                 // against whatever `a` happens to be.
-                let declared = match ty {
-                    None => None,
-                    Some(ty) => match self.ty_of(ty, stmt.span) {
-                        Some(ty) => Some(ty),
-                        None => return Err(()),
-                    },
-                };
+                let declared = self.demanded_annotation(ty.as_ref(), stmt.span)?;
                 let wildcard = matches!(pattern, PatTree::Wild);
                 let before = self.move_flags();
                 let init = self.check_let_initializer(init, declared)?;
@@ -12174,6 +12162,28 @@ self.is_place(base)
         None
     }
 
+    /// The type a `let` head's written annotation *demands*, or `None` when it
+    /// demands nothing.
+    ///
+    /// A bare `_` is a request that the position be inferred rather than a type
+    /// to look up, so `let x: _ = 7u8;` is `let x = 7u8;` to rustc and takes the
+    /// initialiser's type. Dropping the demand is what makes the two spellings
+    /// one program for every question the statement then asks — the coercion
+    /// site, the deferred `Self`, and the codes a body with nothing to infer is
+    /// refused with (`let x: _ = Default::default();` is rustc's E0790,
+    /// `let v: Vec<_> = Vec::new();` its E0282).
+    ///
+    /// A hole *inside* a written type is a different question: `Vec<_>`,
+    /// `Option<_>` and `&_` demand their outer shape and leave the argument to
+    /// the initialiser, which is `ty_of`'s inference variable.
+    fn demanded_annotation(&mut self, ty: Option<&TySrc>, span: Span) -> Result<Option<Ty>, ()> {
+        match ty {
+            None => Ok(None),
+            Some(ty) if names_only_a_hole(ty) => Ok(None),
+            Some(ty) => self.ty_of(ty, span).map(Some).ok_or(()),
+        }
+    }
+
     fn ty_of(&mut self, ty: &TySrc, span: Span) -> Option<Ty> {
         match ty {
             // An opaque type named in a body (a `let` annotation, a cast):
@@ -12314,6 +12324,19 @@ self.is_place(base)
                     None => None,
                 }
             },
+            // A written `_` in a body's type position is a request that the
+            // position be *inferred*, not a name to look up: `let x: _ = 7u8`,
+            // `let v: Vec<_> = vec![1u8]`, `let r: Option<_> = Some(1u8)`, and
+            // the closure behind a hole. rustc answers a fresh inference
+            // variable here and refuses the body with E0282 when nothing
+            // settles it (`let v: Vec<_> = Vec::new();`), which is what
+            // finalisation already does with an open one — the same answer the
+            // turbofish argument gets from `names_a_hole`.
+            //
+            // A signature's `_` never reaches this arm: rustc's E0121 for a
+            // return type is registration's, since a signature is settled before
+            // any body is read.
+            TySrc::Named(name) if name == "_" => Some(self.fresh_generic(span)),
             TySrc::Named(name) => {
                 // A parameter of the item this body belongs to stands for the
                 // instantiation's argument, which is what makes a generic body
@@ -12604,6 +12627,15 @@ self.is_place(base)
                 pointee
             } {
                 Some(Ty::Adt(def)) => Some(Ty::Ref { def, mutable: *mutable }),
+                // `&_`: the pointee is the initialiser's to settle, and which
+                // word the reference is — a `PrimRef` over a scalar, the
+                // `RefTo` row a container needs, or a `Ref` to a struct — is a
+                // question only its answer can put. It is held as the reference
+                // the checker *settles when it meets one*, which is the shape
+                // `&T` at a parameter already has; naming it a `PrimRef` here
+                // made `let x: &_ = &r;` an `E0308` against a pointee rustc
+                // infers.
+                Some(Ty::GenVar(var)) => Some(Ty::GenRef { var, mutable: *mutable }),
                 // Every other pointee is the reference `referenced` names — the
                 // one recursive answer a written `&T`, a place borrow and a `&T`
                 // substitution share, so a pointee that is itself a reference
@@ -18826,8 +18858,16 @@ self.is_place(base)
         // conversion and is reported here as the type error it is.
         let mark = self.diags.checkpoint();
         match self.coerce(span, want, found.clone()) {
-            Ok(converted) if self.settled(converted.ty) == self.settled(want) => Ok(converted),
-            Ok(_) => {
+            Ok(converted) => {
+                let (held, asked) = (self.settled(converted.ty), self.settled(want));
+                // The same type written with a hole the initialiser has settled:
+                // `let v: Vec<Vec<_>> = vec![vec![1u8]];` binds the inner
+                // variable, and `settled` does not look inside a container, so
+                // the two spellings read different there and are one type to
+                // `unify`. A pair that does not unify keeps the refusal.
+                if held == asked || self.unify(held, asked).is_some() {
+                    return Ok(converted);
+                }
                 self.diags.rewind(mark);
                 self.mismatch(span, want, found.ty)
             }
@@ -30485,7 +30525,11 @@ self.is_place(base)
     /// it. An element that owns an allocation is still refused — rustc's E0508 for an
     /// array and E0507 for a vector or a slice — because this read copies the element.
     fn check_index_of_temporary(&mut self, base: &ExprTree, index: &ExprTree, span: Span) -> Result<TExpr, ()> {
-        let receiver = self.check_expr(base, None)?;
+        // An index *borrows* the sequence — rustc's `Index::index(&self)` — so the
+        // base is read where it sits. Reading it as a value took the vector out of
+        // the group the chain answered: `find(..).unwrap().args[1]` emptied that
+        // group's `args`, so the same index twice panicked on the second one.
+        let receiver = self.check_borrowed(base, None)?;
         // `(&[10, 20, 30])[1]`: the base is a reference, and an index reads through
         // it exactly as `(&a)[1]` reads through a place's reference.
         let mut sequence = self.representative(receiver.ty);
@@ -48704,6 +48748,10 @@ self.function_item_of(segments)
                     // handle itself is a temporary of this statement, so its glue
                     // runs at the statement's end.
                     let base_ty = self.representative(base.ty);
+                    // A base that *is* a reference borrows storage it does not own,
+                    // which no move out of it can empty: the field it names belongs
+                    // to the pointee. Read before the pointee replaces it below.
+                    let through_reference = matches!(base_ty, Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. });
                     let smart = self.smart_pointer_word(base_ty);
                     let base = self.smart_pointer_address(base, *field_span)?;
                     let (base_ty, deref) = match smart {
@@ -48735,6 +48783,37 @@ self.function_item_of(segments)
                     // copied out of the temporary there. Every other use of it is
                     // the copy rustc refuses (E0507), which is why the flag is the
                     // receiver's and not the statement's.
+                    //
+                    // A temporary that *is* a reference owns nothing, so there is
+                    // no slot of its own to empty: the field is the pointee's, and
+                    // cutting it emptied a group another read still names —
+                    // `find(..).unwrap().args.len()` read the second time printed
+                    // `0` where rustc prints `3`, and a `{:?}` of the same field
+                    // afterwards printed `[]`. rustc reads the field where it lies
+                    // when the read is a borrow and refuses the move when it is not
+                    // (`E0507`), which is the same question the place case above
+                    // answers, in the same words.
+                    if through_reference && self.owns_a_read_value(ty) {
+                        if !self.match_scrutinee
+                            && self.receiver_borrow == 0
+                            && !self.borrow_place
+                            && !self.in_format_arg
+                            && !self.borrow_element
+                            && self.place_base == 0
+                        {
+                            self.diags.error(
+                                Code::MOVE_OUT_OF_REF,
+                                span,
+                                format!(
+                                    "cannot move out of `{}` which is behind a reference: the borrow promises \
+                                     the storage stays where it is, and a move would empty it",
+                                    field.describe()
+                                ),
+                            );
+                            return Err(());
+                        }
+                        return Ok(TExpr { ty, span, kind: TExprKind::ReadField { base: Box::new(base), deref, index } });
+                    }
                     if self.owns_a_read_value(ty) && !(smart.is_some() && self.receiver_borrow > 0) {
                         // rustc reads a field of a temporary as a place of it and
                         // moves the field out; what the temporary still holds is
@@ -54059,6 +54138,18 @@ impl Finalize<'_> {
 /// The span a diagnostic about a pattern points at: the pattern's own, or its
 /// first element's when the pattern is a tuple (a tuple pattern has no span of its
 /// own in this tree).
+
+/// Whether a written type is a hole and nothing else — `_`, the spelling a `let`
+/// head asks a position to be inferred with. A hole *inside* a written type is
+/// not one: the `Vec` of a `Vec<_>` is a demand, and only its argument is left
+/// open.
+fn names_only_a_hole(ty: &TySrc) -> bool {
+    match ty {
+        TySrc::Named(name) => name == "_",
+        TySrc::Path(segments) => segments.len() == 1 && segments.first().is_some_and(|segment| segment == "_"),
+        _ => false,
+    }
+}
 
 /// Whether a field chain bottoms out in an index (`a[0].b`): a place this build's
 /// tree does not carry.
