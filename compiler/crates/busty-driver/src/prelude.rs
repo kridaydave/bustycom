@@ -3198,13 +3198,21 @@ pub fn to_str(&self) -> Option<&str> {
 Some(self.s.as_str())
 }
 }
+/// The pair of words a `&OsStr` is, over text the caller owns: the one shape this
+/// build reads a call to for `OsStr::new` and for `__busty_text`. The checker
+/// answers every call with the same two words retyped, so the declaration's body is
+/// never lowered — the `__busty_` name is what says a call to it that did reach the
+/// backend is this compiler's own defect and not a program's.
+fn __busty_os_str_view(value: &str) -> &OsStr {
+loop {}
+}
 impl OsStr {
 /// rustc's constructor: it **borrows** the text it is handed, so the answer is
 /// that text's own address and length under this type. The checker reads the
 /// call (`busty_typeck`'s `OsStr::new` arm), because no body here can name the
 /// two words an unsized value's reference is.
 pub fn new(value: &str) -> &OsStr {
-loop {}
+__busty_os_str_view(value)
 }
 /// The bytes this `OsStr` names, as the `&str` they are: the one primitive
 /// every method below is written with. The checker answers it with the pair's

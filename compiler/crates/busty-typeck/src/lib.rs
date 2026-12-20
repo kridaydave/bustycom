@@ -19971,6 +19971,16 @@ self.is_place(base)
             // the array's own bytes: a view built over a place is that place, so a
             // method that hands out a view of it has something to point at.
             TExprKind::MakeSlice { place, .. } => Some(place.clone()),
+            // A text view retyped is the place its own source names: `o.as_os_str()`
+            // answers a borrow of `o` — an address beside a length over `o`'s bytes —
+            // so `o.as_os_str().as_bytes()` has the same something to point at as
+            // the two-step spelling. Without it a chained view of an `OsStr` was
+            // refused as a view of a temporary, which is rustc's E0716 and not this
+            // program.
+            TExprKind::TextView(inner) => self.receiver_place(inner),
+            // `s.as_str()` / `s.as_bytes()` over a place: the view is that place's
+            // buffer, so a view taken of it has the string's own storage to point at.
+            TExprKind::StringView { base, .. } => Some(base.clone()),
             _ => None,
         }
     }
