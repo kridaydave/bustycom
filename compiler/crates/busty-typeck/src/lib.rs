@@ -803,6 +803,13 @@ pub enum TExprKind {
     /// `v.join(sep)` over text elements: the sequence's place, the separator as
     /// a `&str` view, and the stride an element sits at.
     VecJoin { base: TPlace, sep: Box<TExpr>, stride: u64 },
+    /// `v.join(sep)` over elements whose text is reached through a call — rustc's
+    /// bound is `T: Borrow<str>`, and `clap_builder`'s `Vec<Id>` is one (`Id: Borrow<str>`
+    /// over a newtype, so the element's own bytes are not its text). The sequence's
+    /// place, the separator, the element type, and the `borrow` this crate's impl
+    /// answers with: the lowering calls it per element, because a stride walk reads
+    /// the element's words and the text is what the call answers.
+    VecJoinBy { base: TPlace, sep: Box<TExpr>, elem: ElemTy, borrow: DefId },
     /// `a == b` over two sequences of one element type: both places, the stride
     /// an element sits at, and the kind the elements compare by.
     VecEq { left: TPlace, right: TPlace, stride: u64, kind: u8 },
@@ -2188,10 +2195,11 @@ fn uncovered_value(
                 // A struct has no variants to enumerate, and a `_` arm covers it.
                 // Its arms narrow *fields*, though — `W { o: Some(..) }` beside
                 // `W { o: None }` covers `W` — so the one variant's fields are the
-                // columns of a product, the same question a tuple asks. An arm that
-                // names fewer fields than the shape has (`W { o: Some(..), .. }`)
-                // takes a column with it, and the walk answers that shape the way it
-                // always has: uncovered.
+                // columns of a product, the same question a tuple asks. A field an
+                // arm leaves to a binding or elides with `..` matches its whole
+                // column, so only the fields it writes as patterns narrow anything:
+                // `W { e: E::A, n: x }` narrows the first column and matches the
+                // second whole.
                 let fields: Vec<Ty> = adt.variants.first().map(|variant| variant.fields.iter().map(|field| field.ty).collect())?;
                 let members: Vec<Ty> = fields.into_iter().map(|field| res.subst_shape(store, field, &instantiation)).collect();
                 return product_covers(res, store, covered, &members);
@@ -2319,29 +2327,92 @@ fn uncovered_value(
 /// Each column is enumerated only where its values are finitely nameable — an
 /// enum's variants, an `Option`'s two tags, a `bool`'s two values — and a column
 /// nothing can enumerate is asked about its own covers, which is how a `_` field and
-/// a field written as a pattern are told apart. A product this walk cannot carry
-/// (too many combinations, or an arm naming fewer columns than the shape has) is
-/// answered as uncovered rather than guessed at: the program is refused, never
-/// accepted wrongly.
+/// a field written as a pattern are told apart. An arm is read column by column
+/// at the slot the *type* gives each field, so an element that binds, a `_` and a
+/// field `..` elides all match their whole column:
+/// `Some((E::A, x))` beside `Some((E::B(v), x))` covers `Some` of an `(E, u8)`,
+/// where reading only the elements written as patterns left one arm per variant
+/// and the other column unnamed. A product this walk cannot carry (too many
+/// combinations) is answered as uncovered rather than guessed at: the program is
+/// refused, never accepted wrongly.
 fn product_covers(
     res: &mut busty_resolve::Resolution,
     store: &mut busty_store::Store,
     covered: &[Cover],
     members: &[Ty],
 ) -> Option<String> {
-    // The arms as written, one cover-set per column each. A `_` arm or a tuple of
-    // bindings covers the whole type and took the early return.
-    let arms: Vec<&Vec<Vec<Cover>>> = covered
-        .iter()
-        .filter_map(|cover| match cover {
-            Cover::Tuple(columns) => Some(columns),
-            _ => None,
-        })
-        .collect();
     // A column whose element is a reference is read through, the same rule the
     // pattern peel follows: `match (self, other)` over `(&Span, Span)` asks the
     // first column about `Span`'s variants, not about a pointer.
-    let members: Vec<Ty> = members.iter().map(|member| peel_reference(res, store, *member)).collect();
+    let mut members: Vec<Ty> = members.iter().map(|member| peel_reference(res, store, *member)).collect();
+    // The arms as written, one cover-set per column each. A `_` arm, or a tuple
+    // whose every element binds, covers the whole type and took the early return;
+    // the slots an arm leaves out are the columns it matches whatever it is given.
+    let mut arms: Vec<Vec<(u32, Vec<Cover>)>> = covered
+        .iter()
+        .filter_map(|cover| match cover {
+            Cover::Tuple(columns) => Some(columns.clone()),
+            _ => None,
+        })
+        .collect();
+    // A column whose type has exactly one constructor — a tuple, or a struct this
+    // build reads as its one variant's fields — is that constructor's own product,
+    // so the walk takes it apart instead of asking whether any one arm covers it
+    // whole. `Some(((E::A, x), f))` beside `Some(((E::B(v), x), f))` is two arms
+    // that between them cover `E` inside a tuple inside an option: no arm covers
+    // the inner tuple alone, and both together do. Splitting is sound because a
+    // single-constructor type has no values but those columns.
+    //
+    // Only a column some arm writes a pattern for is split: a column every arm
+    // leaves whole is a column every arm admits, and taking it apart would add
+    // nothing but combinations to enumerate.
+    for _ in 0..32 {
+        let position = members.iter().enumerate().position(|(slot, member)| {
+            arms.iter().any(|columns| columns.iter().any(|(at, _)| *at == slot as u32))
+                && single_constructor(res, store, *member).is_some()
+        });
+        let Some(position) = position else { break };
+        let elements = single_constructor(res, store, members[position]).unwrap_or_default();
+        let width = elements.len() as u32;
+        members.splice(position..=position, elements.into_iter().map(|element| peel_reference(res, store, element)));
+        if members.len() > 64 {
+            return Some("_".to_owned());
+        }
+        let mut kept: Vec<Vec<(u32, Vec<Cover>)>> = Vec::with_capacity(arms.len());
+        for columns in arms {
+            let mut mapped: Vec<(u32, Vec<Cover>)> = Vec::with_capacity(columns.len() + width as usize);
+            let mut carried = true;
+            for (slot, covers) in columns {
+                match slot.cmp(&(position as u32)) {
+                    std::cmp::Ordering::Less => mapped.push((slot, covers)),
+                    std::cmp::Ordering::Greater => mapped.push((slot - 1 + width, covers)),
+                    std::cmp::Ordering::Equal => match covers.as_slice() {
+                        // The arm writes the element as a pattern: its own columns
+                        // are this column's, at the slots the element's type gives.
+                        [Cover::Tuple(inner)] => {
+                            mapped.extend(inner.iter().map(|(inner_slot, inner_covers)| {
+                                (position as u32 + inner_slot, inner_covers.clone())
+                            }));
+                        }
+                        // A wildcard column — `_`, an `@` name, `&_` — matches
+                        // every column the element splits into.
+                        _ if covers.iter().all(|cover| matches!(cover, Cover::All)) => {}
+                        // Nothing else describes a one-constructor column's inside;
+                        // an arm this walk cannot take apart covers nothing rather
+                        // than being read as covering it whole.
+                        _ => {
+                            carried = false;
+                            break;
+                        }
+                    },
+                }
+            }
+            if carried {
+                kept.push(mapped);
+            }
+        }
+        arms = kept;
+    }
     let mut atoms: Vec<Vec<Option<u32>>> = Vec::with_capacity(members.len());
     let mut total: usize = 1;
     for member in &members {
@@ -2356,13 +2427,17 @@ fn product_covers(
     loop {
         let mut admitted = false;
         for columns in &arms {
-            if columns.len() != members.len() {
-                continue;
-            }
             let mut all = true;
             for (position, value) in combination.iter().enumerate() {
+                // A slot this arm does not name — a binding element, a `_`, a
+                // field `..` elides — matches whatever the column holds. A slot
+                // the type does not have cannot arrive: every shape is checked
+                // against its own field count before its covers are noted.
+                let Some((_, covers)) = columns.iter().find(|(slot, _)| *slot == position as u32) else {
+                    continue;
+                };
                 let atom = atoms[position][*value];
-                if !column_admits(res, store, &columns[position], members[position], atom) {
+                if !column_admits(res, store, covers, members[position], atom) {
                     all = false;
                     break;
                 }
@@ -2459,6 +2534,31 @@ fn peel_reference(res: &busty_resolve::Resolution, store: &busty_store::Store, t
     ty
 }
 
+/// The columns of one type that has a single constructor: a tuple's elements, or
+/// a struct's fields — a struct is its one variant's product, the same shape a
+/// tuple writes. `None` for a type whose values have to be asked about whole: an
+/// enum names several constructors, and a scalar or a width this build cannot
+/// enumerate hands back to the column's own covers.
+fn single_constructor(
+    res: &mut busty_resolve::Resolution,
+    store: &mut busty_store::Store,
+    ty: Ty,
+) -> Option<Vec<Ty>> {
+    match ty {
+        Ty::Tuple(index) => store.tuple_of(index).map(|members| members.to_vec()),
+        Ty::Adt(_) | Ty::App(_) => {
+            let (def, instantiation) = res.decompose(ty)?;
+            let adt = res.adt(def)?;
+            if adt.kind == AdtKind::Enum {
+                return None;
+            }
+            let fields: Vec<Ty> = adt.variants.first()?.fields.iter().map(|field| field.ty).collect();
+            Some(fields.into_iter().map(|field| res.subst_shape(store, field, &instantiation)).collect())
+        }
+        _ => None,
+    }
+}
+
 /// The values of one tuple column this build can name, as variant indices: an
 /// enum's live variants, an `Option`'s two tags, a `bool`'s two values. `None` is
 /// a column nothing here enumerates — an integer, a text, a struct — and such a
@@ -2501,6 +2601,24 @@ fn column_admits(
     }
 }
 
+/// One tuple or struct pattern's product columns, keyed by the slot the type
+/// gives each field. Only a field the pattern writes *as structure* covers
+/// anything narrower than its whole column: a binding and a `_` alike match
+/// whatever they are given, and so does a field `..` elides, so those slots are
+/// left out and the product walk reads them as wildcards. Naming the slot is what
+/// lets `(x, E::A)` be multiplied at all — the binding is written first and the
+/// variant second, and the product is over the type's positions, not the arm's.
+fn product_columns(nested: &[VariantField]) -> Vec<(u32, Vec<Cover>)> {
+    let mut columns: Vec<(u32, Vec<Cover>)> = Vec::with_capacity(nested.len());
+    for field in nested {
+        let mut column = Vec::new();
+        note_cover(&mut column, &field.inner);
+        columns.push((field.slot, column));
+    }
+    columns.sort_unstable_by_key(|(slot, _)| *slot);
+    columns
+}
+
 /// What one pattern covers, for the exhaustiveness check: the arm's covers are
 /// pushed in the order its alternatives are written, so an or-pattern covers the
 /// union of its alternatives and nothing more.
@@ -2514,19 +2632,12 @@ fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
         TPat::Variant { tagged: false, nested, .. } if nested.iter().all(|field| field.covers_all) => {
             covered.push(Cover::All)
         }
-        // A tuple pattern whose fields do not each cover their whole column is
-        // covered by the columns taken together: one cover-set per column, which
-        // `uncovered_value` walks as a product.
+        // A tuple pattern — or a struct's, which has one shape — whose fields do
+        // not each cover their whole column is covered by the columns taken
+        // together: one cover-set per column, which `uncovered_value` walks as a
+        // product.
         TPat::Variant { tagged: false, nested, .. } => {
-            let columns = nested
-                .iter()
-                .map(|field| {
-                    let mut column = Vec::new();
-                    note_cover(&mut column, &field.inner);
-                    column
-                })
-                .collect();
-            covered.push(Cover::Tuple(columns));
+            covered.push(Cover::Tuple(product_columns(nested)));
         }
         TPat::Variant { variant, nested, .. } if nested.iter().all(|field| field.covers_all) => {
             covered.push(Cover::Variant(*variant))
@@ -3135,6 +3246,10 @@ fn shift_expr(expr: &mut TExpr) {
             }
         }
         TExprKind::VecJoin { base, sep, .. } => {
+            shift_place(base);
+            shift_expr(sep);
+        }
+        TExprKind::VecJoinBy { base, sep, .. } => {
             shift_place(base);
             shift_expr(sep);
         }
@@ -4162,7 +4277,10 @@ fn clone_cover(cover: &Cover) -> Cover {
         Cover::Bool(value) => Cover::Bool(*value),
         Cover::Nested { variant, inner } => Cover::Nested { variant: *variant, inner: inner.iter().map(clone_cover).collect() },
         Cover::Tuple(columns) => Cover::Tuple(
-            columns.iter().map(|column| column.iter().map(clone_cover).collect()).collect(),
+            columns
+                .iter()
+                .map(|(slot, column)| (*slot, column.iter().map(clone_cover).collect()))
+                .collect(),
         ),
         Cover::Slice { least, more } => Cover::Slice { least: *least, more: *more },
     }
@@ -4179,12 +4297,17 @@ enum Cover {
     /// beside `Ok((c, 0))` covers `Ok(_)` when the two union to it. This is the
     /// `Some(Ok(v))`/`Some(Err(()))` shape, where per-arm covers cannot answer.
     Nested { variant: u32, inner: Vec<Cover> },
-    /// One arm's tuple pattern, one cover-set per column: `match (a, b)` over an
-    /// `(E, E)` is exhaustive only when every *combination* of the two columns is
-    /// an arm's, so the columns stay apart. Unioning them into one list — the
-    /// shape a one-field variant takes — would read `(A, A)` and `(B, B)` as
-    /// covering `(A, B)`.
-    Tuple(Vec<Vec<Cover>>),
+    /// One arm's tuple or struct pattern, one cover-set per column *slot*:
+    /// `match (a, b)` over an `(E, E)` is exhaustive only when every
+    /// *combination* of the two columns is an arm's, so the columns stay apart.
+    /// Unioning them into one list — the shape a one-field variant takes — would
+    /// read `(A, A)` and `(B, B)` as covering `(A, B)`.
+    ///
+    /// The slot is carried because the pattern writes its fields in any order —
+    /// `(x, E::A)` names column one second — and because a slot the pattern does
+    /// not write (`_`, a binding, a field `..` elides) matches whatever the column
+    /// holds and so is not listed at all.
+    Tuple(Vec<(u32, Vec<Cover>)>),
     /// A slice pattern's lengths: `[a, b]` covers exactly `least` and nothing else
     /// (`more` false), and `[a, b, ..]` covers every length from `least` up. The
     /// arm's elements are bindings or wilds by construction, so the length is the
@@ -33956,30 +34079,46 @@ self.is_place(base)
             Ty::Vec { elem } | Ty::Array { elem, .. } | Ty::Slice { elem, .. } => elem,
             _ => return Ok(None),
         };
-        match elem {
-            ElemTy::Str | ElemTy::String => {}
+        // An element whose text is its own bytes is read where it sits; one that
+        // reaches text through `Borrow<str>` — `Vec<Id>`, where `Id` is a newtype
+        // — needs the call, so it is a different node. Anything else is refused by
+        // name, exactly as rustc's `T: Borrow<str>` bound refuses it.
+        let borrowed = match elem {
+            ElemTy::Str | ElemTy::String => None,
             other => {
                 if other.is_open() {
                     return Ok(None);
                 }
-                refusal(
-                    self.diags,
-                    span,
-                    &format!(
-                        "`join` on a sequence of `{}` (this build joins text: a `&str` or a `String` element)",
-                        self.shown(other.ty(self.store))
-                    ),
-                );
-                return Err(());
+                match self.borrow_as_str(other) {
+                    Some(borrow) => Some((other, borrow)),
+                    None => {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "`join` on a sequence of `{}` (this build joins text: a `&str`, a `String`, or an element whose `Borrow<str>` impl it resolves)",
+                                self.shown(other.ty(self.store))
+                            ),
+                        );
+                        return Err(());
+                    }
+                }
             }
-        }
+        };
         let sep = self.check_borrowed(sep, Some(Ty::Str))?;
         let Some(sep) = self.text_view(span, sep) else {
             refusal(self.diags, span, "a `join` separator that is not text");
             return Err(());
         };
-        let stride = busty_store::size_of(elem.ty(self.store), &self.res.layouts, &self.store.tuples, &self.store.pointees);
-        let join = TExpr { ty: Ty::String, span, kind: TExprKind::VecJoin { base: place, sep: Box::new(sep), stride } };
+        let join = match borrowed {
+            None => {
+                let stride = busty_store::size_of(elem.ty(self.store), &self.res.layouts, &self.store.tuples, &self.store.pointees);
+                TExpr { ty: Ty::String, span, kind: TExprKind::VecJoin { base: place, sep: Box::new(sep), stride } }
+            }
+            Some((elem, borrow)) => {
+                TExpr { ty: Ty::String, span, kind: TExprKind::VecJoinBy { base: place, sep: Box::new(sep), elem, borrow } }
+            }
+        };
         Ok(Some(match spilled {
             None => join,
             Some((local, value)) => TExpr {
@@ -33993,6 +34132,43 @@ self.is_place(base)
                 }),
             },
         }))
+    }
+
+    /// The `borrow` an element of this type reaches `str` through, when this
+    /// crate's own impl answers one: rustc's `[T]::join` is `impl<S: Borrow<str>>
+    /// Join<&str> for [S]`, so the text of an element that is not itself text is
+    /// whatever `Borrow::borrow` answers.
+    ///
+    /// The row is picked by its **trait argument** — `impl Borrow<str> for Id`
+    /// beside the blanket `impl<T> Borrow<T> for T` are both candidates for `Id`,
+    /// and only the first answers `&str` — and the answer's own type is checked
+    /// before it is believed: a `borrow` that answers something else is no text
+    /// join, and a body that called it anyway would hand the string machinery a
+    /// pair it does not have.
+    fn borrow_as_str(&mut self, elem: ElemTy) -> Option<DefId> {
+        let ty = elem.ty(self.store);
+        let trait_def = self
+            .res
+            .candidates(ty, "borrow")
+            .into_iter()
+            .filter(|method| method.receiver.is_some())
+            .filter_map(|method| method.trait_def)
+            .find(|def| self.res.trait_name(self.store, *def) == "Borrow" && self.res.trait_takes_args(*def))?;
+        // `Borrowed` is `str` as the trait wrote it — the unsized pointee — and a
+        // header that wrote `&str` instead is the same promise for this purpose.
+        for borrowed in [Ty::StrPointee, Ty::Str] {
+            let Some((method, inst)) = self.res.method_at_trait_args(&self.store, ty, trait_def, "borrow", &[borrowed]) else {
+                continue;
+            };
+            let ret = self.res.subst_shape(&mut *self.store, method.sig.ret, &inst);
+            if !matches!(self.representative(ret), Ty::Str) {
+                continue;
+            }
+            if let Some(def) = self.res.instantiate(self.store, method.def, &inst) {
+                return Some(def);
+            }
+        }
+        None
     }
 
     /// The index of a variant in an enum, by name: the tag a `match` compares and
@@ -34258,7 +34434,7 @@ self.is_place(base)
         ];
         let turn = ExprTree {
             span,
-            kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(next_call), arms })),
+            kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(next_call), arms, for_head: false })),
         };
         let walk = ExprTree {
             span,
@@ -34434,7 +34610,7 @@ self.is_place(base)
         ];
         let turn = ExprTree {
             span,
-            kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(next_call), arms })),
+            kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(next_call), arms, for_head: false })),
         };
         let desugared = ExprTree {
             span,
@@ -34666,6 +34842,7 @@ self.is_place(base)
             span,
             kind: ExprKind::Match(Box::new(MatchExpr {
                 scrutinee: Box::new(receiver.clone()),
+                for_head: false,
                 arms: vec![
                     ArmTree {
                         pattern: PatTree::Variant {
@@ -35771,6 +35948,14 @@ self.is_place(base)
     /// (`loop { match it.next() { Some(PAT) => body, None => break } }`). The
     /// reference, tuple and struct patterns are therefore `check_pattern`'s work
     /// once, and nothing about a head is decided twice.
+    ///
+    /// The same desugaring is where a head's *refutability* is asked, and asked
+    /// only here: the arm is marked `for_head`, so the same covers walk a `match`
+    /// runs answers rustc's `E0005` for a binding that leaves a value out rather
+    /// than `match`'s `E0004`. A `for` head is a binding, and a binding has to
+    /// match whatever the loop hands it — `for Some(x) in v`, `for (x, 1) in v`
+    /// and a bare name that resolution reads as a unit variant are all that
+    /// refusal, whatever their values happen to be.
     fn for_head_pattern(
         &mut self,
         label: Option<String>,
@@ -35788,6 +35973,10 @@ self.is_place(base)
             span,
             kind: ExprKind::Match(Box::new(MatchExpr {
                 scrutinee: Box::new(read),
+                // This arm is a `for` head, not a `match` a program wrote: a
+                // pattern that leaves a value out is rustc's `E0005` here, and
+                // `match`'s `E0004` is the answer to a different construct.
+                for_head: true,
                 arms: vec![ArmTree {
                     pattern: head.clone(),
                     guard: None,
@@ -35834,6 +36023,36 @@ self.is_place(base)
         }
     }
 
+    /// Whether one of the names a loop surface would bind in a `for` head — the
+    /// single name, or either side of a pair — is not a binding at all, because
+    /// the value namespace holds something under it. Such a head is a pattern
+    /// over the item, and the walk's own binding would silently read a unit
+    /// variant or a unit struct as a fresh local.
+    fn for_head_names_an_item(&self, first: &LoopBinding, second: &Option<LoopBinding>) -> bool {
+        let named = |binding: &LoopBinding| {
+            binding.as_ref().is_some_and(|(name, _, mutable)| !self.bare_name_is_binding(name, *mutable))
+        };
+        named(first) || second.as_ref().is_some_and(named)
+    }
+
+    /// A `for` head name written `mut` that the value namespace already holds:
+    /// rustc refuses the binding with `E0530` — "for bindings cannot shadow unit
+    /// variants" — rather than reading the head as the pattern it is, which is
+    /// the reading a `let` head already gives `let mut N = …;`.
+    fn for_head_shadowed_item(&self, binding: &LoopBinding) -> Option<(&'static str, String, Span)> {
+        let (name, span, mutable) = binding.as_ref()?;
+        if !*mutable {
+            return None;
+        }
+        let what = match self.bare_item(name, true)? {
+            BareItem::UnitVariant { .. } => "unit variant",
+            BareItem::TupleVariant => "tuple variant",
+            BareItem::UnitStruct { .. } => "unit struct",
+            BareItem::TupleStruct => "tuple struct",
+        };
+        Some((what, name.clone(), *span))
+    }
+
     fn check_for(
         &mut self,
         label: Option<String>,
@@ -35851,6 +36070,31 @@ self.is_place(base)
             return self.for_head_pattern(label, head, iter, body, span);
         };
         let (binding, second) = (&binding, &second);
+        // A `mut` head name that already names an item is rustc's `E0530`, the
+        // same reading `let mut N = …;` gets: the binding would shadow the item.
+        let shadowed = self
+            .for_head_shadowed_item(binding)
+            .or_else(|| second.as_ref().and_then(|side| self.for_head_shadowed_item(side)));
+        if let Some((what, name, at)) = shadowed {
+            self.diags.error(
+                Code::SHADOWED_STRUCT,
+                at,
+                format!("for bindings cannot shadow {what}s: `{name}` already names one"),
+            );
+            return Err(());
+        }
+        // A name the value namespace holds something under — `None`, a unit
+        // variant a `use` aliased, a unit struct — is not a binding the walk may
+        // make, and taking it to a local here is the one position that did not
+        // ask: `for N in v.iter()` with `use E::A as N` compiled and ran where
+        // rustc refuses the head as a refutable pattern. The face every other
+        // pattern position asks is `bare_name_is_binding`, so the head that fails
+        // it is the pattern it is written as, and the binder `match` uses reads
+        // it — including the enum a variant alias names and the `E0005` a
+        // refutable head earns.
+        if self.for_head_names_an_item(binding, second) {
+            return self.for_head_pattern(label, head, iter, body, span);
+        }
         // there is no adapter value to hold the pair, so the loop is the pair built
         // where it reads it. Answered before any builtin shape, because the receiver
         // is the user's iterator and not a sequence this build walks.
@@ -40488,10 +40732,16 @@ self.is_place(base)
 
     /// `match scrutinee { … }`: one pattern per arm, one type for every body, and
     /// a check that the arms cover every value the scrutinee can have.
+    ///
+    /// `for_head` says this is the arm a `for` head was desugared into. The
+    /// question is the same one; the answer's name is not — a `for` binding that
+    /// leaves a value out is `E0005`, and only a `match` a program wrote is
+    /// `E0004`.
     fn check_match(
         &mut self,
         scrutinee: &ExprTree,
         arms: &[ArmTree],
+        for_head: bool,
         span: Span,
         expected: Option<Ty>,
     ) -> Result<(Ty, TExprKind), ()> {
@@ -40800,7 +41050,7 @@ self.is_place(base)
             refusal(self.diags, span, "a value read through a reference (a dereference read as a value)");
             return Err(());
         }
-        self.check_exhaustive(&covered, wildcard_arm, scrutinee_ty, span)?;
+        self.check_exhaustive(&covered, wildcard_arm, for_head, scrutinee_ty, span)?;
         // A `match` whose arms all diverge is `!`, like an `if` whose arms do.
         let ty = match arm_moves.first() {
             Some(_) => result_ty.unwrap_or(Ty::Unit),
@@ -43261,10 +43511,16 @@ self.is_place(base)
         }
     }
 
+    /// Whether the covers leave a value out, and which code names it when they
+    /// do. The walk is `match`'s and a `for` head's alike — `for_head` is the
+    /// only thing that differs, and it changes the answer's *name*: a `for`
+    /// binding that does not match every item is rustc's `E0005`, and `E0004`
+    /// is what a `match` a program wrote earns.
     fn check_exhaustive(
         &mut self,
         covered: &[Cover],
         wildcard_arm: bool,
+        for_head: bool,
         scrutinee_ty: Ty,
         span: Span,
     ) -> Result<(), ()> {
@@ -43298,10 +43554,14 @@ self.is_place(base)
         // `#[non_exhaustive]` enum through with one arm and no wildcard. rustc's
         // minimum is "at least one variant can be missing", and only a pattern that
         // matches whatever it is given meets it.
+        let (code, message) = match for_head {
+            true => (Code::REFUTABLE_LET, "refutable pattern in `for` loop binding"),
+            false => (Code::NON_EXHAUSTIVE_MATCH, "non-exhaustive patterns"),
+        };
         if !wildcard_arm {
             if let Some((def, _)) = self.decompose(scrutinee_ty) {
                 if non_exhaustive_from_an_image(self.res, def) {
-                    self.diags.error(Code::NON_EXHAUSTIVE_MATCH, span, "non-exhaustive patterns: `_` not covered");
+                    self.diags.error(code, span, format!("{message}: `_` not covered"));
                     return Err(());
                 }
             }
@@ -43311,11 +43571,7 @@ self.is_place(base)
         match uncovered_value(self.res, self.store, covered, scrutinee_ty, &dead) {
             None => Ok(()),
             Some(missing) => {
-                self.diags.error(
-                    Code::NON_EXHAUSTIVE_MATCH,
-                    span,
-                    format!("non-exhaustive patterns: `{missing}` not covered"),
-                );
+                self.diags.error(code, span, format!("{message}: `{missing}` not covered"));
                 Err(())
             }
         }
@@ -46498,8 +46754,8 @@ self.is_place(base)
             return Ok(TExpr { ty, ..call });
         }
         if let ExprKind::Match(payload) = &expr.kind {
-            let MatchExpr { scrutinee, arms } = &**payload;
-            let (ty, kind) = self.check_match(scrutinee, arms, span, expected)?;
+            let MatchExpr { scrutinee, arms, for_head } = &**payload;
+            let (ty, kind) = self.check_match(scrutinee, arms, *for_head, span, expected)?;
             let ty = self.expect(span, ty, expected)?;
             return Ok(TExpr { ty, span, kind });
         }
@@ -52574,7 +52830,7 @@ impl Finalize<'_> {
                     self.expr(end, false);
                 }
             }
-            TExprKind::VecJoin { sep, .. } => self.expr(sep, false),
+            TExprKind::VecJoin { sep, .. } | TExprKind::VecJoinBy { sep, .. } => self.expr(sep, false),
             TExprKind::VecEq { .. } | TExprKind::VecOrd { .. } => {}
             TExprKind::ForRange { start, end, body, .. } => {
                 self.expr(start, false);
@@ -53441,7 +53697,7 @@ value.collect(out)
 body.collect(out)
             },
             ExprKind::Match(payload) => {
-                let MatchExpr { scrutinee, arms } = &**payload;
+                let MatchExpr { scrutinee, arms, .. } = &**payload;
 {
                 scrutinee.collect(out);
                 for arm in arms {
