@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "true\nfalse\ntrue\ntrue\ntrue\n"
+// stdout = "true\nfalse\ntrue\nFields\ntrue\n"
 // exit = 0
 //
 // A borrow of a **fieldless variant**: csv 1.4.0's
