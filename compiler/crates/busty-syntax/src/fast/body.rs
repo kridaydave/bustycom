@@ -1864,6 +1864,7 @@ impl<'a> Parser<'a> {
                     span,
                     kind: ExprKind::Match(Box::new(MatchExpr {
                         scrutinee: Box::new(scrutinee),
+                        for_head: false,
                         arms: vec![
                             ArmTree { pattern, guard: None, body: taken, span },
                             ArmTree { pattern: PatTree::Wild, guard: None, body: *untaken, span },
@@ -2014,7 +2015,7 @@ impl<'a> Parser<'a> {
         }
         self.expect_close(Delim::Brace)?;
         let span = self.span_from(start);
-        Ok(ExprTree { span, kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(scrutinee), arms })) })
+        Ok(ExprTree { span, kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(scrutinee), arms, for_head: false })) })
     }
 
     fn closure_expr(&mut self) -> Result<ExprTree, Refusal> {

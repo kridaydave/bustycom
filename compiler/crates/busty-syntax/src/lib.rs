@@ -2185,6 +2185,14 @@ pub struct ClosureExpr {
 pub struct MatchExpr {
     pub scrutinee: Box<ExprTree>,
     pub arms: Vec<ArmTree>,
+    /// Whether this `match` is the arm a `for` head was desugared into. rustc
+    /// asks the same question of both — does the pattern cover every value the
+    /// scrutinee can be — but names the answer differently: a `for` binding
+    /// that leaves a value out is `E0005` ("refutable pattern in `for` loop
+    /// binding"), never the `E0004` an exhaustive `match` earns. Only the
+    /// desugaring in the checker sets it; every `match` a program writes is
+    /// `false`.
+    pub for_head: bool,
 }
 
 /// [`ExprKind::If`]: `cond { then } else { … }`.
@@ -8814,7 +8822,7 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     span: lines.span_of(arm.span(), file),
                 });
             }
-            ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(scrutinee), arms }))
+            ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(scrutinee), arms, for_head: false }))
         }
         syn::Expr::Unary(unary) => {
             let unop = match unary.op {
@@ -9252,6 +9260,7 @@ fn condition_tree<S: SpanSource>(
             let untaken = otherwise.unwrap_or_else(|| Box::new(ExprTree { span, kind: ExprKind::Unit }));
             ExprKind::Match(Box::new(MatchExpr {
                 scrutinee: Box::new(expr_tree(&let_expr.expr, lines, file)),
+                for_head: false,
                 arms: vec![
                     ArmTree {
                         pattern: pat_tree(&let_expr.pat, lines, file),
@@ -11729,9 +11738,10 @@ impl BuiltinExpansion {
             })))
             }
             ExprKind::Match(payload) => {
-                let MatchExpr { scrutinee, arms } = &**payload;
+                let MatchExpr { scrutinee, arms, for_head } = &**payload;
                 keep(ExprKind::Match(Box::new(MatchExpr {
                 scrutinee: Box::new(self.expr(scrutinee, diags, failed, depth)),
+                for_head: *for_head,
                 arms: arms
                     .iter()
                     .map(|arm| ArmTree {

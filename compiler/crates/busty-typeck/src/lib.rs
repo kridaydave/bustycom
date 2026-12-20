@@ -34258,7 +34258,7 @@ self.is_place(base)
         ];
         let turn = ExprTree {
             span,
-            kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(next_call), arms })),
+            kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(next_call), arms, for_head: false })),
         };
         let walk = ExprTree {
             span,
@@ -34434,7 +34434,7 @@ self.is_place(base)
         ];
         let turn = ExprTree {
             span,
-            kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(next_call), arms })),
+            kind: ExprKind::Match(Box::new(MatchExpr { scrutinee: Box::new(next_call), arms, for_head: false })),
         };
         let desugared = ExprTree {
             span,
@@ -34666,6 +34666,7 @@ self.is_place(base)
             span,
             kind: ExprKind::Match(Box::new(MatchExpr {
                 scrutinee: Box::new(receiver.clone()),
+                for_head: false,
                 arms: vec![
                     ArmTree {
                         pattern: PatTree::Variant {
@@ -35771,6 +35772,14 @@ self.is_place(base)
     /// (`loop { match it.next() { Some(PAT) => body, None => break } }`). The
     /// reference, tuple and struct patterns are therefore `check_pattern`'s work
     /// once, and nothing about a head is decided twice.
+    ///
+    /// The same desugaring is where a head's *refutability* is asked, and asked
+    /// only here: the arm is marked `for_head`, so the same covers walk a `match`
+    /// runs answers rustc's `E0005` for a binding that leaves a value out rather
+    /// than `match`'s `E0004`. A `for` head is a binding, and a binding has to
+    /// match whatever the loop hands it — `for Some(x) in v`, `for (x, 1) in v`
+    /// and a bare name that resolution reads as a unit variant are all that
+    /// refusal, whatever their values happen to be.
     fn for_head_pattern(
         &mut self,
         label: Option<String>,
@@ -35788,6 +35797,10 @@ self.is_place(base)
             span,
             kind: ExprKind::Match(Box::new(MatchExpr {
                 scrutinee: Box::new(read),
+                // This arm is a `for` head, not a `match` a program wrote: a
+                // pattern that leaves a value out is rustc's `E0005` here, and
+                // `match`'s `E0004` is the answer to a different construct.
+                for_head: true,
                 arms: vec![ArmTree {
                     pattern: head.clone(),
                     guard: None,
@@ -35834,6 +35847,36 @@ self.is_place(base)
         }
     }
 
+    /// Whether one of the names a loop surface would bind in a `for` head — the
+    /// single name, or either side of a pair — is not a binding at all, because
+    /// the value namespace holds something under it. Such a head is a pattern
+    /// over the item, and the walk's own binding would silently read a unit
+    /// variant or a unit struct as a fresh local.
+    fn for_head_names_an_item(&self, first: &LoopBinding, second: &Option<LoopBinding>) -> bool {
+        let named = |binding: &LoopBinding| {
+            binding.as_ref().is_some_and(|(name, _, mutable)| !self.bare_name_is_binding(name, *mutable))
+        };
+        named(first) || second.as_ref().is_some_and(named)
+    }
+
+    /// A `for` head name written `mut` that the value namespace already holds:
+    /// rustc refuses the binding with `E0530` — "for bindings cannot shadow unit
+    /// variants" — rather than reading the head as the pattern it is, which is
+    /// the reading a `let` head already gives `let mut N = …;`.
+    fn for_head_shadowed_item(&self, binding: &LoopBinding) -> Option<(&'static str, String, Span)> {
+        let (name, span, mutable) = binding.as_ref()?;
+        if !*mutable {
+            return None;
+        }
+        let what = match self.bare_item(name, true)? {
+            BareItem::UnitVariant { .. } => "unit variant",
+            BareItem::TupleVariant => "tuple variant",
+            BareItem::UnitStruct { .. } => "unit struct",
+            BareItem::TupleStruct => "tuple struct",
+        };
+        Some((what, name.clone(), *span))
+    }
+
     fn check_for(
         &mut self,
         label: Option<String>,
@@ -35851,6 +35894,31 @@ self.is_place(base)
             return self.for_head_pattern(label, head, iter, body, span);
         };
         let (binding, second) = (&binding, &second);
+        // A `mut` head name that already names an item is rustc's `E0530`, the
+        // same reading `let mut N = …;` gets: the binding would shadow the item.
+        let shadowed = self
+            .for_head_shadowed_item(binding)
+            .or_else(|| second.as_ref().and_then(|side| self.for_head_shadowed_item(side)));
+        if let Some((what, name, at)) = shadowed {
+            self.diags.error(
+                Code::SHADOWED_STRUCT,
+                at,
+                format!("for bindings cannot shadow {what}s: `{name}` already names one"),
+            );
+            return Err(());
+        }
+        // A name the value namespace holds something under — `None`, a unit
+        // variant a `use` aliased, a unit struct — is not a binding the walk may
+        // make, and taking it to a local here is the one position that did not
+        // ask: `for N in v.iter()` with `use E::A as N` compiled and ran where
+        // rustc refuses the head as a refutable pattern. The face every other
+        // pattern position asks is `bare_name_is_binding`, so the head that fails
+        // it is the pattern it is written as, and the binder `match` uses reads
+        // it — including the enum a variant alias names and the `E0005` a
+        // refutable head earns.
+        if self.for_head_names_an_item(binding, second) {
+            return self.for_head_pattern(label, head, iter, body, span);
+        }
         // there is no adapter value to hold the pair, so the loop is the pair built
         // where it reads it. Answered before any builtin shape, because the receiver
         // is the user's iterator and not a sequence this build walks.
@@ -40488,10 +40556,16 @@ self.is_place(base)
 
     /// `match scrutinee { … }`: one pattern per arm, one type for every body, and
     /// a check that the arms cover every value the scrutinee can have.
+    ///
+    /// `for_head` says this is the arm a `for` head was desugared into. The
+    /// question is the same one; the answer's name is not — a `for` binding that
+    /// leaves a value out is `E0005`, and only a `match` a program wrote is
+    /// `E0004`.
     fn check_match(
         &mut self,
         scrutinee: &ExprTree,
         arms: &[ArmTree],
+        for_head: bool,
         span: Span,
         expected: Option<Ty>,
     ) -> Result<(Ty, TExprKind), ()> {
@@ -40800,7 +40874,7 @@ self.is_place(base)
             refusal(self.diags, span, "a value read through a reference (a dereference read as a value)");
             return Err(());
         }
-        self.check_exhaustive(&covered, wildcard_arm, scrutinee_ty, span)?;
+        self.check_exhaustive(&covered, wildcard_arm, for_head, scrutinee_ty, span)?;
         // A `match` whose arms all diverge is `!`, like an `if` whose arms do.
         let ty = match arm_moves.first() {
             Some(_) => result_ty.unwrap_or(Ty::Unit),
@@ -43261,10 +43335,16 @@ self.is_place(base)
         }
     }
 
+    /// Whether the covers leave a value out, and which code names it when they
+    /// do. The walk is `match`'s and a `for` head's alike — `for_head` is the
+    /// only thing that differs, and it changes the answer's *name*: a `for`
+    /// binding that does not match every item is rustc's `E0005`, and `E0004`
+    /// is what a `match` a program wrote earns.
     fn check_exhaustive(
         &mut self,
         covered: &[Cover],
         wildcard_arm: bool,
+        for_head: bool,
         scrutinee_ty: Ty,
         span: Span,
     ) -> Result<(), ()> {
@@ -43298,10 +43378,14 @@ self.is_place(base)
         // `#[non_exhaustive]` enum through with one arm and no wildcard. rustc's
         // minimum is "at least one variant can be missing", and only a pattern that
         // matches whatever it is given meets it.
+        let (code, message) = match for_head {
+            true => (Code::REFUTABLE_LET, "refutable pattern in `for` loop binding"),
+            false => (Code::NON_EXHAUSTIVE_MATCH, "non-exhaustive patterns"),
+        };
         if !wildcard_arm {
             if let Some((def, _)) = self.decompose(scrutinee_ty) {
                 if non_exhaustive_from_an_image(self.res, def) {
-                    self.diags.error(Code::NON_EXHAUSTIVE_MATCH, span, "non-exhaustive patterns: `_` not covered");
+                    self.diags.error(code, span, format!("{message}: `_` not covered"));
                     return Err(());
                 }
             }
@@ -43311,11 +43395,7 @@ self.is_place(base)
         match uncovered_value(self.res, self.store, covered, scrutinee_ty, &dead) {
             None => Ok(()),
             Some(missing) => {
-                self.diags.error(
-                    Code::NON_EXHAUSTIVE_MATCH,
-                    span,
-                    format!("non-exhaustive patterns: `{missing}` not covered"),
-                );
+                self.diags.error(code, span, format!("{message}: `{missing}` not covered"));
                 Err(())
             }
         }
@@ -46498,8 +46578,8 @@ self.is_place(base)
             return Ok(TExpr { ty, ..call });
         }
         if let ExprKind::Match(payload) = &expr.kind {
-            let MatchExpr { scrutinee, arms } = &**payload;
-            let (ty, kind) = self.check_match(scrutinee, arms, span, expected)?;
+            let MatchExpr { scrutinee, arms, for_head } = &**payload;
+            let (ty, kind) = self.check_match(scrutinee, arms, *for_head, span, expected)?;
             let ty = self.expect(span, ty, expected)?;
             return Ok(TExpr { ty, span, kind });
         }
@@ -53441,7 +53521,7 @@ value.collect(out)
 body.collect(out)
             },
             ExprKind::Match(payload) => {
-                let MatchExpr { scrutinee, arms } = &**payload;
+                let MatchExpr { scrutinee, arms, .. } = &**payload;
 {
                 scrutinee.collect(out);
                 for arm in arms {
