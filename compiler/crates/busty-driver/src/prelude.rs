@@ -3161,10 +3161,20 @@ pub use crate::core::ffi::CStr;
 pub struct OsString {
 s: String,
 }
-/// The borrowed form of an [`OsString`], usize apart from the ownership
-/// rustc's unsized type has.
+/// The borrowed form of an [`OsString`] — `std::ffi::OsStr`.
+///
+/// **It is unsized, as rustc's is.** Its bytes belong to whoever made them, so
+/// the type has no body: a `&OsStr` is an address beside a length over UTF-8
+/// bytes, the same two words a `&str` is, and `OsStr::new` **borrows** the text
+/// it is handed rather than copying it. That is what lets
+/// `Some(val) == arg.terminator.as_ref().map(|s| OsStr::new(s.as_str()))` be one
+/// comparison of two `Option<&OsStr>` here, as it is in rustc.
+///
+/// Every operation on it reads the pair through `__busty_text`, which the
+/// checker answers with the `&str` view of the same bytes, so the surface is the
+/// text surface and the comparison, the order and the hash are the bytes' own.
 pub struct OsStr {
-s: String,
+_opaque: (),
 }
 impl OsString {
 pub fn new() -> OsString {
@@ -3189,23 +3199,33 @@ Some(self.s.as_str())
 }
 }
 impl OsStr {
-/// rustc's borrows the text it is handed and answers `&OsStr`; this
-/// build's `OsStr` owns its text, so the answer is a value that copies
-/// the text — the same divergence `Path::new` carries.
-pub fn new(value: &str) -> OsStr {
-OsStr { s: String::from(value) }
+/// rustc's constructor: it **borrows** the text it is handed, so the answer is
+/// that text's own address and length under this type. The checker reads the
+/// call (`busty_typeck`'s `OsStr::new` arm), because no body here can name the
+/// two words an unsized value's reference is.
+pub fn new(value: &str) -> &OsStr {
+loop {}
+}
+/// The bytes this `OsStr` names, as the `&str` they are: the one primitive
+/// every method below is written with. The checker answers it with the pair's
+/// own two words, retyped — there is no field to read an unsized body out of.
+fn __busty_text(&self) -> &str {
+loop {}
 }
 pub fn is_empty(&self) -> bool {
-self.s.is_empty()
+self.__busty_text().is_empty()
 }
 pub fn len(&self) -> usize {
-self.s.len()
+self.__busty_text().len()
 }
 pub fn to_str(&self) -> Option<&str> {
-Some(self.s.as_str())
+Some(self.__busty_text())
 }
 pub fn to_owned(&self) -> OsString {
-OsString { s: String::from(self.s.as_str()) }
+OsString::from(self.__busty_text())
+}
+pub fn as_encoded_bytes(&self) -> &[u8] {
+self.__busty_text().as_bytes()
 }
 }
 /// `a == b` byte for byte, which is what `PartialEq` on any of these four
@@ -3230,7 +3250,7 @@ OsString { s: String::from(self.s.as_str()) }
 }
 impl PartialEq for OsStr {
 pub fn eq(&self, other: &OsStr) -> bool {
-eq(self.s.as_str(), other.s.as_str())
+eq(self.__busty_text(), other.__busty_text())
 }
 }
 impl Eq for OsStr {}
@@ -3242,7 +3262,7 @@ fmt::Result::Ok(())
 }
 impl Debug for OsStr {
 pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-f.write_str_debug(self.s.as_bytes());
+f.write_str_debug(self.__busty_text().as_bytes());
 fmt::Result::Ok(())
 }
 }
@@ -3265,6 +3285,13 @@ OsString { s: String::from(value) }
 // position, so the two impls would answer one call and
 // `OsString::from(both)` is `E0034` — the borrowed spelling is reached
 // through `to_owned` instead.
+/// rustc's `impl From<&OsStr> for OsString`: the owned copy of a borrow, which
+/// is what `to_owned` answers and what an `Into<OsString>` bound reaches.
+impl From<&OsStr> for OsString {
+pub fn from(value: &OsStr) -> OsString {
+OsString { s: String::from(value.__busty_text()) }
+}
+}
 impl From<String> for OsString {
 pub fn from(value: String) -> OsString {
 // The text is copied rather than the buffer moved: moving a
@@ -3307,23 +3334,23 @@ crate::core::cmp::Ordering::Equal
 }
 impl PartialOrd for OsStr {
 pub fn lt(&self, other: &OsStr) -> bool {
-self.s.as_str() < other.s.as_str()
+self.__busty_text() < other.__busty_text()
 }
 pub fn le(&self, other: &OsStr) -> bool {
-self.s.as_str() <= other.s.as_str()
+self.__busty_text() <= other.__busty_text()
 }
 pub fn gt(&self, other: &OsStr) -> bool {
-self.s.as_str() > other.s.as_str()
+self.__busty_text() > other.__busty_text()
 }
 pub fn ge(&self, other: &OsStr) -> bool {
-self.s.as_str() >= other.s.as_str()
+self.__busty_text() >= other.__busty_text()
 }
 }
 impl Ord for OsStr {
 pub fn cmp(&self, other: &OsStr) -> crate::core::cmp::Ordering {
-if self.s.as_str() < other.s.as_str() {
+if self.__busty_text() < other.__busty_text() {
 crate::core::cmp::Ordering::Less
-} else if other.s.as_str() < self.s.as_str() {
+} else if other.__busty_text() < self.__busty_text() {
 crate::core::cmp::Ordering::Greater
 } else {
 crate::core::cmp::Ordering::Equal
@@ -3337,7 +3364,7 @@ self.s.as_str().hash(state);
 }
 impl crate::core::hash::Hash for OsStr {
 pub fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) {
-self.s.as_str().hash(state);
+self.__busty_text().hash(state);
 }
 }
 /// An owned C string — `std::ffi::CString`.
@@ -9919,10 +9946,11 @@ pub fn classify(
     let os_string = item(ffi_mod, "OsString", true);
     let os_str = item(ffi_mod, "OsStr", true);
     let cstring = item(ffi_mod, "CString", true);
-    // `core::ffi::CStr` is the one type here whose body has no size. rustc spells
-    // it as a slice of `c_char` behind a reference, which is a body this build has
-    // no declaration for, so the driver says it instead:
-    // a reference to it is then the wide pointer rustc's is.
+    // `core::ffi::CStr` and `OsStr` are the two types here whose body has no
+    // size. rustc spells the first as a slice of `c_char` behind a reference and
+    // the second as the platform's bytes, and neither is a field this build can
+    // declare, so the driver says it instead: a reference to one is then the wide
+    // pointer rustc's is — an address beside a length.
     let cstr = item(ffi_mod, "CStr", true);
     let path = item(path_mod, "Path", true);
     let path_buf = item(path_mod, "PathBuf", true);
@@ -10257,6 +10285,14 @@ pub fn classify(
     // a reference to it is then the wide pointer rustc's is, and its own size
     // queries are refused rather than answered.
     if let Some(layout) = res.layouts.get_mut(cstr) {
+        layout.no_size = true;
+    }
+    // `OsStr` is the borrowed unsized form of `OsString`, as rustc's is: its
+    // bytes belong to whoever made them, and a `&OsStr` is that place's address
+    // beside its length. Every method on it is a view of those two words
+    // (`__busty_text` below), so the body needs no size and nothing here can be
+    // built by value.
+    if let Some(layout) = res.layouts.get_mut(os_str) {
         layout.no_size = true;
     }
     true

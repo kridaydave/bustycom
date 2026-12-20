@@ -388,7 +388,7 @@ impl Builder<'_, '_> {
                 let element = elem_ty(self.item, elem);
                 // A niche'd option is the payload's own constant, and its `None` the
                 // pattern no value of that type has.
-                if let Some(niche) = busty_store::elem_niche(elem) {
+                if let Some(niche) = busty_store::elem_niche(elem, self.item.layouts) {
                     let ty = self.ty(element);
                     return match inner {
                         Some(value) => Some((ty, self.const_data(element, value)?.1)),
@@ -1505,7 +1505,7 @@ impl Builder<'_, '_> {
             Ty::Vec { .. } | Ty::ChainSeq { .. } | Ty::String => IrTy::Struct(vec![IrTy::Ptr, IrTy::I64, IrTy::I64]),
             // An option whose payload leaves a bit pattern unused is that payload:
             // `None` is the pattern, so no tag sits beside it.
-            Ty::Option { elem } => match busty_store::elem_niche(elem) {
+            Ty::Option { elem } => match busty_store::elem_niche(elem, self.item.layouts) {
                 Some(_) => self.value_ty(elem_ty(self.item, elem)),
                 None => IrTy::Struct(vec![IrTy::I1, self.value_ty(elem_ty(self.item, elem))]),
             },

@@ -6197,6 +6197,16 @@ impl Builder<'_> {
             }
             // `Box::new(value)`: one allocation holding a copy of the value, and
             // the address of it is what the box is.
+            // A text view retyped: `&str`, `&OsStr` and `&[u8]` are one shape — an
+            // address beside a length over the same bytes — so the answer is the
+            // same two words under the type the position wanted. Nothing is
+            // allocated, copied or released, and no ownership moves.
+            TExprKind::TextView(inner) => {
+                let value = self.lower_expr(inner)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::Use(value));
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::BoxNew(inner) => {
                 let value = self.lower_expr(inner)?;
                 let temp = self.temp(expr.ty);
@@ -6971,7 +6981,15 @@ impl Builder<'_> {
     /// reading one would be reading a value the option never wrote.
     fn lower_option_eq(&mut self, expr: &TExpr, left: &TExpr, right: &TExpr, negated: bool) -> Result<Operand, ()> {
         let Some(prelude) = self.store.prelude else { return Err(()) };
-        let Ty::Option { elem } = left.ty else { return Err(()) };
+        // A tagged `Option<T>` carries its tag inside the payload slot and a
+        // niched `Option<&T>` -- the `OptRef` shape -- beside an address; both
+        // answer the tag and the payload through the same two instructions, so
+        // the walk below is one.
+        let (elem, payload_ty) = match left.ty {
+            Ty::Option { elem } => (elem, elem.ty(self.store)),
+            Ty::OptRef { elem, mutable, raw } => (elem, Ty::optref_payload(elem, mutable, raw)),
+            _ => return Err(()),
+        };
         let left_value = self.lower_expr(left)?;
         let right_value = self.lower_expr(right)?;
         let left_local = self.materialise(left_value, left.ty);
@@ -7004,16 +7022,30 @@ impl Builder<'_> {
         self.terminate(Terminator::Goto(join));
 
         self.switch_to(payload_bb);
-        let payload_ty = elem.ty(self.store);
         let left_payload = self.temp(payload_ty);
         self.assign(left_payload, Rvalue::OptionPayload(Place::of(left_local)));
         let right_payload = self.temp(payload_ty);
         self.assign(right_payload, Rvalue::OptionPayload(Place::of(right_local)));
         let equal = self.temp(Ty::Bool);
         match elem {
-            // A `&str` compares byte for byte, which is one kernel-free loop in
-            // the backend and not an instruction this MIR has.
+            // A `&str` -- and an `&OsStr`, whose payload is the same pair of
+            // words over the same bytes -- compares byte for byte, which is one
+            // kernel-free loop in the backend and not an instruction this MIR has.
             ElemTy::Str | ElemTy::Bytes => self.assign(
+                equal,
+                Rvalue::Call {
+                    callee: Callee::Intrinsic(Intrinsic::StrEq),
+                    args: vec![Operand::Copy(left_payload), Operand::Copy(right_payload)],
+                },
+            ),
+            ElemTy::Ref { def, .. } if self.store.prelude.is_some_and(|prelude| def == prelude.os_str) => self.assign(
+                equal,
+                Rvalue::Call {
+                    callee: Callee::Intrinsic(Intrinsic::StrEq),
+                    args: vec![Operand::Copy(left_payload), Operand::Copy(right_payload)],
+                },
+            ),
+            ElemTy::Adt(def) if self.store.prelude.is_some_and(|prelude| def == prelude.os_str) => self.assign(
                 equal,
                 Rvalue::Call {
                     callee: Callee::Intrinsic(Intrinsic::StrEq),

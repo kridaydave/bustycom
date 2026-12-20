@@ -74,7 +74,7 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
         Ty::Option { elem } => {
             // An option whose payload leaves a bit pattern unused *is* that payload:
             // `None` is the pattern, `Some(v)` the value itself.
-            if busty_store::elem_niche(elem).is_some() {
+            if busty_store::elem_niche(elem, item.layouts).is_some() {
                 value_ty(out, item, elem_ty(item, elem));
             } else {
                 out.push_str("{ i1, ");

@@ -154,7 +154,7 @@ pub fn emit(
             // `None` is the pattern, and the empty answer is the only place it is
             // written. The slot starts zeroed so no path reads a value the runtime
             // did not write.
-            if let Some(niche) = busty_store::option_niche(dest_ty) {
+            if let Some(niche) = busty_store::option_niche(dest_ty, item.layouts) {
                 if elem_ty != "void" {
                     ir.push_str(&format!("  store {elem_ty} zeroinitializer, ptr %{out}\n"));
                 }

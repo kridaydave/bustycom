@@ -1392,7 +1392,7 @@ fn const_data_ir(
             let element = elem_ty(item, elem);
             // A niche'd option is the payload's own constant, and its `None` the
             // pattern no value of that type has.
-            if let Some(niche) = busty_store::elem_niche(elem) {
+            if let Some(niche) = busty_store::elem_niche(elem, item.layouts) {
                 return match inner {
                     Some(value) => const_data_ir(item, element, value, arrays, promoted, written),
                     None => Ok((ty_text.clone(), niche_none_text(item, ty_text.as_str(), niche))),
@@ -2894,7 +2894,7 @@ impl LlvmBackend {
                 Ty::Vec { .. } | Ty::String => Some("zeroinitializer".to_owned()),
                 // `None` is the unused pattern where the option has one — not
                 // zero, which for a `char` payload is a value.
-                Ty::Option { .. } | Ty::OptRef { .. } => Some(match busty_store::option_niche(ty) {
+                Ty::Option { .. } | Ty::OptRef { .. } => Some(match busty_store::option_niche(ty, item.layouts) {
                     Some(niche) => niche_none_text(item, item.llvm(ty).as_str(), niche),
                     None => "zeroinitializer".to_owned(),
                 }),
@@ -4101,7 +4101,7 @@ impl LlvmBackend {
                         // it is refused by name rather than stored as one word of
                         // two. A tagged option's payload address is a field's, which
                         // is one word whatever the payload is.
-                        if busty_store::elem_niche(elem).is_some()
+                        if busty_store::elem_niche(elem, item.layouts).is_some()
                             && elem.inline().is_some_and(|pointee| irwrite::ty_is_pair(item, pointee))
                         {
                             return Err(format!(
@@ -4112,7 +4112,7 @@ impl LlvmBackend {
                         let option_ty = item.llvm(ty);
                         // The tag: the niche word's test, or the field a tagged
                         // option keeps it in.
-                        let tag = match busty_store::elem_niche(elem) {
+                        let tag = match busty_store::elem_niche(elem, item.layouts) {
                             Some(niche) => {
                                 let word_at = temps.next();
                                 ir.push_str(&format!(
@@ -4141,7 +4141,7 @@ impl LlvmBackend {
                         };
                         // The payload's address: the option itself where the niche
                         // is its payload's first word, its second field otherwise.
-                        let payload = match busty_store::elem_niche(elem) {
+                        let payload = match busty_store::elem_niche(elem, item.layouts) {
                             Some(_) => pointer,
                             None => {
                                 let payload = temps.next();
@@ -4219,7 +4219,7 @@ impl LlvmBackend {
                         // so the tag is loaded from the field the option's own layout
                         // puts it in.
                         let (value, pointee, through) = through_references(item, value, ty, &mut temps, &mut ir)?;
-                        let tag = match busty_store::option_niche(pointee) {
+                        let tag = match busty_store::option_niche(pointee, item.layouts) {
                             // A niche'd option has no tag: `Some` is "the word is not
                             // the pattern no value of the payload type has".
                             Some(niche) => {
@@ -4564,7 +4564,7 @@ impl LlvmBackend {
                         // `OptionUnwrapOr`, which reads the payload at the element's
                         // own type. A reference's option *is* the reference, so the
                         // payload is the value and the tag is the null word's test.
-                        let (tag, payload) = match busty_store::option_niche(ty) {
+                        let (tag, payload) = match busty_store::option_niche(ty, item.layouts) {
                             Some(niche) => (
                                 option_niche_tag(item, &mut ir, &mut temps, &value, ty, false, niche),
                                 value.clone(),
@@ -4741,7 +4741,7 @@ impl LlvmBackend {
                     Rvalue::OptionSome(value) => {
                         let (payload, _) = value_of(item, value, &mut temps, &mut ir)?;
                         let option = item.llvm(dest_ty);
-                        match busty_store::option_niche(dest_ty) {
+                        match busty_store::option_niche(dest_ty, item.layouts) {
                             // `Some(v)` *is* `v`: a reference, a box, a function
                             // pointer or a char, with the tag in the value.
                             Some(_) => {
@@ -4769,7 +4769,7 @@ impl LlvmBackend {
                     }
                     Rvalue::OptionNone { .. } => {
                         let option = item.llvm(dest_ty);
-                        match busty_store::option_niche(dest_ty) {
+                        match busty_store::option_niche(dest_ty, item.layouts) {
                             // The pattern no value of the payload type has.
                             Some(niche) => {
                                 let empty = niche_none_text(item, option.as_str(), niche);
@@ -4793,7 +4793,7 @@ impl LlvmBackend {
                         let payload_ty = item.value_llvm(dest_ty);
                         // A niche'd option *is* its payload, so nothing is taken
                         // apart: the value is the reference, the box, the char.
-                        if busty_store::option_niche(pointee).is_some() {
+                        if busty_store::option_niche(pointee, item.layouts).is_some() {
                             if !irwrite::is_void(item, dest_ty) {
                                 if through {
                                     let temp = temps.next();
@@ -4847,7 +4847,7 @@ impl LlvmBackend {
                         if irwrite::is_void(item, dest_ty) {
                             continue;
                         }
-                        let (tag, payload) = match busty_store::option_niche(ty) {
+                        let (tag, payload) = match busty_store::option_niche(ty, item.layouts) {
                             Some(niche) => {
                                 let tag =
                                     option_niche_tag(item, &mut ir, &mut temps, &value, ty, false, niche);
@@ -6660,7 +6660,7 @@ fn store_option_none(
     dest: Local,
 ) {
     let option_ty = item.llvm(dest_ty);
-    let empty = match busty_store::option_niche(dest_ty) {
+    let empty = match busty_store::option_niche(dest_ty, item.layouts) {
         Some(niche) => niche_none_text(item, option_ty.as_str(), niche),
         None => "zeroinitializer".to_owned(),
     };
@@ -6679,7 +6679,7 @@ fn store_option_some(
     dest: Local,
 ) {
     let option_ty = item.llvm(dest_ty);
-    if busty_store::option_niche(dest_ty).is_some() {
+    if busty_store::option_niche(dest_ty, item.layouts).is_some() {
         ir.push_str(&format!("  store {elem_ty} {value}, ptr %l{}\n", dest.0));
         return;
     }
@@ -6742,7 +6742,7 @@ fn option_build(
 /// description of how a value of that option type is built.
 fn option_parts(item: &CodegenItem<'_>, what: &str) -> Result<OptionParts, String> {
     let (ty, _payload_ty, member, some, none, slot) = option_shape(item, what)?;
-    Ok(OptionParts { ty, member, some, none, slot, niche: busty_store::option_niche(item.mir.ret) })
+    Ok(OptionParts { ty, member, some, none, slot, niche: busty_store::option_niche(item.mir.ret, item.layouts) })
 }
 
 /// The two shapes `Option` reaches a body in, so an answer this lowering builds and
@@ -9013,7 +9013,7 @@ the counted handle that holds the block releases it through the table"
                 // pointer's low byte as the flag and the word beside it as the
                 // payload, which for `Option<Box<dyn Trait>>` is the table called as
                 // the dropper — the pair read one member to the right.
-                let payload = match busty_store::option_niche(ty) {
+                let payload = match busty_store::option_niche(ty, item.layouts) {
                     Some(niche) => {
                         let tag = option_niche_tag(item, ir, temps, &pointer, ty, true, niche);
                         ir.push_str(&format!("  br i1 %{tag}, label %{some}, label %{done}\n{some}:\n"));
@@ -13073,7 +13073,7 @@ fn place_address(
                 if let Ty::Option { elem } = ty {
                     // A niche'd option is its payload, so member one is the option's
                     // own address and there is no member zero to address at all.
-                    if busty_store::elem_niche(elem).is_some() {
+                    if busty_store::elem_niche(elem, item.layouts).is_some() {
                         ty = match *index {
                             0 => Ty::Bool,
                             _ => elem_ty(item, elem),
@@ -13104,7 +13104,7 @@ fn place_address(
                 // stays in member zero beside the address.
                 if let Ty::OptRef { elem, mutable, raw } = ty {
                     let payload = Ty::optref_payload(elem, mutable, raw);
-                    if busty_store::option_niche(ty).is_some() {
+                    if busty_store::option_niche(ty, item.layouts).is_some() {
                         ty = match *index {
                             0 => Ty::Bool,
                             _ => payload,
