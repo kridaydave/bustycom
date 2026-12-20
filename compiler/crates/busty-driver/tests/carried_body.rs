@@ -82,6 +82,14 @@ pub fn choose<T: Pick>(v: T) -> u64 {
     if v.flag() { v.yes() } else { v.no() }
 }
 
+pub fn above<T: Pick>(n: i64, v: T) -> u64 {
+    if n > 5 { v.yes() } else { v.no() }
+}
+
+pub fn larger<T: Pick>(a: i64, b: i64, v: T) -> u64 {
+    if a > b { v.yes() } else { v.no() }
+}
+
 pub struct Wall(pub u64);
 
 impl core::iter::Extend<u8> for Wall {
@@ -207,6 +215,35 @@ fn a_program_calls_a_dependencys_generic_function_with_a_branch() {
     );
     assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
     assert_eq!(stdout, "11 0\n", "which is what rustc prints for it");
+}
+
+/// A **comparison** in a carried body — the condition of nearly every `if` a body
+/// writes — crosses with both of its operand shapes: a local against an integer
+/// constant, and a local against a local.
+///
+/// The constant keeps its own type in the side file rather than taking its
+/// neighbour's, because a shift's right side is not always its left's.
+#[test]
+fn a_program_calls_a_dependencys_generic_function_that_compares() {
+    let dir = scratch("compare");
+    let out = dependency(&dir);
+    let side = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
+    assert!(
+        side.lines().any(|line| line.starts_with("body\tabove\t")),
+        "a body whose condition is a comparison is carried, not withheld: {side}"
+    );
+    assert!(side.contains("binary\t"), "and the operator is a record of its own: {side}");
+    assert!(side.contains("\t>\tl"), "with the local side the body writes: {side}");
+    assert!(side.contains("\ti5:i64"), "and the constant with its own type: {side}");
+    let (code, stdout, stderr) = program(
+        &dir,
+        &out,
+        "fn main() {\n\
+             println!(\"{} {} {}\", dep::above(9, 3u8), dep::above(1, 3u8), dep::larger(3, 2, 3u8));\n\
+         }\n",
+    );
+    assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
+    assert_eq!(stdout, "11 0 11\n", "which is what rustc prints for it");
 }
 
 /// The neighbour: a body this format does not spell is refused **by name** at the

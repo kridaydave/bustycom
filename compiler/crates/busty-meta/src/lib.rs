@@ -2445,6 +2445,46 @@ pub enum BodyOp {
     /// `self_local`, so the reader forms the borrow at the instantiated type rather
     /// than carrying a reference local this format has no spelling for.
     BoundCall { to: u32, self_local: u32, trait_path: String, method: String, self_ty: MetaTy, autoref: Option<bool>, args: Vec<u32> },
+    /// `to = <left> <op> <right>`: an operator over two operands, which is the
+    /// condition of nearly every `if` a body writes. `op` is the reader's own
+    /// symbol (`==`, `<<`, `&&`), so the file carries no operator table of its own
+    /// and an operator a reader does not know is refused rather than guessed.
+    Binary { to: u32, op: String, left: MetaOperand, right: MetaOperand },
+}
+
+/// One operand of a carried operator: a local the body keeps, or an integer
+/// constant with the type it is.
+///
+/// The constant's type crosses because it is not always the other operand's: a
+/// shift's right side may be a narrower integer than its left, so a reader that
+/// typed the constant from its neighbour would compile a different program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MetaOperand {
+    Local(u32),
+    Int { value: i128, ty: MetaTy },
+}
+
+impl MetaOperand {
+    /// `l<index>`, or `i<value>:<encoded ty>` — the type keeps its own colons, so a
+    /// reader splits at the first one.
+    fn encode(&self) -> String {
+        match self {
+            MetaOperand::Local(at) => format!("l{at}"),
+            MetaOperand::Int { value, ty } => format!("i{value}:{}", ty.encode()),
+        }
+    }
+
+    fn decode(text: &str) -> Option<MetaOperand> {
+        let mut chars = text.chars();
+        match chars.next()? {
+            'l' => Some(MetaOperand::Local(chars.as_str().parse().ok()?)),
+            'i' => {
+                let (value, ty) = chars.as_str().split_once(':')?;
+                Some(MetaOperand::Int { value: value.parse().ok()?, ty: MetaTy::decode(ty)? })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A generic item whose body the declaring crate could not carry, and why. A
@@ -2547,6 +2587,17 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&listed.join(","));
                     out.push('\n');
                 }
+                BodyOp::Binary { to, op, left, right } => {
+                    out.push_str("binary\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(op);
+                    out.push('\t');
+                    out.push_str(&left.encode());
+                    out.push('\t');
+                    out.push_str(&right.encode());
+                    out.push('\n');
+                }
         }
     }
 }
@@ -2563,7 +2614,7 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 // A return operand is a local, and the reader only ever writes
                 // those two shapes; anything else is a body this writer should
                 // not have been handed.
-                BodyOp::BoundCall { .. } => "",
+                BodyOp::BoundCall { .. } | BodyOp::Binary { .. } => "",
             });
             out.push('\t');
             out.push_str(&op_from(op).to_string());
@@ -2596,7 +2647,7 @@ fn op_from(op: &BodyOp) -> u32 {
         BodyOp::Copy { from, .. } | BodyOp::Move { from, .. } => *from,
         // `op_from` is asked about a return operand, which this writer only ever
         // spells as a copy or a move.
-        BodyOp::BoundCall { .. } => u32::MAX,
+        BodyOp::BoundCall { .. } | BodyOp::Binary { .. } => u32::MAX,
     }
 }
 
@@ -2628,7 +2679,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
             BodyTerm::Return(None) | BodyTerm::Unreachable => true,
             BodyTerm::Return(Some(op)) => match op {
                 BodyOp::Copy { from, .. } | BodyOp::Move { from, .. } => *from < locals,
-                BodyOp::BoundCall { .. } => false,
+                BodyOp::BoundCall { .. } | BodyOp::Binary { .. } => false,
             },
             BodyTerm::Goto(bb) => *bb < count,
             BodyTerm::Switch { cond, then_bb, else_bb } => *cond < locals && *then_bb < count && *else_bb < count,
@@ -2758,6 +2809,19 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     true => BodyOp::Copy { to, from },
                     false => BodyOp::Move { to, from },
                 });
+            }
+            Some("binary") => {
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|text| text.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(line.to_owned()))
+                };
+                let to = number(&mut parts)?;
+                let op = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?.to_owned();
+                let left = MetaOperand::decode(parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?)
+                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let right = MetaOperand::decode(parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?)
+                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::Binary { to, op, left, right });
             }
             // The four terminators. Each closes its block, and a block closes once:
             // a second terminator is a file whose control flow cannot be read.
@@ -2929,6 +2993,34 @@ mod tests {
         for record in ["block\t0\n", "block\t1\n", "switch\t2\t1\t2\n", "goto\t3\n", "return\tcopy\t3\n"] {
             assert!(text.contains(record), "the file spells `{record}`: {text}");
         }
+        let read = read_bodies(&written).expect("round trip");
+        assert_eq!(read.bodies, vec![body]);
+    }
+
+    /// An operator over two operands round-trips: the local side and the constant
+    /// side keep what they are, and the constant keeps its own type, because a
+    /// shift's right side is not always its left's.
+    #[test]
+    fn an_operator_round_trips_with_a_local_and_a_constant_operand() {
+        let body = CarriedBody {
+            path: "above".to_owned(),
+            params: 2,
+            ret: MetaTy::Bool,
+            locals: vec![MetaTy::Primitive("i64".to_owned()), MetaTy::Param(0), MetaTy::Bool],
+            blocks: vec![CarriedBlock {
+                ops: vec![BodyOp::Binary {
+                    to: 2,
+                    op: ">".to_owned(),
+                    left: MetaOperand::Local(0),
+                    right: MetaOperand::Int { value: 5, ty: MetaTy::Primitive("i64".to_owned()) },
+                }],
+                term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 2 })),
+            }],
+        };
+        let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
+        let written = write_bodies(&file);
+        let text = String::from_utf8(written.clone()).expect("text");
+        assert!(text.contains("binary\t2\t>\tl0\ti5:i64\n"), "the record spells both sides: {text}");
         let read = read_bodies(&written).expect("round trip");
         assert_eq!(read.bodies, vec![body]);
     }

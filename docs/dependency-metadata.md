@@ -628,6 +628,7 @@ local   <ty>                      # one per local, parameters first
 block   <index>                   # opens a block; blocks are in index order
 copy    <to> <from>               # a whole-local assignment
 bound   <to> <self> <trait> <method> <self_ty> <autoref> <args,...>
+binary  <to> <op> <left> <right>   # an operator; each side is l<local> or i<value>:<ty>
 goto    <bb>                      # the block control continues at
 switch  <cond> <then> <else>      # a two-way branch on a local
 return  copy <from> | -           # leaves the frame
