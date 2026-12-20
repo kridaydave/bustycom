@@ -4,12 +4,18 @@
 // stdout = "elem 5\n"
 // exit = 0
 // ---
-// `v[0].name` and `v[0].n`: the element is read as a value, and an element that
-// holds a `String` is a copy of a buffer this build cannot move out of the vector.
-// The sentence and the refusal are master's, which applied them to an element with
-// a `Drop` impl of its own; the element that holds a buffer joins it now that its
-// release runs, because the copy's drop and the vector's release free the same
-// text (`free(): double free detected in tcache 2`, rc 134, against master's leak).
+// `println!("{} {}", v[0].name, v[0].n)`: the formatting argument *is* the field
+// read, and a formatting argument copies the value it prints into a temporary the
+// statement releases. A field of an element that owns a buffer is not this build's
+// to copy — the copy released the text the vector's element still owned, and the
+// second release was `free(): double free detected in tcache 2` (rc 134).
+//
+// The other spellings of the same read are rustc's programs now: a receiver
+// (`v[0].name.len()`), an index base (`v[0].v[0]`) and a `Copy` field read the field
+// where the element lies (`index_place_of_owning_element_refused`), and a binding
+// that takes the field by value is rustc's `E0507` (`field_read_of_index_move_error`).
+// What is left here is the one spelling with no path to a formatter that does not
+// copy: rustc prints it, this build refuses it by name.
 //
 // A vector of such an element is still usable through `len`, `push` and a
 // by-value `for`, which is what `struct_field_owns_buffer_drop` exercises.
