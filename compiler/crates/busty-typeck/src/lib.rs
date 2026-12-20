@@ -4803,6 +4803,9 @@ struct VarCell {
 /// trait and nothing settles `Self` at the statement: `let mut v =
 /// Default::default();` whose type the *next* statement's `&mut Vec<Id>` names.
 ///
+/// An empty `vec![]` defers the same way, over its element: the literal names no
+/// element and a later `push`, argument or annotation does.
+///
 /// rustc gives the call a body-scoped inference variable and settles it from any
 /// later use in the body; this build settles a statement at its own statement, so
 /// the binding is declared over a fresh variable here and the initialiser is
@@ -4810,12 +4813,40 @@ struct VarCell {
 /// [`Checker::resolve_deferred_lets`]. What is recorded is the *syntax* of the
 /// initialiser, because the second check is the first one: the statement check
 /// never walked it, so nothing it builds is built twice.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DeferredKind {
+    /// The `Self` of a trait's associated function that names no receiver:
+    /// `let mut v = Default::default();` whose type the next statement's `&mut
+    /// Vec<Id>` names. The binding holds the variable itself.
+    SelfCall,
+    /// The element of an empty `vec![]`: `let mut args = vec![];` whose element a
+    /// later `push`, argument or annotation names. The binding holds `Vec<var>`,
+    /// which is also how rustc's `E0282` reads it — `Vec<_>`, not `_`.
+    EmptyVec,
+}
+
+/// Whether an initialiser is the empty `vec![]`, the literal whose element type
+/// its own statement cannot give and a later use in the body does. Only the
+/// bare form: `vec![1]` has an element it names, and a `vec![]` inside a larger
+/// expression is that expression's to settle.
+fn deferrable_empty_vec(init: &ExprTree) -> Option<Span> {
+    match &init.kind {
+        ExprKind::VecLit { elements, repeat: None } if elements.is_empty() => Some(init.span),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug)]
 struct DeferredLet {
     local: LocalId,
-    /// The variable the binding holds, as an index into the body's `generic`
-    /// table — the same table a call's open type argument lives in, so
-    /// finalisation refuses one nothing settled exactly as it refuses that.
+    /// What the statement deferred, which decides the binding's type and what an
+    /// unsettled variable means.
+    kind: DeferredKind,
+    /// The variable the statement could not settle, as an index into the body's
+    /// `generic` table — the same table a call's open type argument lives in, so
+    /// finalisation refuses one nothing settled exactly as it refuses that. It is
+    /// the binding's own type for [`DeferredKind::SelfCall`] and its element for
+    /// [`DeferredKind::EmptyVec`].
     var: u32,
     /// The initialiser as written: checked once, at the block's end.
     init: ExprTree,
@@ -11457,12 +11488,20 @@ self.is_place(base)
                 // holds a fresh variable and the initialiser is checked at the
                 // block's end, where that use has been read.
                 if declared.is_none() {
-                    if let Some((callee, callee_span)) = self.deferrable_self_call(init_expr) {
-                        let Ty::GenVar(var) = self.fresh_generic(callee_span) else { unreachable!() };
+                    let deferred = match self.deferrable_self_call(init_expr) {
+                        Some((callee, callee_span)) => Some((DeferredKind::SelfCall, callee, callee_span)),
+                        None => deferrable_empty_vec(init_expr).map(|span| (DeferredKind::EmptyVec, String::new(), span)),
+                    };
+                    if let Some((kind, callee, deferred_span)) = deferred {
+                        let Ty::GenVar(var) = self.fresh_generic(deferred_span) else { unreachable!() };
+                        let ty = match kind {
+                            DeferredKind::SelfCall => Ty::GenVar(var),
+                            DeferredKind::EmptyVec => Ty::Vec { elem: ElemTy::GenVar(var) },
+                        };
                         let local = self.locals.len() as LocalId;
                         self.locals.push(LocalDecl {
                             name: name.clone(),
-                            ty: Ty::GenVar(var),
+                            ty,
                             mutable: *mutable,
                             param: false,
                             span: stmt.span,
@@ -11476,9 +11515,10 @@ self.is_place(base)
                         self.deferred_lets.push(DeferredLet {
                             local,
                             var,
+                            kind,
                             callee,
                             init: init_expr.clone(),
-                            span: callee_span,
+                            span: deferred_span,
                             depth: self.block_scopes.len(),
                             at: None,
                         });
@@ -18595,8 +18635,13 @@ self.is_place(base)
             // Settled only by an operator and named nowhere: rustc refuses it. A
             // position that names it anywhere in the block answers, before or
             // after the operator did.
-            let unnamed = !self.named_settles.contains(&deferred.var) && self.operand_settled.contains(&deferred.var);
-            if matches!(settled, Ty::GenVar(_)) || unnamed {
+            // An empty `vec![]` has no such rule: every use that binds its element
+            // names one — a `push` argument, an argument, a field, an annotation —
+            // so a bound element is a settled one there, operator or not.
+            let unnamed = deferred.kind == DeferredKind::SelfCall
+                && !self.named_settles.contains(&deferred.var)
+                && self.operand_settled.contains(&deferred.var);
+            if deferred.kind == DeferredKind::SelfCall && (matches!(settled, Ty::GenVar(_)) || unnamed) {
                 self.diags.error(
                     Code::TRAIT_ASSOC_FN_BY_PATH,
                     deferred.span,
@@ -18604,6 +18649,29 @@ self.is_place(base)
                 );
                 return false;
             }
+            // An empty `vec![]` nothing settled is `E0282` at the literal, the same
+            // refusal the statement's own check gives a `vec![]` whose position
+            // names no element: no binding carries the variable here, so there is
+            // nothing left for it to be settled by.
+            let settled = match deferred.kind {
+                DeferredKind::SelfCall => settled,
+                DeferredKind::EmptyVec => {
+                    if matches!(self.representative(Ty::GenVar(deferred.var)), Ty::GenVar(_)) {
+                        self.diags.error(
+                            Code::TYPE_ANNOTATION_NEEDED,
+                            deferred.span,
+                            "type annotations needed: `vec![]` takes its element type from the place it is used".to_owned(),
+                        );
+                        return false;
+                    }
+                    let Some(elem) = self.element_of(settled).map(|elem| self.settled_elem(elem)) else {
+                        let what = self.element_refusal(settled);
+                        refusal(self.diags, deferred.span, &what);
+                        return false;
+                    };
+                    Ty::Vec { elem }
+                }
+            };
             // The initialiser is checked here for the first and only time, so the
             // borrows it takes are its statement's: the lists are put back to what
             // the block's last statement left.
