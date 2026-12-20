@@ -470,13 +470,17 @@ pub struct TExpr {
     pub kind: TExprKind,
 }
 
-/// Which deref-coercion site is checking its value: a `let`'s initialiser or a
-/// return's value. They walk one chain and differ in exactly one question — see
-/// [`Typeck::deref_site_checks`].
+/// Which deref-coercion site is checking its value: a `let`'s initialiser, a
+/// return's value, or an argument of a call this file types itself. They walk one
+/// chain and differ in exactly one question — see [`Typeck::deref_site_checks`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CoercionSite {
     Let,
     Return,
+    /// A written call's argument is this site too, but `check_args` asks it with
+    /// its own retry and never through `coerce_site`; this spelling is for the
+    /// builtin calls whose arguments are typed here (`unwrap_or`'s default).
+    Argument,
 }
 
 /// What the checked trees cost per node, in the basis the parse census uses.
@@ -8350,6 +8354,11 @@ impl<'a> Checker<'a> {
         match site {
             CoercionSite::Let => true,
             CoercionSite::Return => self.walks_a_deref_chain(expected),
+            // A hand-written argument position coerces whatever the parameter is:
+            // `unwrap_or(&self.name)` on an `Option<&str>` is rustc's `&*name`,
+            // and [`Self::coerce_argument`] is what reports the mismatch when the
+            // chain ends nowhere.
+            CoercionSite::Argument => true,
         }
     }
 
@@ -18481,6 +18490,23 @@ self.is_place(base)
         answer
     }
 
+    /// An argument of a call whose parameters this file types itself —
+    /// `Option::unwrap_or`'s default is the one clap_builder writes
+    /// (`unwrap_or(&self.name)` on an `Option<&str>`). It is a `check_args`
+    /// argument in every respect but the one that matters here: the strict check
+    /// first, so a literal takes the parameter's width, and then rustc's deref
+    /// chain, which is the retry [`Self::check_args`] makes for a written call.
+    fn check_coerced_argument(&mut self, arg: &ExprTree, want: Ty) -> Result<TExpr, ()> {
+        let saved = self.coerce_site;
+        self.coerce_site = Some((arg.span, CoercionSite::Argument));
+        // A borrow of a temporary (`unwrap_or(&0)`) is this argument's hatch, so
+        // the check is the `_temp_ok` one.
+        let checked = self.check_expr_temp_ok(arg, Some(want));
+        self.coerce_site = saved;
+        let found = checked?;
+        self.coerce_argument(arg.span, want, found)
+    }
+
     /// rustc's deref coercion at a `let` annotation.
     ///
     /// [`Self::coerce`] answers the one-step shapes — `&String` where `&str` is
@@ -26202,8 +26228,10 @@ self.is_place(base)
                 if let ("unwrap_or", 1) = (name, args.len()) {
                     self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
-                    let default = self.check_expr_temp_ok(&args[0], Some(elem_ty))?;
-                    let default = self.coerce(span, elem_ty, default)?;
+                    // The default is a coerced argument like any other:
+                    // clap_builder's `self.display_name.as_deref().unwrap_or(&self.name)`
+                    // passes a `&Name` where `&str` is declared.
+                    let default = self.check_coerced_argument(&args[0], elem_ty)?;
                     return Ok(TExpr {
                         ty: elem_ty,
                         span,
