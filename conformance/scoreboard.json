@@ -10,18 +10,18 @@
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
     "bustc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustc_sha256": "be4e14399fb5041b"
+    "bustc_sha256": "65ed25be0cd1bfe4"
   },
   "host": "runnervmdxvd2",
   "binary": {
     "path": "compiler/target/debug/bustc",
-    "md5": "f4196c06c31c9408b2774d738311f238",
-    "written": "2026-12-20T19:24:46Z",
-    "newest_source": "2026-12-20T19:24:31Z",
+    "md5": "7f52ddce6f8c2b6730b494f4579d6b4d",
+    "written": "2026-12-20T20:48:04Z",
+    "newest_source": "2026-12-20T20:47:48Z",
     "stale": false
   },
-  "measured_at": "2026-12-20T19:48:11Z",
-  "run_s": 1387.2,
+  "measured_at": "2026-12-20T21:14:22Z",
+  "run_s": 1564.6,
   "totals": {
     "cases": 2733,
     "passed": 2635,
