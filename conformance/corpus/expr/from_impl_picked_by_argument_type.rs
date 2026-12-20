@@ -43,6 +43,16 @@ impl From<B> for S {
         S { n: 2 }
     }
 }
+impl From<u8> for S {
+    fn from(v: u8) -> S {
+        S { n: v as i64 }
+    }
+}
+impl From<u16> for S {
+    fn from(v: u16) -> S {
+        S { n: v as i64 }
+    }
+}
 
 fn convert<T>(t: T) -> S
 where
