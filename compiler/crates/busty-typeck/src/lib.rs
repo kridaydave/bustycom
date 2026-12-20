@@ -3823,6 +3823,15 @@ pub fn pattern_locals(pattern: &TPat) -> Vec<LocalId> {
 /// structs, or from a pointer to a `bool`, has no lowering here and is refused by
 /// name rather than compiled as a bit-cast of whatever happens to be at the
 /// address.
+/// The three integer widths core gives a `From<char>` impl — `u32`, `u64` and
+/// `u128`, each the zero-extending cast `ch as u32` already is. `u8::from(ch)`,
+/// `u16::from(ch)` and `usize::from(ch)` are rustc's E0277, so this answers the
+/// narrow question the impl list does rather than the cast table's broader one.
+fn primitive_char_from(dst: busty_store::IntTy) -> bool {
+    use busty_store::IntTy::*;
+    matches!(dst, U32 | U64 | U128)
+}
+
 /// Whether core's `From` table converts `src` to `dst` losslessly (the target
 /// is x86_64, so `usize`/`isize` are 64-bit): exactly the widenings, nothing
 /// that truncates or changes sign semantics.
@@ -4439,25 +4448,6 @@ fn refusal_unpinned(diags: &mut Diags, span: Span, name: &str, params: &[String]
     );
 }
 
-/// Whether a pattern binds a name anywhere — by value or behind a `ref` — which
-/// is what says a `match`'s arm takes something out of its scrutinee and the
-/// read of that scrutinee is a move rather than a discriminant test.
-fn pattern_binds_a_name(pattern: &busty_syntax::PatTree) -> bool {
-    use busty_syntax::PatTree;
-    match pattern {
-        PatTree::Binding { .. } | PatTree::At { .. } => true,
-        PatTree::Variant { args, .. } | PatTree::Tuple { elems: args, .. } => args.iter().any(pattern_binds_a_name),
-        PatTree::Slice { elems, .. } => elems.iter().any(pattern_binds_a_name),
-        PatTree::Struct { fields, .. } => fields.iter().any(|(_, field)| pattern_binds_a_name(field)),
-        PatTree::Reference { pattern, .. } => pattern_binds_a_name(pattern),
-        PatTree::Or { alternatives, .. } => alternatives.iter().any(pattern_binds_a_name),
-        PatTree::Range { lo, hi, .. } => {
-            lo.as_deref().is_some_and(pattern_binds_a_name) || hi.as_deref().is_some_and(pattern_binds_a_name)
-        }
-        PatTree::Wild | PatTree::Literal(_) | PatTree::Unsupported { .. } => false,
-    }
-}
-
 /// The `core::fmt` trait a spec's type character names, as `rustc` spells it in a
 /// diagnostic: `{:x}` of an `f64` is `the trait bound `f64: LowerHex` is not
 /// satisfied`.
@@ -4972,10 +4962,18 @@ struct Checker<'a> {
     /// Set while a `match`'s scrutinee is being checked. The match reads the
     /// value's *tag* and its arms take what their own patterns name, so the
     /// scrutinee itself is never moved: `match self.err.code { E::A(_) => 1, .. }`
-    /// over a field behind `&self` is a read in rustc whatever the enum owns. An
-    /// arm that binds a field by value is the move, and its pattern refuses it
-    /// where the binding is written.
+    /// over a field behind `&self` is a read in rustc whatever the enum owns,
+    /// and `match *self { V(ref x) => … }` names the place rather than a copy of
+    /// it. Whether an arm takes a value is only known once the patterns are
+    /// checked — a bare path is a unit variant or a binding until resolution says
+    /// which — so the read is allowed here and `read_through_scrutinee` records
+    /// that it was, for `check_match` to refuse once `pattern_moves` answers.
     match_scrutinee: bool,
+    /// Set when a read exempted by `match_scrutinee` would otherwise have been a
+    /// value read out of a place behind a reference. `check_match` asks it once
+    /// the arms are checked: a match that moves nothing is a read, and one that
+    /// binds a non-`Copy` payload by value is the move rustc refuses with E0507.
+    read_through_scrutinee: bool,
     /// Set while the receiver of a method call is being checked. A field of a
     /// temporary is a *borrow* there whenever the method autorefs its receiver —
     /// `cell.borrow_mut().files.len()` reads the field through the guard and never
@@ -5916,6 +5914,7 @@ impl<'a> Checker<'a> {
             last_read: Vec::new(),
             in_format_arg: false,
             match_scrutinee: false,
+            read_through_scrutinee: false,
             collect_receiver: false,
             assign_place: false,
             materialised_locals: Vec::new(),
@@ -20903,6 +20902,24 @@ self.is_place(base)
                         span,
                         kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(dst) },
                     });
+                } else if self.representative(value.ty) == Ty::Char {
+                    // `u32::from(ch)`: core's `From<char>` is three wide rows and
+                    // no more — `u32`, `u64` and `u128`, each the zero-extending
+                    // cast. `csv` writes `u32::from(ch)` to format a control
+                    // character (`src/debug.rs:32`). Every other integer width is
+                    // rustc's E0277 in the impl's own words, not a missing name.
+                    if primitive_char_from(dst) {
+                        let value = self.coerce(span, Ty::Char, value)?;
+                        let ty = self.expect(span, Ty::Int(dst), hint)?;
+                        return Ok(TExpr {
+                            ty,
+                            span,
+                            kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(dst) },
+                        });
+                    }
+                    let dst = self.shown(Ty::Int(dst));
+                    self.diags.error(Code::TRAIT_NOT_IMPLEMENTED, span, format!("the trait bound `{dst}: From<char>` is not satisfied"));
+                    return Err(());
                 }
             }
         }
@@ -20918,6 +20935,12 @@ self.is_place(base)
                 self.unify(value.ty, Ty::Int(IntTy::U8));
             }
             let source = self.representative(value.ty);
+            // `char::from(c)` is core's reflexive `From<T> for T`: the same
+            // scalar, and nothing to convert.
+            if source == Ty::Char {
+                let ty = self.expect(span, Ty::Char, hint)?;
+                return Ok(TExpr { ty, span, kind: value.kind });
+            }
             if source != Ty::Int(IntTy::U8) {
                 let ty = self.shown(source);
                 self.diags.error(
@@ -26230,20 +26253,29 @@ self.is_place(base)
                     // body's `Option` is what the result is. Read the body's
                     // answer through the generic's binding.
                     let _ = self.expect(span, sig.ret, None)?;
-                    let out_ty = self.representative(sig.ret);
-                    let Ty::Option { elem: out_elem } = out_ty else {
-                        // The generic may still hold the closure's answer under
-                        // a different variable: unify it with the answer type.
-                        let answer = self.callable_sig(f.ty).map(|s| s.ret).unwrap_or(Ty::Unit);
-                        let _ = self.unify(fresh, answer);
-                        let out_ty = self.representative(fresh);
-                        let Ty::Option { elem: out_elem } = out_ty else {
-                            refusal(self.diags, span, &format!("`and_then` on an `Option` whose function answers `{}` (not an `Option`)", self.shown(out_ty)));
-                            return Err(());
-                        };
-                        return Ok(TExpr { ty: Ty::Option { elem: out_elem }, span, kind: TExprKind::OptionAndThen { option: Box::new(receiver_expr), f: Box::new(f) } });
+                    // The answer is an option whichever way the body's return type
+                    // reached this call: a fresh generic the body settles, or the
+                    // body's own answer read through it. A reference payload keeps
+                    // its own words — `and_then` over a function answering
+                    // `Option<&usize>` is `Option<&usize>` again, the niche'd
+                    // `OptRef` row — exactly as the `OptRef` receiver's own arm
+                    // reads its answer.
+                    let out_ty = match self.representative(sig.ret) {
+                        Ty::Option { .. } | Ty::OptRef { .. } => self.representative(sig.ret),
+                        _ => {
+                            let answer = self.callable_sig(f.ty).map(|s| s.ret).unwrap_or(Ty::Unit);
+                            let _ = self.unify(fresh, answer);
+                            self.representative(fresh)
+                        }
                     };
-                    return Ok(TExpr { ty: Ty::Option { elem: out_elem }, span, kind: TExprKind::OptionAndThen { option: Box::new(receiver_expr), f: Box::new(f) } });
+                    let ty = match out_ty {
+                        Ty::Option { .. } | Ty::OptRef { .. } => out_ty,
+                        other => {
+                            refusal(self.diags, span, &format!("`and_then` on an `Option` whose function answers `{}` (not an `Option`)", self.shown(other)));
+                            return Err(());
+                        }
+                    };
+                    return Ok(TExpr { ty, span, kind: TExprKind::OptionAndThen { option: Box::new(receiver_expr), f: Box::new(f) } });
                 }
                 // `o.ok_or(e)`: `Ok(payload)` where there is a payload, else `Err(e)`.
                 if let ("ok_or", 1) = (name, args.len()) {
@@ -36928,6 +36960,7 @@ self.is_place(base)
             last_read: Vec::new(),
             in_format_arg: false,
             match_scrutinee: false,
+            read_through_scrutinee: false,
             collect_receiver: false,
             assign_place: false,
             materialised_locals: Vec::new(),
@@ -40278,14 +40311,18 @@ self.is_place(base)
         expected: Option<Ty>,
     ) -> Result<(Ty, TExprKind), ()> {
         // The scrutinee is read for its tag and its arms take what their own
-        // patterns name, so a match that binds nothing is a read even where the
-        // place is behind a reference and the type owns a buffer. An arm that
-        // does bind is the move, and its pattern is answered where the binding is
-        // written — so the read is exempted only when no arm binds at all.
-        let binds = arms.iter().any(|arm| pattern_binds_a_name(&arm.pattern));
-        let outer_scrutinee = std::mem::replace(&mut self.match_scrutinee, !binds);
+        // patterns name, so the read is allowed to name a place behind a
+        // reference and the question is asked again once the arms answer it: a
+        // `match` that binds nothing movable is a read, and one that binds a
+        // non-`Copy` payload by value is the move rustc refuses with E0507. The
+        // arms cannot be asked first — a bare path in a pattern is a unit variant
+        // or a binding until resolution sees the type this read produces
+        // (`UnexpectedEndOfRow =>` in `csv`'s `Display` is the variant).
+        let outer_scrutinee = std::mem::replace(&mut self.match_scrutinee, true);
+        let outer_read_through = std::mem::replace(&mut self.read_through_scrutinee, false);
         let scrutinee = self.check_expr(scrutinee, None);
         self.match_scrutinee = outer_scrutinee;
+        let read_through = std::mem::replace(&mut self.read_through_scrutinee, outer_read_through);
         let scrutinee = scrutinee?;
         // A `match self` inside an `&self` method reads through the reference:
         // rustc's default binding mode derefs a reference scrutinee, so the
@@ -40569,6 +40606,14 @@ self.is_place(base)
                     .retain(|(path, at)| !(*path == place.projections && *at == scrutinee.span));
                 scrutinee.kind = TExprKind::Read { place };
             }
+        }
+        // The read was allowed to name a place behind a reference because only
+        // the arms could say whether anything is taken. One that binds a
+        // non-`Copy` payload by value takes it, and that is a move out of the
+        // borrow — the refusal the read itself would have made.
+        if read_through && moved_by_an_arm {
+            refusal(self.diags, span, "a value read through a reference (a dereference read as a value)");
+            return Err(());
         }
         self.check_exhaustive(&covered, wildcard_arm, scrutinee_ty, span)?;
         // A `match` whose arms all diverge is `!`, like an `if` whose arms do.
@@ -47371,17 +47416,20 @@ self.function_item_of(segments)
                         );
                         return Err(());
                     }
-                    if owns && !self.in_format_arg && !self.match_scrutinee && self.place_behind_ref(&place).is_some() {
-                        self.diags.error(
-                            Code::MOVE_OUT_OF_REF,
-                            span,
-                            format!(
-                                "cannot move out of `{}` which is behind a reference: the borrow promises \
-                                 the storage stays where it is, and a move would empty it",
-                                field_text(base, field)
-                            ),
-                        );
-                        return Err(());
+                    if owns && !self.in_format_arg && self.place_behind_ref(&place).is_some() {
+                        if !self.match_scrutinee {
+                            self.diags.error(
+                                Code::MOVE_OUT_OF_REF,
+                                span,
+                                format!(
+                                    "cannot move out of `{}` which is behind a reference: the borrow promises \
+                                     the storage stays where it is, and a move would empty it",
+                                    field_text(base, field)
+                                ),
+                            );
+                            return Err(());
+                        }
+                        self.read_through_scrutinee = true;
                     }
                     // A borrowed place stays a copy: the formatter reads a field
                     // through `&self` to print it and never takes it, and that is
@@ -49080,9 +49128,20 @@ self.function_item_of(segments)
                             Ty::RefTo { .. } | Ty::PrimRef { .. } | Ty::Ref { .. }
                         )
                     });
+                    // A `match` never takes its scrutinee here until the arms say
+                    // so: its patterns test the tag and borrow fields out of the
+                    // place, so `match *self { V(ref x) => … }` in an `&self`
+                    // method is a read of the place rather than a move out of the
+                    // borrow — rustc's rule, and the shape `csv`'s
+                    // `Display for DeserializeErrorKind` writes. The read is
+                    // recorded in `read_through_scrutinee` and `check_match`
+                    // refuses it once an arm is known to move a payload.
                     if starred_borrow && self.owns_a_read_value(ty) {
-                        refusal(self.diags, span, "a value read through a reference (a dereference read as a value)");
-                        return Err(());
+                        if !self.match_scrutinee {
+                            refusal(self.diags, span, "a value read through a reference (a dereference read as a value)");
+                            return Err(());
+                        }
+                        self.read_through_scrutinee = true;
                     }
                     // A read through a shared handle copies the word the pointer
                     // holds, which is what `*arc` on a `Copy` payload is. A payload
@@ -49147,8 +49206,15 @@ self.function_item_of(segments)
                                     self.move_out(place.local, expr.span)?;
                                     return Ok(TExpr { ty, span, kind: TExprKind::BoxTake { place } });
                                 }
-                                refusal(self.diags, span, "a value read through a reference (a dereference read as a value)");
-                                return Err(());
+                                // A reference read for a `match` that takes
+                                // nothing out of it is read where it lies: the
+                                // same question the refusal above asks, answered
+                                // by the same flag and recorded the same way.
+                                if !self.match_scrutinee {
+                                    refusal(self.diags, span, "a value read through a reference (a dereference read as a value)");
+                                    return Err(());
+                                }
+                                self.read_through_scrutinee = true;
                             }
                             // A box reached through a field (`*c.v`) or another box
                             // (`**b`): the box belongs to its own owner, so taking
@@ -49167,9 +49233,15 @@ self.function_item_of(segments)
                             // Nothing here can give the value away — an unnamed word
                             // and a `Copy` pointee are handled above — so a pointee
                             // that owns a buffer still has to be refused by name.
+                            // A `match` that takes nothing out of the place reads
+                            // it and never moves it, whichever layers the place is
+                            // reached through.
                             if self.owns_a_read_value(reads) {
-                                refusal(self.diags, span, "a value read through a reference (a dereference read as a value)");
-                                return Err(());
+                                if !self.match_scrutinee {
+                                    refusal(self.diags, span, "a value read through a reference (a dereference read as a value)");
+                                    return Err(());
+                                }
+                                self.read_through_scrutinee = true;
                             }
                         }
                     }
