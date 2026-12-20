@@ -7984,16 +7984,24 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     return finish(s, inv, input_path.as_deref());
                 };
                 resolution.chain = job.chain.clone();
-                let Some(mir) = crate::carry::instantiate(&mut s.store, &mut resolution, &imported, &job.args, job.instance) else {
-                    s.diags.error(
-                        Code::UNSUPPORTED,
-                        Span::DUMMY,
-                        format!(
-                            "`{}` is a generic item of a dependency whose carried body leaves a value behind that this build cannot release across a crate boundary, so this instantiation is not implemented",
-                            s.store.def_name(job.template).unwrap_or("?"),
-                        ),
-                    );
-                    return finish(s, inv, input_path.as_deref());
+                let mir = match crate::carry::instantiate(&mut s.store, &mut resolution, &imported, &job.args, job.instance) {
+                    Ok(mir) => mir,
+                    // The reason is the encoder's own sentence: "a value of type
+                    // `Text` is left behind", "`m` is a body the declaration
+                    // provides" — a reader has to know *which* shape stopped it,
+                    // and one sentence for every refusal sends them to look at the
+                    // whole body.
+                    Err(why) => {
+                        s.diags.error(
+                            Code::UNSUPPORTED,
+                            Span::DUMMY,
+                            format!(
+                                "`{}` is a generic item of a dependency, and this instantiation is not implemented: {why}",
+                                s.store.def_name(job.template).unwrap_or("?"),
+                            ),
+                        );
+                        return finish(s, inv, input_path.as_deref());
+                    }
                 };
                 if position == 0 {
                     s.stamps.stamp(Phase::Typeck, &s.store, &s.preludes());
@@ -11172,7 +11180,7 @@ fn carry_generic_bodies(
             continue;
         }
         let spell = |def: DefId| resolution.declared_path(&s.store, def);
-        match crate::carry::encode_body(&mir, &path, &spell, &s.store) {
+        match crate::carry::encode_body(&mir, &path, &spell, &s.store, resolution) {
             Ok(body) => match crate::carry::fits_cap(&body) {
                 Ok(_) => file.bodies.push(body),
                 Err(why) => withhold(&mut file, &why, &path),

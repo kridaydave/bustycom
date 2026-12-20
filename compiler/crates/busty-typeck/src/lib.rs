@@ -1388,6 +1388,16 @@ pub enum TExprKind {
     /// is the signature the call is made at, interned by the finaliser: the table
     /// holds addresses and not the types they are called at.
     DynCall { receiver: Box<TExpr>, trait_def: DefId, slot: u32, sig: u32, args: Vec<TExpr> },
+    /// A call to a method a **declared bound** promises, not to a function: the
+    /// receiver's type is a parameter (`fn f<T: A>(x: T)`, `x.m()`), and the
+    /// method is a row in the bound trait's declared-method table rather than a
+    /// body any `impl` emitted. `slot` is that row's position, `sig` the interned
+    /// signature the declaration wrote, and the receiver's own type is the only
+    /// record of *which* type the call must be dispatched at — a `dyn` call loads a
+    /// table from the receiver and this one must not, so the two are separate
+    /// kinds. MIR lowers it to [`busty_mir::Callee::Bound`], and the instantiation
+    /// the body is finally compiled at resolves it to the impl's own method.
+    BoundCall { receiver: Box<TExpr>, trait_def: DefId, slot: u32, sig: u32, args: Vec<TExpr> },
 }
 
 /// The vtable row a [`TExprKind::MakeDyn`] carries before the finaliser has
@@ -3140,7 +3150,7 @@ fn shift_expr(expr: &mut TExpr) {
             args.iter_mut().for_each(shift_expr);
         }
         TExprKind::MakeDyn { value, .. } => shift_expr(value),
-        TExprKind::DynCall { receiver, args, .. } => {
+        TExprKind::DynCall { receiver, args, .. } | TExprKind::BoundCall { receiver, args, .. } => {
             shift_expr(receiver);
             args.iter_mut().for_each(shift_expr);
         }
@@ -18578,6 +18588,7 @@ self.is_place(base)
             kind: TExprKind::DynCall { receiver: Box::new(receiver), trait_def, slot, sig, args: checked },
         })
     }
+
 
     /// The receiver expression that names the object `target`, built by reading
     /// through every `Box` layer between it and the receiver as written.
@@ -53919,7 +53930,7 @@ impl Finalize<'_> {
                 };
                 *vtable = self.build_vtable(*trait_def, concrete, expr.span);
             }
-            TExprKind::DynCall { receiver, args, .. } => {
+            TExprKind::DynCall { receiver, args, .. } | TExprKind::BoundCall { receiver, args, .. } => {
                 self.expr(receiver, false);
                 for arg in args {
                     self.expr(arg, false);

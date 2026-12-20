@@ -953,8 +953,27 @@ pub struct ImportedBody {
     pub params: u32,
     pub ret: Ty,
     pub locals: Vec<Ty>,
-    pub ops: Vec<busty_meta::BodyOp>,
+    pub ops: Vec<ImportedOp>,
     pub ret_value: Option<busty_meta::BodyOp>,
+}
+
+/// One statement of a carried body, with the names the declaring crate wrote
+/// resolved against the image they came from.
+///
+/// A body file spells types symbolically ([`busty_meta::BodyOp`]); an instantiation
+/// needs the [`Ty`] and the [`DefId`] those symbols land on *here*, so the two are
+/// resolved once at registration rather than at every instantiation — and a name the
+/// image cannot answer refuses the whole body rather than producing a frame of the
+/// wrong size.
+#[derive(Clone, Debug)]
+pub enum ImportedOp {
+    Copy { to: u32, from: u32 },
+    Move { to: u32, from: u32 },
+    /// `to = <self_local>: <trait_def>::<method>(args…)`: a call a declared bound
+    /// promised. `self_ty` is the type the dispatch is made at, in the declaring
+    /// crate's parameter positions, and `autoref` the borrow the declaration's
+    /// `self` asks for.
+    BoundCall { to: u32, self_local: u32, trait_def: DefId, method: String, self_ty: Ty, autoref: Option<bool>, args: Vec<u32> },
 }
 
 /// One instantiation: the clone a template produced for a tuple of arguments.
@@ -2176,7 +2195,39 @@ impl Resolution {
             }
         }
         let Some(ret) = resolve_meta_ty(store, self, &body.ret, &paths, &mut opaques) else { return false };
-        self.foreign_bodies.insert(def, ImportedBody { params: body.params, ret, locals, ops: body.ops.clone(), ret_value: body.ret_value });
+        let mut ops = Vec::with_capacity(body.ops.len());
+        for op in &body.ops {
+            match op {
+                busty_meta::BodyOp::Copy { to, from } => ops.push(ImportedOp::Copy { to: *to, from: *from }),
+                busty_meta::BodyOp::Move { to, from } => ops.push(ImportedOp::Move { to: *to, from: *from }),
+                busty_meta::BodyOp::BoundCall { to, self_local, trait_path, method, self_ty, autoref, args } => {
+                    // The trait is named the way the image names one in its own
+                    // `trait-impl` and `trait-method` rows, so it resolves from the
+                    // *declaring* crate's root: `Tagged` there and `Tagged` here are
+                    // two different traits, and the body was written against the
+                    // first.
+                    let Some((_, trait_def)) = extern_trait_def(store, self, base.unwrap_or(CRATE_ROOT), trait_path) else {
+                        return false;
+                    };
+                    let Some(self_ty) = resolve_meta_ty(store, self, self_ty, &paths, &mut opaques) else { return false };
+                    ops.push(ImportedOp::BoundCall {
+                        to: *to,
+                        self_local: *self_local,
+                        trait_def,
+                        method: method.clone(),
+                        self_ty,
+                        autoref: *autoref,
+                        args: args.clone(),
+                    });
+                }
+            }
+        }
+        // A return operand is a local: only those two shapes are one.
+        let ret_value = match &body.ret_value {
+            Some(busty_meta::BodyOp::Copy { .. } | busty_meta::BodyOp::Move { .. }) | None => body.ret_value.clone(),
+            Some(busty_meta::BodyOp::BoundCall { .. }) => return false,
+        };
+        self.foreign_bodies.insert(def, ImportedBody { params: body.params, ret, locals, ops, ret_value });
         true
     }
 

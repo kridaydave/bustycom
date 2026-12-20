@@ -129,7 +129,7 @@ fn the_side_body_file_carries_what_the_image_withholds() {
     let side = out.join("libdep.bmeta");
     assert!(side.exists(), "the side body file is written beside the image: {}", side.display());
     let text = std::fs::read_to_string(&side).expect("readable");
-    assert!(text.starts_with("BUSTYBODY1\n"), "the file names its own format: {text}");
+    assert!(text.starts_with("BUSTYBODY2\n"), "the file names its own format and version: {text}");
     assert!(text.contains("body\tident\t1\tparam:0"), "a carried body, with its parameter list: {text}");
     assert!(text.contains("body\ttake\t2\tparam:0"), "and one with two value parameters: {text}");
     let withheld = text
@@ -291,7 +291,7 @@ fn an_instantiation_that_would_leak_is_refused() {
     let (code, stdout, stderr) = program(&dir, &out, "fn main() {\n    dep::keep(String::from(\"held\"));\n}\n");
     assert_ne!(code, Some(0), "the instantiation is refused, not compiled: {stdout}");
     assert!(
-        stderr.contains("carried body leaves a value behind that this build cannot release"),
+        stderr.contains("a value of type `String` is left behind that this build cannot release"),
         "the refusal says which fact stopped it:\n{stderr}"
     );
 }

@@ -636,6 +636,19 @@ pub enum Callee {
     /// table holds addresses and the type each one is called at is not written in
     /// one.
     Vtable { slot: u32, sig: u32 },
+    /// A method a **declared bound** promises, dispatched at the type `self_ty`:
+    /// `fn f<T: A>(x: T)` calling `x.m()` names no body at all, because `T` is a
+    /// parameter and `A::m` is a row in the trait's declaration. `slot` is that
+    /// row's position in `TraitDef.methods`, and `self_ty` is the receiver's own
+    /// type — a `Ty::Param` in a template body, which the instantiation the body
+    /// is compiled at substitutes, so the callee that runs is that type's impl.
+    ///
+    /// A template body is lowered and never emitted — every object comes from a
+    /// body re-checked at an argument — so this reaches the backend only through
+    /// [`crate::carry`]'s reader, which has already answered it with a
+    /// [`Callee::Func`]. The encoder refuses a body holding one, and the backend
+    /// names the shape rather than emitting a call to a symbol nobody defines.
+    Bound { trait_def: DefId, slot: u32, self_ty: Ty },
     /// A prelude routine the backend lowers to a kernel call, or one of the
     /// compiler-lowered `core::fmt` leaves: [`Intrinsic`] names which. The
     /// arguments are the call's own, the receiver first; what the operation
@@ -690,7 +703,7 @@ pub enum Terminator {
 /// handled in any of them — `let f = AtomicUsize::new; f(1)` names a body through
 /// an operand of a `Use`, which is as much a reference as a call's argument — so
 /// this is the set `callees` reads rather than the two shapes it used to name.
-fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
+pub fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
     match rvalue {
         Rvalue::Use(operand) => vec![operand],
         Rvalue::Unary(_, operand) => vec![operand],
@@ -4038,6 +4051,148 @@ impl Builder<'_> {
         }
     }
 
+    /// The operands of a method call: the receiver `self` first, then the written
+    /// arguments. `autoref` is the borrow the declaration's `self` asks for
+    /// (`None` for a by-value one). The second answer is the temporary whose
+    /// allocation the call is responsible for releasing, and the third the
+    /// receiver's own type, which is the type a dispatch is made at.
+    ///
+    /// Shared by the two ways a call names its callee — a method row that has a
+    /// body, and a row a declared bound promises — because the receiver is formed
+    /// the same way for both and only the callee differs.
+    fn lower_call_operands(
+        &mut self,
+        receiver: &TExpr,
+        autoref: Option<bool>,
+        args: &[TExpr],
+        callee: Option<DefId>,
+    ) -> Result<(Vec<Operand>, Option<Local>, Ty), ()> {
+        let mut borrowed_temp: Option<Local> = None;
+        let borrowed_ty = receiver.ty;
+        let receiver = match autoref {
+            // The method takes a reference: borrow the receiver's own
+            // place, so a `&mut self` method writes through the caller's
+            // value and not through a copy of it.
+            // A `&self` on a two-word unsized view needs no borrow to
+            // form: `&str` *is* the `{ ptr, len }` pair, and the checker
+            // gives the callee that same pair as its `self`, so the value
+            // is handed over as it stands.
+            // A slice is the same shape for the same reason: `Ty::Slice`
+            // is the `{ ptr, len }` pair, and `impl Serialize for [T]`
+            // gives its callee that pair as `self`. Borrowing the place
+            // instead would hand the callee the *address* of the pair, and
+            // `self.len()` would read the address's low word.
+            Some(_) if matches!(receiver.ty, Ty::Str | Ty::Slice { .. }) => {
+                let value = self.lower_expr(receiver)?;
+                let temp = self.temp(receiver.ty);
+                self.assign(temp, Rvalue::Use(value));
+                Operand::Copy(temp)
+            }
+            // An unsized object place — `(*p).get()` through a
+            // `&dyn Trait`, a `*const dyn Trait` or a `Box<dyn Trait>`.
+            // The object's two words are the *pointer's*, and they are
+            // not at the data address: borrowing the dereference would
+            // hand the callee the object's first word where the pair
+            // belongs, so a table read out of the value itself is called
+            // through. The pair is the place the dereference reads, or
+            // the value the dereference names.
+            Some(_) if matches!(receiver.ty, Ty::DynPointee { .. }) => {
+                match &receiver.kind {
+                TExprKind::Read { place } => {
+                    let mut place = self.place(place);
+                    if matches!(place.projections.last(), Some(Projection::Deref)) {
+                        place.projections.pop();
+                    }
+                    // The pair the pointer holds, read as a value of the
+                    // two-word shape the object is.
+                    let Ty::DynPointee { def, markers } = receiver.ty else { return Err(()) };
+                    let pair = Ty::Dyn { def, mutable: autoref.unwrap_or(false), owned: false, markers };
+                    let temp = self.temp(pair);
+                    self.assign(temp, Rvalue::Read(place));
+                    Operand::Copy(temp)
+                }
+                TExprKind::Deref(base) => self.lower_expr(base)?,
+                _ => return Err(()),
+                }
+            }
+            Some(_) => {
+                let (mut place, owned) = self.receiver_place(receiver)?;
+                let mutable = autoref.unwrap_or(false);
+                // The type of the borrow the call is handed, which is the
+                // receiver's own type under a reference. A struct is a
+                // `Ty::Ref` by its def; a number, a `bool`, a `char` or a
+                // tuple is a `Ty::PrimRef`, the address of the value — the
+                // shape `&0` already has, and what `impl Trait for u64`
+                // with `fn m(&self)` asks for.
+                let ty = match receiver.ty {
+                    Ty::Adt(def) | Ty::Ref { def, .. } => Ty::Ref { def, mutable },
+                    // A method reached through a box borrows the value on
+                    // the heap: the receiver place walks the box's address
+                    // before it is borrowed. A method the box itself
+                    // implements — `impl<T> Trait for Box<T>`, whose own
+                    // `self` is `&Box<T>` — borrows the box instead, and
+                    // what it points at is whatever that impl's parameter
+                    // was instantiated with.
+                    Ty::Box(id) => {
+                        let Some(callee) = callee else { return Err(()) };
+                        let owner = self.res.instantiation_of(callee).unwrap_or(callee);
+                        let on_the_box =
+                            self.res.method_by_def(owner).is_some_and(|method| matches!(method.self_ty, Ty::Box(_)));
+                        if on_the_box {
+                            match self.store.pointee_index(receiver.ty) {
+                                Some(pointee) => Ty::RefTo { pointee, mutable },
+                                None => return Err(()),
+                            }
+                        } else {
+                            match self.store.pointee_of(id) {
+                                Some(Ty::Adt(def)) => {
+                                    place.projections.push(Projection::Deref);
+                                    Ty::Ref { def, mutable }
+                                }
+                                _ => return Err(()),
+                            }
+                        }
+                    }
+                    // A parameter's borrow is the reference the store
+                    // already spells one with: `&T` is `ParamRef`, and a
+                    // parameter has no `pointee` row to read.
+                    Ty::Param(index) => Ty::ParamRef { index, mutable },
+                    other => match self.elem_of(other) {
+                        Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable },
+                        // `impl Mk for String` with `fn mk(&self)`: the
+                        // borrow of a container is the `RefTo` row the
+                        // checker already spells a written `&String` with,
+                        // so the callee is handed the reference its own
+                        // receiver names.
+                        _ => match self.store.pointee_index(other) {
+                            Some(pointee) => Ty::RefTo { pointee, mutable },
+                            None => return Err(()),
+                        },
+                    },
+                };
+                let temp = self.temp(ty);
+                self.assign(temp, Rvalue::Borrow(place));
+                borrowed_temp = owned;
+                Operand::Copy(temp)
+            }
+            None => self.lower_expr(receiver)?,
+        };
+        let mut operands = vec![receiver];
+        for arg in args {
+            operands.push(self.lower_expr(arg)?);
+        }
+        Ok((operands, borrowed_temp, borrowed_ty))
+    }
+
+    /// Release what a call's borrowed receiver owned, once the call has returned.
+    fn release_borrowed(&mut self, borrowed_temp: Option<Local>, borrowed_ty: Ty) {
+        if let Some(local) = borrowed_temp {
+            if owns_something(self.store, borrowed_ty) {
+                self.defer_temp_drop(local);
+            }
+        }
+    }
+
     /// Lower one expression to an operand. Control-flow expressions are lowered
     /// into a temporary and returned as a copy of it.
     fn lower_expr(&mut self, expr: &TExpr) -> Result<Operand, ()> {
@@ -4088,8 +4243,6 @@ impl Builder<'_> {
             }
             // A `char` is its scalar value, which codegen prints as an `i32`.
             TExprKind::Char(value) => Ok(Operand::Int(*value as i128, expr.ty)),
-            TExprKind::Unit => Ok(Operand::Unit),
-            TExprKind::Local(local) => Ok(Operand::Copy(Local(*local))),
             TExprKind::Unary(op, inner) => {
                 let value = self.lower_expr(inner)?;
                 let temp = self.temp(expr.ty);
@@ -6314,128 +6467,38 @@ impl Builder<'_> {
                 Ok(Operand::Copy(temp))
             }
             TExprKind::MethodCall { callee, receiver, autoref, args, .. } => {
-                let mut borrowed_temp: Option<Local> = None;
-                let borrowed_ty = receiver.ty;
-                let receiver = match autoref {
-                    // The method takes a reference: borrow the receiver's own
-                    // place, so a `&mut self` method writes through the caller's
-                    // value and not through a copy of it.
-                    // A `&self` on a two-word unsized view needs no borrow to
-                    // form: `&str` *is* the `{ ptr, len }` pair, and the checker
-                    // gives the callee that same pair as its `self`, so the value
-                    // is handed over as it stands.
-                    // A slice is the same shape for the same reason: `Ty::Slice`
-                    // is the `{ ptr, len }` pair, and `impl Serialize for [T]`
-                    // gives its callee that pair as `self`. Borrowing the place
-                    // instead would hand the callee the *address* of the pair, and
-                    // `self.len()` would read the address's low word.
-                    Some(_) if matches!(receiver.ty, Ty::Str | Ty::Slice { .. }) => {
-                        let value = self.lower_expr(receiver)?;
-                        let temp = self.temp(receiver.ty);
-                        self.assign(temp, Rvalue::Use(value));
-                        Operand::Copy(temp)
-                    }
-                    // An unsized object place — `(*p).get()` through a
-                    // `&dyn Trait`, a `*const dyn Trait` or a `Box<dyn Trait>`.
-                    // The object's two words are the *pointer's*, and they are
-                    // not at the data address: borrowing the dereference would
-                    // hand the callee the object's first word where the pair
-                    // belongs, so a table read out of the value itself is called
-                    // through. The pair is the place the dereference reads, or
-                    // the value the dereference names.
-                    Some(_) if matches!(receiver.ty, Ty::DynPointee { .. }) => {
-                        match &receiver.kind {
-                        TExprKind::Read { place } => {
-                            let mut place = self.place(place);
-                            if matches!(place.projections.last(), Some(Projection::Deref)) {
-                                place.projections.pop();
-                            }
-                            // The pair the pointer holds, read as a value of the
-                            // two-word shape the object is.
-                            let Ty::DynPointee { def, markers } = receiver.ty else { return Err(()) };
-                            let pair = Ty::Dyn { def, mutable: autoref.unwrap_or(false), owned: false, markers };
-                            let temp = self.temp(pair);
-                            self.assign(temp, Rvalue::Read(place));
-                            Operand::Copy(temp)
-                        }
-                        TExprKind::Deref(base) => self.lower_expr(base)?,
-                        _ => return Err(()),
-                        }
-                    }
-                    Some(_) => {
-                        let (mut place, owned) = self.receiver_place(receiver)?;
-                        let mutable = autoref.unwrap_or(false);
-                        // The type of the borrow the call is handed, which is the
-                        // receiver's own type under a reference. A struct is a
-                        // `Ty::Ref` by its def; a number, a `bool`, a `char` or a
-                        // tuple is a `Ty::PrimRef`, the address of the value — the
-                        // shape `&0` already has, and what `impl Trait for u64`
-                        // with `fn m(&self)` asks for.
-                        let ty = match receiver.ty {
-                            Ty::Adt(def) | Ty::Ref { def, .. } => Ty::Ref { def, mutable },
-                            // A method reached through a box borrows the value on
-                            // the heap: the receiver place walks the box's address
-                            // before it is borrowed. A method the box itself
-                            // implements — `impl<T> Trait for Box<T>`, whose own
-                            // `self` is `&Box<T>` — borrows the box instead, and
-                            // what it points at is whatever that impl's parameter
-                            // was instantiated with.
-                            Ty::Box(id) => {
-                                let owner = self.res.instantiation_of(*callee).unwrap_or(*callee);
-                                let on_the_box =
-                                    self.res.method_by_def(owner).is_some_and(|method| matches!(method.self_ty, Ty::Box(_)));
-                                if on_the_box {
-                                    match self.store.pointee_index(receiver.ty) {
-                                        Some(pointee) => Ty::RefTo { pointee, mutable },
-                                        None => return Err(()),
-                                    }
-                                } else {
-                                    match self.store.pointee_of(id) {
-                                        Some(Ty::Adt(def)) => {
-                                            place.projections.push(Projection::Deref);
-                                            Ty::Ref { def, mutable }
-                                        }
-                                        _ => return Err(()),
-                                    }
-                                }
-                            }
-                            other => match self.elem_of(other) {
-                                Some(elem) if !elem.is_open() => Ty::PrimRef { elem, mutable },
-                                // `impl Mk for String` with `fn mk(&self)`: the
-                                // borrow of a container is the `RefTo` row the
-                                // checker already spells a written `&String` with,
-                                // so the callee is handed the reference its own
-                                // receiver names.
-                                _ => match self.store.pointee_index(other) {
-                                    Some(pointee) => Ty::RefTo { pointee, mutable },
-                                    None => return Err(()),
-                                },
-                            },
-                        };
-                        let temp = self.temp(ty);
-                        self.assign(temp, Rvalue::Borrow(place));
-                        borrowed_temp = owned;
-                        Operand::Copy(temp)
-                    }
-                    None => self.lower_expr(receiver)?,
-                };
-                let mut operands = vec![receiver];
-                for arg in args {
-                    operands.push(self.lower_expr(arg)?);
-                }
+                let (operands, borrowed_temp, borrowed_ty) = self.lower_call_operands(receiver, *autoref, args, Some(*callee))?;
                 if let Some(intrinsic) = self.store.intrinsic(*callee) {
                     return self.lower_intrinsic(intrinsic, expr.ty, operands);
                 }
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::Call { callee: Callee::Func(*callee), args: operands });
-                // The callee borrowed a receiver it does not own: the value and the
-                // allocation behind it are this statement's to release, once the
-                // call has returned and not before.
-                if let Some(local) = borrowed_temp {
-                    if owns_something(self.store, borrowed_ty) {
-                        self.defer_temp_drop(local);
-                    }
-                }
+                self.release_borrowed(borrowed_temp, borrowed_ty);
+                Ok(Operand::Copy(temp))
+            }
+            // A method a **declared bound** promises: the callee is a row in the
+            // bound trait's table and not a body any `impl` emitted, so nothing
+            // here names a function. The receiver's own type is the whole record
+            // of which type the call dispatches at, and the instantiation this
+            // body is finally compiled at resolves the row to that type's impl —
+            // which is what [`Callee::Bound`] carries and `carry::instantiate`
+            // answers. The receiver is borrowed from the declaration's own
+            // `self`, because this kind carries no `autoref` of its own.
+            TExprKind::BoundCall { receiver, trait_def, slot, args, .. } => {
+                let Some(kind) = self.res.trait_method(*trait_def, *slot).and_then(|method| method.receiver) else {
+                    return Err(());
+                };
+                let autoref = match kind {
+                    busty_syntax::ReceiverKind::Value => None,
+                    busty_syntax::ReceiverKind::Ref => Some(false),
+                    busty_syntax::ReceiverKind::MutRef => Some(true),
+                };
+                let self_ty = receiver.ty;
+                let (operands, borrowed_temp, borrowed_ty) = self.lower_call_operands(receiver, autoref, args, None)?;
+                let temp = self.temp(expr.ty);
+                let callee = Callee::Bound { trait_def: *trait_def, slot: *slot, self_ty };
+                self.assign(temp, Rvalue::Call { callee, args: operands });
+                self.release_borrowed(borrowed_temp, borrowed_ty);
                 Ok(Operand::Copy(temp))
             }
             TExprKind::Match { scrutinee, arms } => self.lower_match(expr, scrutinee, arms),
@@ -10062,7 +10125,8 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                                 | Callee::PanicNote
                                 | Callee::Func(_)
                                 | Callee::Intrinsic(_)
-                                | Callee::Vtable { .. } => {}
+                                | Callee::Vtable { .. }
+                                | Callee::Bound { .. } => {}
                             }
                         }
                         Rvalue::SliceDataPtr(operand) => read.extend(operand_local(operand)),
