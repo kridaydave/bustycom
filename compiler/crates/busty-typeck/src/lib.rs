@@ -8281,6 +8281,16 @@ impl<'a> Checker<'a> {
                 if self.collect_receiver && matches!(self.identity(ty), Ty::Opaque(_)) {
                     return Ok(ty);
                 }
+                // The same reading for an iterator a *crate* declares: csv's
+                // `let fields: Vec<&str> = self.iter().collect()` hands back
+                // `StringRecordIter<'_>`, whose `Item` is `&str`. rustc unifies the
+                // collection with that item and never with the iterator itself, so
+                // the collection is no demand on a type that already is an
+                // iterator — and unifying them refused `expected Vec<&str>, found
+                // StringRecordIter` on a program rustc compiles.
+                if self.collect_receiver && self.is_declared_iterator(self.representative(ty)) {
+                    return Ok(self.representative(ty));
+                }
                 // A diverging expression keeps `!` where the position has no type of
                 // its own yet — an open slot, which is what a closure that declared
                 // no return type holds — so that slot settles on `!` instead of
@@ -10753,6 +10763,22 @@ self.is_place(base)
     /// and the temporary-lifetime rule stays exactly as it was for them.
     fn zero_sized_value_path(&self, expr: &ExprTree) -> bool {
         let ExprKind::Path(payload) = &expr.kind else { return false };
+        // A fieldless **variant** — `Trim::Fields` — is the same shape as a unit
+        // struct's own value: what it carries is a tag, and a tag owns nothing, so
+        // a slot no statement releases loses nothing when the borrow is widened to
+        // it. It is asked apart from the zero-sized struct below because a tag is a
+        // byte: `Trim` is not a ZST, and csv's `self == &Trim::Fields` is the shape
+        // — rustc promotes that value to `'static` and this build refused the
+        // borrow as a borrow of a temporary (`src/lib.rs:243`).
+        if let Some((item, qualifier)) = payload.segments.split_last().filter(|(_, qualifier)| !qualifier.is_empty()) {
+            if let Some(def) = self.try_type_path(qualifier, payload.span) {
+                if let Some(variant) = self.variant_of(def, item) {
+                    return self.res.adt(def).and_then(|adt| adt.variants.get(variant as usize)).is_some_and(|variant| {
+                        variant.fields.is_empty() && !variant.tuple && !variant.named
+                    });
+                }
+            }
+        }
         let Some(def) = self.try_value_path(&payload.segments, payload.span) else { return false };
         let Some(adt) = self.res.adt(def) else { return false };
         let unit = adt.kind == AdtKind::Struct
