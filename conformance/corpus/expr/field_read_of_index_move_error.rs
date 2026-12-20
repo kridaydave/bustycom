@@ -12,6 +12,7 @@
 //
 // The borrow spelling of the same read — `g.items[0].args.len()` — is
 // `index_place_of_owning_element_refused`, which is rustc's program now.
+// ---
 struct Item {
     args: Vec<String>,
 }
