@@ -18592,8 +18592,19 @@ self.is_place(base)
     /// is not a `&[u8]` in rustc either, because `[u8; 2]` is reached by a
     /// dereference and the array-to-slice step is not a `Deref` — so the array's
     /// slice at a depth is left to the `coerce` that refuses it.
+    ///
+    /// Which borrow the chain builds is the *wanted* reference's mutability, not
+    /// the step's: `&mut Box<T>` lends `&mut T` — `csv`'s own `*self.0` family and
+    /// every `fn get(b: &mut Box<T>) -> &mut T` — and a shared `&Box<T>` lends only
+    /// `&T`, because a place a shared borrow reaches may not be written. A mutable
+    /// want is walked only from a mutable value: the chain never turns a shared
+    /// borrow into an exclusive one.
     fn deref_walk(&mut self, span: Span, want: Ty, found: TExpr, depth: usize) -> Option<TExpr> {
         if depth >= 8 {
+            return None;
+        }
+        let mutable = is_exclusive_borrow(self.representative(want));
+        if mutable && !is_exclusive_borrow(self.representative(found.ty)) {
             return None;
         }
         let mut place = match &found.kind {
@@ -18610,13 +18621,13 @@ self.is_place(base)
         for _ in 0..8 {
             // A `Deref` impl of the crate's own is a call: its answer is the
             // reference one `*` out, and the walk continues from the call.
-            if self.has_user_deref(current, false) {
+            if self.has_user_deref(current, mutable) {
                 let receiver = TExpr {
-                    ty: self.reference_of(current, false),
+                    ty: self.reference_of(current, mutable),
                     span,
-                    kind: TExprKind::Borrow { place: place.clone(), mutable: false },
+                    kind: TExprKind::Borrow { place: place.clone(), mutable },
                 };
-                let (call, _) = self.deref_call(receiver, current, span, false)?;
+                let (call, _) = self.deref_call(receiver, current, span, mutable)?;
                 if let Some(converted) = self.coerce_step(span, want, call.clone()) {
                     return Some(converted);
                 }
@@ -18625,9 +18636,9 @@ self.is_place(base)
             current = self.referent_of(current, true)?;
             place.projections.push(TProjection::Deref);
             let reference = TExpr {
-                ty: self.reference_of(current, false),
+                ty: self.reference_of(current, mutable),
                 span,
-                kind: TExprKind::Borrow { place: place.clone(), mutable: false },
+                kind: TExprKind::Borrow { place: place.clone(), mutable },
             };
             let wanted = self.settled(want);
             if self.settled(reference.ty) == wanted {
@@ -18668,13 +18679,17 @@ self.is_place(base)
     /// goes past — an unsized referent, a raw pointer rustc does not deref-coerce,
     /// or a container whose `Deref` is the text view's or the slice's rather than
     /// a reference this walk can borrow.
+    ///
+    /// A mutable reference names its referent as a shared one does: the walk's
+    /// mutability is [`Self::deref_walk`]'s question about what it builds, and this
+    /// one answers only what a `*` reaches.
     fn referent_of(&mut self, ty: Ty, next: bool) -> Option<Ty> {
         match self.representative(ty) {
             Ty::Str | Ty::StrMut | Ty::Slice { .. } | Ty::Dyn { .. } => None,
-            Ty::Ref { def, mutable: false } => Some(Ty::Adt(def)),
-            Ty::AppRef { app, mutable: false } => Some(Ty::App(app)),
-            Ty::PrimRef { elem, mutable: false } => Some(elem.ty(self.store)),
-            Ty::RefTo { pointee, mutable: false } => self.store.pointee_of(pointee),
+            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+            Ty::AppRef { app, .. } => Some(Ty::App(app)),
+            Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
             Ty::Box(id) if next => self.store.pointee_of(id),
             _ => None,
         }
@@ -49270,7 +49285,67 @@ self.function_item_of(segments)
                         let reads_smart_pointer = !starred_is_box
                             && self.smart_pointer_word(starred.unwrap_or(ty)).is_some();
                         if !reads_smart_pointer {
+                            // A box whose pointee owns something gives the value
+                            // away wherever the box is reached from: the box is a
+                            // local (`*b`), a field of one (`*w.0`, `*o.i.v`), or
+                            // another box's pointee (`**bb`). What decides whether
+                            // the move is this body's is the box's own place — a
+                            // `&mut Box<T>` lends its pointee, it does not hand it
+                            // over — and the parent is the one that deallocates it,
+                            // so a move out of a field must leave the box slot
+                            // saying it owns nothing.
+                            if starred_is_box && self.owns_a_read_value(reads) {
+                                let mut boxed = place.clone();
+                                boxed.projections.pop();
+                                if self.place_behind_ref(&boxed).is_some() {
+                                    // A `match` that takes nothing out of its
+                                    // scrutinee reads the place where it lies, with
+                                    // the same flag the reference reads use;
+                                    // everything else is rustc's E0507 — a box
+                                    // reached through a borrow is the borrower's.
+                                    if self.match_scrutinee {
+                                        self.read_through_scrutinee = true;
+                                    } else {
+                                        let written = self.receiver_text(inner, &boxed);
+                                        self.diags.error(
+                                            Code::MOVE_OUT_OF_REF,
+                                            span,
+                                            format!(
+                                                "cannot move out of `*{written}` which is behind a reference: the borrow promises the storage stays where it is, and a move would empty it"
+                                            ),
+                                        );
+                                        return Err(());
+                                    }
+                                } else if let Some(parent) = self.parent_with_drop(&boxed) {
+                                    self.diags.error(
+                                        Code::MOVE_OUT_OF_DROP,
+                                        span,
+                                        format!(
+                                            "cannot move out of type `{}`, which implements the `Drop` trait",
+                                            self.shown(Ty::Adt(parent))
+                                        ),
+                                    );
+                                    return Err(());
+                                } else {
+                                    // The box is read for its address and its
+                                    // allocation released; what leaves the parent is
+                                    // the box slot, so a sibling field stays usable
+                                    // and the parent's drop steps over this one.
+                                    match boxed.projections.is_empty() {
+                                        true => self.move_out(place.local, expr.span)?,
+                                        false => {
+                                            let written = self.receiver_text(inner, &boxed);
+                                            self.note_field_move(&boxed, &written, span)?;
+                                        }
+                                    }
+                                    return Ok(TExpr { ty, span, kind: TExprKind::BoxTake { place } });
+                                }
+                            }
                             if let [TProjection::Deref] = place.projections.as_slice() {
+                                // A pointee that owns nothing — `Box<P>` of two
+                                // `i64`s — is handled by the same statement: the
+                                // read copies the words and the box is released,
+                                // which is rustc's move to the letter.
                                 if starred_is_box {
                                     self.move_out(place.local, expr.span)?;
                                     return Ok(TExpr { ty, span, kind: TExprKind::BoxTake { place } });
@@ -49284,20 +49359,6 @@ self.function_item_of(segments)
                                     return Err(());
                                 }
                                 self.read_through_scrutinee = true;
-                            }
-                            // A box reached through a field (`*c.v`) or another box
-                            // (`**b`): the box belongs to its own owner, so taking
-                            // the pointee out leaves that owner freeing and dropping
-                            // again. A copy is what this build does instead, and it
-                            // is harmless exactly when the pointee owns nothing —
-                            // `Box<P>` of two `i64`s reads as rustc's move does.
-                            if starred_is_box && self.owns_a_read_value(reads) {
-                                refusal(
-                                    self.diags,
-                                    span,
-                                    "moving a value out of a box reached through a field or another box",
-                                );
-                                return Err(());
                             }
                             // Nothing here can give the value away — an unnamed word
                             // and a `Copy` pointee are handled above — so a pointee
