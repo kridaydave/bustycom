@@ -5879,6 +5879,30 @@ enum LetHead {
     Shadowed(&'static str),
 }
 
+/// What a bare name denotes in a *pattern* position, when the value namespace
+/// holds something under it: the answer is the same in the whole pattern and in
+/// a tuple element, a payload, a struct field or a slice element, so it is
+/// asked in one place ([`Checker::bare_item`]) and acted on in one
+/// ([`Checker::bare_item_pattern`]).
+///
+/// A name that answers none of these is a fresh binding — the parser's own
+/// reading of a single identifier, which is right when nothing shadows it.
+#[derive(Clone, Copy)]
+enum BareItem {
+    /// A unit variant the name reaches — through a `use`, a glob, or the
+    /// prelude's `None` — written bare, and the enum it belongs to with the
+    /// index the alias stands for. The index is what names the variant: the
+    /// alias is not a name the enum declares.
+    UnitVariant { enum_def: DefId, variant: u32 },
+    /// `Some`, `Ok`, `Err`, or a tuple variant under an alias: a name a binding
+    /// may not take at all, which is rustc's `E0530`.
+    TupleVariant,
+    /// A unit struct: the value itself, never a binding.
+    UnitStruct { def: DefId },
+    /// A tuple struct: `E0530`, like a tuple variant.
+    TupleStruct,
+}
+
 impl<'a> Checker<'a> {
     /// A checker for one item's code, with no locals yet: a function's body
     /// declares its parameters next, a constant's initialiser declares none.
@@ -41270,9 +41294,66 @@ self.is_place(base)
         }
     }
 
+    /// What a bare name in a pattern position denotes, when the value namespace
+    /// holds something under it: `None`, a unit variant a `use` brought into
+    /// scope, a unit struct, or one of the tuple forms a binding may not take.
+    ///
+    /// rustc reads a pattern's bare name in the value namespace first, and the
+    /// answer is the same wherever the name is written — the whole pattern, a
+    /// tuple element, a payload, a struct field, a slice element — so it is
+    /// asked here once and acted on in [`bare_item_pattern`](Self::bare_item_pattern).
+    /// Splitting it is how the alias went wrong: the whole-pattern arm asked the
+    /// question, then named the variant by the *alias* rather than by the name
+    /// its enum declares, so `use E::A as Q; match e { Q => … }` was
+    /// `cannot find variant Q in enum E` on a program rustc builds.
+    fn bare_item(&self, name: &str, mutable: bool) -> Option<BareItem> {
+        if let Some((enum_def, variant)) = self.variant_binding_of(name) {
+            let declared = self.res.adt(enum_def).and_then(|adt| adt.variants.get(variant as usize)).cloned();
+            return match declared {
+                Some(variant) if variant.tuple => Some(BareItem::TupleVariant),
+                // A struct variant holds no name in the value namespace —
+                // `use E::C as Y;` reaches the constructor, not a value — so the
+                // parser's reading of a bare name is the right one after all.
+                Some(variant) if variant.named => None,
+                _ => Some(BareItem::UnitVariant { enum_def, variant }),
+            };
+        }
+        // `Some`, `Ok` and `Err` are the prelude's constructors: names every
+        // module has in scope and none binds, so resolution above cannot see
+        // them. A crate that declares one of its own (`fn Some()`) shadows the
+        // prelude and makes the name a binding again.
+        if matches!(name, "Some" | "Ok" | "Err") && self.res.lookup_value(self.store, self.module, name).is_none() {
+            return Some(BareItem::TupleVariant);
+        }
+        // The prelude's `None` is no module's item either. `mut None` is a
+        // binding in this build's reading, and keeps that reading here.
+        if name == "None" && !mutable {
+            let none = self.store.prelude.and_then(|prelude| {
+                self.res
+                    .adt(prelude.option)
+                    .and_then(|adt| adt.variants.iter().position(|variant| variant.name == "None"))
+                    .map(|at| (prelude.option, at as u32))
+            });
+            if let Some((enum_def, variant)) = none {
+                return Some(BareItem::UnitVariant { enum_def, variant });
+            }
+        }
+        let def = self.lookup_type(name)?;
+        let adt = self.res.adt(def)?;
+        if adt.kind != AdtKind::Struct {
+            return None;
+        }
+        match adt.variants.first() {
+            Some(variant) if variant.tuple => Some(BareItem::TupleStruct),
+            Some(variant) if variant.fields.is_empty() => Some(BareItem::UnitStruct { def }),
+            // A named-field struct keeps no value name of its own, so a binding
+            // may take it.
+            _ => None,
+        }
+    }
+
     /// Whether a bare name in a field or element position is a fresh binding, or
-    /// names something the value namespace holds first: `None`, a unit variant a
-    /// `use` brought into scope, a unit struct or a tuple struct.
+    /// names something the value namespace holds first.
     ///
     /// The element fast paths take a name straight to a local, and doing that for
     /// one of these items is wrong in both directions — `match (a, b) { (None,
@@ -41283,26 +41364,92 @@ self.is_place(base)
     /// [`check_pattern`](Self::check_pattern) judges it against the field's own
     /// type the same way it judges a pattern written on its own.
     fn bare_name_is_binding(&self, name: &str, mutable: bool) -> bool {
-        if self.variant_binding_of(name).is_some() {
-            return false;
-        }
-        // `mut None` is a binding in this build's reading of the whole-pattern
-        // arm, and the element path keeps that reading.
-        if name == "None" && !mutable {
-            return false;
-        }
-        let Some(adt) = self.lookup_type(name).and_then(|def| self.res.adt(def)) else {
-            return true;
-        };
-        if adt.kind != AdtKind::Struct {
-            return true;
-        }
-        match adt.variants.first() {
-            // A named-field struct with fields keeps no value name of its own,
-            // so a binding may take it; a tuple struct is `E0530` and a unit
-            // struct is the value itself.
-            Some(variant) => !(variant.tuple || variant.fields.is_empty()),
-            None => true,
+        self.bare_item(name, mutable).is_none()
+    }
+
+    /// A bare name that names an item, read as the pattern it is: the variant
+    /// or unit struct that name denotes, judged against the scrutinee's own
+    /// type, or the `E0530` a tuple form earns where a binding would take it.
+    fn bare_item_pattern(
+        &mut self,
+        name: &str,
+        item: BareItem,
+        scrutinee_ty: Ty,
+        whole_ty: Ty,
+        scrutinee_local: LocalId,
+        mode: BindMode,
+        known_len: Option<u64>,
+        span: Span,
+    ) -> Result<TPat, ()> {
+        match item {
+            BareItem::UnitVariant { enum_def, variant } => {
+                // The variant's enum has to be the scrutinee's, and a name that
+                // resolves to a variant of another one is a mismatch rather than
+                // a new binding. This build's `Option<T>` and `Option<&T>` are
+                // shapes of their own rather than an `Adt`, and the prelude's
+                // option is the enum they are.
+                let scrutinee_enum = match self.decompose(scrutinee_ty) {
+                    Some((def, _)) => Some(def),
+                    None if self.option_elem(scrutinee_ty).is_some() => self.store.prelude.map(|prelude| prelude.option),
+                    None => None,
+                };
+                if scrutinee_enum != Some(enum_def) {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        span,
+                        format!("mismatched types: `{name}` is interpreted as a unit variant, not a new binding"),
+                    );
+                    return Err(());
+                }
+                // The enum declares the variant under a name of its own, and the
+                // pattern names that variant: the alias the program wrote is not
+                // a name `variant_of` knows.
+                let Some(declared) = self
+                    .res
+                    .adt(enum_def)
+                    .and_then(|adt| adt.variants.get(variant as usize))
+                    .map(|variant| variant.name.clone())
+                else {
+                    return Err(());
+                };
+                let written = PatTree::Variant {
+                    path: vec![declared],
+                    path_span: span,
+                    args: Vec::new(),
+                    parens: false,
+                    rest: None,
+                };
+                self.check_pattern(&written, scrutinee_ty, whole_ty, scrutinee_local, mode, known_len)
+            }
+            BareItem::TupleVariant => {
+                self.diags.error(
+                    Code::SHADOWED_STRUCT,
+                    span,
+                    format!("match bindings cannot shadow tuple variants: `{name}` already names one"),
+                );
+                Err(())
+            }
+            BareItem::TupleStruct => {
+                self.diags.error(
+                    Code::SHADOWED_STRUCT,
+                    span,
+                    format!("match bindings cannot shadow tuple structs: `{name}` already names one"),
+                );
+                Err(())
+            }
+            // Against the unit struct it names it covers everything the
+            // scrutinee can be; against any other type it is a mismatch.
+            BareItem::UnitStruct { def } => {
+                if matches!(self.representative(scrutinee_ty), Ty::Adt(scrutinee) if scrutinee == def) {
+                    return Ok(TPat::Wild);
+                }
+                self.diags.error(
+                    Code::TYPE_MISMATCH,
+                    span,
+                    format!("mismatched types: `{name}` is interpreted as a unit struct, not a new binding"),
+                );
+                Err(())
+            }
         }
     }
 
@@ -41506,55 +41653,23 @@ self.is_place(base)
                     refusal(self.diags, *span, "a `ref` binding of the whole matched value (`ref y =>`), not of a payload");
                     return Err(());
                 }
-                // `None` against this build's `Option` names its empty tag: the
-                // parser reads a bare path as a binding, and rustc's answer is a
-                // pattern rather than a shadowing binding. `Option<&T>` is an
-                // option too, and read as a binding it would cover every value —
-                // so this question goes through `option_elem`, which knows both
-                // shapes.
-                if name == "None" && self.option_elem(scrutinee_ty).is_some() && !*mutable {
-                    return Ok(TPat::OptionNone);
-                }
-                // A bare name a `use` bound to an enum's variant — one named by
-                // `use a::E::V;` or brought in by a glob — is that variant and not a
-                // binding: rustc reads the name in the value namespace first, which
-                // is why E0170 below is about a name that does *not* resolve to one.
-                // The variant's own enum has to be the scrutinee's, and a name that
-                // is not is a mismatch rather than a new binding, the same reading
-                // rustc gives the unit struct below.
-                if let Some((variant_enum, _)) = self.variant_binding_of(name) {
-                    let same_enum =
-                        matches!(self.decompose(scrutinee_ty), Some((def, _)) if def == variant_enum);
-                    if !same_enum {
-                        self.diags.error(
-                            Code::TYPE_MISMATCH,
-                            *span,
-                            format!("mismatched types: `{name}` is interpreted as a unit variant, not a new binding"),
-                        );
-                        return Err(());
-                    }
-                    let variant = PatTree::Variant {
-                        path: vec![name.clone()],
-                        path_span: *span,
-                        args: Vec::new(),
-                        parens: false,
-                        rest: None,
-                    };
-                    return self.check_pattern(&variant, scrutinee_ty, whole_ty, scrutinee_local, mode, known_len);
-                }
-                // A bare `None` over anything but an `Option` is still that unit
-                // variant — every module has it in scope through the prelude — and
-                // no value of the scrutinee's type is it: rustc's `E0308` rather
-                // than a binding that quietly takes the name. `None` is not in the
-                // resolution table above (it is not a variant any module bound),
-                // which is why the `Option` case is answered here by hand.
-                if name == "None" && !*mutable {
-                    self.diags.error(
-                        Code::TYPE_MISMATCH,
+                // A bare name that names an item is that item and not a binding:
+                // rustc reads the name in the value namespace first, which is why
+                // E0170 below is about a name that resolves to *no* item. The
+                // question is the same one a field or an element asks, and the
+                // answer is the same one — asked by `bare_item` and acted on by
+                // `bare_item_pattern`, whichever position the name was written in.
+                if let Some(item) = self.bare_item(name, *mutable) {
+                    return self.bare_item_pattern(
+                        name,
+                        item,
+                        scrutinee_ty,
+                        whole_ty,
+                        scrutinee_local,
+                        mode,
+                        known_len,
                         *span,
-                        "mismatched types: `None` is interpreted as a unit variant, not a new binding".to_owned(),
                     );
-                    return Err(());
                 }
                 // A binding named the same as a variant of the matched type covers
                 // every value and swallows the arms after it, which is a program
@@ -41568,44 +41683,6 @@ self.is_place(base)
                             format!(
                                 "pattern binding `{name}` is named the same as one of the variants of the type `{}`",
                                 self.res.adt_name(def).unwrap_or("this type")
-                            ),
-                        );
-                        return Err(());
-                    }
-                }
-                // A bare name that is a unit struct is that value, not a binding:
-                // against the unit struct it names it covers everything the
-                // scrutinee can be, and against any other type it is a mismatch.
-                // A tuple struct holds the same name in the value namespace, so a
-                // binding may not take it (rustc's E0530); an enum and a
-                // named-field struct keep no value name and a binding with that
-                // name is just a binding.
-                if let Some(named) = self.lookup_type(name) {
-                    let adt = self.res.adt(named);
-                    // Only a tuple struct holds its name in the value namespace
-                    // (`struct P;` and an enum are types alone, and a binding may
-                    // take their name), which is what rustc's E0530 is about.
-                    let tuple_struct = adt.as_ref().is_some_and(|adt| adt.kind == AdtKind::Struct && adt.variants[0].tuple);
-                    if tuple_struct {
-                        self.diags.error(
-                            Code::SHADOWED_STRUCT,
-                            *span,
-                            format!("match bindings cannot shadow tuple structs: `{name}` already names one"),
-                        );
-                        return Err(());
-                    }
-                    let unit_struct = adt.as_ref().is_some_and(|adt| {
-                        adt.kind == AdtKind::Struct && !adt.variants[0].tuple && adt.variants[0].fields.is_empty()
-                    });
-                    if unit_struct {
-                        if matches!(self.representative(scrutinee_ty), Ty::Adt(def) if def == named) {
-                            return Ok(TPat::Wild);
-                        }
-                        self.diags.error(
-                            Code::TYPE_MISMATCH,
-                            *span,
-                            format!(
-                                "mismatched types: `{name}` is interpreted as a unit struct, not a new binding"
                             ),
                         );
                         return Err(());
@@ -41894,16 +41971,16 @@ self.is_place(base)
                                 ((self.locals.len() - 1) as LocalId, held != BindMode::Value, false)
                             }
                             PatTree::Binding { name, mutable, by_ref: written, span } => {
-                                // `Some(None)` one level in: a bare `None` against
-                                // an option payload is its empty tag, not a
-                                // binding that happens to be called `None` — the
-                                // same reading the whole-pattern case gives it.
-                                // Bound as a name it would match every `Some`.
-                                if written.is_none()
-                                    && !*mutable
-                                    && name == "None"
-                                    && self.option_elem(payload).is_some()
-                                {
+                                // A payload naming an item is that item's
+                                // pattern, not a binding — `Some(None)` one level
+                                // in, a unit struct, a variant under an alias —
+                                // and the question is the one every other
+                                // position asks, through the same classifier.
+                                // Bound as a name it matched every `Some`: over a
+                                // `Some(E::B)` against `Some(N)` with `N` naming
+                                // `E::A` this build took the arm and printed its
+                                // value where rustc prints the fallthrough's.
+                                if written.is_none() && self.bare_item(name, *mutable).is_some() {
                                     return self.some_nested_pattern(&args[0], payload, mode, *path_span).ok_or(());
                                 }
                                 let (ty, held) = self.some_payload_binding(payload, mode, *written, *mutable, *span).ok_or(())?;
@@ -41927,8 +42004,17 @@ self.is_place(base)
                             // and this build's lowering binds as it walks, so a rejected `(s, 7)`
                             // leaves `s` holding a value the arm after it needs. The shapes it can
                             // answer are the ones that bind nothing to lose.
+                            // An element that names an item — a unit struct, a
+                            // variant under an alias — is not one of the names
+                            // this fast path may take to a local, so the tuple
+                            // falls through to the nested walk, which asks the
+                            // same classifier of every position.
                             PatTree::Tuple { elems, span: tuple_span }
-                                if elems.iter().all(|elem| matches!(elem, PatTree::Wild | PatTree::Binding { .. })) =>
+                                if elems.iter().all(|elem| match elem {
+                                    PatTree::Wild => true,
+                                    PatTree::Binding { name, mutable, .. } => self.bare_name_is_binding(name, *mutable),
+                                    _ => false,
+                                }) =>
                             {
                                 // `Some((a, b))`: the payload local holds the
                                 // tuple itself (nameless, like `Some(_)`), and
