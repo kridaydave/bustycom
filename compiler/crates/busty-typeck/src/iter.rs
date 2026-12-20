@@ -59,9 +59,9 @@ const ADAPTERS: [&str; 14] = [
     "flatten", "peekable",
 ];
 /// The calls that end a sequence with a value.
-const CONSUMERS: [&str; 16] = [
-    "collect", "count", "sum", "for_each", "last", "next", "nth", "find", "fold", "any", "all", "position", "product",
-    "peek", "max", "min",
+const CONSUMERS: [&str; 17] = [
+    "collect", "count", "sum", "for_each", "last", "next", "nth", "find", "find_map", "fold", "any", "all", "position",
+    "product", "peek", "max", "min",
 ];
 
 /// Where a chain's elements come from.
@@ -380,6 +380,9 @@ enum Ask {
     Next,
     /// Remember the first one the closure answers `true` for, and stop.
     Find(TExpr),
+    /// Call this closure with it and stop at the first `Some` it answers: the
+    /// payload that option carries is what the walk hands on.
+    FindMap(TExpr, ElemTy),
     /// Carry a value through every item: `fold(init, f)` calls `f(acc, item)`.
     Fold { init: TExpr, f: TExpr },
     /// Whether any item passes the closure's test, stopping at the first that does.
@@ -441,6 +444,9 @@ enum Terminal {
     Last { r: LocalId },
     Next { r: LocalId },
     Find { r: LocalId, f: LocalId, f_ty: Ty },
+    /// `find_map`: the answer the walk starts at (`None`), the closure, and the
+    /// element the closure's `Some` payload carries.
+    FindMap { r: LocalId, f: LocalId, f_ty: Ty, to: ElemTy },
     /// The accumulator `fold` carries, and the closure that steps it.
     Fold { acc: LocalId, f: LocalId, f_ty: Ty },
     /// The answer `any`/`all` starts at and the closure that can turn it over.
@@ -1914,34 +1920,23 @@ match name.as_str() {
                 let want = FnSig { unsafety: false, params: vec![item], ret: self.fresh_generic(span) };
                 let (f, ret) = self.iter_closure(&args[0], &want, None, span)?;
                 // What the chain hands on is `B`, the payload of the closure's
-                // answer. An owned payload is the element a `Ty::Option` carries; a
-                // reference payload — `Option<&char>` from
-                // `|(c, v)| if *v { Some(c) } else { None }` over an `iter()`'s
-                // `&(char, bool)` — is the niche'd `Ty::OptRef`, and there the
-                // payload *is* the reference the closure answered. Reading it as the
-                // pointee by value would lay down `Vec<char>` where the position
-                // names `Vec<&char>` (the reason `map`'s arm keeps a reference
-                // answer), and the word is a reference, not a tag with one beside it.
-                let to = match self.representative(ret) {
-                    Ty::Option { elem } => elem,
-                    Ty::OptRef { elem, mutable, raw } => {
-                        let payload = Ty::optref_payload(elem, mutable, raw);
-                        match ElemTy::of(self.store, payload) {
-                            Some(elem) => elem,
-                            None => {
-                                refusal(
-                                    self.diags,
-                                    span,
-                                    &format!(
-                                        "a `filter_map` whose closure answers `{}`: the item of a chain is held in a vector, whose element is a number, a `bool`, a `char` or a struct",
-                                        self.shown(ret)
-                                    ),
-                                );
-                                return Err(());
-                            }
-                        }
+                // answer — the reading `find_map`'s terminal asks for too, so it is
+                // `option_item`'s to answer. The refusal it owes is the step's: this
+                // one's item becomes an element of the vector the walk builds.
+                let to = match self.option_item(ret) {
+                    Some(Ok(elem)) => elem,
+                    Some(Err(())) => {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "a `filter_map` whose closure answers `{}`: the item of a chain is held in a vector, whose element is a number, a `bool`, a `char` or a struct",
+                                self.shown(ret)
+                            ),
+                        );
+                        return Err(());
                     }
-                    _ => {
+                    None => {
                         refusal(
                             self.diags,
                             span,
@@ -2311,6 +2306,28 @@ match name.as_str() {
                 (Ty::OptRef { elem: behind, mutable, raw: false }, behind)
             }
             None => (Ty::Option { elem: item }, item),
+        }
+    }
+
+    /// The element the `Some` of an option a closure answered carries — `B` in
+    /// `Option<B>`. It is the one question `filter_map`'s step and `find_map`'s
+    /// terminal both ask of a closure's answer, so it is asked in one place.
+    ///
+    /// `None` says the answer is not an option at all, and `Some(Err(()))` says the
+    /// payload is not an element this build can hold; each caller refuses in its
+    /// own words, because what a `None` means is the step's or the terminal's.
+    fn option_item(&mut self, answer: Ty) -> Option<Result<ElemTy, ()>> {
+        match self.representative(answer) {
+            // An owned payload is the element a `Ty::Option` carries; a reference
+            // payload — `Option<&char>` from `|(c, v)| if *v { Some(c) } else {
+            // None }` over an `iter()`'s `&(char, bool)` — is the niche'd
+            // `Ty::OptRef`, and there the payload *is* the reference the closure
+            // answered. Reading it as the pointee by value would lay down
+            // `Vec<char>` where the position names `Vec<&char>`, and the word is a
+            // reference, not a tag with one beside it.
+            Ty::Option { elem } => Some(Ok(elem)),
+            Ty::OptRef { elem, mutable, raw } => Some(ElemTy::of(self.store, Ty::optref_payload(elem, mutable, raw)).ok_or(())),
+            _ => None,
         }
     }
 
@@ -2690,6 +2707,68 @@ match name.as_str() {
                 };
                 let (f, _) = self.iter_closure(&args[0], &want, None, span)?;
                 self.chain_block(chain, Ask::Find(f), span, expected)
+            }
+            "find_map" => {
+                if args.len() != 1 {
+                    self.diags.error(
+                        Code::WRONG_ARG_COUNT,
+                        span,
+                        format!("this method takes 1 argument but {} were supplied", args.len()),
+                    );
+                    return Err(());
+                }
+                // rustc: `find_map<B, F>(self, f: F) where F: FnMut(Self::Item)
+                // -> Option<B>`. The item reaches the closure by value, as
+                // `filter_map`'s does — not through the borrow `find`'s takes — and
+                // the first `Some` it answers ends the walk with that payload:
+                // `filter_map`'s closure at `find`'s terminal.
+                let want = FnSig { unsafety: false, params: vec![chain.elem().ty(self.store)], ret: self.fresh_generic(span) };
+                // A position that writes the answer — `let r: Option<u32> = …` —
+                // settles `B` the way rustc reads it, so the closure's body is
+                // checked against it and `Some(9)` there is a `u32` rather than
+                // rustc's fallback `i32`.
+                let written = expected.map(|ty| self.representative(ty)).filter(|ty| matches!(ty, Ty::Option { .. } | Ty::OptRef { .. }));
+                let (f, ret) = self.iter_closure(&args[0], &want, written, span)?;
+                let answer = match self.representative(ret) {
+                    Ty::Option { .. } | Ty::OptRef { .. } => ret,
+                    _ => match written {
+                        Some(written) => written,
+                        // Nothing here names `B`, so rustc's own answer to a closure
+                        // that hands a value where the signature wants `Option<B>`:
+                        // `E0308`, against the `Option<_>` the position wrote.
+                        None => {
+                            self.diags.error(
+                                Code::TYPE_MISMATCH,
+                                span,
+                                format!("mismatched types: expected `Option<_>`, found `{}`", self.shown(ret)),
+                            );
+                            return Err(());
+                        }
+                    },
+                };
+                let to = match self.option_item(answer) {
+                    Some(Ok(elem)) => self.settle_elem(elem),
+                    Some(Err(())) => {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "a `find_map` whose payload this build has no element for (`{}`): a chain's `Option` holds a number, a `bool`, a `char`, text, a struct, a reference or a container",
+                                self.shown(answer)
+                            ),
+                        );
+                        return Err(());
+                    }
+                    None => {
+                        self.diags.error(
+                            Code::TYPE_MISMATCH,
+                            span,
+                            format!("mismatched types: expected `Option<_>`, found `{}`", self.shown(answer)),
+                        );
+                        return Err(());
+                    }
+                };
+                self.chain_block(chain, Ask::FindMap(f, to), span, expected)
             }
             "next" => {
                 self.iter_no_args(args, span)?;
@@ -3205,6 +3284,19 @@ match name.as_str() {
                 block.push(TStmt::Let { local: r, init: Some(none) });
                 (Terminal::Find { r, f: local, f_ty }, option)
             }
+            Ask::FindMap(f, to) => {
+                // The answer is the option itself, not an option wrapped around the
+                // item: `B` is the closure's to name, and `find`'s `Option<Item>` is
+                // the same declaration over a payload the walk decided.
+                let f_ty = f.ty;
+                let local = self.mint(f_ty, true, span);
+                block.push(TStmt::Let { local, init: Some(f) });
+                let (option, elem) = self.option_of(to);
+                let r = self.mint(option, true, span);
+                let none = TExpr { ty: option, span, kind: TExprKind::None { elem } };
+                block.push(TStmt::Let { local: r, init: Some(none) });
+                (Terminal::FindMap { r, f: local, f_ty, to }, option)
+            }
             Ask::Last | Ask::Next => {
                 let (option, elem) = self.option_of(item);
                 let r = self.mint(option, true, span);
@@ -3275,7 +3367,11 @@ match name.as_str() {
                     Terminal::Count { n } => *n,
                     Terminal::Sum { acc } | Terminal::Product { acc } => *acc,
                     Terminal::Fold { acc, .. } => *acc,
-                    Terminal::Last { r } | Terminal::Next { r } | Terminal::Find { r, .. } | Terminal::Best { r, .. } => *r,
+                    Terminal::Last { r }
+                    | Terminal::Next { r }
+                    | Terminal::Find { r, .. }
+                    | Terminal::FindMap { r, .. }
+                    | Terminal::Best { r, .. } => *r,
                     Terminal::Any { r, .. } | Terminal::All { r, .. } | Terminal::Position { r, .. } => *r,
                     Terminal::ForEach { .. } => unreachable!("a `for_each` has no value"),
                 };
@@ -3874,6 +3970,23 @@ match name.as_str() {
                     false,
                     span,
                 ));
+            }
+            // `find_map`: the closure's `Some` is the answer itself, so the walk ends
+            // where `filter_map` would hand its item on and `find` would wrap one —
+            // the payload goes back into the option the block's answer starts at.
+            // `let Some(y) = f(x) else { continue }` is the shape `filter_map` and
+            // `while let Some(item) = it.next()` already lower.
+            Terminal::FindMap { r, f, f_ty, to } => {
+                let (option, _) = self.option_of(*to);
+                let called = call(read(*f, *f_ty, span), self.closure_item(*f_ty, cur, cur_ty, span), option, span);
+                let y = self.mint(to.ty(self.store), false, span);
+                body.push(TStmt::LetPat {
+                    pattern: TPat::OptionSome { local: y, by_ref: false, binds: true },
+                    init: called,
+                    otherwise: Some(diverging(TExprKind::Continue { label: None }, span)),
+                });
+                body.push(assign(*r, self.some_of(read(y, to.ty(self.store), span), *to, span), span));
+                body.push(TStmt::Expr(diverging(TExprKind::Break { label: None }, span)));
             }
             // `fold`: the accumulator is stepped by the closure, which rustc hands
             // the accumulator and the item in that order.

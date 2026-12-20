@@ -1005,33 +1005,52 @@ impl<'a> Parser<'a> {
             return Ok(ExprTree { span, kind: ExprKind::Unary(UnOp::Deref, Box::new(inner)) });
         }
         if self.at_punct("&") {
+            let lo = self.tokens[start].lo;
             self.bump();
-            // `&raw const place` / `&raw mut place`: rustc's raw borrow. It is a
-            // distinct form from `&place` — the address without a reference in
-            // between — so it is read as the tree `ptr::addr_of!` builds rather
-            // than as a borrow of a place named `raw`.
-            if self.at_kw("raw") {
-                let after = self.tokens.get(self.pos + 1).filter(|next| next.kind == Kind::Ident).map(|next| self.text(*next).to_owned());
-                if after.as_deref() == Some("const") || after.as_deref() == Some("mut") {
-                    self.bump();
-                    let mutable = self.eat_kw("mut");
-                    if !mutable && !self.eat_kw("const") {
-                        return Err(Refusal {
-                            span: self.span_from(start),
-                            message: "`&raw` without `const` or `mut`".to_owned(),
-                        });
-                    }
-                    let inner = self.unary()?;
-                    let span = self.span_from(start);
-                    return Ok(ExprTree { span, kind: ExprKind::AddrOfRaw { mutable, inner: Box::new(inner) } });
-                }
-            }
-            let mutable = self.eat_kw("mut");
-            let inner = self.unary()?;
-            let span = self.span_from(start);
-            return Ok(ExprTree { span, kind: ExprKind::Ref { mutable, inner: Box::new(inner) } });
+            return self.borrow(lo);
+        }
+        if self.at_punct("&&") {
+            // `&&place` is two borrows, not the `&&` operator: in prefix position
+            // rustc's parser splits the token, so `&&b` is `&(&b)` and `&&mut x`
+            // is `&(&mut x)`. Reading the token as no expression at all refused
+            // every program that wrote one — `println!("{}", &&b)` was "expected
+            // an expression, found `&&`" — and the type arm below has split the
+            // same token for the same reason.
+            let amp = self.bump();
+            let inner = self.borrow(amp.lo + 1)?;
+            let span = self.span_between(amp.lo, inner.span.hi());
+            return Ok(ExprTree { span, kind: ExprKind::Ref { mutable: false, inner: Box::new(inner) } });
         }
         self.postfix()
+    }
+
+    /// The borrow the `&` at byte `lo` opens, its token already consumed:
+    /// `&place`, `&mut place`, or the raw `&raw const place`. `lo` is the `&`
+    /// itself — one byte into a `&&`, for the second of the two borrows — and it
+    /// is where the refusal for a `&raw` with neither mode points.
+    fn borrow(&mut self, lo: u32) -> Result<ExprTree, Refusal> {
+        // `&raw const place` / `&raw mut place`: rustc's raw borrow. It is a
+        // distinct form from `&place` — the address without a reference in
+        // between — so it is read as the tree `ptr::addr_of!` builds rather than
+        // as a borrow of a place named `raw`.
+        if self.at_kw("raw") {
+            let after = self.tokens.get(self.pos + 1).filter(|next| next.kind == Kind::Ident).map(|next| self.text(*next).to_owned());
+            if after.as_deref() == Some("const") || after.as_deref() == Some("mut") {
+                self.bump();
+                let mutable = self.eat_kw("mut");
+                if !mutable && !self.eat_kw("const") {
+                    let hi = self.tokens[self.pos.saturating_sub(1)].hi;
+                    return Err(Refusal { span: self.span_between(lo, hi), message: "`&raw` without `const` or `mut`".to_owned() });
+                }
+                let inner = self.unary()?;
+                let span = self.span_between(lo, inner.span.hi());
+                return Ok(ExprTree { span, kind: ExprKind::AddrOfRaw { mutable, inner: Box::new(inner) } });
+            }
+        }
+        let mutable = self.eat_kw("mut");
+        let inner = self.unary()?;
+        let span = self.span_between(lo, inner.span.hi());
+        Ok(ExprTree { span, kind: ExprKind::Ref { mutable, inner: Box::new(inner) } })
     }
 
     fn postfix(&mut self) -> Result<ExprTree, Refusal> {
