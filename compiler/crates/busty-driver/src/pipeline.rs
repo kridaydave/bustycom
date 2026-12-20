@@ -11179,6 +11179,9 @@ fn carry_generic_bodies(
             withhold(&mut file, "the borrow checker refuses it with its parameters open", &path);
             continue;
         }
+        // A run-time check's place is `<file>:<line>:<col>`, which only this phase
+        // can spell: the library's own line map is here and gone everywhere else.
+        s.resolve_panic_sites(&mut mir);
         let spell = |def: DefId| resolution.declared_path(&s.store, def);
         match crate::carry::encode_body(&mir, &path, &spell, &s.store, resolution) {
             Ok(body) => match crate::carry::fits_cap(&body) {

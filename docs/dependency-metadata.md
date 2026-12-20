@@ -628,6 +628,7 @@ local   <ty>                      # one per local, parameters first
 block   <index>                   # opens a block; blocks are in index order
 copy    <to> <from>               # a whole-local assignment
 bound   <to> <self> <trait> <method> <self_ty> <autoref> <args,...>
+panic   <to> <file>:<line>:<col> <hex message>   # a call that does not return
 goto    <bb>                      # the block control continues at
 switch  <cond> <then> <else>      # a two-way branch on a local
 return  copy <from> | -           # leaves the frame
@@ -656,6 +657,12 @@ for `&{type parameter}`.
 
 `BUSTYBODY1` carried only `copy` and `return`, so a body whose only statement was a
 bound method call was withheld; `BUSTYBODY2` is the first format that carries one.
+
+`panic` is a statement that ends the process instead of returning: the library's
+message, byte for byte in hex, and the place its own driver resolved for the
+statement. The place cannot be reconstructed here — it is a fact about the library's
+source — so it crosses with the body, and a frame a dependent prints names the line
+the library wrote rather than a null pointer.
 
 Everything else — an arithmetic step, a field or an index, a borrow that is not a
 bound call's receiver, a drop, a closure, a call to an item that is not a declared

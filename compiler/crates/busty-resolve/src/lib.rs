@@ -991,6 +991,9 @@ pub enum ImportedOp {
     /// crate's parameter positions, and `autoref` the borrow the declaration's
     /// `self` asks for.
     BoundCall { to: u32, self_local: u32, trait_def: DefId, method: String, self_ty: Ty, autoref: Option<bool>, args: Vec<u32> },
+    /// `to = panic!(<message>)`, with the place the declaring crate's driver
+    /// resolved for the statement: `<file>:<line>:<col>`, which the frame prints.
+    Panic { to: u32, at: String, message: String },
 }
 
 /// One instantiation: the clone a template produced for a tuple of arguments.
@@ -2219,6 +2222,9 @@ impl Resolution {
             match op {
                 busty_meta::BodyOp::Copy { to, from } => ops.push(ImportedOp::Copy { to: *to, from: *from }),
                 busty_meta::BodyOp::Move { to, from } => ops.push(ImportedOp::Move { to: *to, from: *from }),
+                busty_meta::BodyOp::Panic { to, at, message } => {
+                    ops.push(ImportedOp::Panic { to: *to, at: at.clone(), message: message.clone() })
+                }
                 busty_meta::BodyOp::BoundCall { to, self_local, trait_path, method, self_ty, autoref, args } => {
                     // The trait is named the way the image names one in its own
                     // `trait-impl` and `trait-method` rows, so it resolves from the
@@ -2248,7 +2254,9 @@ impl Resolution {
             busty_meta::BodyTerm::Return(Some(busty_meta::BodyOp::Copy { from, .. } | busty_meta::BodyOp::Move { from, .. })) => {
                 ImportedTerm::Return(Some(*from))
             }
-            busty_meta::BodyTerm::Return(Some(busty_meta::BodyOp::BoundCall { .. })) => return false,
+            busty_meta::BodyTerm::Return(Some(busty_meta::BodyOp::BoundCall { .. } | busty_meta::BodyOp::Panic { .. })) => {
+                return false
+            }
             busty_meta::BodyTerm::Goto(bb) => ImportedTerm::Goto(*bb),
             busty_meta::BodyTerm::Switch { cond, then_bb, else_bb } => {
                 ImportedTerm::Switch { cond: *cond, then_bb: *then_bb, else_bb: *else_bb }
