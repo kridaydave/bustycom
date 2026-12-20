@@ -21891,19 +21891,16 @@ self.is_place(base)
             }
             _ => return Ok(None),
         };
-        let mut found: Option<(DefId, u32, busty_resolve::TraitMethod)> = None;
-        let mut declaring = 0usize;
-        for bound in bounds {
-            let Some(declared) = self.res.trait_of(bound) else { continue };
-            let Some(slot) = declared.methods.iter().position(|method| method.name == name) else { continue };
-            let Some(method) = self.res.trait_method(bound, slot as u32).cloned() else { continue };
-            declaring += 1;
-            found = Some((bound, slot as u32, method));
-        }
-        if declaring != 1 {
-            return Ok(None);
-        }
-        let (trait_def, slot, method) = found.expect("one declaring bound");
+        // The nearest trait that declares `name` — the bound itself before any of
+        // its supertraits, because `X: Float` where `Float: Num` and both declare
+        // `v` calls `Float::v`. A by-value method reached only through a supertrait
+        // is the shape `zmij`'s `F: Float`/`Sealed::is_nonfinite(self)` is written
+        // in, and the vtable's flattened walk drops it: that walk answers a `dyn`
+        // dispatch, where a `self` method is not on the table at all.
+        let (trait_def, slot, method) = match self.res.nearest_declared_method(&bounds, name) {
+            busty_resolve::NearestDeclared::One(trait_def, slot, method) => (trait_def, slot, method),
+            busty_resolve::NearestDeclared::Several | busty_resolve::NearestDeclared::None => return Ok(None),
+        };
         // The receiver the declaration wrote decides how the value is handed over.
         let autoref = match method.receiver {
             Some(busty_syntax::ReceiverKind::Value) => {

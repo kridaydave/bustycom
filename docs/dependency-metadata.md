@@ -645,6 +645,13 @@ for `&{type parameter}`.
 `BUSTYBODY1` carried only `copy` and `return`, so a body whose only statement was a
 bound method call was withheld; `BUSTYBODY2` is the first format that carries one.
 
+The trait a bound names is found by walking the bound **and its supertraits**
+against the declared-method table, never the `dyn` table's flattening: that walk
+drops a method taken by value, which is the shape `zmij`'s `F: Float` /
+`Sealed::is_nonfinite(self)` is written in. Two traits in the closure declaring one
+name is rustc's `E0034` and abstains rather than choosing — `X: Pub` where
+`Pub: Base` and both declare `v` is refused by rustc, so it is not answered here.
+
 Everything else — an arithmetic step, a field or an index, a borrow that is not a
 bound call's receiver, a drop, a second block, a closure — is **withheld**, never
 dropped: a body that lost a

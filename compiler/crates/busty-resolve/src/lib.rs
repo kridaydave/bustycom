@@ -976,6 +976,16 @@ pub enum ImportedOp {
     BoundCall { to: u32, self_local: u32, trait_def: DefId, method: String, self_ty: Ty, autoref: Option<bool>, args: Vec<u32> },
 }
 
+/// What a bound set promises for one method name.
+pub enum NearestDeclared {
+    /// The one trait that declares it, with the method's slot in that trait's own
+    /// table and the declaration as written.
+    One(DefId, u32, TraitMethod),
+    /// Two traits at the same distance declare it: rustc's `E0034`, never a choice.
+    Several,
+    None,
+}
+
 /// One instantiation: the clone a template produced for a tuple of arguments.
 #[derive(Clone, Debug)]
 pub struct InstRow {
@@ -5167,6 +5177,58 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             }
         }
         found
+    }
+
+    /// The method `name` a **bound set** promises, by the nearest trait that
+    /// declares it: each bound itself first, then each bound's supertraits.
+    ///
+    /// This is the lookup a call on a type parameter makes, and it is deliberately
+    /// not the impl walk: `fn f<T: A>(x: T)`'s `x.m()` is `A::m` whatever impls the
+    /// crate holds, and an answer taken from an impl is right only until a second
+    /// one is written.
+    ///
+    /// The walk counts every trait that declares it, supertraits included, and
+    /// answers only when exactly one does: rustc has no nearer-bound rule — `X: Pub`
+    /// where `Pub: Base` and both declare `v` is `E0034`, measured — so a second
+    /// declaring trait is [`NearestDeclared::Several`] rather than a choice.
+    ///
+    /// The `dyn` table's flattening (`vtable_slot`) is not this lookup: it drops a
+    /// method taken by value, which is the one shape `zmij`'s `F: Float` /
+    /// `Sealed::is_nonfinite(self)` is written in.
+    pub fn nearest_declared_method(&self, bounds: &[DefId], name: &str) -> NearestDeclared {
+        let mut found: Option<(DefId, u32, TraitMethod)> = None;
+        let mut several = false;
+        let mut visited: Vec<DefId> = Vec::new();
+        let mut level: Vec<DefId> = bounds.to_vec();
+        while !level.is_empty() {
+            let mut next: Vec<DefId> = Vec::new();
+            for bound in level {
+                if visited.contains(&bound) {
+                    continue;
+                }
+                visited.push(bound);
+                let Some(declared) = self.trait_of(bound) else { continue };
+                if let Some(slot) = declared.methods.iter().position(|method| method.name == name) {
+                    match found {
+                        // One trait reached twice — a diamond — is one answer.
+                        Some((already, _, _)) if already == bound => {}
+                        Some(_) => several = true,
+                        None => found = Some((bound, slot as u32, declared.methods[slot].clone())),
+                    }
+                }
+                for above in &declared.supertraits {
+                    next.push(above.def);
+                }
+            }
+            if several {
+                return NearestDeclared::Several;
+            }
+            level = next;
+        }
+        match found {
+            Some((trait_def, slot, method)) => NearestDeclared::One(trait_def, slot, method),
+            None => NearestDeclared::None,
+        }
     }
 
     /// Whether a trait is in scope where a call is written, which is what makes its

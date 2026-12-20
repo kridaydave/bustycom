@@ -140,3 +140,54 @@ fn a_parameter_without_the_bound_still_refuses() {
         "and the body is not carried: {text}"
     );
 }
+
+/// A method declared on a **supertrait**, taken **by value**, is the bound's too:
+/// `F: Float` where `Float: Sealed` and `Sealed::is_nonfinite(self)` is `zmij`'s
+/// `Buffer::format` written out. The `dyn` table's flattened walk drops a method
+/// taken by value — a `self` method is not on a vtable at all — so this shape was
+/// the one the first rule could not reach, and the evidence that it now can is a
+/// carried body whose record names the *supertrait* and a by-value receiver.
+#[test]
+fn a_supertrait_method_taken_by_value_is_its_declared_bound() {
+    let text = side_body(
+        "supertrait-value",
+        "pub trait Base { fn m(self) -> u8; }\n\
+         pub trait Pub: Base {}\n\
+         impl Base for u8 { fn m(self) -> u8 { self + 1 } }\n\
+         impl Pub for u8 {}\n\
+         pub fn f<X: Pub>(x: X) -> u8 { x.m() }\n",
+    );
+    let carried = text
+        .lines()
+        .find(|line| line.starts_with("bound\t"))
+        .unwrap_or_else(|| panic!("the body is carried with the call the bound answered: {text}"));
+    assert!(carried.contains("Base"), "the record names the trait that declares the method: {carried}");
+    assert!(carried.contains("\tm\t"), "and the method: {carried}");
+    assert!(carried.ends_with("\t-\t"), "a by-value receiver is handed over as it stands: {carried}");
+    assert!(text.contains("body\tf\t"), "and the body is carried rather than withheld: {text}");
+}
+
+/// Two traits in one bound's closure declaring the same name is rustc's `E0034`,
+/// and it is **abstained** rather than decided by distance: the walk counts every
+/// declaring trait, so the call falls back to the ordinary lookup instead of
+/// answering with whichever trait the walk met first.
+#[test]
+fn a_second_declaring_trait_in_the_closure_abstains() {
+    let text = side_body(
+        "supertrait-ambiguous",
+        "pub trait Base { fn v(&self) -> u8; }\n\
+         pub trait Pub: Base { fn v(&self) -> u8; }\n\
+         impl Base for u8 { fn v(&self) -> u8 { 1 } }\n\
+         impl Pub for u8 { fn v(&self) -> u8 { 2 } }\n\
+         pub fn f<X: Pub>(x: X) -> u8 { x.v() }\n",
+    );
+    assert!(
+        !text.lines().any(|line| line.starts_with("body\tf\t")),
+        "an ambiguous name is not answered from one of the two traits: {text}"
+    );
+    let withheld = row(&text, "f");
+    assert!(
+        withheld.contains("no method named `v`") || withheld.contains("more than one"),
+        "and the row names what the abstention left: {withheld}"
+    );
+}
