@@ -1339,6 +1339,11 @@ pub enum TExprKind {
     /// the terminator — the pair a `Box<CStr>` is — moved out of the `CString`,
     /// whose own words are emptied in the same step so one block has one owner.
     CStrBox { place: TPlace },
+    /// `String::into_boxed_str(self)`: the buffer's address beside its length —
+    /// the pair a `Box<str>` is — moved out of the `String`, whose own three words
+    /// are emptied in the same step so one block has one owner and nothing is
+    /// copied. The same move `CStrBox` makes, without the terminator.
+    StrBox { place: TPlace },
     /// `&CString` where a `&CStr` is wanted: rustc's `Deref`, whose target this
     /// build cannot declare a body for — the payload is a `Vec<u8>` field and no
     /// signature here views one as a `CStr`. The pair a `&CStr` is — the payload's
@@ -3103,6 +3108,7 @@ fn shift_expr(expr: &mut TExpr) {
         | TExprKind::Move { place }
         | TExprKind::Borrow { place, .. }
         | TExprKind::CStrBox { place }
+        | TExprKind::StrBox { place }
         | TExprKind::CStrRef { place }
         | TExprKind::CStrBytes { place } => shift_place(place),
         TExprKind::Assign { place, value } => {
@@ -26774,6 +26780,42 @@ self.is_place(base)
                     }
                 };
                 match (name, args.len()) {
+                    // `String::into_boxed_str(self) -> Box<str>`: the buffer is
+                    // handed to the box rather than copied — the length is the
+                    // string's live length and the block is the one the string
+                    // already owns, emptied out of the string's header so one
+                    // block has one owner. A receiver that is not a place is
+                    // refused by name: a copy's buffer would leave the original
+                    // still owning the same bytes.
+                    ("into_boxed_str", 0) => {
+                        // The receiver is consumed: a place hands its buffer over
+                        // where it sits, and a temporary the statement built is
+                        // bound to a slot first — the same slot a value bound for a
+                        // repeated read gets — so the buffer has a place to move
+                        // out of rather than a copy of one.
+                        let kind = match view_of(&receiver_expr) {
+                            Some(place) => TExprKind::StrBox { place },
+                            None => {
+                                let mut stmts = Vec::new();
+                                let bound = self.bound_to_a_slot(receiver_expr, span, &mut stmts);
+                                let place = match view_of(&bound) {
+                                    Some(place) => place,
+                                    None => {
+                                        refusal(
+                                            self.diags,
+                                            span,
+                                            "`into_boxed_str` on a `String` whose buffer has no place to move from",
+                                        );
+                                        return Err(());
+                                    }
+                                };
+                                let tail = TExpr { ty: Ty::BoxStr, span, kind: TExprKind::StrBox { place } };
+                                TExprKind::Block(TBlock { stmts, tail: Some(Box::new(tail)), ty: Ty::BoxStr, diverges: false })
+                            }
+                        };
+                        let ty = self.expect(span, Ty::BoxStr, expected)?;
+                        return Ok(TExpr { ty, span, kind });
+                    }
                     ("len", 0) => {
                         return Ok(TExpr {
                             ty: usize_ty,
@@ -53907,6 +53949,7 @@ impl Finalize<'_> {
             | TExprKind::VecClear(_)
             | TExprKind::Char(_)
             | TExprKind::CStrBox { .. }
+            | TExprKind::StrBox { .. }
             | TExprKind::CStrRef { .. }
             | TExprKind::CStrBytes { .. } => {}
             TExprKind::IndexTemporary { base, index, .. } => {
