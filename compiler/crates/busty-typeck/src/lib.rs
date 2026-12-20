@@ -14143,9 +14143,24 @@ self.is_place(base)
         right: ComparisonOperand,
         span: Span,
     ) -> Option<Result<(Ty, TExprKind), ()>> {
+        self.reference_comparison_at(op, left, right, span, 0)
+    }
+
+    /// [`Self::reference_comparison`] at one dereference in. `depth` is how many
+    /// layers the recursion has taken, and it is what tells a pair the *program*
+    /// wrote as `&a == &b` (depth 0) from one a double borrow reached (depth 1 and
+    /// deeper) — only the second is this arm's to compare through a text view.
+    fn reference_comparison_at(
+        &mut self,
+        op: BinOp,
+        left: ComparisonOperand,
+        right: ComparisonOperand,
+        span: Span,
+        depth: usize,
+    ) -> Option<Result<(Ty, TExprKind), ()>> {
         // One layer first: whatever this arm answers about the pointees is the
         // answer, exactly as it was before the recursion below existed.
-        if let Some(made) = self.reference_pair_comparison(op, left.clone(), right.clone(), span) {
+        if let Some(made) = self.reference_pair_comparison(op, left.clone(), right.clone(), span, depth) {
             return Some(made);
         }
         // rustc's blanket impl is
@@ -14162,7 +14177,7 @@ self.is_place(base)
         }
         let left = left.pointee(left_pointee, span);
         let right = right.pointee(left_pointee, span);
-        self.reference_comparison(op, left, right, span)
+        self.reference_comparison_at(op, left, right, span, depth + 1)
     }
 
     /// [`Self::reference_comparison`] at one layer: the pair of pointees this
@@ -14175,6 +14190,7 @@ self.is_place(base)
         left: ComparisonOperand,
         right: ComparisonOperand,
         span: Span,
+        depth: usize,
     ) -> Option<Result<(Ty, TExprKind), ()>> {
         let left_ty = self.representative(left.ty());
         let right_ty = self.representative(right.ty());
@@ -14192,13 +14208,15 @@ self.is_place(base)
             // a text type at all, so the table that answers text pairs by kind never
             // sees one — `&&String == &&String` is `String`'s byte walk, and it is
             // answered here from the two pointees the references name.
-            // Only the second layer of a borrow of a borrow: `&&String`'s pointee is
-            // itself a reference, and a single `&OsString` or `&String` is the pair
-            // the upstream table already answers — reading its bytes through the
-            // dereference this arm would build crashed three corpus cases, because a
-            // text value read through `*(&text)` is not the view the table takes.
-            let text_pair = left_pointee == right_pointee
-                && self.reference_pointee(left_pointee).is_some()
+            // Only a pair the recursion reached — a double borrow's inner layer. A
+            // `&OsString == &OsString` or a `&String` pair a `derive(PartialEq)`
+            // writes is the program's own single reference, depth 0, and belongs to
+            // the text table upstream; reading its bytes through the dereference
+            // this arm builds crashed three corpus cases (two SIGSEGV and a double
+            // release), because a text value read through `*(&text)` is not the view
+            // that table takes.
+            let text_pair = depth > 0
+                && left_pointee == right_pointee
                 && (matches!(left_pointee, Ty::Str | Ty::String) || self.is_text_ty(left_pointee) || self.text_kind_of(left_pointee).is_some());
             if !text_pair {
                 return None;
