@@ -126,6 +126,26 @@ pub fn relay<T>(v: T) -> T {
     identity(v)
 }
 
+pub struct Pair(pub u64);
+
+impl Pair {
+    pub fn scale(&self, n: u64) -> u64 {
+        self.0 * n
+    }
+
+    pub fn keep_it<T>(&self, v: T) -> T {
+        v
+    }
+}
+
+pub fn through_method<T: Pick>(pair: &Pair, v: T) -> u64 {
+    pair.scale(v.yes())
+}
+
+pub fn through_generic_method<T: Pick>(pair: &Pair, v: T) -> u64 {
+    pair.keep_it(v.yes())
+}
+
 pub struct Wall(pub u64);
 
 impl core::iter::Extend<u8> for Wall {
@@ -377,6 +397,38 @@ fn a_program_calls_a_dependencys_generic_function_that_calls_a_template() {
     let (code, stdout, stderr) = program(&dir, &out, "fn main() {\n    println!(\"{}\", dep::relay(5u64));\n}\n");
     assert_eq!(code, Some(0), "the parameter-typed call builds and runs:\n{stderr}");
     assert_eq!(stdout, "5\n", "which is what rustc prints for it");
+}
+
+/// A call to a **method of a type** crosses — the third kind of callee, and the
+/// one `zmij`'s `Buffer::format` needs to install (`self.format_finite(f)`, an
+/// inherent method the image publishes as a `method Buffer format_finite` row and
+/// not as a `fn` under the crate root).
+///
+/// Two shapes: a method with no parameters of its own, and a **generic method**
+/// whose own type arguments cross as a `call`'s do.
+#[test]
+fn a_program_calls_a_dependencys_generic_function_that_calls_a_method() {
+    let dir = scratch("method-call");
+    let out = dependency(&dir);
+    let side = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
+    for item in ["through_method", "through_generic_method"] {
+        assert!(
+            side.lines().any(|line| line.starts_with(&format!("body\t{item}\t"))),
+            "a body that calls a method is carried, not withheld: {side}"
+        );
+    }
+    assert!(side.contains("methodcall\t"), "and the call is a record of its own: {side}");
+    assert!(side.contains("\tPair\tscale\t"), "naming the type and the method: {side}");
+    let (code, stdout, stderr) = program(
+        &dir,
+        &out,
+        "fn main() {\n\
+             let pair = dep::Pair(3);\n\
+             println!(\"{} {}\", dep::through_method(&pair, 1u8), dep::through_generic_method(&pair, 7u8));\n\
+         }\n",
+    );
+    assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
+    assert_eq!(stdout, "33 11\n", "which is what rustc prints for it");
 }
 
 /// The neighbour: a body this format does not spell is refused **by name** at the
