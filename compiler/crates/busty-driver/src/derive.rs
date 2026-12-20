@@ -1889,6 +1889,22 @@ fn debug_value(
             TySrc::Dyn { .. } => lines.push(format!(
                 "{pad}if {pretty} {{ write!(f, \"{{:#?}}\", {place}); }} else {{ write!(f, \"{{:?}}\", {place}); }}"
             )),
+            // A pointee the walk does not open — a named type (`Box<Payload>`) or an
+            // applied one (`Box<String>`, `Box<Inner<T>>`) — prints through `Box`'s
+            // forwarding impl on the *place*, as rustc's derive writes
+            // `&self.field` and never `*self.field`: reading the pointee out of a
+            // box a reference reaches is a move out of borrowed storage, rustc's
+            // `E0507`, and the refusal `debug_check` names for `Box<Inner<T>>`.
+            // csv 1.4.0's `Error(Box<ErrorKind>)` is this arm. A container behind
+            // the box keeps the walk below (its `{:?}` under `{:#?}` is the walk's
+            // own layout), and so does a `PhantomData`, whose text is its
+            // argument's name rather than a value.
+            TySrc::Named(_) | TySrc::Path(_) => lines.push(format!(
+                "{pad}if {pretty} {{ write!(f, \"{{:#?}}\", {place}); }} else {{ write!(f, \"{{:?}}\", {place}); }}"
+            )),
+            TySrc::App { .. } if container_of(inner).is_none() && phantom_argument(inner).is_none() => lines.push(format!(
+                "{pad}if {pretty} {{ write!(f, \"{{:#?}}\", {place}); }} else {{ write!(f, \"{{:?}}\", {place}); }}"
+            )),
             _ => debug_value(shape, inner, &format!("(*{place})"), lines, depth, names, pretty)?,
         },
         None => match ty {
