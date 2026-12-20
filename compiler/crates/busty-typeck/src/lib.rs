@@ -22908,6 +22908,61 @@ self.is_place(base)
         }
     }
 
+    /// The value a chain of references bottoms out on, when that value's methods
+    /// are the ones this checker answers itself: `String`'s `as_str`, the text's
+    /// `trim`, a number's `count_ones` and `Option`'s `is_some` have no impl row,
+    /// so the tables need the value and not the pointer over it. Answers the type
+    /// and how many steps to read through; `None` when the chain ends on a user
+    /// type, whose impls may be written `for &&T` (clap's `_impls_*` markers) and
+    /// are asked on the receiver as written.
+    ///
+    /// A `Box` on the way is one of those steps — `(*b)` is where the box's
+    /// pointee lives — so `&&Box<i32>` reaches the number's own method the same
+    /// way `&&i32` does.
+    fn builtin_behind_references(&self, ty: Ty) -> Option<(Ty, usize)> {
+        let mut layers = 0;
+        let mut current = ty;
+        loop {
+            let inner = match self.representative(current) {
+                Ty::Ref { def, .. } => Ty::Adt(def),
+                Ty::AppRef { app, .. } => Ty::App(app),
+                Ty::PrimRef { elem, .. } => elem.ty(self.store),
+                Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee)?,
+                Ty::Box(id) => self.store.pointee_of(id)?,
+                _ => return None,
+            };
+            layers += 1;
+            match self.representative(inner) {
+                // `str`, `[T]` and `dyn Trait` are the two words a reference to
+                // them *is*, so this step is the last one there is to take.
+                Ty::Str | Ty::StrMut | Ty::Slice { .. } | Ty::Dyn { .. } => return Some((inner, layers)),
+                Ty::String
+                | Ty::Vec { .. }
+                | Ty::Array { .. }
+                | Ty::Option { .. }
+                | Ty::Int(_)
+                | Ty::Float(_)
+                | Ty::Bool
+                | Ty::Char => return Some((inner, layers)),
+                other if matches!(
+                    other,
+                    Ty::Ref { .. }
+                        | Ty::AppRef { .. }
+                        | Ty::PrimRef { .. }
+                        | Ty::RefTo { .. }
+                        | Ty::ParamRef { .. }
+                        | Ty::GenRef { .. }
+                        | Ty::AssocRef { .. }
+                        | Ty::Box(_)
+                ) =>
+                {
+                    current = inner;
+                }
+                _ => return None,
+            }
+        }
+    }
+
     /// The reference a type of no size is reached through, the inverse of
     /// [`Self::pointee_head`]: `AsRef<T: ?Sized>` names its target by the pointee
     /// (`str`, `[T]`, `dyn Trait`), and the view the conversion answers is the
@@ -24698,12 +24753,25 @@ self.is_place(base)
             // receiver's own type. Reading through here dropped that layer before
             // the lookup ran, so a self type two or more references deep was never
             // a candidate and the walk answered with a shallower impl.
-            if let Some(pointee) = self.store.pointee_of(pointee).filter(|inside| !self.representative(*inside).is_reference()) {
+            //
+            // A chain of references over a *builtin's* own method is read through
+            // every layer: `as_str` on a `&&String`, `trim` on a `&&&str` and
+            // `count_ones` on a `&&i32` are answered by the tables below, no impl
+            // row declares them, and rustc's probe peels every layer before it
+            // finds one. Only a chain whose end is a user type keeps its layers,
+            // for the `for &&T` impls above.
+            let target = self
+                .store
+                .pointee_of(pointee)
+                .filter(|inside| !self.representative(*inside).is_reference())
+                .map(|inside| (inside, 1usize))
+                .or_else(|| self.builtin_behind_references(receiver_expr.ty));
+            if let Some((pointee, layers)) = target {
                 let place = match &receiver_expr.kind {
-                    TExprKind::Local(local) => Some(TPlace { local: *local, projections: vec![TProjection::Deref] }),
+                    TExprKind::Local(local) => Some(TPlace { local: *local, projections: vec![TProjection::Deref; layers] }),
                     TExprKind::Read { place } => {
                         let mut place = place.clone();
-                        place.projections.push(TProjection::Deref);
+                        place.projections.extend(std::iter::repeat(TProjection::Deref).take(layers));
                         Some(place)
                     }
                     _ => None,
