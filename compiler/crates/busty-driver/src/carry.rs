@@ -175,7 +175,16 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             };
             // The same spelling the impl rows are filed under: a public path, or one
             // whose private segments are `{name}` and therefore unnameable in source.
-            let Some(trait_path) = ctx.res.publishable_path(ctx.store, *trait_def) else {
+            // The same spelling the impl rows are filed under: the trait's public
+            // path — a `pub use` alias included — or, for a trait no public name
+            // reaches, a braced path no source can spell.
+            let Some(trait_path) = ctx
+                .res
+                .published_traits
+                .get(trait_def)
+                .cloned()
+                .or_else(|| ctx.res.publishable_path(ctx.store, *trait_def))
+            else {
                 return Err("a bound call through a trait this image has no path for".to_owned());
             };
             let Some(spelled) = spell(*self_ty, ctx.name, ctx.store) else {

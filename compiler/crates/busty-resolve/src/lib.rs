@@ -1798,6 +1798,11 @@ pub struct Resolution {
     /// which is why the template is not in [`Resolution::uninstantiable_fns`] — that
     /// table is the same class of item with no body, refused by name.
     pub foreign_bodies: HashMap<DefId, ImportedBody>,
+    /// The path this crate **published** each trait under, filled by the image writer
+    /// and read by the body encoder so a carried call names the trait exactly where the
+    /// impl rows were filed: the public path, a `pub use` alias included, or the braced
+    /// path of a `sealed` trait. Two tables would be two spellings of one trait.
+    pub published_traits: HashMap<DefId, String>,
     /// A dependency's generic items whose side file *withheld* a body, by path: the
     /// reason the declaring crate gives, so the refusal can quote it instead of
     /// saying the body is missing when the declaring crate knew why.
@@ -15178,6 +15183,7 @@ pub fn register(
         assoc_decl_bounds: Vec::new(),
         builtins: Builtins::default(),
         foreign_bodies: HashMap::new(),
+        published_traits: HashMap::new(),
         withheld_bodies: HashMap::new(),
         carried_sources: HashMap::new(),
         body_files: HashMap::new(),

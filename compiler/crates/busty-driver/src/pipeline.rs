@@ -9672,6 +9672,10 @@ fn metadata_image(
     // re-export is the only one its impl — or its *supertrait list* — can be
     // carried under.
     let mut public_paths: Vec<(busty_store::DefId, String)> = Vec::new();
+    // The path each trait's impl rows were filed under, flushed into the resolver once
+    // the loop's immutable borrow of it is over: the body encoder names a trait by the
+    // same string, and two tables would be two spellings of one trait.
+    let mut filed_traits: Vec<(busty_store::DefId, String)> = Vec::new();
     for (id, (module, path)) in modules.iter().zip(module_paths.iter()).enumerate() {
         let Some(module_path) = path else { continue };
         let spliced = match module.def {
@@ -9937,10 +9941,15 @@ fn metadata_image(
         // that no downstream crate can implement it.
         let Some(path) = (match shipped_def(store, preludes, trait_def) {
             true => shipped_trait_path(trait_def),
-            false => res.publishable_path(store, trait_def),
+            false => public_path(trait_def).or_else(|| res.publishable_path(store, trait_def)),
         }) else {
             continue;
         };
+        // The encoder files a carried call under the same path this impl row got, so
+        // the two can never disagree about where a trait lives.
+        if !shipped_def(store, preludes, trait_def) {
+            filed_traits.push((trait_def, path.clone()));
+        }
         let Some(self_name) = self_token(header.self_ty) else { continue };
         let spell = |ty: Ty| ty_to_meta(ty, &published_name, store);
         let record = header
@@ -10039,6 +10048,11 @@ fn metadata_image(
     method_types.extend(published.into_iter().filter(|(def, _)| res.adt(*def).is_some()));
     publish_methods(&mut index, store, res, &prefix, &shipped_paths, &method_types, carried, diags);
     index.touched_items = index.fns.len() + index.consts.len() + index.structs.len();
+    // Flushed last: the closures above hold an immutable borrow of the resolver, and a
+    // carried call must name a trait exactly where its impl rows were filed.
+    for (def, path) in filed_traits {
+        res.published_traits.entry(def).or_insert(path);
+    }
     index
 }
 
