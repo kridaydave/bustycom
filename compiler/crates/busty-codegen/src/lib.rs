@@ -456,6 +456,7 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::PtrOffset { value, count } => vec![value, count],
                     Rvalue::PtrCopy { src, dst, count, .. } => vec![src, dst, count],
                     Rvalue::PtrWriteBytes { dst, value, count } => vec![dst, value, count],
+                    Rvalue::ElemEq { left, right, .. } => vec![left, right],
                     Rvalue::OptionSome(value) => vec![value],
                     Rvalue::OptionUnwrapOr { option, default } => vec![option, default],
                     Rvalue::FloatMethod { value, .. } | Rvalue::FloatFromBits { value, .. } => vec![value],
@@ -1977,6 +1978,10 @@ impl LlvmBackend {
                         }
                         uses_elem_eq = true;
                     }
+                    // `contains` over an element whose value is its bytes asks the
+                    // same runtime rule `dedup` does, so the declaration is the same
+                    // one and it has to be asked for here.
+                    Statement::Assign(_, Rvalue::ElemEq { .. }) => uses_elem_eq = true,
                     Statement::VecDrain { .. } => {
                         if !needed_libc.contains(&"llvm.memmove") {
                             needed_libc.push("llvm.memmove");
@@ -4689,6 +4694,19 @@ impl LlvmBackend {
                             "  call void @llvm.memset.p0.i64(ptr {to}, i8 {val}, i64 %{bytes}, i1 false)\n"
                         ));
                     }
+                    // `busty_elem_eq(left, right, stride, kind)`: the one element
+                    // comparison `[T] == [T]` and `Vec::dedup` ask, as a `bool`.
+                    Rvalue::ElemEq { left, right, stride, kind } => {
+                        let (a, _) = value_of(item, left, &mut temps, &mut ir)?;
+                        let (b, _) = value_of(item, right, &mut temps, &mut ir)?;
+                        let equal = temps.next();
+                        ir.push_str(&format!(
+                            "  %{equal} = call i32 @busty_elem_eq(ptr noundef {a}, ptr noundef {b}, i64 {stride}, i64 {kind})\n"
+                        ));
+                        let yes = temps.next();
+                        ir.push_str(&format!("  %{yes} = icmp ne i32 %{equal}, 0\n"));
+                        ir.push_str(&format!("  store i1 %{yes}, ptr %l{}\n", dest.0));
+                    }
                     Rvalue::Use(operand) => {
                         // The same copy through an operand: a wide aggregate is
                         // bytes in one place and bytes in the other, never an SSA
@@ -5855,6 +5873,10 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
             note(dst, site, uses);
             note(value, site, uses);
             note(count, site, uses);
+        }
+        Rvalue::ElemEq { left, right, .. } => {
+            note(left, site, uses);
+            note(right, site, uses);
         }
         Rvalue::Call { callee, args } => {
             for arg in args {

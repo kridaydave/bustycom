@@ -200,14 +200,11 @@ const UNIMPLEMENTED_OPTION_METHODS: [&str; 10] = [
     "inspect",
 ];
 
-const UNIMPLEMENTED_VEC_METHODS: [&str; 8] = [
-    "split_off",
+const UNIMPLEMENTED_VEC_METHODS: [&str; 5] = [
     "get_mut",
     "as_mut_slice",
     "sort_by",
-    "reverse",
     "dedup",
-    "contains",
     // The buffer-to-box handover: `Vec`'s three words are already the block, the
     // length and the capacity, so this is a reallocation to the length and a
     // transfer of ownership. It is a unit of its own; a `Box<[T]>` here is built
@@ -265,7 +262,7 @@ fn mutating_target_method(name: &str) -> bool {
 /// which would say no such method exists on a type that has it. `first`, `last`,
 /// `get`, `as_slice` and `to_vec` are registered; these are the rest of the
 /// slice surface a distance-tree crate reaches for.
-const UNIMPLEMENTED_SLICE_METHODS: [&str; 15] = [
+const UNIMPLEMENTED_SLICE_METHODS: [&str; 14] = [
     "windows",
     "chunks",
     "chunks_mut",
@@ -275,7 +272,6 @@ const UNIMPLEMENTED_SLICE_METHODS: [&str; 15] = [
     "sort_unstable",
     "swap",
     "binary_search",
-    "contains",
     "iter",
     "iter_mut",
     "starts_with",
@@ -575,6 +571,26 @@ pub enum TempShape {
     Whole,
     Field(u32),
     Element(Box<TExpr>),
+}
+
+/// How a sequence method that asks "is this element that value" answers it.
+///
+/// Two rules and no third: an element whose value *is* its bytes — a number, a
+/// `bool`, a `char`, a float, text — goes through [`busty_elem_eq`], the one
+/// comparison `[T] == [T]` and `Vec::dedup` already ask; and an element of a type
+/// this crate declares goes through that type's own `PartialEq::eq`, which is what
+/// rustc's `contains` calls and what a hand-written impl has to be honoured for.
+/// Comparing such a type's bytes instead would be a wrong answer wherever it owns
+/// a buffer, so a type whose `PartialEq` cannot be reached is refused by name.
+///
+/// [`busty_elem_eq`]: the C runtime's `busty_elem_eq`
+#[derive(Clone, Debug)]
+pub enum ElemEq {
+    /// The runtime's element rule, by `kind` and the element's `stride`: `0` a
+    /// number's bytes, `1` text, `2` an `f64`, `3` an `f32`.
+    Bytes { kind: u64, stride: u64 },
+    /// The element type's own `PartialEq::eq`, which takes the two `&T`s.
+    Call { callee: DefId, inst: Vec<Ty> },
 }
 
 #[derive(Clone, Debug)]
@@ -906,7 +922,25 @@ pub enum TExprKind {
     /// `v.retain(f)`: the predicate is asked about a borrowed element in order, the
     /// ones it answers `true` for close up behind the walk, and the rest are
     /// released where they stand.
-    VecRetain { base: TPlace, predicate: Box<TExpr>, elem: ElemTy },
+    VecRetain { base: TPlace, predicate: Box<TExpr>, elem: ElemTy, mutable: bool },
+    /// `v.contains(&x)`: `true` at the first element equal to `x`, asked in order
+    /// and stopped there — rustc's walk, which is why `Vec<u8>`'s `contains` is the
+    /// same method as `[u8]`'s and not a byte-run test with a second rule. The
+    /// equality is [`ElemEq`]: the runtime's one element rule for an element whose
+    /// value is its bytes, or the element type's own `PartialEq::eq`.
+    VecContains { base: TPlace, needle: Box<TExpr>, elem: ElemTy, eq: ElemEq, through: bool },
+    /// `v.reverse()`: the walk from both ends towards the middle, one element each
+    /// way — rustc's own, which is why it needs no second copy of the elements.
+    VecReverse { base: TPlace },
+    /// `v.swap_remove(i)`: the element at `i` exchanged with the last one and both
+    /// cut off — `swap(i, len-1)` then `remove(len-1)`, which is the two statements
+    /// this lowers to and which moves each element exactly once.
+    VecSwapRemove { base: TPlace, index: Box<TExpr>, elem: ElemTy },
+    /// `v.split_off(at)`: the elements from `at` on, handed back as a vector of
+    /// their own, with the receiver keeping the rest and its buffer. Each element
+    /// is moved once, in order, so an element that owns a buffer is never freed
+    /// twice and never copied.
+    VecSplitOff { base: TPlace, at: Box<TExpr>, elem: ElemTy },
     /// `v.drain(..)`: every live element moves out, in order, and the length
     /// becomes zero with the buffer still the vector's — rustc's documented "the
     /// capacity of the vector is unchanged". What the call answers is the sequence
@@ -3374,6 +3408,19 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::VecRetain { base, predicate, .. } => {
             shift_place(base);
             shift_expr(predicate);
+        }
+        TExprKind::VecContains { base, needle, .. } => {
+            shift_place(base);
+            shift_expr(needle);
+        }
+        TExprKind::VecReverse { base } => shift_place(base),
+        TExprKind::VecSwapRemove { base, index, .. } => {
+            shift_place(base);
+            shift_expr(index);
+        }
+        TExprKind::VecSplitOff { base, at, .. } => {
+            shift_place(base);
+            shift_expr(at);
         }
         TExprKind::VecDrain { base, .. } => shift_place(base),
         TExprKind::OptionTag { value, .. } => shift_expr(value),
@@ -25006,11 +25053,16 @@ self.is_place(base)
                     // the element's own type gives: a struct element is borrowed as
                     // the struct, a `String` and a number through the reference the
                     // pass-by-value rule makes of them.
-                    "retain" => {
+                    "retain" | "retain_mut" => {
+                        // `retain`'s predicate takes `&T` and `retain_mut`'s takes
+                        // `&mut T` — rustc's two bounds — and the walk is the same
+                        // one either way, so the only difference is the borrow the
+                        // element is handed to the closure.
+                        let mutable = name == "retain_mut";
                         writer(self)?;
                         let seen = match elem {
-                            ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
-                            other => Ty::PrimRef { elem: other, mutable: false },
+                            ElemTy::Adt(def) => Ty::Ref { def, mutable },
+                            other => Ty::PrimRef { elem: other, mutable },
                         };
                         let hint = FnSig { unsafety: false, params: vec![seen], ret: Ty::Bool };
                         let predicate = match &args[0].kind {
@@ -25039,7 +25091,7 @@ self.is_place(base)
                         return Ok(TExpr {
                             ty: Ty::Unit,
                             span,
-                            kind: TExprKind::VecRetain { base: place, predicate: Box::new(predicate), elem },
+                            kind: TExprKind::VecRetain { base: place, predicate: Box::new(predicate), elem, mutable },
                         });
                     }
                     // `v.drain(..)`: rustc's `drain` takes a range, and the one this
@@ -25059,6 +25111,68 @@ self.is_place(base)
                             return Err(());
                         }
                         return Ok(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::VecDrain { base: place, elem } });
+                    }
+                    // `v.contains(&x)`: `[T]::contains` reached the way rustc reaches
+                    // it, through `Deref<Target = [T]>` — one walk of the elements,
+                    // stopped at the first equal one. The argument is `&T`, so a
+                    // vector of references asks about a `&&T` and the two pointers
+                    // are compared at what they point at (`through`), which is
+                    // rustc's `PartialEq for &T`.
+                    "contains" => {
+                        if args.len() != 1 || !type_args.is_empty() {
+                            self.diags.error(
+                                Code::WRONG_ARG_COUNT,
+                                span,
+                                format!("this method takes 1 argument but {} were supplied", args.len()),
+                            );
+                            return Err(());
+                        }
+                        // An element nothing has settled yet takes the needle's:
+                        // `let mut args = vec![]; ... args.contains(n)` is clap's
+                        // `unroll_args_in_group`, and rustc infers the vector from
+                        // the value it is asked about exactly as it does from a
+                        // `push`.
+                        let (needle, elem) = self.contains_needle(&args[0], elem, span)?;
+                        let (eq, through) = self.elem_equality(elem, span)?;
+                        return Ok(TExpr {
+                            ty: Ty::Bool,
+                            span,
+                            kind: TExprKind::VecContains { base: place, needle: Box::new(needle), elem, eq, through },
+                        });
+                    }
+                    // `v.reverse()`: rustc walks the two ends towards each other and
+                    // exchanges one element each turn, so nothing is copied and no
+                    // buffer is allocated. The elements keep their bytes; only their
+                    // slots change hands.
+                    "reverse" => {
+                        if !args.is_empty() || !type_args.is_empty() {
+                            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
+                            return Err(());
+                        }
+                        writer(self)?;
+                        return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecReverse { base: place } });
+                    }
+                    // `v.swap_remove(i)`: the element at `i` handed back and the last
+                    // one moved into its place — rustc's O(1) removal, which does not
+                    // keep the order. It is `swap(i, len-1)` then `remove(len-1)`,
+                    // which is what `swap` and `remove` beside it already lower, so
+                    // each element is moved once and freed once.
+                    "swap_remove" => {
+                        writer(self)?;
+                        let index = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                        let index = self.coerce(span, Ty::Int(IntTy::Usize), index)?;
+                        return Ok(TExpr { ty: elem.ty(self.store), span, kind: TExprKind::VecSwapRemove { base: place, index: Box::new(index), elem } });
+                    }
+                    // `v.split_off(at)`: what rustc hands back — a second vector
+                    // owning the elements from `at` on, with the receiver's length
+                    // cut to `at` and its buffer kept. Each element is taken out of
+                    // the receiver and pushed into the answer, so an element that
+                    // owns a buffer changes hands once.
+                    "split_off" => {
+                        writer(self)?;
+                        let at = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                        let at = self.coerce(span, Ty::Int(IntTy::Usize), at)?;
+                        return Ok(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::VecSplitOff { base: place, at: Box::new(at), elem } });
                     }
                     "dedup" => {
                         writer(self)?;
@@ -25534,6 +25648,28 @@ self.is_place(base)
                     return self.split_at_slice(receiver_expr, index, span);
                 } else if name == "copy_from_slice" && args.len() == 1 && type_args.is_empty() {
                     return self.copy_from_slice_call(receiver_expr, &args[0], span);
+                } else if name == "contains" && args.len() == 1 && type_args.is_empty() {
+                    // `[T]::contains(&x)` — the method a `Vec` reaches through
+                    // `Deref`, written here on a slice or an array directly. The
+                    // argument is the element's borrow, not a run of elements: the
+                    // needle's shape is settled by the walk's own rule below, which
+                    // is why a byte slice's `contains` is this one and not the
+                    // byte-run test its `starts_with` beside it is.
+                    let Some(place) = crate::iter::sequence_place(&receiver_expr) else {
+                        refusal(
+                            self.diags,
+                            span,
+                            "`contains` on a sequence that is not a place (bind it to a `let` first, because the walk reads the elements where they lie)",
+                        );
+                        return Err(());
+                    };
+                    let (needle, elem) = self.contains_needle(&args[0], elem, span)?;
+                    let (eq, through) = self.elem_equality(elem, span)?;
+                    return Ok(TExpr {
+                        ty: Ty::Bool,
+                        span,
+                        kind: TExprKind::VecContains { base: place, needle: Box::new(needle), elem, eq, through },
+                    });
                 } else if matches!(name, "chunks" | "chunks_exact" | "windows") && args.len() == 1 && type_args.is_empty() {
                     // The walk exists, as a loop's head: a chain here would need an
                     // iterator of slices, and this build's iterator is a
@@ -25556,8 +25692,12 @@ self.is_place(base)
                     }
                     // A byte slice's own tests: the same byte-wise kernel the
                     // string's `starts_with` uses, over the same two words.
-                    if let ("starts_with" | "ends_with" | "contains", 1) = (name, args.len()) {
-                        let kind = match name { "starts_with" => 0u8, "ends_with" => 1u8, _ => 2u8 };
+                    // `contains` is not one of them: rustc's `[u8]::contains` is the
+                    // sequence's `contains(&u8)`, answered above by the walk, and a
+                    // byte-run search under that name was an acceptance rustc does
+                    // not have.
+                    if let ("starts_with" | "ends_with", 1) = (name, args.len()) {
+                        let kind = match name { "starts_with" => 0u8, _ => 1u8 };
                         let pat_ty = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false };
                         let pat = self.check_expr(&args[0], Some(pat_ty))?;
                         let pat = self.coerce(span, pat_ty, pat)?;
@@ -43965,6 +44105,146 @@ self.is_place(base)
         derived_order(self.res, def)
     }
 
+    /// The `&T` a sequence method borrows its element as. rustc spells every one
+    /// of them this way — `contains(&self, x: &T)`, `retain`'s `FnMut(&T) -> bool`,
+    /// `binary_search_by`'s `FnMut(&T) -> Ordering` — and a struct's borrow is the
+    /// pointer `Ty::Ref` names while a number's, a text's or a container's is the
+    /// one word `Ty::PrimRef` names.
+    fn borrow_of(&self, elem: ElemTy, mutable: bool) -> Ty {
+        match elem {
+            ElemTy::Adt(def) => Ty::Ref { def, mutable },
+            other => Ty::PrimRef { elem: other, mutable },
+        }
+    }
+
+    /// The needle a `contains` call is asked about, checked against the element's
+    /// borrow — and, when the element itself is still open, the element that needle
+    /// settles.
+    ///
+    /// `let mut args = vec![]; ... args.contains(n)` is clap's
+    /// `unroll_args_in_group`: rustc takes the vector's element from the value it is
+    /// asked about, exactly as it does from a `push` argument, because `contains`
+    /// unifies `&T` with the needle's type. This is that unification, made before the
+    /// walk is built so a sequence the block never otherwise names still walks a
+    /// settled element.
+    fn contains_needle(&mut self, argument: &ExprTree, elem: ElemTy, span: Span) -> Result<(TExpr, ElemTy), ()> {
+        let mut elem = elem;
+        if elem.is_open() {
+            let needle = self.check_expr(argument, None)?;
+            if let Some(found) = self.needle_element(needle.ty) {
+                if let Some(settled) = self.unify_elem(elem, found) {
+                    elem = settled;
+                }
+            }
+            let wanted = self.borrow_of(elem, false);
+            let needle = self.coerce(span, wanted, needle)?;
+            return Ok((needle, elem));
+        }
+        let wanted = self.borrow_of(elem, false);
+        let needle = self.check_expr(argument, Some(wanted))?;
+        let needle = self.coerce(span, wanted, needle)?;
+        Ok((needle, elem))
+    }
+
+    /// The element a `contains` needle names, read through the one reference rustc
+    /// passes it by.
+    fn needle_element(&mut self, needle: Ty) -> Option<ElemTy> {
+        let represented = self.representative(needle);
+        let pointee = match represented {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::PrimRef { elem, .. } => elem.ty(self.store),
+            Ty::Str | Ty::StrMut => Ty::Str,
+            _ => return None,
+        };
+        ElemTy::of(self.store, pointee).filter(|found| !found.is_open())
+    }
+
+    /// How a "is this element that value" question is answered for an element of
+    /// this kind, and whether the two operands are pointers that are compared *at
+    /// what they point at* — which is every element that is itself a reference.
+    ///
+    /// The answer is [`ElemEq`]'s two rules and no third. An element whose value
+    /// is its bytes takes the runtime's one element rule, the same one `[T] == [T]`
+    /// and `Vec::dedup` ask; a type this crate declares takes its own
+    /// `PartialEq::eq`, which is the call rustc's `contains` makes. A type whose
+    /// `eq` cannot be reached is refused by name rather than compared by its bytes:
+    /// a struct that owns a buffer compares equal by what it owns, not by where.
+    fn elem_equality(&mut self, elem: ElemTy, span: Span) -> Result<(ElemEq, bool), ()> {
+        let stride = busty_store::size_of(elem.ty(self.store), &self.res.layouts, &self.store.tuples, &self.store.pointees);
+        match elem {
+            ElemTy::Adt(def) => Ok((self.eq_call(Ty::Adt(def), span)?, false)),
+            ElemTy::Ref { def, .. } => Ok((self.eq_call(Ty::Adt(def), span)?, true)),
+            ElemTy::RefTo(row) => {
+                let pointee = self.store.pointees.get(row as usize).copied();
+                match pointee.map(|ty| self.representative(ty)) {
+                    Some(ty @ Ty::Adt(_)) => Ok((self.eq_call(ty, span)?, true)),
+                    Some(ty) => {
+                        let kind = match ty {
+                            Ty::Int(_) | Ty::Bool | Ty::Char => 0u64,
+                            Ty::Str | Ty::String => 1,
+                            Ty::Float(FloatTy::F64) => 2,
+                            Ty::Float(FloatTy::F32) => 3,
+                            other => {
+                                refusal(
+                                    self.diags,
+                                    span,
+                                    &format!("a `contains` on a sequence of `&{}` (this build compares the pointees of numbers, `bool`, `char`, text and a type whose own `PartialEq` it can reach)", self.shown(other)),
+                                );
+                                return Err(());
+                            }
+                        };
+                        let stride = busty_store::size_of(ty, &self.res.layouts, &self.store.tuples, &self.store.pointees);
+                        Ok((ElemEq::Bytes { kind, stride }, true))
+                    }
+                    None => {
+                        refusal(self.diags, span, "a `contains` on a sequence of a reference whose pointee this build cannot name");
+                        Err(())
+                    }
+                }
+            }
+            ElemTy::Int(_) | ElemTy::Bool | ElemTy::Char => Ok((ElemEq::Bytes { kind: 0, stride }, false)),
+            ElemTy::Str | ElemTy::String => Ok((ElemEq::Bytes { kind: 1, stride }, false)),
+            ElemTy::Float(FloatTy::F64) => Ok((ElemEq::Bytes { kind: 2, stride }, false)),
+            ElemTy::Float(FloatTy::F32) => Ok((ElemEq::Bytes { kind: 3, stride }, false)),
+            other => {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!("a `contains` on a sequence of `{}` (this build compares numbers, `bool`, `char`, floats, text, a reference to one of those, and a type whose own `PartialEq` it can reach)", self.shown(other.ty(self.store))),
+                );
+                Err(())
+            }
+        }
+    }
+
+    /// The element type's own `PartialEq::eq`, resolved the way the `==` operator
+    /// resolves it — through the impl that answers for this type, which for a
+    /// `#[derive(PartialEq)]` is the one the derive wrote.
+    fn eq_call(&mut self, ty: Ty, span: Span) -> Result<ElemEq, ()> {
+        let found = self.res.builtin_trait_def("PartialEq").and_then(|trait_def| {
+            self.res
+                .impl_method_for_operand_written(ty, trait_def, "eq", ty, None)
+                .and_then(|(callee, inst)| self.res.method_by_def(callee).map(|row| (row.clone(), inst)))
+        });
+        let Some((found, inst)) = found else {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a `contains` on a sequence of `{}` (a walk asks the element type's own `PartialEq`, and this build cannot reach one for it; the elements are compared by their bytes only when they are numbers, `bool`, `char`, floats or text)",
+                    self.shown(ty)
+                ),
+            );
+            return Err(());
+        };
+        let shape = self.shape_of_sig(&found.sig, &inst);
+        if shape.ret != Ty::Bool || shape.params.len() != 2 {
+            refusal(self.diags, span, &format!("a `contains` on a sequence of `{}`, whose `eq` this build cannot call", self.shown(ty)));
+            return Err(());
+        }
+        Ok(ElemEq::Call { callee: found.def, inst })
+    }
+
     /// The width a map's runtime hashes a key by: its size in bytes for a scalar,
     /// and 0 for a `&str`, whose bytes are the string's own rather than the two
     /// words a slot holds.
@@ -53687,6 +53967,10 @@ impl Finalize<'_> {
             TExprKind::Cast { value, .. } | TExprKind::TempRef { value, .. } => self.expr(value, false),
             TExprKind::SliceGet { index, .. } | TExprKind::IndexRef { index, .. } => self.expr(index, false),
             TExprKind::SliceDataPtr { value } => self.expr(value, false),
+            TExprKind::VecContains { needle, .. } => self.expr(needle, false),
+            TExprKind::VecReverse { .. } => {}
+            TExprKind::VecSwapRemove { index, .. } => self.expr(index, false),
+            TExprKind::VecSplitOff { at, .. } => self.expr(at, false),
             TExprKind::UnwrapOr { value, default } => {
                 self.expr(value, false);
                 self.expr(default, false);

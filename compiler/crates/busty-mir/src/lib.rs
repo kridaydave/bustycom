@@ -26,7 +26,7 @@ use busty_resolve::Resolution;
 use busty_span::Footprint;
 use busty_store::{BodyId, DefId, ElemTy, IntTy, Intrinsic, Prelude, Store, Ty};
 use busty_syntax::{BinOp, FmtSpec, UnOp};
-use busty_typeck::{CheckedBody, SliceTest, TArm, TBlock, TFmtPart, TFmtTarget, TExpr, TExprKind, TPat, TPlace, TProjection, TStmt};
+use busty_typeck::{CheckedBody, ElemEq, SliceTest, TArm, TBlock, TFmtPart, TFmtTarget, TExpr, TExprKind, TPat, TPlace, TProjection, TStmt};
 pub use busty_typeck::FloatMethod;
 pub use busty_typeck::IntMethod;
 
@@ -324,6 +324,12 @@ pub enum Rvalue {
     /// with a value in place of a source.
     PtrWriteBytes { dst: Operand, value: Operand, count: Operand },
     Call { callee: Callee, args: Vec<Operand> },
+    /// Two elements compared by the runtime's one element rule —
+    /// `busty_elem_eq(left, right, stride, kind)`, the comparison `[T] == [T]` and
+    /// `Vec::dedup` already ask. Both operands are addresses: `left` the element's
+    /// slot and `right` the needle's, so an element whose value is its bytes is
+    /// compared without a second copy of the rule in the generated code.
+    ElemEq { left: Operand, right: Operand, stride: u64, kind: u64 },
     /// A struct or enum value. `variant` is `Some` for an enum constructor, and
     /// `fields` are the payload in declaration order; codegen places each field
     /// with the layout, and writes the tag for an enum.
@@ -713,6 +719,7 @@ fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::PtrOffset { value, count } => vec![value, count],
         Rvalue::PtrCopy { src, dst, count, .. } => vec![src, dst, count],
         Rvalue::PtrWriteBytes { dst, value, count } => vec![dst, value, count],
+        Rvalue::ElemEq { left, right, .. } => vec![left, right],
         Rvalue::ArrayLiteral(items) => items.iter().collect(),
         Rvalue::ArrayRepeat { value, .. } => vec![value],
         Rvalue::Index { index, .. } | Rvalue::ElementRef { index, .. } => vec![index],
@@ -3226,7 +3233,194 @@ impl Builder<'_> {
     /// The element is borrowed unchecked — `get_unchecked`'s address without its
     /// name — because the length is deliberately *not* the live count while the
     /// walk runs; the loop's own bound is what makes the index in bounds.
-    fn lower_vec_retain(&mut self, base: &TPlace, predicate: &TExpr, elem: ElemTy) -> Result<Operand, ()> {
+    /// `v.split_off(at)`: a fresh vector filled with the receiver's elements from
+    /// `at` on, one `remove(at)` and one `push` a turn — the element leaves the
+    /// receiver exactly where it lands in the answer, so nothing is copied and
+    /// nothing is freed twice.
+    ///
+    /// rustc panics when `at` is past the length, and so does this: the guard is
+    /// the one `Option::unwrap` writes, with rustc's own sentence.
+    fn lower_vec_split_off(&mut self, base: &TPlace, at: &TExpr, elem: ElemTy, span: busty_span::Span) -> Result<Operand, ()> {
+        let place = self.place(base);
+        let at_value = self.lower_expr(at)?;
+        let split_at = self.temp(Ty::Int(IntTy::Usize));
+        self.assign(split_at, Rvalue::Use(at_value));
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let total = self.temp(usize_ty);
+        self.assign(total, Rvalue::Len(place.clone()));
+        let over = self.temp(Ty::Bool);
+        self.assign(over, Rvalue::Binary(BinOp::Gt, Operand::Copy(split_at), Operand::Copy(total)));
+        let inside = self.new_block();
+        let outside = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(over), then_bb: outside, else_bb: inside });
+        self.switch_to(outside);
+        let index = self.mir.literals.len() as u32;
+        self.mir.literals.push(Literal::text("cannot split off at a nonexistent index"));
+        let gone = self.temp(Ty::Unit);
+        self.assign(gone, Rvalue::Call { callee: Callee::Panic(index), args: Vec::new() });
+        // The frame names the call the way `remove`'s does — the receiver's own
+        // span, which is where this build's panics for a method call point.
+        self.panics_at(span);
+        self.terminate(Terminator::Unreachable);
+        self.switch_to(inside);
+        let answer = self.temp(Ty::Vec { elem });
+        self.assign(answer, Rvalue::VecNew { elem });
+        let head = self.new_block();
+        let body = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let len = self.temp(usize_ty);
+        self.assign(len, Rvalue::Len(place.clone()));
+        let more = self.temp(Ty::Bool);
+        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(split_at), Operand::Copy(len)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body, else_bb: done });
+        self.switch_to(body);
+        let moved = self.temp(elem.ty(self.store));
+        self.assign(moved, Rvalue::Remove { base: place.clone(), index: Operand::Copy(split_at), elem });
+        self.emit(Statement::Push { base: Place { local: answer, projections: Vec::new() }, value: Operand::Copy(moved) });
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(done);
+        Ok(Operand::Copy(answer))
+    }
+
+    /// `v.reverse()`: from both ends towards the middle, one exchange a turn.
+    fn lower_vec_reverse(&mut self, base: &TPlace) -> Result<Operand, ()> {
+        let place = self.place(base);
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let total = self.temp(usize_ty);
+        self.assign(total, Rvalue::Len(place.clone()));
+        let half = self.temp(usize_ty);
+        self.assign(half, Rvalue::Binary(BinOp::Div, Operand::Copy(total), Operand::Int(2, usize_ty)));
+        let at = self.temp(usize_ty);
+        self.assign(at, Rvalue::Use(Operand::Int(0, usize_ty)));
+        let head = self.new_block();
+        let body = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let more = self.temp(Ty::Bool);
+        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(at), Operand::Copy(half)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body, else_bb: done });
+        self.switch_to(body);
+        let mirrored = self.temp(usize_ty);
+        self.assign(mirrored, Rvalue::Binary(BinOp::Sub, Operand::Copy(total), Operand::Copy(at)));
+        let last = self.temp(usize_ty);
+        self.assign(last, Rvalue::Binary(BinOp::Sub, Operand::Copy(mirrored), Operand::Int(1, usize_ty)));
+        self.emit(Statement::Swap { base: place, i: Operand::Copy(at), j: Operand::Copy(last) });
+        let step = self.temp(usize_ty);
+        self.assign(step, Rvalue::Binary(BinOp::Add, Operand::Copy(at), Operand::Int(1, usize_ty)));
+        self.assign(at, Rvalue::Use(Operand::Copy(step)));
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(done);
+        let unit = self.temp(Ty::Unit);
+        self.assign(unit, Rvalue::Use(Operand::Unit));
+        Ok(Operand::Copy(unit))
+    }
+
+    /// `v.swap_remove(i)`: the last element into `i`, then that slot taken out —
+    /// `swap(i, len-1)` followed by `remove(len-1)`, so the element the caller gets
+    /// back is the one that was at `i` and nothing is shifted.
+    ///
+    /// `swap` is the bounds-checked exchange (so an `i` at or past the length panics
+    /// as rustc's does), and `remove` of the last index is the take-and-shrink the
+    /// vector already has, which moves the element into the caller's binding and
+    /// releases nothing it should keep.
+    fn lower_vec_swap_remove(&mut self, base: &TPlace, index: &TExpr, elem: ElemTy) -> Result<Operand, ()> {
+        let place = self.place(base);
+        let index = self.lower_expr(index)?;
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let total = self.temp(usize_ty);
+        self.assign(total, Rvalue::Len(place.clone()));
+        let last = self.temp(usize_ty);
+        self.assign(last, Rvalue::Binary(BinOp::Sub, Operand::Copy(total), Operand::Int(1, usize_ty)));
+        self.emit(Statement::Swap { base: place.clone(), i: index, j: Operand::Copy(last) });
+        let taken = self.temp(elem.ty(self.store));
+        self.assign(taken, Rvalue::Remove { base: place, index: Operand::Copy(last), elem });
+        Ok(Operand::Copy(taken))
+    }
+
+    /// `v.contains(&x)`: one walk from the first element, stopped at the first
+    /// equal one — rustc's own loop, which is why the answer for an element that is
+    /// its own bytes and one whose `PartialEq` is written by the crate are the same
+    /// walk with a different comparison in it.
+    ///
+    /// The comparison is [`ElemEq`]: the runtime's `busty_elem_eq` for an element
+    /// whose value is its bytes, or the element type's own `eq` for one this crate
+    /// declares. `through` is the element that is itself a reference: the two
+    /// operands are then compared at what they point at, which is rustc's
+    /// `PartialEq for &T` delegating to the pointee's.
+    fn lower_vec_contains(
+        &mut self,
+        base: &TPlace,
+        needle: &TExpr,
+        elem: ElemTy,
+        eq: &ElemEq,
+        through: bool,
+    ) -> Result<Operand, ()> {
+        let place = self.place(base);
+        let needle = self.lower_expr(needle)?;
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let total = self.temp(usize_ty);
+        self.assign(total, Rvalue::Len(place.clone()));
+        let at = self.temp(usize_ty);
+        self.assign(at, Rvalue::Use(Operand::Int(0, usize_ty)));
+        let found = self.temp(Ty::Bool);
+        self.assign(found, Rvalue::Use(Operand::Bool(false)));
+        let head = self.new_block();
+        let body = self.new_block();
+        let hit = self.new_block();
+        let next = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let more = self.temp(Ty::Bool);
+        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(at), Operand::Copy(total)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body, else_bb: done });
+        self.switch_to(body);
+        let slot_ty = match elem {
+            ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
+            other => Ty::PrimRef { elem: other, mutable: false },
+        };
+        let slot = self.temp(slot_ty);
+        self.assign(slot, Rvalue::ElementGet { base: place, index: Operand::Copy(at), checked: false });
+        // An element that is itself a reference is compared at what it points at:
+        // the walk reads the address out of the slot, and the needle — the `&&T`
+        // the caller wrote — is read the same way, so both operands are the `&T`
+        // the element's own `eq` takes.
+        let (left, right) = if through {
+            let pointee_ty = elem.ty(self.store);
+            let left = self.temp(pointee_ty);
+            self.assign(left, Rvalue::Deref(Operand::Copy(slot)));
+            let right = self.temp(pointee_ty);
+            self.assign(right, Rvalue::Deref(needle));
+            (Operand::Copy(left), Operand::Copy(right))
+        } else {
+            (Operand::Copy(slot), needle)
+        };
+        let equal = self.temp(Ty::Bool);
+        match eq {
+            ElemEq::Bytes { kind, stride } => {
+                self.assign(equal, Rvalue::ElemEq { left, right, stride: *stride, kind: *kind });
+            }
+            ElemEq::Call { callee, .. } => {
+                self.assign(equal, Rvalue::Call { callee: Callee::Func(*callee), args: vec![left, right] });
+            }
+        }
+        self.terminate(Terminator::Switch { cond: Operand::Copy(equal), then_bb: hit, else_bb: next });
+        self.switch_to(hit);
+        self.assign(found, Rvalue::Use(Operand::Bool(true)));
+        self.terminate(Terminator::Goto(done));
+        self.switch_to(next);
+        let step = self.temp(usize_ty);
+        self.assign(step, Rvalue::Binary(BinOp::Add, Operand::Copy(at), Operand::Int(1, usize_ty)));
+        self.assign(at, Rvalue::Use(Operand::Copy(step)));
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(done);
+        Ok(Operand::Copy(found))
+    }
+
+    fn lower_vec_retain(&mut self, base: &TPlace, predicate: &TExpr, elem: ElemTy, mutable: bool) -> Result<Operand, ()> {
         let place = self.place(base);
         let callee = self.lower_expr(predicate)?;
         let callee_ty = predicate.ty;
@@ -3255,8 +3449,8 @@ impl Builder<'_> {
         self.switch_to(body);
         self.emit(Statement::SetVecLen { base: place.clone(), value: Operand::Copy(kept) });
         let seen = match elem {
-            ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
-            other => Ty::PrimRef { elem: other, mutable: false },
+            ElemTy::Adt(def) => Ty::Ref { def, mutable },
+            other => Ty::PrimRef { elem: other, mutable },
         };
         let borrowed = self.temp(seen);
         self.assign(borrowed, Rvalue::ElementGet { base: place.clone(), index: Operand::Copy(at), checked: false });
@@ -4290,7 +4484,13 @@ impl Builder<'_> {
                 self.emit(Statement::Dedup { base: place, elem: *elem });
                 Ok(Operand::Unit)
             }
-            TExprKind::VecRetain { base, predicate, elem } => self.lower_vec_retain(base, predicate, *elem),
+            TExprKind::VecRetain { base, predicate, elem, mutable } => self.lower_vec_retain(base, predicate, *elem, *mutable),
+            TExprKind::VecContains { base, needle, elem, eq, through } => {
+                self.lower_vec_contains(base, needle, *elem, eq, *through)
+            }
+            TExprKind::VecReverse { base } => self.lower_vec_reverse(base),
+            TExprKind::VecSwapRemove { base, index, elem } => self.lower_vec_swap_remove(base, index, *elem),
+            TExprKind::VecSplitOff { base, at, elem } => self.lower_vec_split_off(base, at, *elem, expr.span),
             TExprKind::VecDrain { base, elem } => self.lower_vec_drain(base, *elem),
             TExprKind::OptionTag { value, negated } => {
                 // `w.upgrade().is_some()` reads the tag of a value this statement
@@ -9859,6 +10059,10 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(dst));
                             read.extend(operand_local(value));
                             read.extend(operand_local(count));
+                        }
+                        Rvalue::ElemEq { left, right, .. } => {
+                            read.extend(operand_local(left));
+                            read.extend(operand_local(right));
                         }
                         Rvalue::MakeSlice { place, .. } => read.push(place.local),
                         Rvalue::StrJoin { base, sep, .. } => {
