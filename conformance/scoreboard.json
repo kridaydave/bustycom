@@ -3,32 +3,32 @@
   "interface": "cargo build with RUSTC naming bustc, then run both binaries",
   "subject": {
     "corpus": "conformance/corpus",
-    "cases": 2732,
-    "sha256": "cf704b43c6c1ef4bfc0ea05bb863006430aad31cffc68878cfa7df7d4cca079a"
+    "cases": 2733,
+    "sha256": "ff400f090c70a05aeb29e79eab8768652088b553ca08150e75dbe1d6b2ea47fc"
   },
   "compilers": {
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
     "bustc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustc_sha256": "18f4f1c139ee55a4"
+    "bustc_sha256": "dba0cff9c8d4b9d2"
   },
   "host": "runnervmdxvd2",
   "binary": {
     "path": "compiler/target/debug/bustc",
-    "md5": "e6fa47104db5ee77dd433c4262bd004f",
-    "written": "2026-12-20T17:09:40Z",
-    "newest_source": "2026-12-20T17:09:30Z",
+    "md5": "f87d3b3753ae72401c1764c7fa6b8135",
+    "written": "2026-12-20T20:18:22Z",
+    "newest_source": "2026-12-20T20:18:02Z",
     "stale": false
   },
-  "measured_at": "2026-12-20T17:30:37Z",
-  "run_s": 1239.7,
+  "measured_at": "2026-12-20T20:44:58Z",
+  "run_s": 1582.9,
   "totals": {
-    "cases": 2732,
-    "passed": 2633,
-    "refused": 99,
+    "cases": 2733,
+    "passed": 2635,
+    "refused": 98,
     "failed": 0,
-    "passed_behaviour": 2021,
-    "passed_diagnostic": 612,
+    "passed_behaviour": 2022,
+    "passed_diagnostic": 613,
     "passed_promoted": 0
   },
   "categories": [
@@ -83,9 +83,9 @@
     },
     {
       "category": "expr",
-      "cases": 605,
-      "passed": 593,
-      "refused": 12,
+      "cases": 606,
+      "passed": 595,
+      "refused": 11,
       "failed": 0
     },
     {
@@ -22391,6 +22391,32 @@
       }
     },
     {
+      "case": "conformance/corpus/expr/field_read_of_index_move_error.rs",
+      "category": "expr",
+      "kind": "error",
+      "verdict": "passed",
+      "rustc": {
+        "status": "refused",
+        "code": "E0507",
+        "codes": [
+          "E0507"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "busty": {
+        "status": "refused",
+        "code": "E0507",
+        "codes": [
+          "E0507"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      }
+    },
+    {
       "case": "conformance/corpus/expr/field_receiver_moved_field_error.rs",
       "category": "expr",
       "kind": "error",
@@ -24053,8 +24079,8 @@
     {
       "case": "conformance/corpus/expr/index_place_of_owning_element_refused.rs",
       "category": "expr",
-      "kind": "refuse",
-      "verdict": "refused",
+      "kind": "pass",
+      "verdict": "passed",
       "rustc": {
         "status": "ran",
         "code": null,
@@ -24064,17 +24090,13 @@
         "exit": 0
       },
       "busty": {
-        "status": "refused",
-        "code": "BUSTY002",
-        "codes": [
-          "BUSTY002"
-        ],
-        "stdout": null,
-        "stdout_sha256": null,
-        "exit": null
-      },
-      "refusal": "BUSTY002",
-      "refusal_message": "a field read through an index of `Vec<Bag>`, whose element owns a buffer: an indexed place this build does not project is not implemented in this build"
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "3 1\n",
+        "stdout_sha256": "a279f0fe018bb1305d69ee251cd2a29919d20c910b86e3730fc1b857dd3c573a",
+        "exit": 0
+      }
     },
     {
       "case": "conformance/corpus/expr/index_through_two_references.rs",
@@ -44080,7 +44102,7 @@
         "exit": null
       },
       "refusal": "BUSTY002",
-      "refusal_message": "a field read through an index of `Vec<S>`, whose element owns a buffer: an indexed place this build does not project is not implemented in this build"
+      "refusal_message": "a field read through an index of `Vec<S>`, whose element owns a buffer: a formatting argument copies the field out of the element, and the copy would release what the element still owns is not implemented in this build"
     },
     {
       "case": "conformance/corpus/items/enum.rs",
@@ -63299,8 +63321,8 @@
   ],
   "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the status the program's binary reports \u2014 an exit code, or the negative number a run reports for a signal, `-6` for `SIGABRT`. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
-    "min_cases": 2732,
-    "min_passed": 2633,
+    "min_cases": 2733,
+    "min_passed": 2635,
     "slack": {
       "cases": 0,
       "passed": 0
