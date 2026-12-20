@@ -70,9 +70,9 @@ struct Encoding<'a, N: Fn(DefId) -> Option<String>> {
     /// A borrow temporary, and the local whose place it borrows. The image has no
     /// spelling for `&T`, and the borrow exists only to be the receiver a declared
     /// bound's method takes, so it is folded into the call that consumes it.
-    folded: std::collections::HashMap<u32, (u32, bool)>,
+    folded: &'a std::collections::HashMap<u32, (u32, bool)>,
     /// Old local index to the index it keeps, `None` for one that is folded away.
-    remap: Vec<Option<u32>>,
+    remap: &'a [Option<u32>],
     name: &'a N,
     store: &'a Store,
     res: &'a busty_resolve::Resolution,
@@ -97,13 +97,14 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
 /// writing the call without it would drop a statement the library wrote.
 fn folded_borrows(mir: &busty_mir::MirBody) -> Result<std::collections::HashMap<u32, (u32, bool)>, String> {
     use std::collections::HashMap;
-    let Some(block) = mir.blocks.first() else { return Ok(HashMap::new()) };
     let mut borrowed: HashMap<u32, (u32, bool)> = HashMap::new();
-    for statement in &block.statements {
-        if let Statement::Assign(to, Rvalue::Borrow(place)) = statement {
-            if place.projections.is_empty() {
-                if let Some(mutable) = borrowed_mutability(mir.locals.get(to.0 as usize).copied().unwrap_or(Ty::Unit)) {
-                    borrowed.insert(to.0, (place.local.0, mutable));
+    for block in &mir.blocks {
+        for statement in &block.statements {
+            if let Statement::Assign(to, Rvalue::Borrow(place)) = statement {
+                if place.projections.is_empty() {
+                    if let Some(mutable) = borrowed_mutability(mir.locals.get(to.0 as usize).copied().unwrap_or(Ty::Unit)) {
+                        borrowed.insert(to.0, (place.local.0, mutable));
+                    }
                 }
             }
         }
@@ -119,28 +120,32 @@ fn folded_borrows(mir: &busty_mir::MirBody) -> Result<std::collections::HashMap<
             *reads.entry(local.0).or_insert(0) += 1;
         }
     };
-    for statement in &block.statements {
-        if let Statement::Assign(_, rvalue) = statement {
-            for operand in busty_mir::operands_of(rvalue) {
-                count(operand);
+    for block in &mir.blocks {
+        for statement in &block.statements {
+            if let Statement::Assign(_, rvalue) = statement {
+                for operand in busty_mir::operands_of(rvalue) {
+                    count(operand);
+                }
+            }
+            if let Statement::Store { value, .. } = statement {
+                count(value);
             }
         }
-        if let Statement::Store { value, .. } = statement {
-            count(value);
+        if let Some(Terminator::Return(Some(operand)) | Terminator::Switch { cond: operand, .. }) = &block.terminator {
+            count(operand);
         }
-    }
-    if let Some(Terminator::Return(Some(operand)) | Terminator::Switch { cond: operand, .. }) = &block.terminator {
-        count(operand);
     }
     let mut folded = HashMap::new();
-    for statement in &block.statements {
-        let Statement::Assign(_, Rvalue::Call { callee: Callee::Bound { .. }, args }) = statement else { continue };
-        let Some(Operand::Copy(receiver)) = args.first() else { continue };
-        let Some(&(local, mutable)) = borrowed.get(&receiver.0) else { continue };
-        if reads.get(&receiver.0).copied().unwrap_or(0) != 1 {
-            return Err("a bound call whose receiver borrow is read by a second statement".to_owned());
+    for block in &mir.blocks {
+        for statement in &block.statements {
+            let Statement::Assign(_, Rvalue::Call { callee: Callee::Bound { .. }, args }) = statement else { continue };
+            let Some(Operand::Copy(receiver)) = args.first() else { continue };
+            let Some(&(local, mutable)) = borrowed.get(&receiver.0) else { continue };
+            if reads.get(&receiver.0).copied().unwrap_or(0) != 1 {
+                return Err("a bound call whose receiver borrow is read by a second statement".to_owned());
+            }
+            folded.insert(receiver.0, (local, mutable));
         }
-        folded.insert(receiver.0, (local, mutable));
     }
     Ok(folded)
 }
@@ -321,31 +326,42 @@ pub fn encode_body(
     let Some(ret) = spell(mir.ret, name, store) else {
         return Err("a return type the image cannot spell".to_owned());
     };
-    let mut body = CarriedBody { path: path.to_owned(), params: mir.params, ret, locals, ops: Vec::new(), ret_value: None };
-    if mir.blocks.len() != 1 {
-        return Err(format!("a body of {} blocks (only one block is carried)", mir.blocks.len()));
+    if mir.blocks.is_empty() {
+        return Err("a body with no blocks".to_owned());
     }
-    let block = &mir.blocks[0];
-    let ctx = Encoding { folded, remap, name, store, res };
-    for statement in &block.statements {
-        if let Some(op) = encode_statement(statement, &ctx)? {
-            body.ops.push(op);
+    let ctx = Encoding { folded: &folded, remap: &remap, name, store, res };
+    let mut blocks = Vec::with_capacity(mir.blocks.len());
+    for block in &mir.blocks {
+        let mut ops = Vec::new();
+        for statement in &block.statements {
+            if let Some(op) = encode_statement(statement, &ctx)? {
+                ops.push(op);
+            }
         }
+        let term = match &block.terminator {
+            Some(Terminator::Return(None)) => busty_meta::BodyTerm::Return(None),
+            Some(Terminator::Return(Some(operand))) => {
+                let Some(from) = whole_local(operand) else {
+                    return Err("a return of something that is not a local".to_owned());
+                };
+                busty_meta::BodyTerm::Return(Some(busty_meta::BodyOp::Copy { to: 0, from: ctx.at(from)? }))
+            }
+            Some(Terminator::Goto(bb)) => busty_meta::BodyTerm::Goto(*bb),
+            Some(Terminator::Switch { cond, then_bb, else_bb }) => {
+                let Some(cond) = whole_local(cond) else {
+                    return Err("a branch on something that is not a value read out of a local".to_owned());
+                };
+                busty_meta::BodyTerm::Switch { cond: ctx.at(cond)?, then_bb: *then_bb, else_bb: *else_bb }
+            }
+            // A block no path reaches. It is carried as itself: a reader that
+            // turned it into a return would print a value the library never
+            // computes there.
+            Some(Terminator::Unreachable) => busty_meta::BodyTerm::Unreachable,
+            None => return Err("a block with no terminator".to_owned()),
+        };
+        blocks.push(busty_meta::CarriedBlock { ops, term });
     }
-    match &block.terminator {
-        Some(Terminator::Return(None)) => body.ret_value = None,
-        Some(Terminator::Return(Some(operand))) => {
-            let Some(from) = whole_local(operand) else {
-                return Err("a return of something that is not a local".to_owned());
-            };
-            body.ret_value = Some(busty_meta::BodyOp::Copy { to: 0, from: ctx.at(from)? });
-        }
-        Some(Terminator::Goto(_)) => return Err("a body that ends in a jump".to_owned()),
-        Some(Terminator::Switch { .. }) => return Err("a body that ends in a branch".to_owned()),
-        Some(Terminator::Unreachable) => return Err("a body that never returns".to_owned()),
-        None => return Err("a block with no terminator".to_owned()),
-    }
-    Ok(body)
+    Ok(CarriedBody { path: path.to_owned(), params: mir.params, ret, locals, blocks })
 }
 
 /// The MIR a dependent emits for one instantiation of an imported template.
@@ -377,11 +393,11 @@ pub fn instantiate(
     // buffer.
     // A return operand is a local; a body whose return names anything else was
     // refused when it was registered.
-    let leaving = match imported.ret_value.as_ref().map(return_from) {
-        Some(Some(from)) => Some(from),
-        Some(None) => return Err("its return names something that is not a local".to_owned()),
-        None => None,
-    };
+    // One local may be exempt, and only when every return leaves the value it
+    // holds: a body that returns one local on one path and another on the next
+    // leaves the second behind on the first, and this format carries no release
+    // for it.
+    let leaving = returned_local(imported);
     for (at, ty) in locals.iter().enumerate() {
         if Some(at as u32) == leaving {
             continue;
@@ -390,9 +406,11 @@ pub fn instantiate(
             return Err(format!("a value of type `{}` is left behind that this build cannot release across a crate boundary", ty.name()));
         }
     }
-    let mut block = busty_mir::BasicBlock::default();
     let args_types = args;
-    for op in &imported.ops {
+    let mut blocks: Vec<busty_mir::BasicBlock> = Vec::with_capacity(imported.blocks.len());
+    for carried in &imported.blocks {
+    let mut block = busty_mir::BasicBlock::default();
+    for op in &carried.ops {
         match op {
             busty_resolve::ImportedOp::Copy { to, from } | busty_resolve::ImportedOp::Move { to, from } => {
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::Copy(Local(*from)))));
@@ -443,26 +461,45 @@ pub fn instantiate(
             }
         }
     }
-    let terminator = match imported.ret_value.as_ref() {
-        None => Terminator::Return(None),
-        Some(op) => {
-            let Some(from) = return_from(op) else { return Err("its return names something that is not a local".to_owned()) };
-            Terminator::Return(Some(Operand::Copy(Local(from))))
+    block.terminator = Some(match &carried.term {
+        busty_resolve::ImportedTerm::Return(None) => Terminator::Return(None),
+        busty_resolve::ImportedTerm::Return(Some(from)) => Terminator::Return(Some(Operand::Copy(Local(*from)))),
+        busty_resolve::ImportedTerm::Goto(bb) => Terminator::Goto(*bb),
+        busty_resolve::ImportedTerm::Switch { cond, then_bb, else_bb } => {
+            Terminator::Switch { cond: Operand::Copy(Local(*cond)), then_bb: *then_bb, else_bb: *else_bb }
         }
-    };
-    block.terminator = Some(terminator);
+        busty_resolve::ImportedTerm::Unreachable => Terminator::Unreachable,
+    });
+    blocks.push(block);
+    }
     Ok(busty_mir::MirBody {
         owner,
         ret,
         locals,
         globals: Vec::new(),
         params: imported.params,
-        blocks: vec![block],
+        blocks,
         literals: Vec::new(),
         consts: Vec::new(),
         unwind: Vec::new(),
         panics: Vec::new(),
     })
+}
+
+/// The one local every return leaves this frame with, when there is one: no local
+/// is exempt from the owning-value check for a body whose returns disagree, or for
+/// one that returns `()`.
+fn returned_local(imported: &ImportedBody) -> Option<u32> {
+    let mut seen: Option<u32> = None;
+    for block in &imported.blocks {
+        let busty_resolve::ImportedTerm::Return(Some(from)) = &block.term else { continue };
+        match seen {
+            None => seen = Some(*from),
+            Some(previous) if previous == *from => {}
+            Some(_) => return None,
+        }
+    }
+    seen
 }
 
 /// Whether a borrow into a local of this type is mutable, when the type is a
@@ -496,14 +533,6 @@ fn reference_to(store: &mut Store, ty: Ty, mutable: bool) -> Option<Ty> {
     }
 }
 
-/// The local a return operand reads, or `None` when the operand is not one.
-fn return_from(op: &busty_meta::BodyOp) -> Option<u32> {
-    match op {
-        busty_meta::BodyOp::Copy { from, .. } | busty_meta::BodyOp::Move { from, .. } => Some(*from),
-        busty_meta::BodyOp::BoundCall { .. } => None,
-    }
-}
-
 /// Whether a type may hold storage of its own, so that a frame which does not
 /// release it leaks. Conservative on purpose: a struct is treated as owning
 /// (a `Drop` impl, or a field that owns, is not visible in a layout alone), so a
@@ -527,8 +556,12 @@ mod tests {
             params: 1,
             ret: busty_meta::MetaTy::Unit,
             locals: (0..locals).map(|_| busty_meta::MetaTy::Param(0)).collect(),
-            ops: (0..locals.saturating_sub(1)).map(|at| busty_meta::BodyOp::Copy { to: at as u32 + 1, from: at as u32 }).collect(),
-            ret_value: None,
+            blocks: vec![busty_meta::CarriedBlock {
+                ops: (0..locals.saturating_sub(1))
+                    .map(|at| busty_meta::BodyOp::Copy { to: at as u32 + 1, from: at as u32 })
+                    .collect(),
+                term: busty_meta::BodyTerm::Return(None),
+            }],
         }
     }
 

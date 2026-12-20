@@ -8995,8 +8995,8 @@ fn withhold_trait_method(
 /// A generic method whose body could not be carried is the shape this exists for:
 /// publishing its row would let a dependent write the call and be refused at the
 /// instantiation, which names the item and not the statement that stopped it. The
-/// row is withheld instead, and the reason — `a body that ends in a branch`, `a
-/// body with a run-time panic site` — travels to the dependent's own sentence.
+/// row is withheld instead, and the reason — `an rvalue of shape binary`, `a body
+/// with a run-time panic site` — travels to the dependent's own sentence.
 fn withhold_generic_method(
     index: &mut busty_meta::MetaIndex,
     carried: &busty_meta::BodyFile,
