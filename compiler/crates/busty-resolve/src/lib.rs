@@ -1809,6 +1809,11 @@ pub struct Resolution {
     /// which is why the template is not in [`Resolution::uninstantiable_fns`] — that
     /// table is the same class of item with no body, refused by name.
     pub foreign_bodies: HashMap<DefId, ImportedBody>,
+    /// The path this crate **published** each trait under, filled by the image writer
+    /// and read by the body encoder so a carried call names the trait exactly where the
+    /// impl rows were filed: the public path, a `pub use` alias included, or the braced
+    /// path of a `sealed` trait. Two tables would be two spellings of one trait.
+    pub published_traits: HashMap<DefId, String>,
     /// A dependency's generic items whose side file *withheld* a body, by path: the
     /// reason the declaring crate gives, so the refusal can quote it instead of
     /// saying the body is missing when the declaring crate knew why.
@@ -2329,6 +2334,50 @@ impl Resolution {
                 if module == CRATE_ROOT || guard > 64 {
                     break;
                 }
+            }
+        }
+        segments.reverse();
+        Some(segments.join("::"))
+    }
+
+    /// The path a **trait**'s impls and methods are filed under, which is not the same
+    /// question as [`Resolution::declared_path`]: a *private* trait still needs an
+    /// identity a dependent can dispatch through, and must still be unnameable in
+    /// source.
+    ///
+    /// A public trait answers with its public path. A trait behind one or more private
+    /// modules — `zmij`'s `private::Sealed`, which is what makes `F: Float` call
+    /// `is_nonfinite` — answers with the same chain where **every segment that is not
+    /// public is written `{name}`**. Braces cannot appear in a Rust identifier, so no
+    /// source can spell the path: `use zmij::{private}::Sealed` and
+    /// `impl {private}::Sealed for T` are lexer errors, and `zmij::private::Sealed`
+    /// stays refused because the *real* module name is never published. The identity is
+    /// therefore publishable and unnameable at once, which is what a `sealed` trait is
+    /// for.
+    ///
+    /// `None` only for a def with no module chain this writer can read, which the
+    /// caller reports as the withheld reason it is.
+    pub fn publishable_path(&self, store: &Store, def: DefId) -> Option<String> {
+        let name = store.def_name(def)?.to_owned();
+        let mut segments: Vec<String> = vec![name];
+        let mut module = self.module_of(def);
+        let mut guard = 0;
+        while module != CRATE_ROOT {
+            let id = module;
+            let row = self.modules.modules.get(id as usize)?;
+            let public = row.parent.and_then(|parent| self.modules.modules.get(parent as usize)).is_some_and(|parent| {
+                parent.children.iter().any(|child| {
+                    child.module == id && store.get_str(child.name) == Some(row.name.as_str()) && matches!(child.vis, busty_syntax::Vis::Public)
+                })
+            });
+            segments.push(match public {
+                true => row.name.clone(),
+                false => format!("{{{}}}", row.name),
+            });
+            module = row.parent?;
+            guard += 1;
+            if guard > 64 {
+                return None;
             }
         }
         segments.reverse();
@@ -12202,6 +12251,68 @@ fn extern_adt(
         })
 }
 
+/// A trait the image files **for dispatch only**, registered on first sight.
+///
+/// The writer publishes an impl of a trait declared in a private module under a path
+/// whose private segments are `{name}` — `{private}::Sealed` — because a dependent has
+/// to be able to run the impl and must not be able to name the trait. Braces cannot
+/// appear in a Rust identifier, so no source can spell that path: `impl
+/// dep::{private}::Sealed for T` is a lexer error and `dep::private::Sealed` stays
+/// refused, because the module's real name is never published. The identity is
+/// publishable and unnameable at once, which is what a `sealed` trait is for.
+///
+/// The declaration's own `trait` record is not in the image — a private declaration is
+/// not this crate's published surface — so the def is made here with no methods: the
+/// `trait-method` rows that named it carry the signatures a call needs, and nothing
+/// can implement it, because nothing can write its name.
+fn ensure_dispatch_trait(store: &mut Store, res: &mut Resolution, module: ModuleId, name: &str) -> DefId {
+    let interned = store.intern_str(name);
+    if let Some(existing) = res.modules.modules[module as usize]
+        .types
+        .iter()
+        .find(|entry| entry.name == interned)
+        .map(|entry| entry.def)
+        .filter(|def| res.trait_of(*def).is_some())
+    {
+        return existing;
+    }
+    let def = store.add_def(DefRow {
+        span_lo: 0,
+        file: FileId::DUMMY,
+        name: interned,
+        kind: def_kind::OTHER,
+        sig: 0,
+        parent: 0,
+    });
+    res.traits.push(TraitDef {
+        def,
+        name: name.to_owned(),
+        methods: Vec::new(),
+        declared_methods: Vec::new(),
+        consts: Vec::new(),
+        supertraits: Vec::new(),
+        markers: Vec::new(),
+        assoc_types: Vec::new(),
+        prelude: false,
+        builtin: false,
+        auto: false,
+        unsafety: false,
+        on_unimplemented: None,
+        foreign: None,
+        methods_read: true,
+        foreign_members: None,
+        private_supertraits: Vec::new(),
+    });
+    res.modules.modules[module as usize].types.push(Name {
+        name: interned,
+        def,
+        vis: Vis::Public,
+        imported: false,
+        owner: None,
+    });
+    def
+}
+
 /// The trait an `impl … for …` in an image names, as the def this compilation
 /// dispatches through, with the module its path lands in.
 ///
@@ -12247,6 +12358,12 @@ fn extern_trait_def(
     }
     if let Some(def) = operator_trait(store, res, trait_name) {
         return Some((trait_module, def));
+    }
+    // A trait this image files for **dispatch only**: the path's private segments are
+    // written `{name}`, which no source can spell, so the trait is unnameable and
+    // therefore unimplementable — which is exactly what the writer meant by filing it.
+    if trait_path.contains('{') {
+        return Some((trait_module, ensure_dispatch_trait(store, res, trait_module, trait_name)));
     }
     let mut segments = trait_module_path.clone();
     segments.push(trait_name.to_owned());
@@ -15094,6 +15211,7 @@ pub fn register(
         assoc_decl_bounds: Vec::new(),
         builtins: Builtins::default(),
         foreign_bodies: HashMap::new(),
+        published_traits: HashMap::new(),
         withheld_bodies: HashMap::new(),
         carried_sources: HashMap::new(),
         body_files: HashMap::new(),

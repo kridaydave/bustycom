@@ -677,6 +677,18 @@ a dependent over `pub fn big<T>(v: T) -> T` with 2,320 chained `let`s carried a
 65,113-byte body and printed rustc's `7`, and the same function with 2,340 locals was
 withheld with `its encoded body is 65704 bytes, above this build's 65536 byte cap`.
 
+**A trait in a private module.** A `sealed` trait is dispatched through and must not be
+nameable, so the writer files its impls and methods under the trait's **real module
+chain with every private segment written `{name}`** — `zmij`'s `private::Sealed` is
+`{private}::Sealed`. Braces cannot appear in a Rust identifier, so no source can spell
+that path: `impl dep::{private}::Sealed for T` is a lexer error, `dep::private::Sealed`
+stays `E0603`, and the dependent can still *run* the impl because `extern_trait_def`
+resolves the braced path to a def filed for dispatch only (`ensure_dispatch_trait`, a
+`TraitDef` with no methods — the `trait-method` rows carry the signatures a call
+needs). The rule is the one `sealed` exists for: **publishable and unnameable at once**,
+and the three guards are tested in `crates/busty-driver/tests/sealed_trait_dispatch.rs`
+— the call runs, the trait cannot be imported, the trait cannot be implemented.
+
 **What a bound call runs.** At the instantiation the substituted dispatch type is a
 concrete one, so the row answers to exactly one impl: the reader asks
 `Resolution::impl_method_in` for `<that type as trait>::name` and the MIR call becomes
