@@ -9,10 +9,10 @@
 // module the alias resolves to — the module, not the spelling, decides.
 //
 // The deref is called explicitly (`c.deref()`), which is the method the row
-// declares and the one a `no_std` caller reaches. A caller's `c.len()` or `&*c`
-// over an *unsized* target is a separate shape this build still refuses by name
-// (`a borrow of a place reached through a user Deref whose target is unsized`),
-// so the case does not lean on it.
+// declares and the one a `no_std` caller reaches. A `&*c` over the same *unsized*
+// target is built too — the `deref` call's answer is the borrow itself, pinned by
+// `deref_unsized_target_borrowed.rs` — while a `&mut *c` needs a place to write
+// through that this build names nowhere (`deref_unsized_target_refused.rs`).
 //
 // `DerefMut` is the same row's other half: the write through `*cell` must land in
 // the wrapper's own field, which the third line proves.

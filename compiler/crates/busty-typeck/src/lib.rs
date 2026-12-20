@@ -29216,6 +29216,18 @@ self.is_place(base)
         }
     }
 
+    /// Whether `ty` is a shared reference to an *unsized* target as a value: `&str`
+    /// or `&[T]`, the two-word views a `Deref` whose `Target` is `str` or `[T]`
+    /// hands back. Such a reference is itself the borrow, so the place a sized
+    /// target would be projected from is not needed.
+    fn is_unsized_reference(&self, ty: Ty) -> bool {
+        match self.representative(ty) {
+            Ty::Str => true,
+            Ty::Slice { raw: false, mutable: false, .. } => true,
+            _ => false,
+        }
+    }
+
     /// A target a place can be built on: sized and concrete. `None` for an unsized
     /// type (`str`, a slice) or one still open (`T`, an uninstantiated generic).
     fn closed_pointee(&self, ty: Ty) -> Option<Ty> {
@@ -47942,7 +47954,22 @@ self.function_item_of(segments)
                                     refusal(self.diags, span, "a borrow of a place reached through a user `Deref`");
                                     return Err(());
                                 };
+                                // An unsized target (`Target = str`, `Target = [T]`)
+                                // names no place to project to, but the `deref`
+                                // call's own answer already *is* the borrow: `&str`
+                                // and `&[T]` are the two-word views a written borrow
+                                // of that target has, the same shape the `Cow` arm
+                                // above answers for `&*cow`. A `&mut` borrow of an
+                                // unsized target stays refused below: that spelling
+                                // reaches a place this build would have to write
+                                // through, and no such place is named yet.
                                 if target.is_none() {
+                                    if !*mutable && self.is_unsized_reference(call.ty) {
+                                        return Ok(match expected {
+                                            Some(want) => self.coerce(span, want, call)?,
+                                            None => call,
+                                        });
+                                    }
                                     refusal(self.diags, span, "a borrow of a place reached through a user `Deref` whose target is unsized");
                                     return Err(());
                                 }
