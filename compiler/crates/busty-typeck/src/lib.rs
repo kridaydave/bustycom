@@ -2110,16 +2110,15 @@ pub fn pattern_always(pattern: &TPat) -> bool {
 /// them cover the type. The checker and the constant folder both ask this one, so
 /// the two cannot disagree about which clauses are reachable, and `match` asks the
 /// same question through `uncovered_value`.
-pub fn covers_every_value(res: &busty_resolve::Resolution, store: &busty_store::Store, pattern: &TPat, ty: Ty) -> bool {
+pub fn covers_every_value(res: &mut busty_resolve::Resolution, store: &mut busty_store::Store, pattern: &TPat, ty: Ty) -> bool {
     let ty = match ty {
         Ty::Ref { def, .. } => Ty::Adt(def),
         Ty::AppRef { app, .. } => Ty::App(app),
         other => other,
     };
-    let ty = match res.decompose(ty) {
-        Some((def, _)) => Ty::Adt(def),
-        None => ty,
-    };
+    // The type keeps the definition it was handed rather than being reduced to
+    // the template alone, so the arguments a `Result<Option<u8>, u8>` carries are
+    // still there for the payload question `uncovered_value` asks.
     // An **enum** a dependency marked `#[non_exhaustive]` has values this crate
     // cannot name — `Shape::Round` tomorrow, with the variants it carries today
     // unchanged — so no variant pattern covers it, however few variants the record
@@ -2130,7 +2129,7 @@ pub fn covers_every_value(res: &busty_resolve::Resolution, store: &busty_store::
     // writes `..` is irrefutable whatever the declaration may grow (and one that
     // omits it is `E0638` at the pattern itself), so refusing here would be a
     // false refusal of `let Config { width, .. } = c;`.
-    if let Ty::Adt(def) = ty {
+    if let Some((def, _)) = res.decompose(ty) {
         if res.adt(def).is_some_and(|adt| adt.kind == AdtKind::Enum)
             && non_exhaustive_from_an_image(res, def)
             && !is_wildcard_pattern(pattern)
@@ -2168,8 +2167,8 @@ fn is_wildcard_pattern(pattern: &TPat) -> bool {
 /// and a `let` both ask this, so an or-pattern an arm may match is one a `let` may
 /// bind.
 fn uncovered_value(
-    res: &busty_resolve::Resolution,
-    store: &busty_store::Store,
+    res: &mut busty_resolve::Resolution,
+    store: &mut busty_store::Store,
     covered: &[Cover],
     ty: Ty,
     dead: &[bool],
@@ -2178,13 +2177,34 @@ fn uncovered_value(
         return None;
     }
     match ty {
-        Ty::Adt(def) => {
+        Ty::Adt(_) | Ty::App(_) => {
+            let Some((def, instantiation)) = res.decompose(ty) else { return Some("_".to_owned()) };
             let Some(adt) = res.adt(def) else { return None };
             if adt.kind != AdtKind::Enum {
-                // A `_` arm covers a struct: it has no variants to enumerate.
-                return Some("_".to_owned());
+                // A struct has no variants to enumerate, and a `_` arm covers it.
+                // Its arms narrow *fields*, though — `W { o: Some(..) }` beside
+                // `W { o: None }` covers `W` — so the one variant's fields are the
+                // columns of a product, the same question a tuple asks. An arm that
+                // names fewer fields than the shape has (`W { o: Some(..), .. }`)
+                // takes a column with it, and the walk answers that shape the way it
+                // always has: uncovered.
+                let fields: Vec<Ty> = adt.variants.first().map(|variant| variant.fields.iter().map(|field| field.ty).collect())?;
+                let members: Vec<Ty> = fields.into_iter().map(|field| res.subst_shape(store, field, &instantiation)).collect();
+                return product_covers(res, store, covered, &members);
             }
-            for (index, variant) in adt.variants.iter().enumerate() {
+            // The payload's type comes off the *instantiated* declaration. A
+            // generic `Result<T, E>`'s `Ok` holds `T` as written, and asking the
+            // union of `Ok(Some(..))` and `Ok(None)` about `T` leaves it open —
+            // so `match r { Ok(Some(v)) => …, Ok(None) => …, Err(e) => … }` read
+            // `Result::Ok` as uncovered. The arguments the scrutinee's own def
+            // carries are what the arms were written against.
+            let enum_name = adt.name.clone();
+            let variants: Vec<(String, Option<Ty>)> = adt
+                .variants
+                .iter()
+                .map(|variant| (variant.name.clone(), variant.fields.first().map(|field| field.ty)))
+                .collect();
+            for (index, (variant_name, payload)) in variants.into_iter().enumerate() {
                 // A variant no value can have needs no arm: `match r { Ok(v) =>
                 // v }` over a `Result<T, Infallible>` is exhaustive in rustc,
                 // and `Err` is the arm the empty enum makes unreachable.
@@ -2207,13 +2227,13 @@ fn uncovered_value(
                         }
                     }
                 }
-                let payload = variant.fields.first().map(|field| field.ty);
+                let payload = payload.map(|payload| res.subst_shape(store, payload, &instantiation));
                 let covered_by_union = match (inner.is_empty(), payload) {
                     (false, Some(payload)) => uncovered_value(res, store, &inner, payload, &[]).is_none(),
                     _ => false,
                 };
                 if !covered_by_union {
-                    return Some(format!("{}::{}", adt.name, variant.name));
+                    return Some(format!("{enum_name}::{variant_name}"));
                 }
             }
             // An enum with no variants at all is uninhabited: every match over it
@@ -2265,74 +2285,10 @@ fn uncovered_value(
         // column is enumerated only where its values are finitely nameable — an
         // enum's variants, an `Option`'s two tags, a `bool`'s two values — and a
         // column nothing can enumerate keeps the `_` answer below.
-        Ty::Tuple(index) => {
-            let members = match store.tuple_of(index) {
-                Some(members) => members.to_vec(),
-                None => return Some("_".to_owned()),
-            };
-            // The arms as written, one cover-set per column each. A `_` arm or a
-            // tuple of bindings covers the whole type and took the early return.
-            let arms: Vec<&Vec<Vec<Cover>>> = covered
-                .iter()
-                .filter_map(|cover| match cover {
-                    Cover::Tuple(columns) => Some(columns),
-                    _ => None,
-                })
-                .collect();
-            // A column whose element is a reference is read through, the same rule
-            // the pattern peel follows: `match (self, other)` over `(&Span, Span)`
-            // asks the first column about `Span`'s variants, not about a pointer.
-            let members: Vec<Ty> = members.iter().map(|member| peel_reference(res, store, *member)).collect();
-            let mut atoms: Vec<Vec<Option<u32>>> = Vec::with_capacity(members.len());
-            let mut total: usize = 1;
-            for member in &members {
-                let values = finite_values(res, *member);
-                total = total.saturating_mul(values.len());
-                atoms.push(values);
-            }
-            // A product this build cannot walk is answered as uncovered rather
-            // than guessed at: the program is refused, never accepted wrongly.
-            if total > 512 {
-                return Some("_".to_owned());
-            }
-            let mut combination = vec![0usize; members.len()];
-            loop {
-                let mut admitted = false;
-                for columns in &arms {
-                    if columns.len() != members.len() {
-                        continue;
-                    }
-                    let mut all = true;
-                    for (position, value) in combination.iter().enumerate() {
-                        let atom = atoms[position][*value];
-                        if !column_admits(res, store, &columns[position], members[position], atom) {
-                            all = false;
-                            break;
-                        }
-                    }
-                    if all {
-                        admitted = true;
-                        break;
-                    }
-                }
-                if !admitted {
-                    return Some("_".to_owned());
-                }
-                // The next combination, odometer order.
-                let mut position = combination.len();
-                loop {
-                    if position == 0 {
-                        return None;
-                    }
-                    position -= 1;
-                    combination[position] += 1;
-                    if combination[position] < atoms[position].len() {
-                        break;
-                    }
-                    combination[position] = 0;
-                }
-            }
-        }
+        Ty::Tuple(index) => match store.tuple_of(index).map(|members| members.to_vec()) {
+            Some(members) => product_covers(res, store, covered, &members),
+            None => Some("_".to_owned()),
+        },
         // A slice, a vector or an array is covered by the lengths its arms admit:
         // `[]`, `[only]` and `[first, .., last]` leave no length out, which is
         // exhaustive for a slice and says nothing false about the program. An
@@ -2347,6 +2303,87 @@ fn uncovered_value(
         // An integer has a range this build cannot enumerate, and no other type
         // has a literal or a variant to name: a `_` is what covers them.
         _ => Some("_".to_owned()),
+    }
+}
+
+/// The first value a **product** of columns these covers leave unmatched, if any:
+/// `(A, A)` and `(B, B)` leave `(A, B)` uncovered, and that is the case
+/// `proc-macro2`'s `match (self, other)` writes with four arms. A tuple's elements
+/// and a struct's fields are both such a product — a struct is its one variant's
+/// fields, so `W { o: Some(..) }` beside `W { o: None }` covers `W`.
+///
+/// Each column is enumerated only where its values are finitely nameable — an
+/// enum's variants, an `Option`'s two tags, a `bool`'s two values — and a column
+/// nothing can enumerate is asked about its own covers, which is how a `_` field and
+/// a field written as a pattern are told apart. A product this walk cannot carry
+/// (too many combinations, or an arm naming fewer columns than the shape has) is
+/// answered as uncovered rather than guessed at: the program is refused, never
+/// accepted wrongly.
+fn product_covers(
+    res: &mut busty_resolve::Resolution,
+    store: &mut busty_store::Store,
+    covered: &[Cover],
+    members: &[Ty],
+) -> Option<String> {
+    // The arms as written, one cover-set per column each. A `_` arm or a tuple of
+    // bindings covers the whole type and took the early return.
+    let arms: Vec<&Vec<Vec<Cover>>> = covered
+        .iter()
+        .filter_map(|cover| match cover {
+            Cover::Tuple(columns) => Some(columns),
+            _ => None,
+        })
+        .collect();
+    // A column whose element is a reference is read through, the same rule the
+    // pattern peel follows: `match (self, other)` over `(&Span, Span)` asks the
+    // first column about `Span`'s variants, not about a pointer.
+    let members: Vec<Ty> = members.iter().map(|member| peel_reference(res, store, *member)).collect();
+    let mut atoms: Vec<Vec<Option<u32>>> = Vec::with_capacity(members.len());
+    let mut total: usize = 1;
+    for member in &members {
+        let values = finite_values(res, *member);
+        total = total.saturating_mul(values.len());
+        atoms.push(values);
+    }
+    if total > 512 {
+        return Some("_".to_owned());
+    }
+    let mut combination = vec![0usize; members.len()];
+    loop {
+        let mut admitted = false;
+        for columns in &arms {
+            if columns.len() != members.len() {
+                continue;
+            }
+            let mut all = true;
+            for (position, value) in combination.iter().enumerate() {
+                let atom = atoms[position][*value];
+                if !column_admits(res, store, &columns[position], members[position], atom) {
+                    all = false;
+                    break;
+                }
+            }
+            if all {
+                admitted = true;
+                break;
+            }
+        }
+        if !admitted {
+            return Some("_".to_owned());
+        }
+        // The next combination, odometer order.
+        let mut position = combination.len();
+        loop {
+            if position == 0 {
+                return None;
+            }
+            position -= 1;
+            combination[position] += 1;
+            if combination[position] < atoms[position].len() {
+                break;
+            }
+            combination[position] = 0;
+        }
     }
 }
 
@@ -2441,8 +2478,8 @@ fn finite_values(res: &busty_resolve::Resolution, ty: Ty) -> Vec<Option<u32>> {
 /// column whole — or one whose nested covers leave nothing uncovered in it —
 /// admits it.
 fn column_admits(
-    res: &busty_resolve::Resolution,
-    store: &busty_store::Store,
+    res: &mut busty_resolve::Resolution,
+    store: &mut busty_store::Store,
     covers: &[Cover],
     ty: Ty,
     atom: Option<u32>,
@@ -18592,8 +18629,19 @@ self.is_place(base)
     /// is not a `&[u8]` in rustc either, because `[u8; 2]` is reached by a
     /// dereference and the array-to-slice step is not a `Deref` — so the array's
     /// slice at a depth is left to the `coerce` that refuses it.
+    ///
+    /// Which borrow the chain builds is the *wanted* reference's mutability, not
+    /// the step's: `&mut Box<T>` lends `&mut T` — `csv`'s own `*self.0` family and
+    /// every `fn get(b: &mut Box<T>) -> &mut T` — and a shared `&Box<T>` lends only
+    /// `&T`, because a place a shared borrow reaches may not be written. A mutable
+    /// want is walked only from a mutable value: the chain never turns a shared
+    /// borrow into an exclusive one.
     fn deref_walk(&mut self, span: Span, want: Ty, found: TExpr, depth: usize) -> Option<TExpr> {
         if depth >= 8 {
+            return None;
+        }
+        let mutable = is_exclusive_borrow(self.representative(want));
+        if mutable && !is_exclusive_borrow(self.representative(found.ty)) {
             return None;
         }
         let mut place = match &found.kind {
@@ -18610,13 +18658,13 @@ self.is_place(base)
         for _ in 0..8 {
             // A `Deref` impl of the crate's own is a call: its answer is the
             // reference one `*` out, and the walk continues from the call.
-            if self.has_user_deref(current, false) {
+            if self.has_user_deref(current, mutable) {
                 let receiver = TExpr {
-                    ty: self.reference_of(current, false),
+                    ty: self.reference_of(current, mutable),
                     span,
-                    kind: TExprKind::Borrow { place: place.clone(), mutable: false },
+                    kind: TExprKind::Borrow { place: place.clone(), mutable },
                 };
-                let (call, _) = self.deref_call(receiver, current, span, false)?;
+                let (call, _) = self.deref_call(receiver, current, span, mutable)?;
                 if let Some(converted) = self.coerce_step(span, want, call.clone()) {
                     return Some(converted);
                 }
@@ -18625,9 +18673,9 @@ self.is_place(base)
             current = self.referent_of(current, true)?;
             place.projections.push(TProjection::Deref);
             let reference = TExpr {
-                ty: self.reference_of(current, false),
+                ty: self.reference_of(current, mutable),
                 span,
-                kind: TExprKind::Borrow { place: place.clone(), mutable: false },
+                kind: TExprKind::Borrow { place: place.clone(), mutable },
             };
             let wanted = self.settled(want);
             if self.settled(reference.ty) == wanted {
@@ -18668,13 +18716,17 @@ self.is_place(base)
     /// goes past — an unsized referent, a raw pointer rustc does not deref-coerce,
     /// or a container whose `Deref` is the text view's or the slice's rather than
     /// a reference this walk can borrow.
+    ///
+    /// A mutable reference names its referent as a shared one does: the walk's
+    /// mutability is [`Self::deref_walk`]'s question about what it builds, and this
+    /// one answers only what a `*` reaches.
     fn referent_of(&mut self, ty: Ty, next: bool) -> Option<Ty> {
         match self.representative(ty) {
             Ty::Str | Ty::StrMut | Ty::Slice { .. } | Ty::Dyn { .. } => None,
-            Ty::Ref { def, mutable: false } => Some(Ty::Adt(def)),
-            Ty::AppRef { app, mutable: false } => Some(Ty::App(app)),
-            Ty::PrimRef { elem, mutable: false } => Some(elem.ty(self.store)),
-            Ty::RefTo { pointee, mutable: false } => self.store.pointee_of(pointee),
+            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+            Ty::AppRef { app, .. } => Some(Ty::App(app)),
+            Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
             Ty::Box(id) if next => self.store.pointee_of(id),
             _ => None,
         }
@@ -41204,8 +41256,13 @@ self.is_place(base)
     /// and never a wrong answer.
     fn ergonomic_scrutinee(&self, pattern: &PatTree, scrutinee_ty: Ty) -> Option<(Ty, bool)> {
         match pattern {
+            // A binding matches the reference itself, so it peels nothing. A
+            // name that is *not* a binding — `None`, a unit variant, a unit
+            // struct — is a pattern against the pointee, so the peel a written
+            // variant gets is its: `match (&a, &b) { (None, Some(n)) => … }` over
+            // a tuple of references reads the option each element names.
+            PatTree::Binding { name, mutable, .. } if self.bare_name_is_binding(name, *mutable) => return None,
             PatTree::Wild
-            | PatTree::Binding { .. }
             | PatTree::At { .. }
             | PatTree::Reference { .. }
             | PatTree::Unsupported { .. } => return None,
@@ -41228,12 +41285,51 @@ self.is_place(base)
         // how proc-macro2's `Span::resolved_at` compares two spans. The peel's
         // local is the pointee and every binding under it is by reference, so
         // nothing is moved out of the borrow.
-        if matches!(pattern, PatTree::Variant { .. }) {
+        // A variant pattern, and a bare name that names an item (every other
+        // `Binding` returned above), reads through the layer to a structure: the
+        // inner pattern is matched where the reference points.
+        if matches!(pattern, PatTree::Variant { .. } | PatTree::Binding { .. }) {
             return Some((self.representative(layer.ty), layer.mutable));
         }
         match self.representative(layers.last()?.ty) {
             Ty::Int(_) | Ty::Char | Ty::Bool => Some((self.representative(layer.ty), layer.mutable)),
             _ => None,
+        }
+    }
+
+    /// Whether a bare name in a field or element position is a fresh binding, or
+    /// names something the value namespace holds first: `None`, a unit variant a
+    /// `use` brought into scope, a unit struct or a tuple struct.
+    ///
+    /// The element fast paths take a name straight to a local, and doing that for
+    /// one of these items is wrong in both directions — `match (a, b) { (None,
+    /// None) => … }` came out as one name bound twice (`E0416`, a refusal of a
+    /// program rustc builds) and `(None, _)` as a binding that matches every
+    /// value (a silent wrong arm). A name this answers `false` for is read
+    /// through [`nested_field`](Self::nested_field) instead, which is where
+    /// [`check_pattern`](Self::check_pattern) judges it against the field's own
+    /// type the same way it judges a pattern written on its own.
+    fn bare_name_is_binding(&self, name: &str, mutable: bool) -> bool {
+        if self.variant_binding_of(name).is_some() {
+            return false;
+        }
+        // `mut None` is a binding in this build's reading of the whole-pattern
+        // arm, and the element path keeps that reading.
+        if name == "None" && !mutable {
+            return false;
+        }
+        let Some(adt) = self.lookup_type(name).and_then(|def| self.res.adt(def)) else {
+            return true;
+        };
+        if adt.kind != AdtKind::Struct {
+            return true;
+        }
+        match adt.variants.first() {
+            // A named-field struct with fields keeps no value name of its own,
+            // so a binding may take it; a tuple struct is `E0530` and a unit
+            // struct is the value itself.
+            Some(variant) => !(variant.tuple || variant.fields.is_empty()),
+            None => true,
         }
     }
 
@@ -42335,7 +42431,7 @@ self.is_place(base)
                     let place = TPlace { local: scrutinee_local, projections };
                     match arg {
                         PatTree::Wild => {}
-                        PatTree::Binding { name, mutable, by_ref: written, span } => {
+                        PatTree::Binding { name, mutable, by_ref: written, span } if self.bare_name_is_binding(name, *mutable) => {
                             // rustc binds a payload read through a `&` as a
                             // reference to the field; a copied type keeps the
                             // by-value binding scalars always had, and any other
@@ -42486,7 +42582,7 @@ self.is_place(base)
                     };
                     match subpattern {
                         PatTree::Wild => {}
-                        PatTree::Binding { name, mutable, by_ref: written, span } => {
+                        PatTree::Binding { name, mutable, by_ref: written, span } if self.bare_name_is_binding(name, *mutable) => {
                             let (bind_ty, held) = self.pattern_binding_ty(ty, mode, *written, *mutable, *span).ok_or(())?;
                             self.locals.push(LocalDecl {
                                 name: name.clone(),
@@ -42576,7 +42672,7 @@ self.is_place(base)
                 for (index, (element, ty)) in elems.iter().zip(element_tys.iter().copied()).enumerate() {
                     match element {
                         PatTree::Wild => {}
-                        PatTree::Binding { name, mutable, by_ref: written, span } => {
+                        PatTree::Binding { name, mutable, by_ref: written, span } if self.bare_name_is_binding(name, *mutable) => {
                             let (bind_ty, held) = self.pattern_binding_ty(ty, mode, *written, *mutable, *span).ok_or(())?;
                             self.locals.push(LocalDecl {
                                 name: name.clone(),
@@ -42690,7 +42786,7 @@ self.is_place(base)
                     };
                     match element {
                         PatTree::Wild => {}
-                        PatTree::Binding { name, mutable, by_ref: written, span } => {
+                        PatTree::Binding { name, mutable, by_ref: written, span } if self.bare_name_is_binding(name, *mutable) => {
                             if written.is_some() {
                                 refusal(self.diags, *span, "a `ref` binding here (this build binds a payload by reference in a variant, a struct field and a tuple element)");
                                 return Err(());
@@ -43072,12 +43168,10 @@ self.is_place(base)
         // own `E` is a parameter that could be anything. Reading them needs the
         // substitution, which is why this is here and not inside the walk.
         let dead = self.dead_variants(scrutinee_ty);
-        // An instantiation that is still an application names the declaration its
-        // variants come from, the same way the clone does.
-        let scrutinee_ty = match self.decompose(scrutinee_ty) {
-            Some((def, _)) => Ty::Adt(def),
-            None => scrutinee_ty,
-        };
+        // The type is left as it arrived rather than reduced to the declaration
+        // alone: the arguments a `Result<Option<u8>, u8>` carries are what its
+        // payload patterns are read against, and `uncovered_value` decomposes the
+        // shape itself when it asks about a variant's payload.
         // An enum a dependency marked `#[non_exhaustive]` may grow a variant this
         // crate has never seen, so no list of the variants it carries is
         // exhaustive — rustc asks for the **wildcard arm** the marker exists to
@@ -43091,7 +43185,7 @@ self.is_place(base)
         // minimum is "at least one variant can be missing", and only a pattern that
         // matches whatever it is given meets it.
         if !wildcard_arm {
-            if let Ty::Adt(def) = scrutinee_ty {
+            if let Some((def, _)) = self.decompose(scrutinee_ty) {
                 if non_exhaustive_from_an_image(self.res, def) {
                     self.diags.error(Code::NON_EXHAUSTIVE_MATCH, span, "non-exhaustive patterns: `_` not covered");
                     return Err(());
@@ -49297,7 +49391,67 @@ self.function_item_of(segments)
                         let reads_smart_pointer = !starred_is_box
                             && self.smart_pointer_word(starred.unwrap_or(ty)).is_some();
                         if !reads_smart_pointer {
+                            // A box whose pointee owns something gives the value
+                            // away wherever the box is reached from: the box is a
+                            // local (`*b`), a field of one (`*w.0`, `*o.i.v`), or
+                            // another box's pointee (`**bb`). What decides whether
+                            // the move is this body's is the box's own place — a
+                            // `&mut Box<T>` lends its pointee, it does not hand it
+                            // over — and the parent is the one that deallocates it,
+                            // so a move out of a field must leave the box slot
+                            // saying it owns nothing.
+                            if starred_is_box && self.owns_a_read_value(reads) {
+                                let mut boxed = place.clone();
+                                boxed.projections.pop();
+                                if self.place_behind_ref(&boxed).is_some() {
+                                    // A `match` that takes nothing out of its
+                                    // scrutinee reads the place where it lies, with
+                                    // the same flag the reference reads use;
+                                    // everything else is rustc's E0507 — a box
+                                    // reached through a borrow is the borrower's.
+                                    if self.match_scrutinee {
+                                        self.read_through_scrutinee = true;
+                                    } else {
+                                        let written = self.receiver_text(inner, &boxed);
+                                        self.diags.error(
+                                            Code::MOVE_OUT_OF_REF,
+                                            span,
+                                            format!(
+                                                "cannot move out of `*{written}` which is behind a reference: the borrow promises the storage stays where it is, and a move would empty it"
+                                            ),
+                                        );
+                                        return Err(());
+                                    }
+                                } else if let Some(parent) = self.parent_with_drop(&boxed) {
+                                    self.diags.error(
+                                        Code::MOVE_OUT_OF_DROP,
+                                        span,
+                                        format!(
+                                            "cannot move out of type `{}`, which implements the `Drop` trait",
+                                            self.shown(Ty::Adt(parent))
+                                        ),
+                                    );
+                                    return Err(());
+                                } else {
+                                    // The box is read for its address and its
+                                    // allocation released; what leaves the parent is
+                                    // the box slot, so a sibling field stays usable
+                                    // and the parent's drop steps over this one.
+                                    match boxed.projections.is_empty() {
+                                        true => self.move_out(place.local, expr.span)?,
+                                        false => {
+                                            let written = self.receiver_text(inner, &boxed);
+                                            self.note_field_move(&boxed, &written, span)?;
+                                        }
+                                    }
+                                    return Ok(TExpr { ty, span, kind: TExprKind::BoxTake { place } });
+                                }
+                            }
                             if let [TProjection::Deref] = place.projections.as_slice() {
+                                // A pointee that owns nothing — `Box<P>` of two
+                                // `i64`s — is handled by the same statement: the
+                                // read copies the words and the box is released,
+                                // which is rustc's move to the letter.
                                 if starred_is_box {
                                     self.move_out(place.local, expr.span)?;
                                     return Ok(TExpr { ty, span, kind: TExprKind::BoxTake { place } });
@@ -49311,20 +49465,6 @@ self.function_item_of(segments)
                                     return Err(());
                                 }
                                 self.read_through_scrutinee = true;
-                            }
-                            // A box reached through a field (`*c.v`) or another box
-                            // (`**b`): the box belongs to its own owner, so taking
-                            // the pointee out leaves that owner freeing and dropping
-                            // again. A copy is what this build does instead, and it
-                            // is harmless exactly when the pointee owns nothing —
-                            // `Box<P>` of two `i64`s reads as rustc's move does.
-                            if starred_is_box && self.owns_a_read_value(reads) {
-                                refusal(
-                                    self.diags,
-                                    span,
-                                    "moving a value out of a box reached through a field or another box",
-                                );
-                                return Err(());
                             }
                             // Nothing here can give the value away — an unnamed word
                             // and a `Copy` pointee are handled above — so a pointee
