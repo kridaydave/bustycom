@@ -1,17 +1,22 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// phrase = "moving a value out of a box reached through a field or another box"
+// kind = "pass"
 // stdout = "x\n"
 // exit = 0
 //
 // Moving the pointee out of a box reached through a *field* — `*self.v` where `self`
 // is taken by value. rustc allows it (the holder is consumed, so the box is this
-// body's to give away); this build has no per-field move state for a parameter, so
-// taking the pointee leaves the holder's glue freeing and dropping the box again.
-// Refused by name rather than answered with a copy: the pointee here is a `String`,
-// and copying its header while the box keeps ownership is one buffer with two owners.
+// body's to give away); this build refused it by name, having no per-field move
+// state for a parameter, and answered with a copy nowhere: the pointee here is a
+// `String`, and copying its header while the box keeps ownership is one buffer with
+// two owners.
 //
-// This row used to *pass* — wrong — because the refusal hung on `is_copy_ty`, which
+// The per-field state is here now (`typeck, mir: `&mut Box<T>` lends `&mut T`, and a
+// box gives its value away through a field`): the box's own place decides that the
+// move is this body's — `self` is consumed — the allocation is freed, and the
+// parameter's release steps over the slot instead of freeing it again. The blanket
+// `impl` is the shape that matters: the pointee's type is the instantiation's, not
+// the declaration's.
+//
+// This row once *passed* — wrong — because the refusal hung on `is_copy_ty`, which
 // called a `String` copyable. The instantiation is owning on purpose: at a `Copy`
 // pointee the same program is a harmless copy of scalars, and it is accepted.
 // ---

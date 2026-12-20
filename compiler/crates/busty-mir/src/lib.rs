@@ -5843,9 +5843,18 @@ impl Builder<'_> {
                 let mut box_place = self.place(place);
                 box_place.projections.pop();
                 let box_local = box_place.local.0 as usize;
-                self.emit(Statement::FreeBox(box_place));
-                // The box is released here, so the scope end must not drop it.
-                self.set_flag(Local(box_local as u32), false);
+                self.emit(Statement::FreeBox(box_place.clone()));
+                if box_place.projections.is_empty() {
+                    // The box is released here, so the scope end must not drop it.
+                    self.set_flag(Local(box_local as u32), false);
+                } else {
+                    // The box sits in storage this frame still owns and releases —
+                    // a field of a value, or another box's pointee — so the slot
+                    // says it no longer owns the allocation freed above. Without
+                    // the cut the parent's glue would free the same block twice;
+                    // a sibling field is untouched and still drops as it should.
+                    self.emit(Statement::Inert(box_place));
+                }
                 Ok(Operand::Copy(temp))
             }
             // `Box::from(&str)`: one block holding a copy of the text's bytes, and
