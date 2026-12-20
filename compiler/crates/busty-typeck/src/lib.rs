@@ -13971,16 +13971,6 @@ self.is_place(base)
         if self.copy_on_read(pointee) {
             let left = left.clone().pointee(pointee, span);
             let right = right.clone().pointee(pointee, span);
-            // A reference behind the reference: rustc's blanket impl is
-            // `impl<A, B> PartialEq<&B> for &A where A: PartialEq<B>`, so
-            // `&&b == &&true` is `&b == &true` asked again and only its bottom
-            // layer is an instruction. Answering the pair with the ordinary
-            // operator diagnostic made `&&b == &&true` `E0277` on a program rustc
-            // runs, and the same pair is what a double borrow reaches through a
-            // `find`-style chain.
-            if self.reference_pointee(pointee).is_some() {
-                return self.reference_comparison(op, left, right, span);
-            }
             // A number, a `bool` or a `char` behind the reference: the same
             // instruction `*a == *b` lowers to, at the pointee's own width.
             let scalar = matches!(pointee, Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_));
@@ -14011,6 +14001,16 @@ self.is_place(base)
                     };
                     return Some(Ok((Ty::Bool, kind)));
                 }
+            }
+            // A reference behind the reference: rustc's blanket impl is
+            // `impl<A: ?Sized, B: ?Sized> PartialEq<&B> for &A where A: PartialEq<B>`,
+            // so `&&b == &&true` is `&b == &true` asked again and only its bottom
+            // layer is an instruction. A pointee with a comparison of its own was
+            // answered above — a struct's `eq`, a `Vec`'s walk — so what reaches
+            // here is only the pair above could not answer, which was `E0277` on a
+            // program rustc runs.
+            if self.reference_pointee(pointee).is_some() {
+                return self.reference_comparison(op, left, right, span);
             }
             return None;
         }
