@@ -1550,6 +1550,14 @@ match name.as_str() {
         None
     }
 
+    /// Whether the type has an `Iterator` impl of its own — the one question
+    /// `collect` asks of its receiver: a value that already is an iterator is
+    /// answered by its `Item`, never by the collection the call builds.
+    pub(crate) fn is_declared_iterator(&mut self, ty: Ty) -> bool {
+        let Some(iterator) = self.iterator_trait() else { return false };
+        matches!(ty, Ty::Adt(_) | Ty::App(_)) && self.res.impl_method(ty, iterator, "next").is_some()
+    }
+
     /// The item a **crate's own** `impl Iterator` binds, when the type has one:
     /// the head a chain over that value walks. rustc resolves `skip`, `take`,
     /// `map` and the rest of the adaptors on any `Iterator` through the trait's
