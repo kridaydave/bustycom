@@ -3138,6 +3138,13 @@ dummy
 // `core::cmp::Ordering`: the three answers a derived `Ord` gives. It is a
 // nominal enum of its own — `Less`, `Equal`, `Greater`, in the order rustc
 // declares them — so a `match` over one is a `match` over an ordinary enum.
+// Its discriminants are rustc's own rather than the variants' positions:
+// rustc declares `Less = -1, Equal = 0, Greater = 1` under `#[repr(i8)]`, and
+// a program reads them (`(1i32).cmp(&2) as i32` is `-1`), so an implicit
+// 0,1,2 here is a wrong value no refusal anywhere would catch. The width is
+// not written: `#[repr(i8)]` on this enum would say out loud that this build
+// keeps a machine-word tag, which is a warning on every comparison a crate
+// makes, and the width was already rustc's mismatch to notice in `size_of`.
 // `core::ops`: the range types and the bound that describes them.
 //
 // The operator traits are not written here — this build materialises one row
@@ -4952,9 +4959,9 @@ loop {}
 pub(crate) const CORE_CMP: &str = r#"pub mod cmp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Ordering {
-Less,
-Equal,
-Greater,
+Less = -1,
+Equal = 0,
+Greater = 1,
 }
 // rustc's six predicates, each of which is the comparison its name asks for:
 // `is_le` is `!= Greater` rather than `Less || Equal` because that is the
