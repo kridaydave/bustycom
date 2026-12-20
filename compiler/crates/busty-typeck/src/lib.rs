@@ -25305,9 +25305,14 @@ self.is_place(base)
                     // `v.retain(f)`: rustc's bound is `FnMut(&T) -> bool`, and a
                     // closure written in place is checked against exactly that —
                     // the same shape `Option::filter` takes. The borrow is the one
-                    // the element's own type gives: a struct element is borrowed as
-                    // the struct, a `String` and a number through the reference the
-                    // pass-by-value rule makes of them.
+                    // the element's own type gives, spelled by the same rule a `for`
+                    // loop's `&T` binding is (`iter::reference_to`): a scalar is the
+                    // one word `Ty::PrimRef` names and everything else — a struct,
+                    // but a `String` and a container too — is the `Ty::RefTo` a
+                    // written `&mut T` is. Spelling a `String` as `PrimRef` here was
+                    // the one closure parameter the method surface does not read
+                    // through, so `retain_mut(|s| s.push('!'))` refused its own
+                    // `&mut s` with `E0596`.
                     "retain" | "retain_mut" => {
                         // `retain`'s predicate takes `&T` and `retain_mut`'s takes
                         // `&mut T` — rustc's two bounds — and the walk is the same
@@ -25315,10 +25320,7 @@ self.is_place(base)
                         // element is handed to the closure.
                         let mutable = name == "retain_mut";
                         writer(self)?;
-                        let seen = match elem {
-                            ElemTy::Adt(def) => Ty::Ref { def, mutable },
-                            other => Ty::PrimRef { elem: other, mutable },
-                        };
+                        let seen = crate::iter::reference_to(self.store, elem, mutable);
                         let hint = FnSig { unsafety: false, params: vec![seen], ret: Ty::Bool };
                         let predicate = match &args[0].kind {
                             ExprKind::Closure(payload) => {
