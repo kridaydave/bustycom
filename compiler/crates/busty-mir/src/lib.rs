@@ -3319,6 +3319,67 @@ impl Builder<'_> {
         Ok(Operand::Copy(dest))
     }
 
+    /// `v.join(sep)` over elements whose text is reached through `Borrow<str>`:
+    /// the loop the crate would write, one element per turn.
+    ///
+    /// The elements cannot be read where they sit the way a `&str` or a `String`
+    /// can — `clap_builder`'s `Vec<Id>` holds a newtype whose own words are not
+    /// text — so each turn calls the `borrow` this crate's impl answers and appends
+    /// the `&str` it returns, with the separator before every element but the
+    /// first. The answer is one `String` built by the pushes, which owns its buffer
+    /// and holds nothing the sequence holds. The separator is lowered before the
+    /// loop, so it is evaluated whether or not the sequence has an element, exactly
+    /// as an argument is in rustc.
+    fn lower_str_join_by(&mut self, base: &TPlace, sep: &TExpr, elem: ElemTy, borrow: busty_store::DefId) -> Result<Operand, ()> {
+        let place = self.place(base);
+        let sep = self.lower_expr(sep)?;
+        let seen = match elem {
+            ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
+            other => Ty::PrimRef { elem: other, mutable: false },
+        };
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let out = self.temp(Ty::String);
+        self.assign(out, Rvalue::StringNew);
+        let total = self.temp(usize_ty);
+        self.assign(total, Rvalue::Len(place.clone()));
+        let at = self.temp(usize_ty);
+        let zero = Operand::Int(0, usize_ty);
+        self.assign(at, Rvalue::Use(zero.clone()));
+        let head = self.new_block();
+        let body = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let more = self.temp(Ty::Bool);
+        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(at), Operand::Copy(total)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body, else_bb: done });
+        self.switch_to(body);
+        // The separator sits between elements and nowhere else: before every turn
+        // after the first.
+        let later = self.temp(Ty::Bool);
+        self.assign(later, Rvalue::Binary(BinOp::Ne, Operand::Copy(at), zero));
+        let sep_bb = self.new_block();
+        let elem_bb = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(later), then_bb: sep_bb, else_bb: elem_bb });
+        self.switch_to(sep_bb);
+        let pushed = self.temp(Ty::Unit);
+        self.assign(pushed, Rvalue::StrPush { base: Place { local: out, projections: Vec::new() }, value: sep });
+        self.terminate(Terminator::Goto(elem_bb));
+        self.switch_to(elem_bb);
+        let borrowed = self.temp(seen);
+        self.assign(borrowed, Rvalue::ElementGet { base: place.clone(), index: Operand::Copy(at), checked: false });
+        let view = self.temp(Ty::Str);
+        self.assign(view, Rvalue::Call { callee: Callee::Func(borrow), args: vec![Operand::Copy(borrowed)] });
+        let appended = self.temp(Ty::Unit);
+        self.assign(appended, Rvalue::StrPush { base: Place { local: out, projections: Vec::new() }, value: Operand::Copy(view) });
+        let next = self.temp(usize_ty);
+        self.assign(next, Rvalue::Binary(BinOp::Add, Operand::Copy(at), Operand::Int(1, usize_ty)));
+        self.assign(at, Rvalue::Use(Operand::Copy(next)));
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(done);
+        Ok(Operand::Copy(out))
+    }
+
     /// Point a vector's cursor at the first element its release still owns: 0 for
     /// the whole live length, and the count a by-value `for` had taken when the
     /// release is only its untouched tail.
@@ -5374,6 +5435,7 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::StrJoin { base: place, sep, stride: *stride });
                 Ok(Operand::Copy(temp))
             }
+            TExprKind::VecJoinBy { base, sep, elem, borrow } => self.lower_str_join_by(base, sep, *elem, *borrow),
             TExprKind::StrReplace { base, from, to } => {
                 let base = self.lower_expr(base)?;
                 let from = self.lower_expr(from)?;
