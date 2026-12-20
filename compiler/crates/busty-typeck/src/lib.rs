@@ -21609,7 +21609,7 @@ self.is_place(base)
         // through `::` is rustc's "it is a method and needs a receiver".
         let (method, _) = match self.applicable_method(self_ty, item, callee_span, false) {
             Lookup::Found(method, inst) => (method, inst),
-            Lookup::Ambiguous(undetermined) => {
+            Lookup::Ambiguous(_) => {
                 // The written arguments can still pick one: rustc resolves the call
                 // by the impl whose signature they satisfy.
                 let fitting = self.candidates_by_args(self_ty, item, args, callee_span, false);
@@ -21628,7 +21628,11 @@ self.is_place(base)
                 match (traits.len(), fitting.len()) {
                     (1, 1) => (fitting.into_iter().next().expect("one fitting candidate"), Vec::new()),
                     _ => {
-                        let (code, message) = if undetermined && traits.len() <= 1 && traits.first().is_some_and(|t| t.is_some()) {
+                        // One trait at several argument lists is `E0283` — what is
+                        // missing is a type nothing here names, which is rustc's
+                        // sentence too — and only two *traits* providing one name
+                        // is `E0034`, which rustc reports whatever the arguments fit.
+                        let (code, message) = if traits.len() <= 1 && traits.first().is_some_and(|t| t.is_some()) {
                             (
                                 Code::AMBIGUOUS_SELF_TYPE,
                                 format!("type annotations needed: `{type_name}::{item}` names more than one impl and nothing here picks one"),
@@ -22047,12 +22051,118 @@ self.is_place(base)
         None
     }
 
-    /// The candidates whose parameters the written arguments fit, checked
-    /// speculatively: rustc resolves `S::join(S { v: 1i64 }, …)` to the impl whose
-    /// signature those arguments satisfy, so a bare type name with two impls is not
-    /// automatically ambiguous. Each attempt's diagnostics and inference state are
-    /// taken back, so only the winners survive.
+    /// The type each written argument has **on its own**, with no expectation
+    /// from any candidate — the question rustc asks before a position is allowed
+    /// to coerce, and the one that settles which impl an `X::from(arg)` means.
+    /// Read in a probe, so the diagnostics an argument would raise stay with the
+    /// call that wrote it, and `None` when an argument does not check at all.
+    fn argument_types(&mut self, args: &[ExprTree]) -> Option<Vec<Ty>> {
+        let mark = self.diags.checkpoint();
+        let saved_generic = self.generic.clone();
+        let saved_vars = self.vars.clone();
+        let saved_locals = self.locals.clone();
+        let borrows = self.borrows.len();
+        let mut types: Vec<Ty> = Vec::with_capacity(args.len());
+        let mut all = true;
+        for arg in args {
+            match self.check_expr(arg, None) {
+                Ok(expr) => types.push(self.representative(expr.ty)),
+                Err(()) => {
+                    all = false;
+                    break;
+                }
+            }
+        }
+        self.diags.rewind(mark);
+        self.generic = saved_generic;
+        self.vars = saved_vars;
+        self.locals = saved_locals;
+        self.borrows.truncate(borrows);
+        all.then_some(types)
+    }
+
+    /// The candidates whose written input types the arguments' own types unify
+    /// with, split into the ones that name their input (`impl From<OsString>`) and
+    /// the blanket ones that take a parameter (`impl<T> From<T>`). Both lists are
+    /// read on a probe, so a rejected candidate leaves the inference state exactly
+    /// as it was.
+    fn candidates_by_input(&mut self, ty: Ty, name: &str, arg_types: &[Ty], needs_receiver: bool, span: Span) -> (Vec<busty_resolve::Method>, Vec<busty_resolve::Method>) {
+        let mut named = Vec::new();
+        let mut blanket = Vec::new();
+        for method in self.res.candidates(ty, name) {
+            if method.receiver.is_some() != needs_receiver || method.trait_def.is_none() {
+                continue;
+            }
+            let vars: Vec<Ty> = method.impl_params().iter().map(|_| self.fresh_generic(span)).collect();
+            let shape = self.shape_of_sig(&method.sig, &vars);
+            let params = if needs_receiver { shape.params.get(1..).unwrap_or(&[]) } else { shape.params.as_slice() };
+            if params.len() != arg_types.len() {
+                continue;
+            }
+            let open = params.iter().any(|param| self.names_open_parameter(*param));
+            let saved_generic = self.generic.clone();
+            let saved_vars = self.vars.clone();
+            let fits = params.iter().zip(arg_types.iter()).all(|(param, arg)| self.unify(*param, *arg).is_some());
+            self.generic = saved_generic;
+            self.vars = saved_vars;
+            if !fits {
+                continue;
+            }
+            match open {
+                true => {
+                    if !blanket.iter().any(|seen: &busty_resolve::Method| seen.def == method.def) {
+                        blanket.push(method);
+                    }
+                }
+                false => {
+                    if !named.iter().any(|seen: &busty_resolve::Method| seen.def == method.def) {
+                        named.push(method);
+                    }
+                }
+            }
+        }
+        (named, blanket)
+    }
+
+    /// The candidates whose parameters the written arguments fit, and the ones
+    /// the arguments' own types name.
+    ///
+    /// rustc selects an impl by the **argument's type** and lets the position
+    /// coerce only afterwards, which is the difference this asks about first: a
+    /// candidate whose written input the argument's type unifies with is the
+    /// conversion, and one reached only by a coercion this build performs at an
+    /// argument position (a `&OsStr` viewed as the `&str` a `From<&str>` row
+    /// takes) is not a second answer to the same call. Asking it the other way
+    /// round read `OsString::from(&OsStr)` as `E0034` while rustc reads
+    /// `From<&OsStr>`, and it is the tie that a `From<OsString> for PathBuf` row
+    /// would put in front of every `PathBuf::from(OsString)` — refusing
+    /// `serde_core` and `csv`, which build today.
+    ///
+    /// Two candidates the argument's type unifies with is no answer at all, and
+    /// neither is one it cannot name: an argument whose type is a type parameter
+    /// (`fn g<T>(x: T) { S::from(x) }`) picks nothing, since a coercion would
+    /// otherwise choose one of the impls by the back door where rustc refuses.
+    /// A blanket impl is only ever read when the argument's type is itself open;
+    /// a settled argument leaves the coercion pass below to that case, which is
+    /// what `PathBuf::from(&os_str)` needs and what keeps `impl<T> From<T> for T`
+    /// from answering a conversion that is not the identity.
+    ///
+    /// After that the arguments are checked against each candidate's parameters
+    /// speculatively — rustc resolves `S::join(S { v: 1i64 }, …)` to the impl
+    /// whose signature those arguments satisfy — so a bare type name with two
+    /// impls is not automatically ambiguous. Each attempt's diagnostics and
+    /// inference state are taken back, so only the winners survive.
     fn candidates_by_args(&mut self, ty: Ty, name: &str, args: &[ExprTree], span: Span, needs_receiver: bool) -> Vec<busty_resolve::Method> {
+        if let Some(arg_types) = self.argument_types(args) {
+            let argument_open = arg_types.iter().any(|arg| self.names_open_parameter(*arg));
+            let (named, blanket) = self.candidates_by_input(ty, name, &arg_types, needs_receiver, span);
+            if !named.is_empty() {
+                return named;
+            }
+            if argument_open {
+                return blanket;
+            }
+        }
         let mut fitting = Vec::new();
         for method in self.res.candidates(ty, name) {
             if method.receiver.is_some() != needs_receiver {

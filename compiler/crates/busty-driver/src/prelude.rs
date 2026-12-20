@@ -3776,6 +3776,27 @@ pub fn from(value: &str) -> PathBuf {
 PathBuf { s: String::from(value) }
 }
 }
+/// rustc's `impl From<String> for PathBuf` and `impl From<OsString> for
+/// PathBuf`: the owned text becomes the path without a detour through a
+/// borrow. `serde_core`'s build script writes
+/// `PathBuf::from(env::var_os("OUT_DIR").unwrap())` and `csv` reads it, so the
+/// `OsString` row is what a dependent's build script needs to compile at all.
+impl From<String> for PathBuf {
+pub fn from(value: String) -> PathBuf {
+PathBuf { s: String::from(value.as_str()) }
+}
+}
+impl From<OsString> for PathBuf {
+pub fn from(value: OsString) -> PathBuf {
+    // The text is copied rather than the buffer moved: a value moved out of a
+    // parameter into a field is the shape this build's destructor does not yet
+    // prove, which is the limit `From<String> for OsString` names.
+    match value.to_str() {
+        Some(text) => PathBuf { s: String::from(text) },
+        None => PathBuf { s: String::new() },
+    }
+}
+}
 /// `Clone` for an owned path: rustc's is a copy of the buffer, and a builder
 /// that hands a path back to its caller clones it — clap_builder's
 /// `PathBufValueParser` clones the `PathBuf` its `Value` associated type names,
