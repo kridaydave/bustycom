@@ -9931,9 +9931,13 @@ fn metadata_image(
             continue;
         }
         let Some(trait_def) = header.trait_def else { continue };
+        // A trait in a private module is filed under a path no source can spell
+        // (`{private}::Sealed`): a dependent has to be able to *dispatch* through the
+        // impl, and must not be able to *name* the trait — a `sealed` trait exists so
+        // that no downstream crate can implement it.
         let Some(path) = (match shipped_def(store, preludes, trait_def) {
             true => shipped_trait_path(trait_def),
-            false => public_path(trait_def),
+            false => res.publishable_path(store, trait_def),
         }) else {
             continue;
         };
