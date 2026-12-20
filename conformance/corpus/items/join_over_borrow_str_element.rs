@@ -65,7 +65,7 @@ fn main() {
     println!("one [{}]", one.join(","));
 
     let sizes = [1u32, 22];
-    println!("chain {}", sizes.iter().map(|n| W(format!("<{n}>"))).collect::<Vec<_>>().join(", "));
+    println!("chain {}", sizes.iter().map(|n| W(format!("<{n}>"))).collect::<Vec<W>>().join(", "));
 
     let mixed = vec![Disagree { borrowed: "BORROW".to_string(), derefed: "DEREF".to_string() }];
     println!("borrow wins {}", mixed.join(", "));

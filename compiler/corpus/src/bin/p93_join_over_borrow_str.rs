@@ -56,7 +56,7 @@ fn main() {
     println!("[{}]", one.join(","));
 
     let numbers = [3u32, 41, 592];
-    let rendered = numbers.iter().map(|n| Id(n.to_string())).collect::<Vec<_>>();
+    let rendered = numbers.iter().map(|n| Id(n.to_string())).collect::<Vec<Id>>();
     println!("{}", rendered.join(", "));
 
     let split = vec![Split { borrowed: String::from("BORROW"), derefed: String::from("DEREF") }];
