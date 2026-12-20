@@ -7435,7 +7435,15 @@ impl Builder<'_> {
         let held = self.lower_expr(value)?;
         let local = self.materialise(held, value.ty);
         let Ty::OptRef { elem, mutable, raw } = value.ty else { return Err(()) };
-        let Ty::Option { elem: out_elem } = expr.ty else { return Err(()) };
+        // The answer is an option of the item, and an item that is itself a
+        // reference is `Option<&T>` — the niche'd `OptRef` shape, which is the
+        // same payload under a different spelling. Both are built here the way
+        // `map` builds an option it answers.
+        let (out_elem, out_ty) = match expr.ty {
+            Ty::Option { elem } => (elem, elem.ty(self.store)),
+            Ty::OptRef { elem, mutable, raw } => (elem, Ty::optref_payload(elem, mutable, raw)),
+            _ => return Err(()),
+        };
         let reference = Ty::optref_payload(elem, mutable, raw);
         let some_bb = self.new_block();
         let none_bb = self.new_block();
@@ -7457,7 +7465,7 @@ impl Builder<'_> {
                 owned
             }
             false => {
-                let copied = self.temp(out_elem.ty(self.store));
+                let copied = self.temp(out_ty);
                 self.assign(copied, Rvalue::Read(pointee));
                 copied
             }

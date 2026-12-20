@@ -28010,8 +28010,19 @@ self.is_place(base)
                                 return Ok(cloned);
                             }
                         };
+                        // The item is the option's payload, so its option is the
+                        // one an element read answers — not always the tagged
+                        // `{ i1, T }`. An item that is itself a reference is
+                        // `Option<&T>`, which this build spells as the niche'd
+                        // [`Ty::OptRef`]: `Vec<&OsStr>::first().copied()` is
+                        // `Option<&OsStr>`, and answering the tagged
+                        // `Option<{ref}>` instead was an `E0308` against every
+                        // annotation a program writes (`expected
+                        // Option<&{struct}>, found Option<&OsStr>` — two
+                        // spellings of one type).
+                        let answer = self.option_of_element(item);
                         return Ok(TExpr {
-                            ty: Ty::Option { elem: item },
+                            ty: answer,
                             span,
                             kind: TExprKind::OptionCopied { value: Box::new(receiver_expr), text },
                         });
