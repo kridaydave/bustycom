@@ -4803,6 +4803,9 @@ struct VarCell {
 /// trait and nothing settles `Self` at the statement: `let mut v =
 /// Default::default();` whose type the *next* statement's `&mut Vec<Id>` names.
 ///
+/// An empty `vec![]` defers the same way, over its element: the literal names no
+/// element and a later `push`, argument or annotation does.
+///
 /// rustc gives the call a body-scoped inference variable and settles it from any
 /// later use in the body; this build settles a statement at its own statement, so
 /// the binding is declared over a fresh variable here and the initialiser is
@@ -4810,12 +4813,40 @@ struct VarCell {
 /// [`Checker::resolve_deferred_lets`]. What is recorded is the *syntax* of the
 /// initialiser, because the second check is the first one: the statement check
 /// never walked it, so nothing it builds is built twice.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DeferredKind {
+    /// The `Self` of a trait's associated function that names no receiver:
+    /// `let mut v = Default::default();` whose type the next statement's `&mut
+    /// Vec<Id>` names. The binding holds the variable itself.
+    SelfCall,
+    /// The element of an empty `vec![]`: `let mut args = vec![];` whose element a
+    /// later `push`, argument or annotation names. The binding holds `Vec<var>`,
+    /// which is also how rustc's `E0282` reads it — `Vec<_>`, not `_`.
+    EmptyVec,
+}
+
+/// Whether an initialiser is the empty `vec![]`, the literal whose element type
+/// its own statement cannot give and a later use in the body does. Only the
+/// bare form: `vec![1]` has an element it names, and a `vec![]` inside a larger
+/// expression is that expression's to settle.
+fn deferrable_empty_vec(init: &ExprTree) -> Option<Span> {
+    match &init.kind {
+        ExprKind::VecLit { elements, repeat: None } if elements.is_empty() => Some(init.span),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug)]
 struct DeferredLet {
     local: LocalId,
-    /// The variable the binding holds, as an index into the body's `generic`
-    /// table — the same table a call's open type argument lives in, so
-    /// finalisation refuses one nothing settled exactly as it refuses that.
+    /// What the statement deferred, which decides the binding's type and what an
+    /// unsettled variable means.
+    kind: DeferredKind,
+    /// The variable the statement could not settle, as an index into the body's
+    /// `generic` table — the same table a call's open type argument lives in, so
+    /// finalisation refuses one nothing settled exactly as it refuses that. It is
+    /// the binding's own type for [`DeferredKind::SelfCall`] and its element for
+    /// [`DeferredKind::EmptyVec`].
     var: u32,
     /// The initialiser as written: checked once, at the block's end.
     init: ExprTree,
@@ -11451,12 +11482,20 @@ self.is_place(base)
                 // holds a fresh variable and the initialiser is checked at the
                 // block's end, where that use has been read.
                 if declared.is_none() {
-                    if let Some((callee, callee_span)) = self.deferrable_self_call(init_expr) {
-                        let Ty::GenVar(var) = self.fresh_generic(callee_span) else { unreachable!() };
+                    let deferred = match self.deferrable_self_call(init_expr) {
+                        Some((callee, callee_span)) => Some((DeferredKind::SelfCall, callee, callee_span)),
+                        None => deferrable_empty_vec(init_expr).map(|span| (DeferredKind::EmptyVec, String::new(), span)),
+                    };
+                    if let Some((kind, callee, deferred_span)) = deferred {
+                        let Ty::GenVar(var) = self.fresh_generic(deferred_span) else { unreachable!() };
+                        let ty = match kind {
+                            DeferredKind::SelfCall => Ty::GenVar(var),
+                            DeferredKind::EmptyVec => Ty::Vec { elem: ElemTy::GenVar(var) },
+                        };
                         let local = self.locals.len() as LocalId;
                         self.locals.push(LocalDecl {
                             name: name.clone(),
-                            ty: Ty::GenVar(var),
+                            ty,
                             mutable: *mutable,
                             param: false,
                             span: stmt.span,
@@ -11470,9 +11509,10 @@ self.is_place(base)
                         self.deferred_lets.push(DeferredLet {
                             local,
                             var,
+                            kind,
                             callee,
                             init: init_expr.clone(),
-                            span: callee_span,
+                            span: deferred_span,
                             depth: self.block_scopes.len(),
                             at: None,
                         });
@@ -18627,8 +18667,13 @@ self.is_place(base)
             // Settled only by an operator and named nowhere: rustc refuses it. A
             // position that names it anywhere in the block answers, before or
             // after the operator did.
-            let unnamed = !self.named_settles.contains(&deferred.var) && self.operand_settled.contains(&deferred.var);
-            if matches!(settled, Ty::GenVar(_)) || unnamed {
+            // An empty `vec![]` has no such rule: every use that binds its element
+            // names one — a `push` argument, an argument, a field, an annotation —
+            // so a bound element is a settled one there, operator or not.
+            let unnamed = deferred.kind == DeferredKind::SelfCall
+                && !self.named_settles.contains(&deferred.var)
+                && self.operand_settled.contains(&deferred.var);
+            if deferred.kind == DeferredKind::SelfCall && (matches!(settled, Ty::GenVar(_)) || unnamed) {
                 self.diags.error(
                     Code::TRAIT_ASSOC_FN_BY_PATH,
                     deferred.span,
@@ -18636,6 +18681,29 @@ self.is_place(base)
                 );
                 return false;
             }
+            // An empty `vec![]` nothing settled is `E0282` at the literal, the same
+            // refusal the statement's own check gives a `vec![]` whose position
+            // names no element: no binding carries the variable here, so there is
+            // nothing left for it to be settled by.
+            let settled = match deferred.kind {
+                DeferredKind::SelfCall => settled,
+                DeferredKind::EmptyVec => {
+                    if matches!(self.representative(Ty::GenVar(deferred.var)), Ty::GenVar(_)) {
+                        self.diags.error(
+                            Code::TYPE_ANNOTATION_NEEDED,
+                            deferred.span,
+                            "type annotations needed: `vec![]` takes its element type from the place it is used".to_owned(),
+                        );
+                        return false;
+                    }
+                    let Some(elem) = self.element_of(settled).map(|elem| self.settled_elem(elem)) else {
+                        let what = self.element_refusal(settled);
+                        refusal(self.diags, deferred.span, &what);
+                        return false;
+                    };
+                    Ty::Vec { elem }
+                }
+            };
             // The initialiser is checked here for the first and only time, so the
             // borrows it takes are its statement's: the lists are put back to what
             // the block's last statement left.
@@ -21794,6 +21862,109 @@ self.is_place(base)
             true => fitting.into_iter().filter(|(_, concrete)| *concrete).map(|(method, _)| method).collect(),
             false => fitting.into_iter().map(|(method, _)| method).collect(),
         }
+    }
+
+    /// The argument list that picks between two impls of one generic trait, when
+    /// the call's single argument decides it: `impl Extend<u64> for S` beside
+    /// `impl Extend<String> for S` is settled by what the argument iterates, and
+    /// `proc_macro2`'s `stream.extend(tokens)` — with `tokens: I`,
+    /// `I: IntoIterator<Item = TokenTree>` — is the shape `quote` cannot be carried
+    /// without.
+    ///
+    /// Only the iterator question is asked, and only of the two traits that answer
+    /// it: rustc selects `Extend<X>::extend` for an argument that is
+    /// `IntoIterator<Item = X>`, so a call whose argument matches exactly one of
+    /// the impl's argument lists is that impl. `None` when none or several match,
+    /// which keeps the refusal this build already has — a guess here would pick the
+    /// wrong impl of a trait a program implements more than once.
+    fn trait_args_from_argument(&mut self, args: &[ExprTree], ty: Ty, trait_def: DefId) -> Option<Vec<Ty>> {
+        let [arg] = args else { return None };
+        // The argument's type is read in a probe and rolled back: this question is
+        // asked while selecting a method, and a diagnostic the argument would have
+        // raised belongs to the call that writes it, not to every candidate tried.
+        let mark = self.diags.checkpoint();
+        let saved_generic = self.generic.clone();
+        let saved_vars = self.vars.clone();
+        let saved_locals = self.locals.clone();
+        let checked = self.check_expr(arg, None).ok().map(|expr| expr.ty);
+        self.diags.rewind(mark);
+        self.generic = saved_generic;
+        self.vars = saved_vars;
+        self.locals = saved_locals;
+        let arg_ty = self.representative(checked?);
+        let mut matching: Vec<Vec<Ty>> = Vec::new();
+        for list in self.res.trait_arg_lists(ty, trait_def) {
+            let [item] = list.as_slice() else { continue };
+            if self.argument_iterates_as(arg_ty, *item) {
+                matching.push(list);
+            }
+        }
+        match matching.len() {
+            1 => matching.pop(),
+            _ => None,
+        }
+    }
+
+    /// The bare **parameter** a call's single argument is, when that parameter is
+    /// one of this body's open ones. The other half of the item question: a call to
+    /// a trait implemented at two argument lists is settled by what the argument
+    /// iterates, and an argument that declares nothing at all is rustc's `I is not
+    /// an iterator` rather than an ambiguous impl.
+    fn argument_open_param(&mut self, args: &[ExprTree]) -> Option<u32> {
+        let [arg] = args else { return None };
+        let mark = self.diags.checkpoint();
+        let saved_generic = self.generic.clone();
+        let saved_vars = self.vars.clone();
+        let saved_locals = self.locals.clone();
+        let checked = self.check_expr(arg, None).ok().map(|expr| expr.ty);
+        self.diags.rewind(mark);
+        self.generic = saved_generic;
+        self.vars = saved_vars;
+        self.locals = saved_locals;
+        self.open_param(checked?)
+    }
+
+    /// Whether an argument of `arg_ty` promises to iterate as `item` — the
+    /// question `Extend<item>::extend` asks of its argument.
+    ///
+    /// A bare type parameter answers from the bound its declaration **writes**,
+    /// because that is where the item is written (`I: IntoIterator<Item = u64>`);
+    /// any other type asks the impl walk. The declaration's argument is compared
+    /// value by value, which the general bound question does not do — it matches a
+    /// declared bound on the trait and the *count* of arguments, so `Item = u64`
+    /// would answer `Item = String` as well.
+    fn argument_iterates_as(&mut self, arg_ty: Ty, item: Ty) -> bool {
+        if let Ty::Param(index) = arg_ty {
+            let Some(param) = self.res.params(self.param_owner).get(index as usize).cloned() else { return false };
+            // `I: IntoIterator<Item = TokenTree>` carries the item as an
+            // **associated binding**, not as a trait argument: `Item = …` names an
+            // associated type of the bound, and that is where the declaration writes
+            // what its argument iterates.
+            for entry in &param.assoc {
+                if entry.name != "Item" {
+                    continue;
+                }
+                let iterating = ["IntoIterator", "Iterator"]
+                    .iter()
+                    .filter_map(|name| self.res.prelude_trait_def(&mut *self.store, name))
+                    .any(|trait_def| trait_def == entry.trait_def);
+                if iterating {
+                    return self.representative(entry.ty) == self.representative(item);
+                }
+            }
+            return false;
+        }
+        // Any other argument answers with the item its own impl **binds**:
+        // `Vec<u64>`'s is `u64`, and asking the bound the byte-coded way
+        // (`Vec<u64>: IntoIterator<Item = String>`) answers yes for every item,
+        // because `Item` is an associated type and no impl header writes it.
+        for name in ["IntoIterator", "Iterator"] {
+            let Some(trait_def) = self.res.prelude_trait_def(self.store, name) else { continue };
+            if let Some(written) = self.res.assoc_unique(&mut *self.store, arg_ty, trait_def, "Item") {
+                return self.representative(written) == self.representative(item);
+            }
+        }
+        false
     }
 
     /// A type with every variable inside it followed: `Cell<?0>` where `?0` is
@@ -27767,11 +27938,56 @@ self.is_place(base)
                             }
                         }
                     }
+                    // The argument's **item** type picks between two impls of one
+                    // generic trait: `impl Extend<u64> for S` beside
+                    // `impl Extend<String> for S` is settled by the thing being
+                    // extended, and a parameter *declares* its item rather than the
+                    // call showing it — `fn push<I: IntoIterator<Item = u64>>(s: &mut
+                    // S, it: I)` writes `u64` in the bound, which is what rustc's
+                    // probe reads. `proc_macro2`'s `stream.extend(tokens)` with
+                    // `I: IntoIterator<Item = TokenTree>` is the shape, and `quote`
+                    // cannot be carried without it.
+                    //
+                    // Only a declaration's own written item is read: an argument
+                    // whose item nothing names keeps the refusal below, because a
+                    // guess here would pick the wrong impl of a trait a program
+                    // implements more than once.
+                    // The pick is made from the argument's own item and the receiver's
+                    // impls, not from `candidates_by_args`: that probe reads the
+                    // method's signature parameters, which for an `Extend` impl are
+                    // the method's own `I` alone, and an argument list it cannot fit
+                    // is no evidence against the impl the argument *does* name.
+                    if let Some(trait_def) = self.one_generic_trait_at_args(base_ty, name) {
+                        if let Some(list) = self.trait_args_from_argument(args, base_ty, trait_def) {
+                            if let Some((method, _)) = self.res.method_at_trait_args(&self.store, base_ty, trait_def, name, &list) {
+                                let inst = self.instance_of(&method, base_ty, span);
+                                break (method, inst, base_ty);
+                            }
+                        }
+                    }
                     // When the arguments fit none or several, two impls of one
                     // trait at two argument lists is a wall this build names
                     // rather than an E0034 "more than one impl of S" about a crate
                     // rustc accepts.
                     if let Some(trait_def) = self.one_generic_trait_at_args(base_ty, name) {
+                        // An argument that is a bare parameter declaring no iterator
+                        // at all is the *other* reason rustc refuses a call here:
+                        // `Extend::extend` needs `I: IntoIterator`, so a declaration
+                        // that writes none is `E0277 ... is not an iterator`. Only a
+                        // parameter is read this way, and only where neither
+                        // `IntoIterator` nor `Iterator` is written — `Iterator` is
+                        // what the blanket impl needs, and this build's supertrait
+                        // closure does not derive it.
+                        if let Some(index) = self.argument_open_param(args) {
+                            let declared = ["IntoIterator", "Iterator"].iter().any(|name| {
+                                self.res.prelude_trait_def(&mut *self.store, name).is_some_and(|t| self.bound_reaches_trait(Ty::Param(index), t))
+                            });
+                            if !declared {
+                                if let Some(into_iter) = self.res.prelude_trait_def(self.store, "IntoIterator") {
+                                    self.missing.push(MissingBound { param: index, trait_def: into_iter, span });
+                                }
+                            }
+                        }
                         let trait_name = self.res.trait_name(self.store, trait_def);
                         refusal(
                             self.diags,
