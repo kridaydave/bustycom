@@ -803,6 +803,13 @@ pub enum TExprKind {
     /// `v.join(sep)` over text elements: the sequence's place, the separator as
     /// a `&str` view, and the stride an element sits at.
     VecJoin { base: TPlace, sep: Box<TExpr>, stride: u64 },
+    /// `v.join(sep)` over elements whose text is reached through a call — rustc's
+    /// bound is `T: Borrow<str>`, and `clap_builder`'s `Vec<Id>` is one (`Id: Borrow<str>`
+    /// over a newtype, so the element's own bytes are not its text). The sequence's
+    /// place, the separator, the element type, and the `borrow` this crate's impl
+    /// answers with: the lowering calls it per element, because a stride walk reads
+    /// the element's words and the text is what the call answers.
+    VecJoinBy { base: TPlace, sep: Box<TExpr>, elem: ElemTy, borrow: DefId },
     /// `a == b` over two sequences of one element type: both places, the stride
     /// an element sits at, and the kind the elements compare by.
     VecEq { left: TPlace, right: TPlace, stride: u64, kind: u8 },
@@ -3135,6 +3142,10 @@ fn shift_expr(expr: &mut TExpr) {
             }
         }
         TExprKind::VecJoin { base, sep, .. } => {
+            shift_place(base);
+            shift_expr(sep);
+        }
+        TExprKind::VecJoinBy { base, sep, .. } => {
             shift_place(base);
             shift_expr(sep);
         }
@@ -33956,30 +33967,46 @@ self.is_place(base)
             Ty::Vec { elem } | Ty::Array { elem, .. } | Ty::Slice { elem, .. } => elem,
             _ => return Ok(None),
         };
-        match elem {
-            ElemTy::Str | ElemTy::String => {}
+        // An element whose text is its own bytes is read where it sits; one that
+        // reaches text through `Borrow<str>` — `Vec<Id>`, where `Id` is a newtype
+        // — needs the call, so it is a different node. Anything else is refused by
+        // name, exactly as rustc's `T: Borrow<str>` bound refuses it.
+        let borrowed = match elem {
+            ElemTy::Str | ElemTy::String => None,
             other => {
                 if other.is_open() {
                     return Ok(None);
                 }
-                refusal(
-                    self.diags,
-                    span,
-                    &format!(
-                        "`join` on a sequence of `{}` (this build joins text: a `&str` or a `String` element)",
-                        self.shown(other.ty(self.store))
-                    ),
-                );
-                return Err(());
+                match self.borrow_as_str(other) {
+                    Some(borrow) => Some((other, borrow)),
+                    None => {
+                        refusal(
+                            self.diags,
+                            span,
+                            &format!(
+                                "`join` on a sequence of `{}` (this build joins text: a `&str`, a `String`, or an element whose `Borrow<str>` impl it resolves)",
+                                self.shown(other.ty(self.store))
+                            ),
+                        );
+                        return Err(());
+                    }
+                }
             }
-        }
+        };
         let sep = self.check_borrowed(sep, Some(Ty::Str))?;
         let Some(sep) = self.text_view(span, sep) else {
             refusal(self.diags, span, "a `join` separator that is not text");
             return Err(());
         };
-        let stride = busty_store::size_of(elem.ty(self.store), &self.res.layouts, &self.store.tuples, &self.store.pointees);
-        let join = TExpr { ty: Ty::String, span, kind: TExprKind::VecJoin { base: place, sep: Box::new(sep), stride } };
+        let join = match borrowed {
+            None => {
+                let stride = busty_store::size_of(elem.ty(self.store), &self.res.layouts, &self.store.tuples, &self.store.pointees);
+                TExpr { ty: Ty::String, span, kind: TExprKind::VecJoin { base: place, sep: Box::new(sep), stride } }
+            }
+            Some((elem, borrow)) => {
+                TExpr { ty: Ty::String, span, kind: TExprKind::VecJoinBy { base: place, sep: Box::new(sep), elem, borrow } }
+            }
+        };
         Ok(Some(match spilled {
             None => join,
             Some((local, value)) => TExpr {
@@ -33993,6 +34020,43 @@ self.is_place(base)
                 }),
             },
         }))
+    }
+
+    /// The `borrow` an element of this type reaches `str` through, when this
+    /// crate's own impl answers one: rustc's `[T]::join` is `impl<S: Borrow<str>>
+    /// Join<&str> for [S]`, so the text of an element that is not itself text is
+    /// whatever `Borrow::borrow` answers.
+    ///
+    /// The row is picked by its **trait argument** — `impl Borrow<str> for Id`
+    /// beside the blanket `impl<T> Borrow<T> for T` are both candidates for `Id`,
+    /// and only the first answers `&str` — and the answer's own type is checked
+    /// before it is believed: a `borrow` that answers something else is no text
+    /// join, and a body that called it anyway would hand the string machinery a
+    /// pair it does not have.
+    fn borrow_as_str(&mut self, elem: ElemTy) -> Option<DefId> {
+        let ty = elem.ty(self.store);
+        let trait_def = self
+            .res
+            .candidates(ty, "borrow")
+            .into_iter()
+            .filter(|method| method.receiver.is_some())
+            .filter_map(|method| method.trait_def)
+            .find(|def| self.res.trait_name(self.store, *def) == "Borrow" && self.res.trait_takes_args(*def))?;
+        // `Borrowed` is `str` as the trait wrote it — the unsized pointee — and a
+        // header that wrote `&str` instead is the same promise for this purpose.
+        for borrowed in [Ty::StrPointee, Ty::Str] {
+            let Some((method, inst)) = self.res.method_at_trait_args(&self.store, ty, trait_def, "borrow", &[borrowed]) else {
+                continue;
+            };
+            let ret = self.res.subst_shape(&mut *self.store, method.sig.ret, &inst);
+            if !matches!(self.representative(ret), Ty::Str) {
+                continue;
+            }
+            if let Some(def) = self.res.instantiate(self.store, method.def, &inst) {
+                return Some(def);
+            }
+        }
+        None
     }
 
     /// The index of a variant in an enum, by name: the tag a `match` compares and
@@ -52654,7 +52718,7 @@ impl Finalize<'_> {
                     self.expr(end, false);
                 }
             }
-            TExprKind::VecJoin { sep, .. } => self.expr(sep, false),
+            TExprKind::VecJoin { sep, .. } | TExprKind::VecJoinBy { sep, .. } => self.expr(sep, false),
             TExprKind::VecEq { .. } | TExprKind::VecOrd { .. } => {}
             TExprKind::ForRange { start, end, body, .. } => {
                 self.expr(start, false);
