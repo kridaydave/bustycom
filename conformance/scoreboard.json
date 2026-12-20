@@ -3,32 +3,32 @@
   "interface": "cargo build with RUSTC naming bustc, then run both binaries",
   "subject": {
     "corpus": "conformance/corpus",
-    "cases": 2707,
-    "sha256": "eddb9a3c3341d1664c8300c5676a03eb688024fc0c7472ff2599366bd14e14a7"
+    "cases": 2713,
+    "sha256": "ecc56c829d6abe1cbc7eccebe2207a181ebb74d4dc58793b14e44e4d863fb0ac"
   },
   "compilers": {
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
     "bustc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustc_sha256": "fdbeb6a50cc1ab44"
+    "bustc_sha256": "5e27016b7372134b"
   },
   "host": "runnervmdxvd2",
   "binary": {
     "path": "compiler/target/debug/bustc",
-    "md5": "1471edd23a6b27eb9de850f6b27cca4a",
-    "written": "2026-12-20T07:55:24Z",
-    "newest_source": "2026-12-20T07:54:21Z",
+    "md5": "0ccd811102b33121063bf629a9175dd6",
+    "written": "2026-12-20T11:24:21Z",
+    "newest_source": "2026-12-20T11:24:09Z",
     "stale": false
   },
-  "measured_at": "2026-12-20T08:23:02Z",
-  "run_s": 1647.4,
+  "measured_at": "2026-12-20T11:50:28Z",
+  "run_s": 1553.0,
   "totals": {
-    "cases": 2707,
-    "passed": 2607,
+    "cases": 2713,
+    "passed": 2613,
     "refused": 100,
     "failed": 0,
-    "passed_behaviour": 2004,
-    "passed_diagnostic": 603,
+    "passed_behaviour": 2006,
+    "passed_diagnostic": 607,
     "passed_promoted": 0
   },
   "categories": [
@@ -76,15 +76,15 @@
     },
     {
       "category": "errors",
-      "cases": 345,
-      "passed": 332,
+      "cases": 349,
+      "passed": 336,
       "refused": 13,
       "failed": 0
     },
     {
       "category": "expr",
-      "cases": 600,
-      "passed": 588,
+      "cases": 601,
+      "passed": 589,
       "refused": 12,
       "failed": 0
     },
@@ -209,8 +209,8 @@
     },
     {
       "category": "vec",
-      "cases": 85,
-      "passed": 80,
+      "cases": 86,
+      "passed": 81,
       "refused": 5,
       "failed": 0
     }
@@ -10491,6 +10491,58 @@
       "refusal_message": "`helper` exports `Buffer::format`, which is a generic item whose side body file carries no body for it: an rvalue of shape read (only a use of a value is carried), so a dependent cannot name it yet"
     },
     {
+      "case": "conformance/corpus/errors/a_hole_in_a_signature.rs",
+      "category": "errors",
+      "kind": "error",
+      "verdict": "passed",
+      "rustc": {
+        "status": "refused",
+        "code": "E0121",
+        "codes": [
+          "E0121"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "busty": {
+        "status": "refused",
+        "code": "E0121",
+        "codes": [
+          "E0121"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      }
+    },
+    {
+      "case": "conformance/corpus/errors/a_hole_with_nothing_to_infer.rs",
+      "category": "errors",
+      "kind": "error",
+      "verdict": "passed",
+      "rustc": {
+        "status": "refused",
+        "code": "E0282",
+        "codes": [
+          "E0282"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "busty": {
+        "status": "refused",
+        "code": "E0282",
+        "codes": [
+          "E0282"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      }
+    },
+    {
       "case": "conformance/corpus/errors/add_unsuffixed_operand_falls_back.rs",
       "category": "errors",
       "kind": "error",
@@ -18188,6 +18240,58 @@
       }
     },
     {
+      "case": "conformance/corpus/errors/temporary_chain_hands_an_address_out_of_the_block.rs",
+      "category": "errors",
+      "kind": "error",
+      "verdict": "passed",
+      "rustc": {
+        "status": "refused",
+        "code": "E0716",
+        "codes": [
+          "E0716"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "busty": {
+        "status": "refused",
+        "code": "E0716",
+        "codes": [
+          "E0716"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      }
+    },
+    {
+      "case": "conformance/corpus/errors/temporary_chain_iter_bound_to_a_name.rs",
+      "category": "errors",
+      "kind": "error",
+      "verdict": "passed",
+      "rustc": {
+        "status": "refused",
+        "code": "E0716",
+        "codes": [
+          "E0716"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "busty": {
+        "status": "refused",
+        "code": "E0716",
+        "codes": [
+          "E0716"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      }
+    },
+    {
       "case": "conformance/corpus/errors/trait_impl_method_not_member.rs",
       "category": "errors",
       "kind": "error",
@@ -19461,6 +19565,28 @@
         "stdout": null,
         "stdout_sha256": null,
         "exit": null
+      }
+    },
+    {
+      "case": "conformance/corpus/expr/a_hole_in_a_let_annotation.rs",
+      "category": "expr",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "7\n[1, 2]\nSome(1)\n4\n[[9]]\n(1, 2)\n7\n[1]\n3\n",
+        "stdout_sha256": "b2e9f632f201d8fbfcbd6c207b7858dc6f6b01971d300717219b386163fcbf7b",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "7\n[1, 2]\nSome(1)\n4\n[[9]]\n(1, 2)\n7\n[1]\n3\n",
+        "stdout_sha256": "b2e9f632f201d8fbfcbd6c207b7858dc6f6b01971d300717219b386163fcbf7b",
+        "exit": 0
       }
     },
     {
@@ -61812,6 +61938,28 @@
       }
     },
     {
+      "case": "conformance/corpus/vec/iter_over_a_field_through_a_reference.rs",
+      "category": "vec",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "15 2 2\n15\n34 2 6\n",
+        "stdout_sha256": "592db749f8ede06fc2f45c9505189126d4f38c1b3a87cf150045ae1f62c39ec5",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "15 2 2\n15\n34 2 6\n",
+        "stdout_sha256": "592db749f8ede06fc2f45c9505189126d4f38c1b3a87cf150045ae1f62c39ec5",
+        "exit": 0
+      }
+    },
+    {
       "case": "conformance/corpus/vec/iter_vec_into_iter_type.rs",
       "category": "vec",
       "kind": "pass",
@@ -62708,8 +62856,8 @@
   ],
   "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the status the program's binary reports \u2014 an exit code, or the negative number a run reports for a signal, `-6` for `SIGABRT`. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
-    "min_cases": 2707,
-    "min_passed": 2607,
+    "min_cases": 2713,
+    "min_passed": 2613,
     "slack": {
       "cases": 0,
       "passed": 0
