@@ -419,3 +419,45 @@ fn the_side_file_is_read_only_when_an_instantiation_needs_it() {
         "the refusal names the item and the file that did not carry it:\n{stderr}"
     );
 }
+
+/// A **default** method a trait writes, called through a bound, is refused by naming
+/// the absent thing: the declaration's body is what this build does not carry, and the
+/// impl that is right there is not the problem.
+///
+/// The sentence used to read "a call the declaration promised (`d`) has no impl for
+/// `u8` in the crate that declared it" — about a program whose `impl G for u8 {}` is
+/// on the line above. A refusal that sends its reader to a file that is correct is
+/// worse than no refusal, because the next thing they do is change working code.
+#[test]
+fn a_traits_default_body_is_refused_by_naming_the_body_not_the_impl() {
+    let dir = scratch("default-body");
+    std::fs::create_dir_all(dir.join("out")).expect("an output directory");
+    std::fs::write(dir.join("dep.rs"), "pub trait G { fn d(&self) -> u8 { 3 } }\nimpl G for u8 {}\npub fn f<T: G>(x: T) -> u8 { x.d() }\n").expect("the dependency");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "dep".as_ref(),
+        "--edition=2021".as_ref(),
+        "--crate-type".as_ref(),
+        "lib".as_ref(),
+        "--emit=dep-info,metadata,link".as_ref(),
+        "--out-dir".as_ref(),
+        dir.join("out").as_os_str(),
+        dir.join("dep.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the dependency compiles:\n{stderr}");
+    let out = dir.join("out");
+    let (code, _, stderr) = program(&dir, &out, "fn main() {\n    println!(\"{}\", dep::f(7u8));\n}\n");
+    assert_ne!(code, Some(0), "the instantiation is refused, not answered: {stderr}");
+    assert!(
+        stderr.contains("writes a body for") && stderr.contains("does not write its own"),
+        "the sentence names the default body and the impl that leaves it out: {stderr}"
+    );
+    assert!(
+        stderr.contains("default body is not carried"),
+        "and says which capability is missing, rather than blaming an impl that exists: {stderr}"
+    );
+    assert!(
+        !stderr.contains("has no impl for"),
+        "the sentence must not claim an impl is absent when it is in the image: {stderr}"
+    );
+}
