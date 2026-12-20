@@ -162,6 +162,30 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
         other => return Err(format!("a statement of shape {} (only a whole-local assignment is carried)", statement_kind(other))),
     };
     match rvalue {
+        // A call to an ordinary function — not a bound's row, and not a template:
+        // a template needs an instantiation this format does not mint, and the
+        // *instance* a generic call names is a symbol only the dependent's own
+        // compilation could produce. Both are refused by name so the reason is the
+        // callee and not the call.
+        Rvalue::Call { callee: Callee::Func(def), args } => {
+            if ctx.res.instance(*def).is_some() {
+                return Err("a call to an instantiation of a template, which this format does not mint".to_owned());
+            }
+            if !ctx.res.params(*def).is_empty() {
+                return Err("a call to a function that declares type parameters of its own".to_owned());
+            }
+            let Some(path) = (ctx.name)(*def) else {
+                return Err(format!(
+                    "a call to `{}`, whose path this image does not publish",
+                    ctx.store.def_name(*def).unwrap_or("?")
+                ));
+            };
+            let mut carried = Vec::with_capacity(args.len());
+            for arg in args {
+                carried.push(carried_operand(arg, ctx)?);
+            }
+            Ok(Some(busty_meta::BodyOp::Call { to: ctx.at(to.0)?, path, args: carried }))
+        }
         // `dest = ()`: the arm an `if` without an `else` falls through with, which
         // is what a bare `return` inside an arm leaves behind. The value owns
         // nothing, so it crosses as itself rather than as a dropped statement.
@@ -550,6 +574,24 @@ pub fn instantiate(
                     operands.push(Operand::Copy(Local(*arg)));
                 }
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Call { callee: busty_mir::Callee::Func(callee), args: operands }));
+            }
+            busty_resolve::ImportedOp::Call { to, def, args } => {
+                let mut operands = Vec::with_capacity(args.len());
+                for arg in args {
+                    operands.push(match arg {
+                        busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                        busty_resolve::ImportedOperand::Int { value, ty } => {
+                            let Some(ty) = res.subst_ty(store, *ty, args_types) else {
+                                return Err(format!("an argument's type `{}` does not settle at this instantiation", ty.name()));
+                            };
+                            Operand::Int(*value, ty)
+                        }
+                    });
+                }
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::Call { callee: busty_mir::Callee::Func(*def), args: operands },
+                ));
             }
             busty_resolve::ImportedOp::Unit { to } => {
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::Unit)));

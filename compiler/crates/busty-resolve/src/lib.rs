@@ -991,6 +991,9 @@ pub enum ImportedOp {
     /// crate's parameter positions, and `autoref` the borrow the declaration's
     /// `self` asks for.
     BoundCall { to: u32, self_local: u32, trait_def: DefId, method: String, self_ty: Ty, autoref: Option<bool>, args: Vec<u32> },
+    /// `to = <path>(<args…>)`: a call to an ordinary function the declaring crate
+    /// publishes, resolved here to the def its image registers.
+    Call { to: u32, def: DefId, args: Vec<ImportedOperand> },
     /// `to = ()`: the arm an `if` without an `else` falls through with.
     Unit { to: u32 },
     /// `to = <left> <op> <right>`, with `op` still the symbol the file spells: a
@@ -2247,6 +2250,28 @@ impl Resolution {
             match op {
                 busty_meta::BodyOp::Copy { to, from } => ops.push(ImportedOp::Copy { to: *to, from: *from }),
                 busty_meta::BodyOp::Move { to, from } => ops.push(ImportedOp::Move { to: *to, from: *from }),
+                busty_meta::BodyOp::Call { to, path, args } => {
+                    // The callee is resolved from the *declaring* crate's root, the
+                    // same walk a local type takes: a path the dependency publishes
+                    // is a name this crate does not share.
+                    let Some(def) = extern_fn_def(store, self, base.unwrap_or(CRATE_ROOT), path) else {
+                        return false;
+                    };
+                    let mut carried = Vec::with_capacity(args.len());
+                    for arg in args {
+                        let arg = match arg {
+                            busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Int { value, ty } => {
+                                let Some(ty) = resolve_meta_ty(store, self, ty, &paths, &mut opaques) else {
+                                    return false;
+                                };
+                                ImportedOperand::Int { value: *value, ty }
+                            }
+                        };
+                        carried.push(arg);
+                    }
+                    ops.push(ImportedOp::Call { to: *to, def, args: carried })
+                }
                 busty_meta::BodyOp::Unit { to } => ops.push(ImportedOp::Unit { to: *to }),
                 busty_meta::BodyOp::Binary { to, op, left, right } => {
                     let mut operand = |operand: &busty_meta::MetaOperand, opaques: &mut Opaques| -> Option<ImportedOperand> {
@@ -2293,7 +2318,10 @@ impl Resolution {
                 ImportedTerm::Return(Some(*from))
             }
             busty_meta::BodyTerm::Return(Some(
-                busty_meta::BodyOp::BoundCall { .. } | busty_meta::BodyOp::Binary { .. } | busty_meta::BodyOp::Unit { .. },
+                busty_meta::BodyOp::BoundCall { .. }
+                | busty_meta::BodyOp::Binary { .. }
+                | busty_meta::BodyOp::Unit { .. }
+                | busty_meta::BodyOp::Call { .. },
             )) => return false,
             busty_meta::BodyTerm::Goto(bb) => ImportedTerm::Goto(*bb),
             busty_meta::BodyTerm::Switch { cond, then_bb, else_bb } => {
@@ -12222,6 +12250,16 @@ fn item_under_root(store: &Store, res: &Resolution, base: ModuleId, path: &str) 
                 Some(def_kind::STRUCT | def_kind::ENUM | def_kind::UNION)
             )
         })
+}
+
+/// The function an image publishes under `path`, from the crate root it was
+/// resolved at. Only a `fn` is one: a path that names a type or a module is a
+/// different record, and calling it would be a call to the wrong symbol.
+fn extern_fn_def(store: &Store, res: &Resolution, base: ModuleId, path: &str) -> Option<DefId> {
+    let segments = path_segments(path)?;
+    res.item_path(store, base, &segments, false, Namespace::Value, Span::DUMMY)
+        .ok()
+        .filter(|def| matches!(store.defs.get(*def as usize).map(|row| row.kind), Some(def_kind::FN)))
 }
 
 fn extern_adt(

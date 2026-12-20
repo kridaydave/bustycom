@@ -1,0 +1,13 @@
+[package]
+name = "generic_body_plain_call_crosses"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "generic_body_plain_call_crosses"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]
