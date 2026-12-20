@@ -991,6 +991,17 @@ pub enum ImportedOp {
     /// crate's parameter positions, and `autoref` the borrow the declaration's
     /// `self` asks for.
     BoundCall { to: u32, self_local: u32, trait_def: DefId, method: String, self_ty: Ty, autoref: Option<bool>, args: Vec<u32> },
+    /// `to = <left> <op> <right>`, with `op` still the symbol the file spells: a
+    /// reader that does not know one refuses the instantiation rather than
+    /// substituting the nearest operator it does.
+    Binary { to: u32, op: String, left: ImportedOperand, right: ImportedOperand },
+}
+
+/// One operand of an imported operator, resolved against the image it came from.
+#[derive(Clone, Debug)]
+pub enum ImportedOperand {
+    Local(u32),
+    Int { value: i128, ty: Ty },
 }
 
 /// What a bound set promises for one method name.
@@ -2229,6 +2240,21 @@ impl Resolution {
             match op {
                 busty_meta::BodyOp::Copy { to, from } => ops.push(ImportedOp::Copy { to: *to, from: *from }),
                 busty_meta::BodyOp::Move { to, from } => ops.push(ImportedOp::Move { to: *to, from: *from }),
+                busty_meta::BodyOp::Binary { to, op, left, right } => {
+                    let mut operand = |operand: &busty_meta::MetaOperand, opaques: &mut Opaques| -> Option<ImportedOperand> {
+                        match operand {
+                            busty_meta::MetaOperand::Local(at) => Some(ImportedOperand::Local(*at)),
+                            busty_meta::MetaOperand::Int { value, ty } => {
+                                let ty = resolve_meta_ty(store, self, ty, &paths, opaques)?;
+                                Some(ImportedOperand::Int { value: *value, ty })
+                            }
+                        }
+                    };
+                    let left = operand(left, &mut opaques);
+                    let right = operand(right, &mut opaques);
+                    let (Some(left), Some(right)) = (left, right) else { return false };
+                    ops.push(ImportedOp::Binary { to: *to, op: op.clone(), left, right })
+                }
                 busty_meta::BodyOp::BoundCall { to, self_local, trait_path, method, self_ty, autoref, args } => {
                     // The trait is named the way the image names one in its own
                     // `trait-impl` and `trait-method` rows, so it resolves from the
@@ -2258,7 +2284,9 @@ impl Resolution {
             busty_meta::BodyTerm::Return(Some(busty_meta::BodyOp::Copy { from, .. } | busty_meta::BodyOp::Move { from, .. })) => {
                 ImportedTerm::Return(Some(*from))
             }
-            busty_meta::BodyTerm::Return(Some(busty_meta::BodyOp::BoundCall { .. })) => return false,
+            busty_meta::BodyTerm::Return(Some(busty_meta::BodyOp::BoundCall { .. } | busty_meta::BodyOp::Binary { .. })) => {
+                return false
+            }
             busty_meta::BodyTerm::Goto(bb) => ImportedTerm::Goto(*bb),
             busty_meta::BodyTerm::Switch { cond, then_bb, else_bb } => {
                 ImportedTerm::Switch { cond: *cond, then_bb: *then_bb, else_bb: *else_bb }

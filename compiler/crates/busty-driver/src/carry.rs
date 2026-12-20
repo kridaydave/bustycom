@@ -20,6 +20,7 @@
 
 use busty_meta::CarriedBody;
 use busty_mir::{Callee, Local, Operand, Rvalue, Statement, Terminator};
+use busty_syntax::BinOp;
 use busty_store::{DefId, Store, Ty};
 
 
@@ -204,8 +205,83 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 args: carried,
             }))
         }
+        // An operator over two operands — the condition of nearly every `if` a body
+        // writes. A division is left out for now: it carries a run-time check whose
+        // place this format does not report yet, and a frame printing nothing is a
+        // divergence this format would rather refuse than print.
+        Rvalue::Binary(op, left, right) => {
+            if matches!(op, BinOp::Div | BinOp::Rem) {
+                return Err("a division or remainder, whose zero divisor this build cannot report across a crate boundary"
+                    .to_owned());
+            }
+            Ok(Some(busty_meta::BodyOp::Binary {
+                to: ctx.at(to.0)?,
+                op: op.symbol().to_owned(),
+                left: carried_operand(left, ctx)?,
+                right: carried_operand(right, ctx)?,
+            }))
+        }
         other => Err(format!("an rvalue of shape {} (only a use of a value is carried)", rvalue_kind(other))),
     }
+}
+
+/// An operand as the side file spells it: a local the body keeps, or an integer
+/// constant with the type the image spells for it.
+fn carried_operand<N: Fn(DefId) -> Option<String>>(
+    operand: &Operand,
+    ctx: &Encoding<'_, N>,
+) -> Result<busty_meta::MetaOperand, String> {
+    match operand {
+        Operand::Copy(local) => Ok(busty_meta::MetaOperand::Local(ctx.at(local.0)?)),
+        Operand::Int(value, ty) => {
+            let Some(spelled) = spell(*ty, ctx.name, ctx.store) else {
+                return Err(format!("an operand of type `{}` that the image cannot spell", ty.name()));
+            };
+            Ok(busty_meta::MetaOperand::Int { value: *value, ty: spelled })
+        }
+        other => Err(format!(
+            "an operand of shape {} (only a local or an integer constant is carried)",
+            operand_kind(other)
+        )),
+    }
+}
+
+fn operand_kind(operand: &Operand) -> &'static str {
+    match operand {
+        Operand::Copy(_) => "local",
+        Operand::Int(..) => "integer",
+        Operand::Float(..) => "float",
+        Operand::Bool(_) => "bool",
+        Operand::Unit => "unit",
+        Operand::FnAddr(_) => "function-address",
+        Operand::Str(_) => "string",
+    }
+}
+
+/// The operator a file's symbol names, or `None` for one this build does not know:
+/// a newer library's operator refuses here rather than becoming a neighbour.
+fn bin_op(symbol: &str) -> Option<BinOp> {
+    Some(match symbol {
+        "+" => BinOp::Add,
+        "-" => BinOp::Sub,
+        "*" => BinOp::Mul,
+        "/" => BinOp::Div,
+        "%" => BinOp::Rem,
+        "==" => BinOp::Eq,
+        "!=" => BinOp::Ne,
+        "<" => BinOp::Lt,
+        "<=" => BinOp::Le,
+        ">" => BinOp::Gt,
+        ">=" => BinOp::Ge,
+        "&&" => BinOp::And,
+        "||" => BinOp::Or,
+        "&" => BinOp::BitAnd,
+        "|" => BinOp::BitOr,
+        "^" => BinOp::BitXor,
+        "<<" => BinOp::Shl,
+        ">>" => BinOp::Shr,
+        _ => return None,
+    })
 }
 
 /// The local an operand names, when it names one: this MIR has one operand that
@@ -458,6 +534,24 @@ pub fn instantiate(
                     operands.push(Operand::Copy(Local(*arg)));
                 }
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Call { callee: busty_mir::Callee::Func(callee), args: operands }));
+            }
+            busty_resolve::ImportedOp::Binary { to, op, left, right } => {
+                let Some(symbol) = bin_op(op) else {
+                    return Err(format!("an operator this build does not spell (`{op}`)"));
+                };
+                let mut operand = |operand: &busty_resolve::ImportedOperand| -> Result<Operand, String> {
+                    match operand {
+                        busty_resolve::ImportedOperand::Local(at) => Ok(Operand::Copy(Local(*at))),
+                        busty_resolve::ImportedOperand::Int { value, ty } => {
+                            let Some(ty) = res.subst_ty(store, *ty, args_types) else {
+                                return Err(format!("an operand's type `{}` does not settle at this instantiation", ty.name()));
+                            };
+                            Ok(Operand::Int(*value, ty))
+                        }
+                    }
+                };
+                let (left, right) = (operand(left)?, operand(right)?);
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::Binary(symbol, left, right)));
             }
         }
     }
