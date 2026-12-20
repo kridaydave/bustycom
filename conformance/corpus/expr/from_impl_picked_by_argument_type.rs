@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "1 2\nalpha\n/tmp/a /tmp/b /tmp/c /tmp/d\n"
+// stdout = "1 2\nalpha\n/tmp/a /tmp/b /tmp/c /tmp/d\n7 9\n"
 // exit = 0
 //
 // `X::from(arg)` where `X` has more than one `From` impl: the argument's **own
@@ -17,7 +17,12 @@
 //
 // clap_builder's `impl From<OsStr> for std::path::PathBuf`
 // (`src/builder/os_str.rs:149`) is `OsString::from(name).into()` at a `PathBuf`
-// position, the last line here.
+// position, the line before last.
+//
+// The last half is the boundary the refusal beside this file must not cross: a
+// declaration that *promises* the conversion — `fn convert<T>(t: T) -> S where S:
+// From<T>` — is a program rustc compiles, and a parameter argument under that
+// promise is not the unsettled shape.
 // ---
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -39,6 +44,13 @@ impl From<B> for S {
     }
 }
 
+fn convert<T>(t: T) -> S
+where
+    S: From<T>,
+{
+    S::from(t)
+}
+
 fn main() {
     let a = A;
     let b = B;
@@ -51,4 +63,5 @@ fn main() {
     let from_str = PathBuf::from("/tmp/c");
     let into_path: PathBuf = OsString::from("/tmp/d").into();
     println!("{} {} {} {}", from_owned.display(), from_string.display(), from_str.display(), into_path.display());
+    println!("{} {}", convert(7u8).n, convert(9u16).n);
 }

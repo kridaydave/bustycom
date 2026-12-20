@@ -11306,10 +11306,14 @@ fn report_missing_bounds(
             .map(|param| param.name.clone())
             .unwrap_or_else(|| format!("T{}", record.param));
         let trait_name = resolution.trait_name(&s.store, record.trait_def);
+        // A conversion's obligation is about the type the parameter converts to
+        // (`S: From<T>`), which the record carries as it was written; every other
+        // one is the parameter's own (`T: Clone`).
+        let subject = record.subject.unwrap_or_else(|| format!("{name}: {trait_name}"));
         s.diags.error(
             Code::TRAIT_NOT_IMPLEMENTED,
             record.span,
-            format!("the trait bound `{name}: {trait_name}` is not satisfied"),
+            format!("the trait bound `{subject}` is not satisfied"),
         );
     }
 }
