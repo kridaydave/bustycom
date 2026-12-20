@@ -30385,7 +30385,11 @@ self.is_place(base)
     /// it. An element that owns an allocation is still refused — rustc's E0508 for an
     /// array and E0507 for a vector or a slice — because this read copies the element.
     fn check_index_of_temporary(&mut self, base: &ExprTree, index: &ExprTree, span: Span) -> Result<TExpr, ()> {
-        let receiver = self.check_expr(base, None)?;
+        // An index *borrows* the sequence — rustc's `Index::index(&self)` — so the
+        // base is read where it sits. Reading it as a value took the vector out of
+        // the group the chain answered: `find(..).unwrap().args[1]` emptied that
+        // group's `args`, so the same index twice panicked on the second one.
+        let receiver = self.check_borrowed(base, None)?;
         // `(&[10, 20, 30])[1]`: the base is a reference, and an index reads through
         // it exactly as `(&a)[1]` reads through a place's reference.
         let mut sequence = self.representative(receiver.ty);
@@ -48464,6 +48468,10 @@ self.function_item_of(segments)
                     // handle itself is a temporary of this statement, so its glue
                     // runs at the statement's end.
                     let base_ty = self.representative(base.ty);
+                    // A base that *is* a reference borrows storage it does not own,
+                    // which no move out of it can empty: the field it names belongs
+                    // to the pointee. Read before the pointee replaces it below.
+                    let through_reference = matches!(base_ty, Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. });
                     let smart = self.smart_pointer_word(base_ty);
                     let base = self.smart_pointer_address(base, *field_span)?;
                     let (base_ty, deref) = match smart {
@@ -48495,6 +48503,37 @@ self.function_item_of(segments)
                     // copied out of the temporary there. Every other use of it is
                     // the copy rustc refuses (E0507), which is why the flag is the
                     // receiver's and not the statement's.
+                    //
+                    // A temporary that *is* a reference owns nothing, so there is
+                    // no slot of its own to empty: the field is the pointee's, and
+                    // cutting it emptied a group another read still names —
+                    // `find(..).unwrap().args.len()` read the second time printed
+                    // `0` where rustc prints `3`, and a `{:?}` of the same field
+                    // afterwards printed `[]`. rustc reads the field where it lies
+                    // when the read is a borrow and refuses the move when it is not
+                    // (`E0507`), which is the same question the place case above
+                    // answers, in the same words.
+                    if through_reference && self.owns_a_read_value(ty) {
+                        if !self.match_scrutinee
+                            && self.receiver_borrow == 0
+                            && !self.borrow_place
+                            && !self.in_format_arg
+                            && !self.borrow_element
+                            && self.place_base == 0
+                        {
+                            self.diags.error(
+                                Code::MOVE_OUT_OF_REF,
+                                span,
+                                format!(
+                                    "cannot move out of `{}` which is behind a reference: the borrow promises \
+                                     the storage stays where it is, and a move would empty it",
+                                    field.describe()
+                                ),
+                            );
+                            return Err(());
+                        }
+                        return Ok(TExpr { ty, span, kind: TExprKind::ReadField { base: Box::new(base), deref, index } });
+                    }
                     if self.owns_a_read_value(ty) && !(smart.is_some() && self.receiver_borrow > 0) {
                         // rustc reads a field of a temporary as a place of it and
                         // moves the field out; what the temporary still holds is
