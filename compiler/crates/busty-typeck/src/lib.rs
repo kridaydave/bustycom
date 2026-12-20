@@ -35941,6 +35941,96 @@ self.is_place(base)
         Some((what, name.clone(), *span))
     }
 
+    /// The innermost base of a head's chain: `vec![…]` in
+    /// `vec![…].iter().enumerate()`, `make()` in `make().v.iter()`, and the whole
+    /// expression when it is not a chain at all.
+    fn head_chain_root<'e>(&self, expr: &'e ExprTree) -> &'e ExprTree {
+        match &expr.kind {
+            ExprKind::MethodCall(call) => self.head_chain_root(&call.receiver),
+            ExprKind::Field(field) => self.head_chain_root(&field.base),
+            ExprKind::Index { base, .. } => self.head_chain_root(base),
+            ExprKind::Ref { inner, .. } => self.head_chain_root(inner),
+            _ => expr,
+        }
+    }
+
+    /// rustc keeps the temporaries a `for` head builds until the loop ends: the
+    /// head's expression is the scrutinee of the `match` its desugaring is, so
+    /// `for (i, x) in vec!["a", "b"].iter().enumerate()` reads the vector on every
+    /// turn of the body. This build's head is a loop over a value the chain
+    /// materialises in a block of its own, so the sequence the chain reads was
+    /// released before the first turn: the body read freed heap, which printed
+    /// `4`, `48` and `16` on three runs of one program and segfaulted on another —
+    /// a program that ran, not one that refused.
+    ///
+    /// The remedy is the one the `iter()` arm of `check_for` already writes for a
+    /// sequence written in place: bind it to a name in front of the loop. That name
+    /// is declared in the block this returns, whose only other statement is the
+    /// loop, so the temporary is released where rustc releases it — after the last
+    /// turn — and the binding is mutable because `iter_mut` writes through it.
+    /// `None` when the head reads a place (`for x in v.iter()`), because nothing
+    /// there dies, and for a head that is not a chain, because a value a loop takes
+    /// whole moves into the walk.
+    fn hoist_head_temporary(&self, iter: &ExprTree, span: Span) -> Option<(StmtTree, ExprTree)> {
+        if !matches!(
+            iter.kind,
+            ExprKind::MethodCall(_) | ExprKind::Field(_) | ExprKind::Index { .. } | ExprKind::Ref { .. }
+        ) {
+            return None;
+        }
+        let root = self.head_chain_root(iter);
+        // A name is a place whether or not this walk has met its `let` yet: the
+        // hoisted head is a chain rooted at the name this returns, so a second
+        // pass over it must find nothing to hoist.
+        if matches!(root.kind, ExprKind::Path(_)) || self.is_place(root) {
+            return None;
+        }
+        // A range owns nothing, and a written array's storage is the frame's own —
+        // rustc reads one where it sits and this build's `.iter()` arm already binds
+        // it in front of the loop. Neither is a heap buffer released with the
+        // statement, so neither is what this extension is for, and hoisting a range
+        // would move `(0..3).rev()` off the one arm that reads it.
+        if matches!(root.kind, ExprKind::Range { .. } | ExprKind::Array { .. } | ExprKind::Repeat { .. }) {
+            return None;
+        }
+        let name = "<the sequence this for head builds>";
+        let hoisted = StmtTree {
+            span,
+            form: StmtForm::Let(Box::new(LetStmt {
+                name: name.to_owned(),
+                name_span: span,
+                mutable: true,
+                ty: None,
+                init: Some(root.clone()),
+            })),
+        };
+        Some((hoisted, Self::rooted_at(iter, name, span)))
+    }
+
+    /// `expr` with its innermost chain base replaced by the name a head hoisted.
+    fn rooted_at(expr: &ExprTree, name: &str, span: Span) -> ExprTree {
+        let kind = match &expr.kind {
+            ExprKind::MethodCall(call) => ExprKind::MethodCall(Box::new(MethodCallExpr {
+                receiver: Box::new(Self::rooted_at(&call.receiver, name, span)),
+                ..(**call).clone()
+            })),
+            ExprKind::Field(field) => ExprKind::Field(Box::new(FieldExpr {
+                base: Box::new(Self::rooted_at(&field.base, name, span)),
+                ..(**field).clone()
+            })),
+            ExprKind::Index { base, index } => ExprKind::Index {
+                base: Box::new(Self::rooted_at(base, name, span)),
+                index: index.clone(),
+            },
+            ExprKind::Ref { mutable, inner } => ExprKind::Ref {
+                mutable: *mutable,
+                inner: Box::new(Self::rooted_at(inner, name, span)),
+            },
+            _ => ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], type_args: Vec::new(), span })),
+        };
+        ExprTree { span: expr.span, kind }
+    }
+
     fn check_for(
         &mut self,
         label: Option<String>,
@@ -49196,9 +49286,29 @@ self.function_item_of(segments)
             }
             ExprKind::For(payload) => {
                 let ForExpr { label, head, iter, body } = &**payload;
-{
-                return self.check_for(label.clone(), head, iter, body, span)
-            }
+                // A head whose chain is built on a temporary keeps that temporary
+                // until the loop ends; the chain below walks a value materialised in
+                // a block of its own, so the sequence is bound to a name in front of
+                // the loop and that block's end is the loop's (`hoist_head_temporary`).
+                if let Some((hoisted, rewritten)) = self.hoist_head_temporary(iter, span) {
+                    let block = ExprTree {
+                        span,
+                        kind: ExprKind::Block(Box::new(BodyTree {
+                            stmts: vec![hoisted],
+                            tail: Some(Box::new(ExprTree {
+                                span,
+                                kind: ExprKind::For(Box::new(ForExpr {
+                                    label: label.clone(),
+                                    head: head.clone(),
+                                    iter: Box::new(rewritten),
+                                    body: body.clone(),
+                                })),
+                            })),
+                        })),
+                    };
+                    return self.check_expr(&block, Some(Ty::Unit));
+                }
+                return self.check_for(label.clone(), head, iter, body, span);
             }
             ExprKind::IndexAssign { base, index, value } => {
                 if matches!(index.kind, ExprKind::Range { .. }) {
