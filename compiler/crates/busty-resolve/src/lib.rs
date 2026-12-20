@@ -991,6 +991,8 @@ pub enum ImportedOp {
     /// crate's parameter positions, and `autoref` the borrow the declaration's
     /// `self` asks for.
     BoundCall { to: u32, self_local: u32, trait_def: DefId, method: String, self_ty: Ty, autoref: Option<bool>, args: Vec<u32> },
+    /// `to = ()`: the arm an `if` without an `else` falls through with.
+    Unit { to: u32 },
     /// `to = <left> <op> <right>`, with `op` still the symbol the file spells: a
     /// reader that does not know one refuses the instantiation rather than
     /// substituting the nearest operator it does.
@@ -2245,6 +2247,7 @@ impl Resolution {
             match op {
                 busty_meta::BodyOp::Copy { to, from } => ops.push(ImportedOp::Copy { to: *to, from: *from }),
                 busty_meta::BodyOp::Move { to, from } => ops.push(ImportedOp::Move { to: *to, from: *from }),
+                busty_meta::BodyOp::Unit { to } => ops.push(ImportedOp::Unit { to: *to }),
                 busty_meta::BodyOp::Binary { to, op, left, right } => {
                     let mut operand = |operand: &busty_meta::MetaOperand, opaques: &mut Opaques| -> Option<ImportedOperand> {
                         match operand {
@@ -2289,9 +2292,9 @@ impl Resolution {
             busty_meta::BodyTerm::Return(Some(busty_meta::BodyOp::Copy { from, .. } | busty_meta::BodyOp::Move { from, .. })) => {
                 ImportedTerm::Return(Some(*from))
             }
-            busty_meta::BodyTerm::Return(Some(busty_meta::BodyOp::BoundCall { .. } | busty_meta::BodyOp::Binary { .. })) => {
-                return false
-            }
+            busty_meta::BodyTerm::Return(Some(
+                busty_meta::BodyOp::BoundCall { .. } | busty_meta::BodyOp::Binary { .. } | busty_meta::BodyOp::Unit { .. },
+            )) => return false,
             busty_meta::BodyTerm::Goto(bb) => ImportedTerm::Goto(*bb),
             busty_meta::BodyTerm::Switch { cond, then_bb, else_bb } => {
                 ImportedTerm::Switch { cond: *cond, then_bb: *then_bb, else_bb: *else_bb }

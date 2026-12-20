@@ -162,6 +162,10 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
         other => return Err(format!("a statement of shape {} (only a whole-local assignment is carried)", statement_kind(other))),
     };
     match rvalue {
+        // `dest = ()`: the arm an `if` without an `else` falls through with, which
+        // is what a bare `return` inside an arm leaves behind. The value owns
+        // nothing, so it crosses as itself rather than as a dropped statement.
+        Rvalue::Use(Operand::Unit) => Ok(Some(busty_meta::BodyOp::Unit { to: ctx.at(to.0)? })),
         Rvalue::Use(operand) => {
             let from = whole_local(operand).ok_or_else(|| "an operand that is not a value read out of a local".to_owned())?;
             Ok(Some(busty_meta::BodyOp::Copy { to: ctx.at(to.0)?, from: ctx.at(from)? }))
@@ -546,6 +550,9 @@ pub fn instantiate(
                     operands.push(Operand::Copy(Local(*arg)));
                 }
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Call { callee: busty_mir::Callee::Func(callee), args: operands }));
+            }
+            busty_resolve::ImportedOp::Unit { to } => {
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::Unit)));
             }
             busty_resolve::ImportedOp::Binary { to, op, left, right } => {
                 let Some(symbol) = bin_op(op) else {

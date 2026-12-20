@@ -90,6 +90,22 @@ pub fn larger<T: Pick>(a: i64, b: i64, v: T) -> u64 {
     if a > b { v.yes() } else { v.no() }
 }
 
+pub fn early<T: Copy>(flag: bool, a: T, b: T) -> T {
+    if flag {
+        return a;
+    }
+    b
+}
+
+pub fn pick_pair<T: Copy>(flag: bool, a: T, b: T) -> T {
+    let x = a;
+    let y = b;
+    if flag {
+        return x;
+    }
+    y
+}
+
 pub struct Wall(pub u64);
 
 impl core::iter::Extend<u8> for Wall {
@@ -244,6 +260,45 @@ fn a_program_calls_a_dependencys_generic_function_that_compares() {
     );
     assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
     assert_eq!(stdout, "11 0 11\n", "which is what rustc prints for it");
+}
+
+/// A **bare `return` inside an arm** crosses, which is how a real generic function
+/// exits early: the arm that returns leaves an `if` with no `else`, and the value
+/// that arm falls through with is `()`.
+///
+/// The first program is the one-local shape and the second is two locals, because
+/// they arrive by the same row and a fix that closed one and not the other would
+/// be two mechanisms wearing one sentence.
+#[test]
+fn a_program_calls_a_dependencys_generic_function_that_returns_early() {
+    let dir = scratch("early");
+    let out = dependency(&dir);
+    let side = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
+    for item in ["early", "pick_pair"] {
+        assert!(
+            side.lines().any(|line| line.starts_with(&format!("body\t{item}\t"))),
+            "a body with a bare `return` in an arm is carried, not withheld: {side}"
+        );
+    }
+    assert!(side.contains("unit\t"), "and the arm it falls through with is a record: {side}");
+    let (code, stdout, stderr) = program(
+        &dir,
+        &out,
+        "fn main() {\n\
+             println!(\"{} {}\", dep::early(true, 1u8, 2u8), dep::early(false, 1u8, 2u8));\n\
+         }\n",
+    );
+    assert_eq!(code, Some(0), "the one-local shape builds and runs:\n{stderr}");
+    assert_eq!(stdout, "1 2\n", "which is what rustc prints for it");
+    let (code, stdout, stderr) = program(
+        &dir,
+        &out,
+        "fn main() {\n\
+             println!(\"{} {}\", dep::pick_pair(true, 3u8, 4u8), dep::pick_pair(false, 3u8, 4u8));\n\
+         }\n",
+    );
+    assert_eq!(code, Some(0), "the two-local shape builds and runs:\n{stderr}");
+    assert_eq!(stdout, "3 4\n", "which is what rustc prints for it");
 }
 
 /// The neighbour: a body this format does not spell is refused **by name** at the
