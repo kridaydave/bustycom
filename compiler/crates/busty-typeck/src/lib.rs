@@ -21836,6 +21836,85 @@ self.is_place(base)
         Ok(TExpr { ty, span, kind: TExprKind::Call { callee: method.def, inst, args: checked } })
     }
 
+    /// The call a **declared bound** of a type parameter answers, when exactly one
+    /// of the receiver's bounds declares `name`.
+    ///
+    /// The callee is a slot in the bound trait's declared-method table, because a
+    /// required method has no `DefId` — `TraitMethod::default` is `Some` only when
+    /// the declaration wrote a body — so the call cannot be written as
+    /// `MethodCall { callee }`. rustc dispatches it statically at the
+    /// instantiation, and the receiver's own type is the whole record of which
+    /// instantiation that is.
+    ///
+    /// Only a parameter is read this way, before and not instead of the impl walk:
+    /// at an instantiation the receiver is the concrete type and every question is
+    /// the walk's. Two bounds declaring one name abstain rather than choose by
+    /// declaration order.
+    fn declared_bound_call(
+        &mut self,
+        receiver: TExpr,
+        name: &str,
+        name_span: Span,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        // A `&T` names the parameter, so the receiver emitted is the value behind
+        // the borrow: its type is one the image can spell, and the borrow the
+        // method's own receiver asks for is `autoref`'s job below.
+        let (receiver, index) = match self.representative(receiver.ty) {
+            Ty::Param(index) => (receiver, index),
+            Ty::ParamRef { index, .. } => {
+                let ty = Ty::Param(index);
+                let deref = TExpr { ty, span: receiver.span, kind: TExprKind::Deref(Box::new(receiver)) };
+                (deref, index)
+            }
+            _ => return Ok(None),
+        };
+        let Some(param) = self.res.params(self.param_owner).get(index as usize).cloned() else { return Ok(None) };
+        let mut found: Option<(DefId, u32, busty_resolve::TraitMethod)> = None;
+        let mut declaring = 0usize;
+        for (bound, _written) in self.res.param_bounds(&param) {
+            let Some(declared) = self.res.trait_of(bound) else { continue };
+            let Some(slot) = declared.methods.iter().position(|method| method.name == name) else { continue };
+            let Some(method) = self.res.trait_method(bound, slot as u32).cloned() else { continue };
+            declaring += 1;
+            found = Some((bound, slot as u32, method));
+        }
+        if declaring != 1 {
+            return Ok(None);
+        }
+        let (trait_def, slot, method) = found.expect("one declaring bound");
+        // The receiver the declaration wrote decides how the value is handed over.
+        let autoref = match method.receiver {
+            Some(busty_syntax::ReceiverKind::Value) => {
+                // A method that takes `self` spends the binding it names, exactly as
+                // the same call on a concrete receiver does.
+                if let TExprKind::Local(local) = receiver.kind {
+                    self.move_out(local, span)?;
+                }
+                None
+            }
+            Some(busty_syntax::ReceiverKind::MutRef) => Some(true),
+            Some(busty_syntax::ReceiverKind::Ref) => Some(false),
+            None => {
+                self.diags.error(
+                    Code::NO_METHOD,
+                    name_span,
+                    format!("no method named `{name}` found for `{}` in the current scope", self.shown(receiver.ty)),
+                );
+                return Err(());
+            }
+        };
+        let declared = FnSig { unsafety: false, params: method.params.clone(), ret: method.ret };
+        let checked = self.check_args(&declared, args, span, &[], None)?;
+        let sig = self.store.intern_fn_ptr(declared);
+        Ok(Some(TExpr {
+            ty: method.ret,
+            span,
+            kind: TExprKind::BoundCall { receiver: Box::new(receiver), trait_def, slot, sig, args: checked },
+        }))
+    }
+
     /// The method `name` on `ty` that applies, with the instantiation it is called
     /// at. A candidate applies when its self type unifies with the receiver *and*
     /// its own parameters' bounds hold for what they bound to — a blanket
@@ -28425,6 +28504,13 @@ self.is_place(base)
             }
         }
 
+        // A call on a **type parameter** is its declaration's to answer, before any
+        // candidate search runs: `fn f<T: A>(x: T) { x.m() }` is `A::m` whatever
+        // impls the crate holds, and a search would answer by accident — right
+        // while exactly one impl fits, wrong the moment a second is written.
+        if let Some(call) = self.declared_bound_call(receiver_expr.clone(), name, name_span, args, span)? {
+            return Ok(call);
+        }
         // The method is looked up on the receiver's own type, with two
         // dereferences tried before the call is refused: a `&T` names `T`, a
         // `Box<T>` names `T`, and a `Deref` impl names its `Target`. One level of
