@@ -2499,6 +2499,73 @@ Some(claimed)
 }
 }
 }
+/// rustc's two sentences, byte for byte, because a program that prints a failed
+/// conversion compares them: a sequence that cannot be text names the bytes it
+/// claimed and where it began, and an input that ended inside one names the
+/// index it ended at. `Some(n)` is the first sentence, `None` the second — the
+/// same two numbers `from_utf8_lossy` substitutes by.
+impl Display for Utf8Error {
+pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+match self.error_len() {
+Some(claimed) => {
+write!(f, "invalid utf-8 sequence of {} bytes from index {}", claimed, self.valid_up_to());
+}
+None => {
+write!(f, "incomplete utf-8 byte sequence from index {}", self.valid_up_to());
+}
+}
+crate::core::fmt::Result::Ok(())
+}
+}
+/// rustc derives `Debug` for this struct over its two fields — `Utf8Error {
+/// valid_up_to: 0, error_len: Some(1) }` — and the `error_len` half prints
+/// through `Option`'s own `Debug`, which is what makes it write `None` rather
+/// than the number zero.
+impl Debug for Utf8Error {
+pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str("Utf8Error { valid_up_to: ");
+write!(f, "{}", self.valid_up_to());
+f.write_str(", error_len: ");
+write!(f, "{:?}", self.error_len());
+f.write_str(" }");
+crate::core::fmt::Result::Ok(())
+}
+}
+/// rustc's `Utf8Error` is `Copy`, `Clone`, `PartialEq` and `Eq` by derive, and a
+/// crate that carries one inside its own error enum carries those bounds with it —
+/// `csv` derives `Clone, Debug, Eq, PartialEq` over `DeserializeErrorKind`, whose
+/// `InvalidUtf8` arm holds this type. The pair compared is the one rustc's derive
+/// compares, `(valid_up_to, error_len)`, not the packed word: `from_offset` writes
+/// the offset alone, so two words that differ need not be two errors that differ.
+impl Clone for Utf8Error {
+pub fn clone(&self) -> Utf8Error {
+*self
+}
+}
+impl Copy for Utf8Error {}
+impl PartialEq for Utf8Error {
+pub fn eq(&self, other: &Utf8Error) -> bool {
+if self.valid_up_to() != other.valid_up_to() {
+return false;
+}
+match self.error_len() {
+Some(mine) => match other.error_len() {
+Some(theirs) => mine == theirs,
+None => false,
+},
+None => match other.error_len() {
+Some(_) => false,
+None => true,
+},
+}
+}
+}
+impl Eq for Utf8Error {}
+/// `Utf8Error` is an error type in rustc, and the two methods a `dyn Error` is
+/// asked for are the trait's provided ones: `source` is `None` (the error names
+/// where the text stopped; there is no cause behind it) and `description` is the
+/// deprecation sentence rustc answers for every impl that does not write one.
+impl crate::core::error::Error for Utf8Error {}
 pub trait Read {
 fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
 }
@@ -4017,6 +4084,21 @@ crate::core::fmt::Result::Ok(())
 /// `Box<dyn Error>` needs it to be one here too: `?` on a failed `parse` in a
 /// body returning `Box<dyn Error>` is exactly this impl.
 impl crate::core::error::Error for ParseIntError {}
+/// rustc derives `Clone`, `PartialEq` and `Eq` here (`Copy` is the one it does
+/// not), and a crate that carries the error inside its own derives carries
+/// them: `csv`'s `DeserializeErrorKind` derives `Clone, Debug, Eq, PartialEq`
+/// over a `ParseInt` arm.
+impl Clone for ParseIntError {
+fn clone(&self) -> ParseIntError {
+ParseIntError { kind: self.kind }
+}
+}
+impl PartialEq for ParseIntError {
+fn eq(&self, other: &ParseIntError) -> bool {
+self.kind == other.kind
+}
+}
+impl Eq for ParseIntError {}
 /// What a float `parse` answers when the text is not a float literal. rustc
 /// names the reason inside a private field; this build carries a kind byte: 0
 /// for an empty text, 1 for every other text its grammar refuses.
@@ -4052,6 +4134,20 @@ crate::core::fmt::Result::Ok(())
 }
 }
 impl crate::core::error::Error for ParseFloatError {}
+/// The same three derives rustc gives the float error, for the same reason as
+/// the integer one's: `csv` carries it by value in an enum that derives all
+/// three.
+impl Clone for ParseFloatError {
+fn clone(&self) -> ParseFloatError {
+ParseFloatError { kind: self.kind }
+}
+}
+impl PartialEq for ParseFloatError {
+fn eq(&self, other: &ParseFloatError) -> bool {
+self.kind == other.kind
+}
+}
+impl Eq for ParseFloatError {}
 /// `std::str::ParseBoolError`: what a bool `parse` answers when the text is
 /// neither `true` nor `false`. rustc's is a unit struct, and its `Debug` is the
 /// type's own name while its `Display` is the sentence — which is the pair an

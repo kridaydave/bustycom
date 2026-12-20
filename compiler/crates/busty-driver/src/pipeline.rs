@@ -4626,6 +4626,31 @@ Result::Err(error) => error,
 }
 }
 }
+/// rustc's `Display` for this type is its `Utf8Error`'s, so the sentence names
+/// where inside the buffer the text stopped being UTF-8, never the buffer — the
+/// bytes are `Debug`'s business, below.
+impl crate::core::fmt::Display for crate::core::string_bytes::FromUtf8Error {
+pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+crate::core::fmt::Display::fmt(&self.utf8_error(), f)
+}
+}
+/// rustc derives `Debug` here too: the buffer's bytes as a list, then the error
+/// the check produced — `FromUtf8Error { bytes: [97, 255], error: Utf8Error {
+/// valid_up_to: 1, error_len: Some(1) } }`.
+impl crate::core::fmt::Debug for crate::core::string_bytes::FromUtf8Error {
+pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str("FromUtf8Error { bytes: ");
+write!(f, "{:?}", self.as_bytes());
+f.write_str(", error: ");
+write!(f, "{:?}", self.utf8_error());
+f.write_str(" }");
+crate::core::fmt::Result::Ok(())
+}
+}
+/// An error type in rustc, and — like `Utf8Error`'s — made one here by the
+/// trait's two provided methods: `source` is `None`, and `description` is the
+/// deprecation sentence.
+impl crate::core::error::Error for crate::core::string_bytes::FromUtf8Error {}
 /// `String::from_utf8`: the buffer's text, checked. rustc moves the allocation into
 /// the answer and this build copies its bytes into a `String` of its own — the same
 /// value and the same failure for every program that does not read the allocation
