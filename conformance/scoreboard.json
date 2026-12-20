@@ -3,32 +3,32 @@
   "interface": "cargo build with RUSTC naming bustc, then run both binaries",
   "subject": {
     "corpus": "conformance/corpus",
-    "cases": 2632,
-    "sha256": "d260ccd89aca40fdb61b4e4f254ec5c8fff41d06ef5eec4dc67b23c2574f4e22"
+    "cases": 2634,
+    "sha256": "64b29d6e2754a3bea2437ac2a7deb6a579c042b808188b5c9c47b0a114a67a97"
   },
   "compilers": {
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
     "bustc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustc_sha256": "eec7293242ef0af4"
+    "bustc_sha256": "1f35ca0ad1f2cc1b"
   },
   "host": "runnervmdxvd2",
   "binary": {
     "path": "compiler/target/debug/bustc",
-    "md5": "9c332aff145a90e5b88633253d08a754",
-    "written": "2026-12-19T23:58:25Z",
-    "newest_source": "2026-12-19T23:58:07Z",
+    "md5": "87f6ca916a9fb47fcccc7413a2eca89c",
+    "written": "2026-12-20T01:08:31Z",
+    "newest_source": "2026-12-20T01:08:16Z",
     "stale": false
   },
-  "measured_at": "2026-12-20T00:19:17Z",
-  "run_s": 1235.8,
+  "measured_at": "2026-12-20T01:27:08Z",
+  "run_s": 1102.1,
   "totals": {
-    "cases": 2632,
-    "passed": 2530,
+    "cases": 2634,
+    "passed": 2532,
     "refused": 102,
     "failed": 0,
-    "passed_behaviour": 1960,
-    "passed_diagnostic": 570,
+    "passed_behaviour": 1961,
+    "passed_diagnostic": 571,
     "passed_promoted": 0
   },
   "categories": [
@@ -55,8 +55,8 @@
     },
     {
       "category": "bytes",
-      "cases": 12,
-      "passed": 12,
+      "cases": 14,
+      "passed": 14,
       "refused": 0,
       "failed": 0
     },
@@ -2113,6 +2113,28 @@
       }
     },
     {
+      "case": "conformance/corpus/bytes/byte_ascii_classes.rs",
+      "category": "bytes",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "24 5 2 8 10 4 4 8 5 6 15\ntrue false true\ntrue true true\nfalse false true true\ntrue false true\ntrue\n",
+        "stdout_sha256": "982452d2c77e7763c7e3f707f5989fdfb3333c881a508f8c97af36be10617f6c",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "24 5 2 8 10 4 4 8 5 6 15\ntrue false true\ntrue true true\nfalse false true true\ntrue false true\ntrue\n",
+        "stdout_sha256": "982452d2c77e7763c7e3f707f5989fdfb3333c881a508f8c97af36be10617f6c",
+        "exit": 0
+      }
+    },
+    {
       "case": "conformance/corpus/bytes/byte_literal_escape_high.rs",
       "category": "bytes",
       "kind": "pass",
@@ -2220,6 +2242,32 @@
         "stdout": "3 97 98 99\n",
         "stdout_sha256": "4b314115af0a1d70eb7b4bb9a7eca826f76616fc43fa8271ff997c7f900cffe1",
         "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/bytes/slice_ascii_class_is_a_byte_method.rs",
+      "category": "bytes",
+      "kind": "error",
+      "verdict": "passed",
+      "rustc": {
+        "status": "refused",
+        "code": "E0599",
+        "codes": [
+          "E0599"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "busty": {
+        "status": "refused",
+        "code": "E0599",
+        "codes": [
+          "E0599"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
       }
     },
     {
@@ -60899,8 +60947,8 @@
   ],
   "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the status the program's binary reports \u2014 an exit code, or the negative number a run reports for a signal, `-6` for `SIGABRT`. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
-    "min_cases": 2632,
-    "min_passed": 2530,
+    "min_cases": 2634,
+    "min_passed": 2532,
     "slack": {
       "cases": 0,
       "passed": 0
