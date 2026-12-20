@@ -59,9 +59,9 @@ const ADAPTERS: [&str; 14] = [
     "flatten", "peekable",
 ];
 /// The calls that end a sequence with a value.
-const CONSUMERS: [&str; 14] = [
+const CONSUMERS: [&str; 16] = [
     "collect", "count", "sum", "for_each", "last", "next", "nth", "find", "fold", "any", "all", "position", "product",
-    "peek",
+    "peek", "max", "min",
 ];
 
 /// Where a chain's elements come from.
@@ -276,6 +276,10 @@ enum Ask {
     Sum,
     /// Multiply it.
     Product,
+    /// Keep the largest one, by the element's own ordering.
+    Max,
+    /// Keep the smallest one.
+    Min,
     /// Call this closure with it.
     ForEach(TExpr),
     /// Remember the last one.
@@ -336,6 +340,11 @@ enum Terminal {
     Sum { acc: LocalId },
     /// `product`: the accumulator `sum` carries, multiplied into instead.
     Product { acc: LocalId },
+    /// `max`/`min`: the answer, the best item seen so far, and whether one has
+    /// been. `later_wins` is the tie rule — rustc's `max` keeps the **last**
+    /// maximal element and its `min` the **first** minimal one, so the
+    /// comparison that replaces the accumulator is not the same one for both.
+    Best { r: LocalId, best: LocalId, seen: LocalId, later_wins: bool },
     ForEach { f: LocalId, f_ty: Ty },
     Last { r: LocalId },
     Next { r: LocalId },
@@ -2190,6 +2199,21 @@ match name.as_str() {
         item.pointee(self.store).unwrap_or(item)
     }
 
+    /// A value with every reference layer between it and what it holds read
+    /// through, and the type that leaves: `&&u32` reads to a `u32`, which is the
+    /// value an ordering compares.
+    fn behind_references(&self, mut value: TExpr, ty: Ty) -> (TExpr, Ty) {
+        let mut ty = ty;
+        while let Some(layer) = busty_store::reference_layer(ty, &self.store.pointees) {
+            if layer.ty == ty {
+                break;
+            }
+            value = TExpr { ty: layer.ty, span: value.span, kind: TExprKind::Deref(Box::new(value)) };
+            ty = layer.ty;
+        }
+        (value, ty)
+    }
+
     /// The collection a `collect::<T>()` names, as the type the chain must
     /// build. One written argument, as rustc's `collect` declares (`B:
     /// FromIterator<Self::Item>`); a written `_` or a name with one inside
@@ -2507,6 +2531,24 @@ match name.as_str() {
                 self.iter_no_args(args, span)?;
                 self.chain_block(chain, Ask::Last, span, expected)
             }
+            "max" | "min" => {
+                self.iter_no_args(args, span)?;
+                // rustc's bound is `Item: Ord`, not `PartialOrd`, so a float is
+                // one of the elements its `max` refuses — and the comparison the
+                // loop makes has to be one this build lowers, which is the
+                // numbers, a `char`, and text.
+                let behind = self.behind(chain.elem()).ty(self.store);
+                let ordered = self.representative(behind);
+                if !orders(self.store, ordered) {
+                    self.diags.error(
+                        Code::TRAIT_BOUND_NOT_SATISFIED,
+                        span,
+                        format!("the trait bound `{}: Ord` is not satisfied", self.shown(ordered)),
+                    );
+                    return Err(());
+                }
+                self.chain_block(chain, if name == "max" { Ask::Max } else { Ask::Min }, span, expected)
+            }
             "find" => {
                 if args.len() != 1 {
                     self.diags.error(
@@ -2766,6 +2808,12 @@ match name.as_str() {
             let target = match (want, &ask) {
                 (Ty::Vec { elem }, Ask::Collect) => Some(elem.ty(self.store)),
                 (Ty::Int(_) | Ty::Float(_), Ask::Sum | Ask::Product) => Some(want),
+                // `max`'s and `min`'s answer is `Option<Item>`, and what a
+                // written one settles is the item behind the option — the
+                // pointee, for a chain over a borrowed sequence.
+                (Ty::Option { elem }, Ask::Max | Ask::Min) | (Ty::OptRef { elem, .. }, Ask::Max | Ask::Min) => {
+                    Some(elem.ty(self.store))
+                }
                 _ => None,
             };
             // `iter().sum::<i64>()` adds the values *behind* the items: rustc's
@@ -2773,7 +2821,7 @@ match name.as_str() {
             // sequence has, so the demand settles the pointee rather than the
             // reference.
             let item = match ask {
-                Ask::Sum | Ask::Product => self.behind(chain.elem()).ty(self.store),
+                Ask::Sum | Ask::Product | Ask::Max | Ask::Min => self.behind(chain.elem()).ty(self.store),
                 _ => item,
             };
             if let Some(target) = target {
@@ -2982,6 +3030,23 @@ match name.as_str() {
                 };
                 (terminal, summed)
             }
+            Ask::Max | Ask::Min => {
+                // The best item is held at the item's own type — the *address* for
+                // a chain over a borrowed sequence, which is what makes the answer
+                // point at the element rustc's does rather than at a copy of it.
+                // It has no initial value to be given (no element type has a
+                // "smallest possible" one), so the slot is declared empty and
+                // `seen` says whether a turn has written it.
+                let (option, payload) = self.option_of(item);
+                let r = self.mint(option, true, span);
+                let none = TExpr { ty: option, span, kind: TExprKind::None { elem: payload } };
+                block.push(TStmt::Let { local: r, init: Some(none) });
+                let best = self.mint(item.ty(self.store), true, span);
+                block.push(TStmt::Let { local: best, init: None });
+                let seen = self.mint(Ty::Bool, true, span);
+                block.push(TStmt::Let { local: seen, init: Some(flag(false, span)) });
+                (Terminal::Best { r, best, seen, later_wins: matches!(ask, Ask::Max) }, option)
+            }
             Ask::ForEach(f) => {
                 let f_ty = f.ty;
                 let local = self.mint(f_ty, true, span);
@@ -3038,6 +3103,15 @@ match name.as_str() {
             }
         };
         self.run(Input::Source(chain.source), &prepared, &elems, item, &terminal, span, &mut block)?;
+        // `max`/`min` lift the accumulator into the answer once, after the walk:
+        // a chain that walked nothing never wrote it, and the answer is `None` —
+        // rustc's `[].iter().max()` rather than a read of a slot nothing filled.
+        if let Terminal::Best { r, best, seen, .. } = &terminal {
+            let item_ty = item.ty(self.store);
+            let lifted = self.some_of(read(*best, item_ty, span), item, span);
+            let lift = TBlock { stmts: vec![assign(*r, lifted, span)], tail: None, ty: Ty::Unit, diverges: false };
+            block.push(if_stmt(read(*seen, Ty::Bool, span), lift, false, span));
+        }
         self.finish_chain(block, &terminal, ty, span)
     }
 
@@ -3059,7 +3133,7 @@ match name.as_str() {
                     Terminal::Count { n } => *n,
                     Terminal::Sum { acc } | Terminal::Product { acc } => *acc,
                     Terminal::Fold { acc, .. } => *acc,
-                    Terminal::Last { r } | Terminal::Next { r } | Terminal::Find { r, .. } => *r,
+                    Terminal::Last { r } | Terminal::Next { r } | Terminal::Find { r, .. } | Terminal::Best { r, .. } => *r,
                     Terminal::Any { r, .. } | Terminal::All { r, .. } | Terminal::Position { r, .. } => *r,
                     Terminal::ForEach { .. } => unreachable!("a `for_each` has no value"),
                 };
@@ -3575,6 +3649,61 @@ match name.as_str() {
                 let product = mul(read(*acc, acc_ty, span), multiplied, span);
                 body.push(assign(*acc, product, span));
             }
+            // `max`/`min`: one item per turn against the best so far. `max`
+            // replaces on an *equal* too, because rustc's `max` answers the last
+            // of a tied group while its `min` answers the first — the tie is the
+            // one place a hand-written loop quietly differs from rustc, and it is
+            // decided here by which comparison replaces the accumulator.
+            Terminal::Best { best, seen, later_wins, .. } => {
+                let best_ty = self.locals[*best as usize].ty;
+                // The comparison reads through every address between the item and
+                // the value: a chain over a borrowed sequence hands the element's
+                // address and a `Vec<&u32>` hands the address of a reference, and
+                // comparing the addresses would order the elements by where they
+                // sit in memory rather than by what they hold.
+                let op = match later_wins { true => BinOp::Ge, false => BinOp::Lt };
+                let current = value.clone();
+                let held = read(*best, best_ty, span);
+                // Text — `&str`, a `String`, a `&String` — is ordered by its
+                // bytes, and only the checker's text comparison says so: a bare
+                // `<` over a two-word view compares the addresses in it, which
+                // orders a `Vec<&str>` by where its strings live. Everything else
+                // is ordered as the value behind the addresses the chain hands.
+                let better = match (self.text_view(span, current.clone()), self.text_view(span, held.clone())) {
+                    (Some(here), Some(there)) => {
+                        let (ty, kind) = self.text_comparison(op, here, there, span);
+                        TExpr { ty, span, kind }
+                    }
+                    _ => {
+                        let (here, ordered) = self.behind_references(current, cur_ty);
+                        let (there, _) = self.behind_references(held, best_ty);
+                        // A `&&str` — the item of a chain over a `Vec<&str>` — is
+                        // text one address down, which `text_view` does not read
+                        // and a bare `<` over the view would order by address.
+                        match ordered.is_text() {
+                            true => {
+                                let (ty, kind) = self.text_comparison(op, here, there, span);
+                                TExpr { ty, span, kind }
+                            }
+                            false => compare(op, here, there, span),
+                        }
+                    }
+                };
+                let replace = TBlock { stmts: vec![assign(*best, value.clone(), span)], tail: None, ty: Ty::Unit, diverges: false };
+                let first = TBlock {
+                    stmts: vec![assign(*best, value, span), assign(*seen, flag(true, span), span)],
+                    tail: None,
+                    ty: Ty::Unit,
+                    diverges: false,
+                };
+                body.push(if_stmt(
+                    read(*seen, Ty::Bool, span),
+                    TBlock { stmts: vec![if_stmt(better, replace, false, span)], tail: None, ty: Ty::Unit, diverges: false },
+                    false,
+                    span,
+                ));
+                body.push(if_stmt(read(*seen, Ty::Bool, span), first, true, span));
+            }
             Terminal::ForEach { f, f_ty } => {
                 let arg = self.closure_item(*f_ty, cur, cur_ty, span);
                 body.push(TStmt::Expr(call(read(*f, *f_ty, span), arg, Ty::Unit, span)));
@@ -3864,6 +3993,29 @@ fn is_adapter(name: &str) -> bool {
 
 fn is_consumer(name: &str) -> bool {
     CONSUMERS.contains(&name)
+}
+
+/// Whether this build can order two values of `ty`, which is what `max`/`min`
+/// ask of an element. rustc's bound is `Ord`, so a float is refused there and
+/// here; the rest is the set the loop's comparison is written for.
+///
+/// A reference is shown through to what it points at, because rustc's `Ord` for
+/// `&T` is `T`'s: a chain over a `Vec<&u32>` hands `&&u32`, and refusing it
+/// because the outer spelling is a pointer would refuse a program rustc runs.
+fn orders(store: &Store, ty: Ty) -> bool {
+    let ty = through_references(store, ty);
+    matches!(ty, Ty::Int(_) | Ty::IntVar(_) | Ty::Char | Ty::Bool | Ty::String) || ty.is_text()
+}
+
+/// `ty` with every reference layer read through, which is where an ordering is
+/// asked of it: `&u32` is ordered because `u32` is, and `Ty::Str` is its own
+/// value rather than a pointer to one.
+fn through_references(store: &Store, ty: Ty) -> Ty {
+    let mut ty = ty;
+    while let Some(layer) = busty_store::reference_layer(ty, &store.pointees) {
+        ty = layer.ty;
+    }
+    ty
 }
 
 fn closure_id(ty: Ty) -> Option<u32> {
