@@ -425,7 +425,8 @@ impl<'a> CodegenItem<'a> {
                             | Callee::PanicNote
                             | Callee::Func(_)
                             | Callee::Intrinsic(_)
-                            | Callee::Vtable { .. } => {}
+                            | Callee::Vtable { .. }
+                            | Callee::Bound { .. } => {}
                         }
                         all
                     }
@@ -2204,6 +2205,11 @@ impl LlvmBackend {
                     // A call through a pointer needs no declaration: the pointer is
                     // a value, and the signature is written at the call.
                     Callee::Ptr(_) | Callee::Closure(_) | Callee::Vtable { .. } => {}
+                    // A bound dispatch has no symbol to declare: the instantiation
+                    // that answers it names the impl's own function, and a body
+                    // still holding one is this compiler's bug rather than a
+                    // module to write.
+                    Callee::Bound { .. } => {}
                 }
             }
         }
@@ -5159,6 +5165,18 @@ impl LlvmBackend {
                                     ir.push_str(&format!("  %{temp} = call {ret} %{code}({})\n", all.join(", ")));
                                     irwrite::spill_temp(&mut ir, item, dest_ty, &temp, dest.0);
                                 }
+                            }
+                            // A method a declared bound promised, which no
+                            // instantiation has answered. A template body is lowered
+                            // for its borrow check and never emitted — every object
+                            // comes from a body re-checked at an argument — so a row
+                            // that reaches here is this compiler's own bug and is
+                            // named rather than written as a call to a symbol nobody
+                            // defines.
+                            Callee::Bound { trait_def, slot, .. } => {
+                                return Err(format!(
+                                    "a call to a trait's declared method (trait {trait_def}, slot {slot}) reached the backend unresolved: a template body was emitted"
+                                ));
                             }
                             Callee::Func(def) => {
                                 // A `std` primitive: the call is the instruction, so

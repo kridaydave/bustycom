@@ -594,7 +594,7 @@ invisible to a source scan.
 ## What a generic item's body is: the side `.bmeta`
 
 A generic item's body crosses in a **file of its own**, `lib<stem>.bmeta`, written
-beside `lib<stem>.rmeta` by the crate that declares the item (`BUSTYBODY1`,
+beside `lib<stem>.rmeta` by the crate that declares the item (`BUSTYBODY2`,
 `busty_meta::BODY_MAGIC`). It is not in the image, and the reason is the 10x
 peak-memory block: an image is read by **every** dependent that links the crate,
 while a body is read only by one that instantiates the template it belongs to.
@@ -618,7 +618,7 @@ nobody instantiated had no checked form to send. Running it here, on the public
 generic surface only, is what makes the file exist; a body that fails it stays a
 refusal at the dependent's call, with the same sentence the withheld path gives.
 
-**What the format spells.** `BUSTYBODY1` is a symbolic body: types are the image's
+**What the format spells.** `BUSTYBODY2` is a symbolic body: types are the image's
 own spellings (`param:<pos>` for one the declaration's parameters fill), places are
 local indices, and the statements are one vocabulary:
 
@@ -626,12 +626,28 @@ local indices, and the statements are one vocabulary:
 body    <path> <value-parameter count> <return ty>
 local   <ty>                      # one per local, parameters first
 copy    <to> <from>               # a whole-local assignment
+bound   <to> <self> <trait> <method> <self_ty> <autoref> <args,...>
 return  copy <from> | -           # what the body returns
 withheld <path> <reason>
 ```
 
-Everything else — a call, an arithmetic step, a field or an index, a borrow, a drop,
-a second block, a closure — is **withheld**, never dropped: a body that lost a
+`bound` is a call to a method a **declared bound** promised — `fn f<T: A>(x: T)`
+calling `x.m()`, where `A::m` is a row in `A`'s declaration and no `impl` in the
+declaring crate named a body for it. It is not a call to a function, so there is no
+`DefId` to carry: the row is named by the trait's published path and the method's
+name, and the type the dispatch is made at is carried as the body's own way of
+spelling it (`param:0`). `autoref` is the borrow the declaration's `self` asks for —
+`-` for a by-value receiver, `&` and `&mut` for the two borrowed ones — and the
+receiver is named by the local it is *read from*, so the borrow temporary the MIR
+builds for it is folded into this record and not carried: the image has no spelling
+for `&{type parameter}`.
+
+`BUSTYBODY1` carried only `copy` and `return`, so a body whose only statement was a
+bound method call was withheld; `BUSTYBODY2` is the first format that carries one.
+
+Everything else — an arithmetic step, a field or an index, a borrow that is not a
+bound call's receiver, a drop, a second block, a closure — is **withheld**, never
+dropped: a body that lost a
 statement would compile a shorter function than the library wrote and a program
 built from it would print something rustc does not. Two caps keep the worst case
 stated rather than open-ended: 64 KiB of encoded body per item and 4096 items per
@@ -640,6 +656,16 @@ measured: a whole-local move costs ≈30 encoded bytes, so it sits at ≈2,335 l
 a dependent over `pub fn big<T>(v: T) -> T` with 2,320 chained `let`s carried a
 65,113-byte body and printed rustc's `7`, and the same function with 2,340 locals was
 withheld with `its encoded body is 65704 bytes, above this build's 65536 byte cap`.
+
+**What a bound call runs.** At the instantiation the substituted dispatch type is a
+concrete one, so the row answers to exactly one impl: the reader asks
+`Resolution::impl_method_in` for `<that type as trait>::name` and the MIR call becomes
+a plain `Callee::Func` to the implementing crate's own function, whose symbol crosses
+in its object. Three shapes are refused **by name** rather than compiled from half a
+body: an impl method that declares parameters of its own, a method whose body the
+*declaration* provides (`impl A for u8 {}` with a default `fn m`, which would need the
+declaration's body carried too), and a dispatch type the image cannot spell — an
+associated type above all, since `ty_to_meta` answers `None` for `Ty::Assoc`.
 
 **What the dependent does.** Registration reads **no body**: the image's `fn` record
 with its parameter list is enough to bind the name, and where the crate's side file

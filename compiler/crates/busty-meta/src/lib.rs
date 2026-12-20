@@ -2356,11 +2356,18 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 ///
 /// The format is a symbolic body: types are [`MetaTy`] (`param:<pos>` for one the
 /// declaration's own parameters fill), places are local indices, and the only
-/// statements this version spells are a whole-local move or copy and a return of
-/// one. Everything else is `withheld` **by name and by reason** — never silently
-/// dropped, because a body that lost a statement would compile a shorter function
-/// than the library wrote and print something rustc does not.
-pub const BODY_MAGIC: &str = "BUSTYBODY1";
+/// statements this version spells are a whole-local move or copy, a call to a
+/// method a **declared bound** promised, and a return of one local. Everything
+/// else is `withheld` **by name and by reason** — never silently dropped, because a
+/// body that lost a statement would compile a shorter function than the library
+/// wrote and print something rustc does not.
+///
+/// `BUSTYBODY2` adds the `bound` operation: `x.m()` where `x: T: A` calls a row of
+/// `A`'s declaration rather than any body an `impl` emitted, so the row is named by
+/// the trait's path and the method's name and the type the dispatch is made at is
+/// carried as the body's own parameter. A `BUSTYBODY1` reader meets the record kind
+/// it does not know and answers it as the withheld shape it is for this format.
+pub const BODY_MAGIC: &str = "BUSTYBODY2";
 
 /// One generic item's body, as much of it as this format spells.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2380,11 +2387,25 @@ pub struct CarriedBody {
 }
 
 /// One operation a carried body spells: a value moved or copied from a local into
-/// a local, and the return's own operand in the same shape.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// a local, a call to a method a declared bound promised, and the return's own
+/// operand in the first shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BodyOp {
     Copy { to: u32, from: u32 },
     Move { to: u32, from: u32 },
+    /// `to = <self_local>: <trait_path>::<method>(args…)`, where the method is a
+    /// row in `trait_path`'s **declaration** and no `impl` in the declaring crate
+    /// named a body for it: a parameter's declared bound is the only thing that
+    /// promises the call, and the instantiation the body is finally compiled at
+    /// resolves it to the impl that type has.
+    ///
+    /// `self_ty` is the type the dispatch is made at, spelled the body's own way
+    /// (`param:0` for its first parameter). `autoref` is the borrow the
+    /// declaration's `self` asks for: `None` for a by-value receiver, `Some(false)`
+    /// for `&self` and `Some(true)` for `&mut self` — the value itself is
+    /// `self_local`, so the reader forms the borrow at the instantiated type rather
+    /// than carrying a reference local this format has no spelling for.
+    BoundCall { to: u32, self_local: u32, trait_path: String, method: String, self_ty: MetaTy, autoref: Option<bool>, args: Vec<u32> },
 }
 
 /// A generic item whose body the declaring crate could not carry, and why. A
@@ -2441,25 +2462,55 @@ pub fn write_bodies(file: &BodyFile) -> Vec<u8> {
             out.push('\n');
         }
         for op in &body.ops {
-            out.push_str(match op {
-                BodyOp::Copy { .. } => "copy\t",
-                BodyOp::Move { .. } => "move\t",
-            });
-            out.push_str(&op_to(op).to_string());
-            out.push('\t');
-            out.push_str(&op_from(op).to_string());
-            out.push('\n');
+            match op {
+                BodyOp::Copy { to, from } | BodyOp::Move { to, from } => {
+                    out.push_str(match op_is_move(op) {
+                        true => "move\t",
+                        false => "copy\t",
+                    });
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&from.to_string());
+                    out.push('\n');
+                }
+                BodyOp::BoundCall { to, self_local, trait_path, method, self_ty, autoref, args } => {
+                    out.push_str("bound\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&self_local.to_string());
+                    out.push('\t');
+                    out.push_str(trait_path);
+                    out.push('\t');
+                    out.push_str(method);
+                    out.push('\t');
+                    out.push_str(&self_ty.encode());
+                    out.push('\t');
+                    out.push_str(match autoref {
+                        None => "-",
+                        Some(false) => "&",
+                        Some(true) => "&mut",
+                    });
+                    out.push('\t');
+                    let listed: Vec<String> = args.iter().map(u32::to_string).collect();
+                    out.push_str(&listed.join(","));
+                    out.push('\n');
+                }
+            }
         }
-        match body.ret_value {
+        match body.ret_value.as_ref() {
             None => out.push_str("return\t-\n"),
             Some(op) => {
                 out.push_str("return\t");
                 out.push_str(match op {
                     BodyOp::Copy { .. } => "copy",
                     BodyOp::Move { .. } => "move",
+                    // A return operand is a local, and the reader only ever writes
+                    // those two shapes; anything else is a body this writer should
+                    // not have been handed.
+                    BodyOp::BoundCall { .. } => return Vec::new(),
                 });
                 out.push('\t');
-                out.push_str(&op_from(&op).to_string());
+                out.push_str(&op_from(op).to_string());
                 out.push('\n');
             }
         }
@@ -2467,15 +2518,16 @@ pub fn write_bodies(file: &BodyFile) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn op_to(op: &BodyOp) -> u32 {
-    match op {
-        BodyOp::Copy { to, .. } | BodyOp::Move { to, .. } => *to,
-    }
+fn op_is_move(op: &BodyOp) -> bool {
+    matches!(op, BodyOp::Move { .. })
 }
 
 fn op_from(op: &BodyOp) -> u32 {
     match op {
         BodyOp::Copy { from, .. } | BodyOp::Move { from, .. } => *from,
+        // `op_from` is asked about a return operand, which this writer only ever
+        // spells as a copy or a move.
+        BodyOp::BoundCall { .. } => u32::MAX,
     }
 }
 
@@ -2510,6 +2562,35 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let body = file.bodies.last_mut().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 body.locals.push(ty);
+            }
+            Some("bound") => {
+                let field = |parts: &mut std::str::Split<'_, char>| parts.next().map(str::to_owned);
+                let mut parts = line.split('\t');
+                parts.next();
+                let number = |parts: &mut std::str::Split<'_, char>, line: &str| {
+                    parts.next().and_then(|text| text.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(line.to_owned()))
+                };
+                let to = number(&mut parts, line)?;
+                let self_local = number(&mut parts, line)?;
+                let trait_path = field(&mut parts).ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let method = field(&mut parts).ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let self_ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let autoref = match parts.next().unwrap_or("") {
+                    "-" => None,
+                    "&" => Some(false),
+                    "&mut" => Some(true),
+                    _ => return Err(MetaError::Record(line.to_owned())),
+                };
+                let listed = parts.next().unwrap_or("");
+                let mut args = Vec::new();
+                for text in listed.split(',') {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    args.push(text.parse::<u32>().map_err(|_| MetaError::Record(line.to_owned()))?);
+                }
+                let body = file.bodies.last_mut().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                body.ops.push(BodyOp::BoundCall { to, self_local, trait_path, method, self_ty, autoref, args });
             }
             Some("copy") | Some("move") => {
                 let copy = line.starts_with("copy");
@@ -2582,6 +2663,51 @@ mod tests {
         assert_eq!(read.withheld("make_pair").expect("carried").why, "a tuple");
         assert!(read.body("ident").is_some());
         assert!(read.body("make_pair").is_none());
+    }
+
+    /// A bound call — `x.m()` where `x: T: A` — crosses with the trait's path, the
+    /// method's name, the type the dispatch is made at and the borrow the
+    /// declaration's `self` asks for: the callee is a row in a declaration and not a
+    /// `DefId`, so those four are the whole of it.
+    ///
+    /// The receiver is the local it is **read from** and never a reference: `&T` has
+    /// no spelling in this format, so the borrow temporary the MIR builds for a
+    /// `&self` call is folded into this record.
+    #[test]
+    fn a_bound_call_round_trips_with_its_trait_its_method_and_its_borrow() {
+        let body = CarriedBody {
+            path: "direct".to_owned(),
+            params: 1,
+            ret: MetaTy::Primitive("u8".to_owned()),
+            locals: vec![MetaTy::Param(0), MetaTy::Primitive("u8".to_owned())],
+            ops: vec![BodyOp::BoundCall {
+                to: 1,
+                self_local: 0,
+                trait_path: "A".to_owned(),
+                method: "m".to_owned(),
+                self_ty: MetaTy::Param(0),
+                autoref: Some(false),
+                args: vec![0],
+            }],
+            ret_value: Some(BodyOp::Copy { to: 0, from: 1 }),
+        };
+        let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
+        let written = write_bodies(&file);
+        let text = String::from_utf8(written.clone()).expect("text");
+        assert!(text.contains("bound\t1\t0\tA\tm\tparam:0\t&\t0\n"), "the record names each of its four parts: {text}");
+        let read = read_bodies(&written).expect("round trip");
+        assert_eq!(read.bodies, vec![body]);
+    }
+
+    /// A `BUSTYBODY1` file is refused rather than half-read: this version's record
+    /// kinds mean something else to it, and a dependent that read a `bound` row as
+    /// a `copy` would compile a call to a local.
+    #[test]
+    fn the_previous_body_format_is_refused_by_its_magic() {
+        let mut bytes = write_bodies(&BodyFile::default());
+        assert_eq!(&bytes[..11], b"BUSTYBODY2\n");
+        bytes[9] = b'1';
+        assert!(read_bodies(&bytes).is_err());
     }
 
     fn function(path: &str) -> MetaFn {
