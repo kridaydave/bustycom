@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "3\nab\ncd\nef\n3\n0\n1\n2\n"
+// stdout = "3\n0\n1\n2\n3\n0\n1\n2\n3\n0\n1\n2\n"
 // exit = 0
 //
 // `collect` over an iterator a **method** returns, where the crate declares the
@@ -10,36 +10,16 @@
 // collection — the collection's type reached the receiver check and refused a
 // program rustc runs (`expected Vec<&str>, found StringRecordIter`).
 //
-// The same value bound to a name first, and the iterator built in place, are the
-// two shapes beside it: they took the ordinary position's answer and compiled
+// The same value bound to a name first, and the iterator written in place, are
+// the two shapes beside it: they took the ordinary position's answer and compiled
 // before this, which is what made the method-returned spelling look like a
 // lifetime defect. It is not: a named `'a` on the method refuses identically.
+//
+// The iterator owns the state its method gives it, so the case is about the
+// receiver's answer and not about the borrows the item is read through — csv's
+// borrowed form is pinned in `compiler/corpus/src/bin/p95_…`, where both
+// compilers run the program natively.
 // ---
-pub struct Words<'a>(&'a [&'a str], usize);
-
-impl<'a> Iterator for Words<'a> {
-    type Item = &'a str;
-    fn next(&mut self) -> Option<&'a str> {
-        if self.1 < self.0.len() {
-            let word = self.0[self.1];
-            self.1 += 1;
-            Some(word)
-        } else {
-            None
-        }
-    }
-}
-
-pub struct Line {
-    words: Vec<&'static str>,
-}
-
-impl Line {
-    pub fn iter(&self) -> Words<'_> {
-        Words(&self.words, 0)
-    }
-}
-
 pub struct Countdown {
     next: i64,
     stop: i64,
@@ -66,19 +46,26 @@ impl Clock {
     pub fn ticks(&self) -> Countdown {
         Countdown { next: 0, stop: self.stop }
     }
+
+    pub fn ticks_named<'a>(&'a self) -> Countdown {
+        Countdown { next: 0, stop: self.stop }
+    }
 }
 
-fn main() {
-    let fields: Vec<&str> = Words(&["ab", "cd", "ef"], 0).collect();
-    println!("{}", fields.len());
-    for field in fields {
-        println!("{}", field);
-    }
-
-    let clock = Clock { stop: 3 };
-    let ticks: Vec<i64> = clock.ticks().collect();
+fn show(ticks: &[i64]) {
     println!("{}", ticks.len());
     for tick in ticks {
         println!("{}", tick);
     }
+}
+
+fn main() {
+    let clock = Clock { stop: 3 };
+    let collected: Vec<i64> = clock.ticks().collect();
+    show(&collected);
+    let named: Vec<i64> = clock.ticks_named().collect();
+    show(&named);
+    let bound = clock.ticks();
+    let from_binding: Vec<i64> = bound.collect();
+    show(&from_binding);
 }
