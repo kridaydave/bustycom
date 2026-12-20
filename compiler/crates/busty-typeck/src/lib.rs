@@ -14192,7 +14192,13 @@ self.is_place(base)
             // a text type at all, so the table that answers text pairs by kind never
             // sees one — `&&String == &&String` is `String`'s byte walk, and it is
             // answered here from the two pointees the references name.
+            // Only the second layer of a borrow of a borrow: `&&String`'s pointee is
+            // itself a reference, and a single `&OsString` or `&String` is the pair
+            // the upstream table already answers — reading its bytes through the
+            // dereference this arm would build crashed three corpus cases, because a
+            // text value read through `*(&text)` is not the view the table takes.
             let text_pair = left_pointee == right_pointee
+                && self.reference_pointee(left_pointee).is_some()
                 && (matches!(left_pointee, Ty::Str | Ty::String) || self.is_text_ty(left_pointee) || self.text_kind_of(left_pointee).is_some());
             if !text_pair {
                 return None;
