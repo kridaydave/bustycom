@@ -2711,7 +2711,7 @@ impl Niche {
 
 /// The niche an element's value leaves, the question [`size_of`] asks of an
 /// `Option`'s payload and codegen asks of the same value.
-pub fn elem_niche(elem: ElemTy) -> Option<Niche> {
+pub fn elem_niche(elem: ElemTy, layouts: &[(DefId, AdtLayout)]) -> Option<Niche> {
     match elem {
         // `&str`, `&[u8]` and `&dyn Trait` are a data word beside a length or a
         // table; the data word is the one that may not be null.
@@ -2726,6 +2726,11 @@ pub fn elem_niche(elem: ElemTy) -> Option<Niche> {
         // rustc's `Option<&[T]>` and `Option<Box<T>>` widths are the payload's own
         // — `None` is the word no `Box` holds.
         ElemTy::Slice(_) | ElemTy::Box(_) => Some(Niche::NULL_WORD),
+        // A *borrow* of a type with no size is the data word beside a length that
+        // `&str` already is, and that data word is the one which may not be null —
+        // the rule the reference elements above answer with, reached here through
+        // the pointee because `Option<&T>` names it that way.
+        ElemTy::Adt(def) if no_size(Ty::Adt(def), layouts) => Some(Niche::NULL_WORD),
         ElemTy::Char => Some(Niche { at: 0, size: 4, value: 0x11_0000 }),
         _ => None,
     }
@@ -2733,9 +2738,9 @@ pub fn elem_niche(elem: ElemTy) -> Option<Niche> {
 
 /// The niche an *option* leaves: the pattern its `None` is written as, or `None`
 /// when the option is the tagged `{ i1, T }` pair.
-pub fn option_niche(ty: Ty) -> Option<Niche> {
+pub fn option_niche(ty: Ty, layouts: &[(DefId, AdtLayout)]) -> Option<Niche> {
     match ty {
-        Ty::Option { elem } => elem_niche(elem),
+        Ty::Option { elem } => elem_niche(elem, layouts),
         // The sequence an adaptor named is a vector: three words, no niche.
         Ty::ChainSeq { .. } => None,
         Ty::OptRef { raw: false, .. } => Some(Niche::NULL_WORD),
@@ -2819,7 +2824,7 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], poi
         // reference, a `Box`, a function pointer, a `char` — because `None` can be
         // that pattern; otherwise it is `{ i1, T }`, a one-byte tag at the
         // payload's alignment, which is 2 bytes for an `Option<u8>`.
-        Ty::Option { elem } => match elem_niche(elem) {
+        Ty::Option { elem } => match elem_niche(elem, layouts) {
             Some(_) => elem_size(elem, layouts, tuples, pointees),
             None => {
                 let align = elem_align(elem, layouts, tuples, pointees).max(1);

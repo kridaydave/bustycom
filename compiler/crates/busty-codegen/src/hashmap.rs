@@ -174,7 +174,7 @@ pub(crate) fn store_option_value(
     ir.push_str(&format!("  %{tag} = icmp ne i32 {status}, 0\n"));
     // An option whose payload leaves a bit pattern unused *is* that payload: the
     // runtime's `None` is written as the pattern, not as a tag beside it.
-    if let Some(niche) = busty_store::option_niche(option_ty) {
+    if let Some(niche) = busty_store::option_niche(option_ty, item.layouts) {
         let none = crate::niche_none_text(item, item.llvm(option_ty).as_str(), niche);
         let value_ty_text = item.llvm(value_ty);
         let chosen = temps.next();
