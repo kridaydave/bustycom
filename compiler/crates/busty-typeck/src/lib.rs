@@ -22498,9 +22498,25 @@ self.is_place(base)
             );
             return Err(());
         }
+        // A constructor's argument is an argument: the constructor is a function
+        // from its fields to the type, so the value written for a field takes the
+        // coercion a call's argument takes. Checking it against the field's type
+        // and stopping at the `expect` left a field holding a value of another
+        // type — `It(&v)` at `&[u8]` kept the `&Vec<u8>`, so a thin pointer was
+        // written into a slot whose readers take two words, and `It(&v).0[0]`
+        // read a length out of the vector's capacity. rustc's own coercion at
+        // this position is `&v` → the slice view of `v`.
+        //
+        // It is also a reborrow position, as the call's argument is: rustc
+        // propagates the expectation through a constructor call, so `It(&mut r)`
+        // borrows through `r` rather than moving the borrow.
         let mut fields = Vec::with_capacity(args.len());
         for (arg, ty) in args.iter().zip(field_tys) {
-            fields.push(self.check_expr(arg, Some(ty))?);
+            let saved_reborrow = self.reborrow_read;
+            self.reborrow_read = true;
+            let checked = self.check_coerced_argument(arg, ty);
+            self.reborrow_read = saved_reborrow;
+            fields.push(checked?);
         }
         // The value's type is what the fields settled: `Wrapping(250u8)` is a
         // `Wrapping<u8>` at the construction, not a `Wrapping<?0>` that becomes one
