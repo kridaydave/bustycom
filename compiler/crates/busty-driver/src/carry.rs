@@ -96,7 +96,10 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
 /// A temporary is folded only when it is a whole-local borrow that **nothing reads
 /// but that one call**: a borrow a second statement reads is a value of its own, and
 /// writing the call without it would drop a statement the library wrote.
-fn folded_borrows(mir: &busty_mir::MirBody) -> Result<std::collections::HashMap<u32, (u32, bool)>, String> {
+fn folded_borrows(
+    mir: &busty_mir::MirBody,
+    res: &busty_resolve::Resolution,
+) -> Result<std::collections::HashMap<u32, (u32, bool)>, String> {
     use std::collections::HashMap;
     let mut borrowed: HashMap<u32, (u32, bool)> = HashMap::new();
     for block in &mir.blocks {
@@ -139,7 +142,18 @@ fn folded_borrows(mir: &busty_mir::MirBody) -> Result<std::collections::HashMap<
     let mut folded = HashMap::new();
     for block in &mir.blocks {
         for statement in &block.statements {
-            let Statement::Assign(_, Rvalue::Call { callee: Callee::Bound { .. }, args }) = statement else { continue };
+            let Statement::Assign(_, Rvalue::Call { callee, args }) = statement else { continue };
+            // The borrows a call consumes are the ones a bound call or a method
+            // call reads as its receiver: a free function's `&T` argument is a
+            // value of its own, and folding it would drop a local the body keeps.
+            let consumes_receiver = match callee {
+                Callee::Bound { .. } => true,
+                Callee::Func(def) => res.method_by_def(res.template_of(*def)).is_some(),
+                _ => false,
+            };
+            if !consumes_receiver {
+                continue;
+            }
             let Some(Operand::Copy(receiver)) = args.first() else { continue };
             let Some(&(local, mutable)) = borrowed.get(&receiver.0) else { continue };
             if reads.get(&receiver.0).copied().unwrap_or(0) != 1 {
@@ -178,6 +192,50 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 Some(row) => (row.template, row.args.as_ref()),
                 None => (*def, &[][..]),
             };
+            // The callee's *kind* is what the record says, and it is the kind the
+            // declaring crate's checker chose: a row of a trait's declaration (no
+            // `DefId`), a method of a type, or a free function. The dependent
+            // resolves the same kind and never re-runs the precedence rule that put
+            // an inherent method ahead of a trait's.
+            if let Some(row) = ctx.res.method_by_def(template) {
+                let Some(self_ty) = spell(row.self_ty, ctx.name, ctx.store) else {
+                    return Err(format!("a call to a method of `{}`, a type this image cannot spell", row.self_ty.name()));
+                };
+                let Some(Operand::Copy(receiver)) = args.first() else {
+                    return Err("a method call whose receiver is not a value read out of a local".to_owned());
+                };
+                let (self_local, autoref) = match ctx.folded.get(&receiver.0) {
+                    Some((local, mutable)) => (*local, Some(*mutable)),
+                    None => (receiver.0, None),
+                };
+                let mut type_args = Vec::with_capacity(typed.len());
+                for ty in typed {
+                    let Some(spelled) = spell(*ty, ctx.name, ctx.store) else {
+                        return Err(format!("a method's type argument `{}` that the image cannot spell", ty.name()));
+                    };
+                    type_args.push(spelled);
+                }
+                // A trait method the declaring crate reached by an ordinary path is
+                // refused rather than written as a type's own: the two resolve
+                // through different tables, and guessing one from the other is a
+                // wrong call rather than a refusal.
+                if row.trait_def.is_some() {
+                    return Err(format!("a call to `{}`, which a trait provides for this type rather than the type declaring it", row.name));
+                }
+                let mut carried = Vec::with_capacity(args.len().saturating_sub(1));
+                for arg in &args[1..] {
+                    carried.push(carried_operand(arg, ctx)?);
+                }
+                return Ok(Some(busty_meta::BodyOp::MethodCall {
+                    to: ctx.at(to.0)?,
+                    self_local: ctx.at(self_local)?,
+                    self_ty,
+                    method: row.name.clone(),
+                    type_args,
+                    autoref,
+                    args: carried,
+                }));
+            }
             // A template is carried *at* the arguments the call was checked at; one
             // reached with no instantiation row is a call this format cannot place.
             if typed.is_empty() && !ctx.res.params(template).is_empty() {
@@ -429,7 +487,7 @@ pub fn encode_body(
     if !mir.literals.is_empty() || !mir.consts.is_empty() {
         return Err("a body with a literal or a promoted constant".to_owned());
     }
-    let folded = folded_borrows(mir)?;
+    let folded = folded_borrows(mir, res)?;
     let mut remap: Vec<Option<u32>> = Vec::with_capacity(mir.locals.len());
     let mut kept = 0u32;
     for at in 0..mir.locals.len() as u32 {
@@ -631,6 +689,73 @@ pub fn instantiate(
                     Rvalue::Call { callee: busty_mir::Callee::Func(callee), args: operands },
                 ));
             }
+            busty_resolve::ImportedOp::MethodCall { to, self_local, self_ty, method, type_args, autoref, args } => {
+                let Some(dispatch) = res.subst_ty(store, *self_ty, args_types) else {
+                    return Err(format!("a method's type `{}` does not settle at this instantiation", self_ty.name()));
+                };
+                // The row is the *type's own* method: a name a trait provides for the
+                // type would be the other kind of callee, and a record that named it
+                // as this one is refused rather than called.
+                let Some(head) = receiver_head(store, dispatch) else {
+                    return Err(format!("a method of `{}`, a type this build cannot key a method table by", dispatch.name()));
+                };
+                let Some((declared, provided)) = res.method(head, method).map(|row| (row.def, row.trait_def.is_some())) else {
+                    return Err(format!("a method `{method}` of `{}` in the crate that declared it", dispatch.name()));
+                };
+                if provided {
+                    return Err(format!(
+                        "`{method}` is a method a trait provides for `{}` rather than the type's own",
+                        dispatch.name()
+                    ));
+                }
+                let callee = match type_args.is_empty() {
+                    true => declared,
+                    false => {
+                        let mut concrete = Vec::with_capacity(type_args.len());
+                        for ty in type_args {
+                            let Some(ty) = res.subst_ty(store, *ty, args_types) else {
+                                return Err(format!("a method's type argument `{}` does not settle at this instantiation", ty.name()));
+                            };
+                            concrete.push(ty);
+                        }
+                        res.instantiate(store, declared, &concrete).ok_or_else(|| {
+                            format!("a call to `{method}` cannot be instantiated at this instantiation")
+                        })?
+                    }
+                };
+                let Some(receiver_ty) = locals.get(*self_local as usize).copied() else {
+                    return Err("a method call whose receiver is not a local this body declares".to_owned());
+                };
+                let mut operands = Vec::with_capacity(args.len() + 1);
+                match autoref {
+                    None => operands.push(Operand::Copy(Local(*self_local))),
+                    Some(mutable) => {
+                        let Some(borrow_ty) = reference_to(store, receiver_ty, *mutable) else {
+                            return Err(format!("a receiver of type `{}` cannot be borrowed here", receiver_ty.name()));
+                        };
+                        let at = locals.len() as u32;
+                        locals.push(borrow_ty);
+                        let place = busty_mir::Place { local: Local(*self_local), projections: Vec::new() };
+                        block.statements.push(Statement::Assign(Local(at), Rvalue::Borrow(place)));
+                        operands.push(Operand::Copy(Local(at)));
+                    }
+                }
+                for arg in args {
+                    operands.push(match arg {
+                        busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                        busty_resolve::ImportedOperand::Int { value, ty } => {
+                            let Some(ty) = res.subst_ty(store, *ty, args_types) else {
+                                return Err(format!("an argument's type `{}` does not settle at this instantiation", ty.name()));
+                            };
+                            Operand::Int(*value, ty)
+                        }
+                    });
+                }
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::Call { callee: busty_mir::Callee::Func(callee), args: operands },
+                ));
+            }
             busty_resolve::ImportedOp::Unit { to } => {
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::Unit)));
             }
@@ -693,6 +818,24 @@ fn returned_local(imported: &ImportedBody) -> Option<u32> {
         }
     }
     seen
+}
+
+/// The type a method table is keyed by: the declared type under any reference the
+/// receiver is written through, since `&mut Buffer` and `Buffer` share one table.
+fn receiver_head(store: &mut Store, ty: Ty) -> Option<DefId> {
+    match ty {
+        Ty::Adt(def) | Ty::Ref { def, .. } => Some(def),
+        // A reference to a scalar, an application or a parameter has no method
+        // table of its own: the element is what one would be keyed by, and only a
+        // declared type has one.
+        Ty::PrimRef { .. } | Ty::AppRef { .. } | Ty::ParamRef { .. } | Ty::RefTo { .. } => {
+            match busty_store::ElemTy::of(store, ty) {
+                Some(busty_store::ElemTy::Adt(def)) => Some(def),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Whether a borrow into a local of this type is mutable, when the type is a

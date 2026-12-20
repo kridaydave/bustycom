@@ -994,6 +994,10 @@ pub enum ImportedOp {
     /// `to = <path>(<args…>)`: a call to an ordinary function the declaring crate
     /// publishes, resolved here to the def its image registers.
     Call { to: u32, def: DefId, type_args: Vec<Ty>, args: Vec<ImportedOperand> },
+    /// `to = <self_local>:<self_ty>::<method>(…)`: a method of a type, resolved
+    /// here to the row the image registers for it and minted at its own type
+    /// arguments where it declares any.
+    MethodCall { to: u32, self_local: u32, self_ty: Ty, method: String, type_args: Vec<Ty>, autoref: Option<bool>, args: Vec<ImportedOperand> },
     /// `to = ()`: the arm an `if` without an `else` falls through with.
     Unit { to: u32 },
     /// `to = <left> <op> <right>`, with `op` still the symbol the file spells: a
@@ -2277,6 +2281,33 @@ impl Resolution {
                     }
                     ops.push(ImportedOp::Call { to: *to, def, type_args: typed, args: carried })
                 }
+                busty_meta::BodyOp::MethodCall { to, self_local, self_ty, method, type_args, autoref, args } => {
+                    let Some(self_ty) = resolve_meta_ty(store, self, self_ty, &paths, &mut opaques) else { return false };
+                    let mut typed = Vec::with_capacity(type_args.len());
+                    for ty in type_args {
+                        let Some(ty) = resolve_meta_ty(store, self, ty, &paths, &mut opaques) else { return false };
+                        typed.push(ty);
+                    }
+                    let mut carried = Vec::with_capacity(args.len());
+                    for arg in args {
+                        carried.push(match arg {
+                            busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Int { value, ty } => {
+                                let Some(ty) = resolve_meta_ty(store, self, ty, &paths, &mut opaques) else { return false };
+                                ImportedOperand::Int { value: *value, ty }
+                            }
+                        });
+                    }
+                    ops.push(ImportedOp::MethodCall {
+                        to: *to,
+                        self_local: *self_local,
+                        self_ty,
+                        method: method.clone(),
+                        type_args: typed,
+                        autoref: *autoref,
+                        args: carried,
+                    })
+                }
                 busty_meta::BodyOp::Unit { to } => ops.push(ImportedOp::Unit { to: *to }),
                 busty_meta::BodyOp::Binary { to, op, left, right } => {
                     let mut operand = |operand: &busty_meta::MetaOperand, opaques: &mut Opaques| -> Option<ImportedOperand> {
@@ -2326,7 +2357,8 @@ impl Resolution {
                 busty_meta::BodyOp::BoundCall { .. }
                 | busty_meta::BodyOp::Binary { .. }
                 | busty_meta::BodyOp::Unit { .. }
-                | busty_meta::BodyOp::Call { .. },
+                | busty_meta::BodyOp::Call { .. }
+                | busty_meta::BodyOp::MethodCall { .. },
             )) => return false,
             busty_meta::BodyTerm::Goto(bb) => ImportedTerm::Goto(*bb),
             busty_meta::BodyTerm::Switch { cond, then_bb, else_bb } => {
