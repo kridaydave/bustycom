@@ -21650,7 +21650,7 @@ self.is_place(base)
         // through `::` is rustc's "it is a method and needs a receiver".
         let (method, _) = match self.applicable_method(self_ty, item, callee_span, false) {
             Lookup::Found(method, inst) => (method, inst),
-            Lookup::Ambiguous(undetermined) => {
+            Lookup::Ambiguous(_) => {
                 // The written arguments can still pick one: rustc resolves the call
                 // by the impl whose signature they satisfy.
                 let fitting = self.candidates_by_args(self_ty, item, args, callee_span, false);
@@ -21669,7 +21669,11 @@ self.is_place(base)
                 match (traits.len(), fitting.len()) {
                     (1, 1) => (fitting.into_iter().next().expect("one fitting candidate"), Vec::new()),
                     _ => {
-                        let (code, message) = if undetermined && traits.len() <= 1 && traits.first().is_some_and(|t| t.is_some()) {
+                        // One trait at several argument lists is `E0283` — what is
+                        // missing is a type nothing here names, which is rustc's
+                        // sentence too — and only two *traits* providing one name
+                        // is `E0034`, which rustc reports whatever the arguments fit.
+                        let (code, message) = if traits.len() <= 1 && traits.first().is_some_and(|t| t.is_some()) {
                             (
                                 Code::AMBIGUOUS_SELF_TYPE,
                                 format!("type annotations needed: `{type_name}::{item}` names more than one impl and nothing here picks one"),
@@ -22088,12 +22092,138 @@ self.is_place(base)
         None
     }
 
-    /// The candidates whose parameters the written arguments fit, checked
-    /// speculatively: rustc resolves `S::join(S { v: 1i64 }, …)` to the impl whose
-    /// signature those arguments satisfy, so a bare type name with two impls is not
-    /// automatically ambiguous. Each attempt's diagnostics and inference state are
-    /// taken back, so only the winners survive.
+    /// The type each written argument has **on its own**, with no expectation
+    /// from any candidate — the question rustc asks before a position is allowed
+    /// to coerce, and the one that settles which impl an `X::from(arg)` means.
+    /// Read in a probe, so the diagnostics an argument would raise stay with the
+    /// call that wrote it, and `None` when an argument does not check at all.
+    fn argument_types(&mut self, args: &[ExprTree]) -> Option<Vec<Ty>> {
+        let mark = self.diags.checkpoint();
+        let saved_generic = self.generic.clone();
+        let saved_vars = self.vars.clone();
+        let saved_locals = self.locals.clone();
+        let borrows = self.borrows.len();
+        let mut types: Vec<Ty> = Vec::with_capacity(args.len());
+        let mut all = true;
+        for arg in args {
+            match self.check_expr(arg, None) {
+                Ok(expr) => types.push(self.representative(expr.ty)),
+                Err(()) => {
+                    all = false;
+                    break;
+                }
+            }
+        }
+        self.diags.rewind(mark);
+        self.generic = saved_generic;
+        self.vars = saved_vars;
+        self.locals = saved_locals;
+        self.borrows.truncate(borrows);
+        all.then_some(types)
+    }
+
+    /// The candidates whose **written** input types the arguments' own types unify
+    /// with — `impl From<OsString>` for an `OsString` argument. A candidate that
+    /// takes a parameter (`impl<T> From<T>`) is not one of them: it unifies with
+    /// everything and names nothing, which is the fallback the per-candidate pass
+    /// below already reads. Every unification is made on a probe, so a rejected
+    /// candidate leaves the inference state exactly as it was.
+    fn candidates_by_input(&mut self, ty: Ty, name: &str, arg_types: &[Ty], needs_receiver: bool, span: Span) -> Vec<busty_resolve::Method> {
+        let mut named = Vec::new();
+        for method in self.res.candidates(ty, name) {
+            if method.receiver.is_some() != needs_receiver || method.trait_def.is_none() {
+                continue;
+            }
+            let vars: Vec<Ty> = method.impl_params().iter().map(|_| self.fresh_generic(span)).collect();
+            let shape = self.shape_of_sig(&method.sig, &vars);
+            let params = if needs_receiver { shape.params.get(1..).unwrap_or(&[]) } else { shape.params.as_slice() };
+            if params.len() != arg_types.len() || params.iter().any(|param| self.names_open_parameter(*param)) {
+                continue;
+            }
+            let saved_generic = self.generic.clone();
+            let saved_vars = self.vars.clone();
+            let fits = params.iter().zip(arg_types.iter()).all(|(param, arg)| self.unify(*param, *arg).is_some());
+            self.generic = saved_generic;
+            self.vars = saved_vars;
+            if fits && !named.iter().any(|seen: &busty_resolve::Method| seen.def == method.def) {
+                named.push(method);
+            }
+        }
+        named
+    }
+
+    /// Whether a type names no inference variable and no bare type parameter
+    /// anywhere — the argument types the question above may be asked of.
+    ///
+    /// A type that still holds a variable is not evidence for it: `S { v: 1i64 }`
+    /// is `S<?>` until a candidate's parameter settles the argument, and
+    /// `pick()`'s answer is a bare `?T`, so both impls of one trait unify with it
+    /// and asking there would call two conversions equally applicable that the
+    /// per-candidate pass tells apart.
+    fn argument_type_is_settled(&self, ty: Ty) -> bool {
+        match self.representative(ty) {
+            Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) | Ty::Param(_) | Ty::Assoc(_) | Ty::ArrayParam { .. } => false,
+            Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } | Ty::BoxSlice { elem } => {
+                self.argument_type_is_settled(elem.ty(self.store))
+            }
+            Ty::PrimRef { elem, .. } | Ty::OptRef { elem, .. } | Ty::RawPtr { elem, .. } => self.argument_type_is_settled(elem.ty(self.store)),
+            Ty::Ptr(pointee) | Ty::Box(pointee) | Ty::RefTo { pointee, .. } => {
+                self.store.pointee_of(pointee).is_some_and(|inner| self.argument_type_is_settled(inner))
+            }
+            Ty::Tuple(index) => self
+                .store
+                .tuple_of(index)
+                .is_some_and(|elements| elements.iter().all(|element| self.argument_type_is_settled(*element))),
+            other => match self.decompose(other) {
+                Some((_, args)) => args.iter().all(|arg| self.argument_type_is_settled(*arg)),
+                None => true,
+            },
+        }
+    }
+
+    /// The candidates whose parameters the written arguments fit, and the ones
+    /// the arguments' own types name.
+    ///
+    /// rustc selects an impl by the **argument's type** and lets the position
+    /// coerce only afterwards, which is the difference this asks about first: a
+    /// candidate whose written input the argument's type unifies with is the
+    /// conversion, and one reached only by a coercion this build performs at an
+    /// argument position (a `&OsStr` viewed as the `&str` a `From<&str>` row
+    /// takes) is not a second answer to the same call. Asking it the other way
+    /// round read `OsString::from(&OsStr)` as `E0034` while rustc reads
+    /// `From<&OsStr>`, and it is the tie that a `From<OsString> for PathBuf` row
+    /// would put in front of every `PathBuf::from(OsString)` — refusing
+    /// `serde_core` and `csv`, which build today.
+    ///
+    /// Two candidates the argument's type unifies with is no answer at all, and
+    /// neither is one it cannot name: an argument whose type is a type parameter
+    /// (`fn g<T>(x: T) { S::from(x) }`) picks nothing, since a coercion would
+    /// otherwise choose one of the impls by the back door where rustc refuses.
+    /// A blanket impl is only ever read when the argument's type is itself open;
+    /// a settled argument leaves the coercion pass below to that case, which is
+    /// what `PathBuf::from(&os_str)` needs and what keeps `impl<T> From<T> for T`
+    /// from answering a conversion that is not the identity.
+    ///
+    /// After that the arguments are checked against each candidate's parameters
+    /// speculatively — rustc resolves `S::join(S { v: 1i64 }, …)` to the impl
+    /// whose signature those arguments satisfy — so a bare type name with two
+    /// impls is not automatically ambiguous. Each attempt's diagnostics and
+    /// inference state are taken back, so only the winners survive.
     fn candidates_by_args(&mut self, ty: Ty, name: &str, args: &[ExprTree], span: Span, needs_receiver: bool) -> Vec<busty_resolve::Method> {
+        // A call that writes no argument gives this question nothing to read, and
+        // an ambiguous one is about the receiver's type rather than any argument:
+        // `count()` on an `Iterator` whose type is still a parameter has two
+        // candidates and neither is a conversion of anything written here.
+        if !args.is_empty() {
+            if let Some(arg_types) = self.argument_types(args) {
+                if arg_types.iter().all(|arg| self.argument_type_is_settled(*arg)) {
+                    let named = self.candidates_by_input(ty, name, &arg_types, needs_receiver, span);
+                    if !named.is_empty() {
+                        return named;
+                    }
+                }
+            }
+        }
         let mut fitting = Vec::new();
         for method in self.res.candidates(ty, name) {
             if method.receiver.is_some() != needs_receiver {
