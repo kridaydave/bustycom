@@ -22354,6 +22354,15 @@ self.is_place(base)
         if !matches!(call.receiver.kind, ExprKind::MethodCall(_)) {
             return None;
         }
+        // Only a **function item written as a path**. A closure's return is an
+        // inference variable here rather than a type, and checking one to find out
+        // lowers its body into the store — a body the emission check then owes an
+        // object for, which the LLVM arm reported as `BUSTY001` on
+        // `corpus/expr/extend_picks_the_impl_by_its_item.rs` while the native arm
+        // read green. An item nothing names stays with the refusal the call has.
+        if !matches!(call.args[0].kind, ExprKind::Path(_)) {
+            return None;
+        }
         let mark = self.diags.checkpoint();
         let saved_generic = self.generic.clone();
         let saved_vars = self.vars.clone();
