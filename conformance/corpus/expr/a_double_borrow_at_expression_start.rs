@@ -16,6 +16,7 @@
 // `impl<A: ?Sized, B: ?Sized> PartialEq<&B> for &A where A: PartialEq<B>` asked
 // twice, and only its bottom layer is an instruction. Without the second question
 // the pair was `E0277`, on a program rustc prints `yes` from.
+// ---
 fn main() {
     let a = 1i32;
     let b = true;

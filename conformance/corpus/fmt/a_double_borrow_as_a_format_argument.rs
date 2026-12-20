@@ -11,6 +11,7 @@
 //
 // `expr/a_double_borrow_at_expression_start.rs` is the same token in statement
 // position; this file is the arm that had no `syn` behind it.
+// ---
 fn main() {
     let b = true;
     let x = 2i32;
