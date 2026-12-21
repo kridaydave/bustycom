@@ -45711,6 +45711,71 @@ self.is_place(base)
     /// `HashMap::new()`: the key's and the value's types come from the annotation,
     /// as a vector's element does — rustc's E0282 is what a program without one
     /// gets here too.
+    /// `Type::default()` — rustc's `Default`, keyed on the **resolved type** and
+    /// not on a path table. `BTreeMap::default()`, `std::collections::BTreeMap::default()`,
+    /// an imported `BTreeMap::default()` and a `type Alias = BTreeMap<..>; Alias::default()`
+    /// are one resolution: the path before `default` names a type, and that type's
+    /// `Default` is its empty value. A map, set or vector is `new`; an `Option` is
+    /// `None`; a `String` is `String::new`. The value is **empty**, which the tests
+    /// assert (`len()==0`, `is_empty`, `cap()==0`), not merely valid.
+    ///
+    /// `Box::default()` (`Box::new(T::default())`, which needs the inner type) and
+    /// `[T; N]: Default` (a const-generic impl) are not answered here and stay open.
+    fn check_default_ctor(
+        &mut self,
+        callee: &[String],
+        args: &[ExprTree],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        let (item, type_segs) = callee.split_last()?;
+        if item != "default" || type_segs.is_empty() {
+            return None;
+        }
+        // The type the whole path names, resolved the way any type path is — so a
+        // full path, an imported name and an alias all arrive here as the same type.
+        let canonical = match self.try_type_path(type_segs, span) {
+            Some(def) => match self.res.builtin_kind(def) {
+                Some((busty_store::BuiltinKind::HashMap, _)) => "HashMap",
+                Some((busty_store::BuiltinKind::BTreeMap, _)) => "BTreeMap",
+                Some((busty_store::BuiltinKind::HashSet, _)) => "HashSet",
+                Some((busty_store::BuiltinKind::BTreeSet, _)) => "BTreeSet",
+                _ => return None,
+            },
+            // `Vec`, `Option` and `String` are built-in types with no item to
+            // resolve; their last path segment is the name.
+            None => match type_segs.last().map(String::as_str) {
+                Some("Vec") => "Vec",
+                Some("Option") => "Option",
+                Some("String") => "String",
+                Some("HashMap") => "HashMap",
+                Some("BTreeMap") => "BTreeMap",
+                Some("HashSet") => "HashSet",
+                Some("BTreeSet") => "BTreeSet",
+                _ => return None,
+            },
+        };
+        if !args.is_empty() {
+            self.diags.error(
+                Code::WRONG_ARG_COUNT,
+                span,
+                format!("this function takes 0 arguments but {} were supplied", args.len()),
+            );
+            return Some(Err(()));
+        }
+        let rewritten = vec![canonical.to_owned(), "new".to_owned()];
+        match canonical {
+            "HashMap" => self.check_map_ctor(&rewritten, args, expected, span),
+            "BTreeMap" => self.check_btree_ctor(&rewritten, args, expected, span),
+            "HashSet" => self.check_hashset_ctor(&rewritten, args, expected, span),
+            "BTreeSet" => self.check_btreeset_ctor(&rewritten, args, expected, span),
+            "Vec" => Some(self.check_vec_ctor(&rewritten, args, expected, span)?),
+            "Option" => Some(self.check_none(expected, span)),
+            "String" => Some(self.check_string_ctor("new", args, expected, span)),
+            _ => None,
+        }
+    }
+
     fn check_map_ctor(
         &mut self,
         callee: &[String],
@@ -48137,6 +48202,9 @@ self.is_place(base)
             }
             // A vector constructor is recognised before any path is resolved:
             // `Vec` is a built-in type here, so nothing declares `new`.
+            if let Some(made) = self.check_default_ctor(callee, args, expected, span) {
+                return made;
+            }
             if let Some(made) = self.check_vec_ctor(callee, args, expected, span) {
                 return made;
             }
