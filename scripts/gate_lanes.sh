@@ -23,6 +23,11 @@ harness() {
     ./busty selftest --json &&
     ./scripts/check_diagnostics.py --mutate --json &&
     python3 scripts/test_check_diagnostics.py -v &&
+    # One subject, one impl: the prelude floor is compiled against by every crate in
+    # the field, and two spellings of one impl break them all at once (the fourth
+    # trunk break of 21 Dec).
+    python3 scripts/check_prelude_mirrors.py --self-test &&
+    python3 scripts/check_prelude_mirrors.py --text &&
     python3 scripts/check_compat_claims.py --mutate --text &&
     python3 scripts/test_check_compat_claims.py -v &&
     ./scripts/check_compiler_budget.py --mutate --json &&

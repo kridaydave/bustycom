@@ -122,6 +122,11 @@ class BudgetCheck(unittest.TestCase):
             ["./busty selftest --json",
              "./scripts/check_diagnostics.py --mutate --json",
              "python3 scripts/test_check_diagnostics.py -v",
+             # One subject, one impl in the prelude floor: a duplicate under two
+             # spellings broke every crate at once on 21 Dec, and the self-test
+             # proves the rule fires before the check runs on the tree.
+             "python3 scripts/check_prelude_mirrors.py --self-test",
+             "python3 scripts/check_prelude_mirrors.py --text",
              "python3 scripts/check_compat_claims.py --mutate --text",
              "python3 scripts/test_check_compat_claims.py -v",
              "./scripts/check_compiler_budget.py --mutate --json",

@@ -65,6 +65,32 @@ fn spell(ty: Ty, name: &impl Fn(DefId) -> Option<String>, store: &Store) -> Opti
     crate::pipeline::ty_to_meta_public(ty, name, store)
 }
 
+/// The same, for a local whose pointee the image cannot name: a reference to a
+/// private type is a **pointer**, and a pointer's representation is its own, so the
+/// body can carry it by the layout of what it points at.
+///
+/// `TokenStream::extend` is the shape: its second local is `&mut <private struct>`
+/// inside `fallback`, and `ty_to_meta` answers `None` for a private ADT, so the whole
+/// body was withheld before a single op was encoded. Spelling it as `*mut
+/// opaque:<size>/<align>` keeps the rule that nothing unnameable reaches a
+/// dependent — it never learns the type, only that eight bytes point at a value of
+/// that layout — and it is *not* a whole local of opaque type, so the frame does not
+/// own the pointee and `may_own` is untouched.
+fn spell_reference(ty: Ty, store: &Store, res: &busty_resolve::Resolution) -> Option<busty_meta::MetaTy> {
+    let (mutable, pointee) = match ty {
+        Ty::Ref { def, mutable } => (mutable, Ty::Adt(def)),
+        Ty::RawPtr { elem: busty_store::ElemTy::Adt(def), mutable } => (mutable, Ty::Adt(def)),
+        _ => return None,
+    };
+    Some(busty_meta::MetaTy::Ptr {
+        mutable,
+        pointee: Box::new(busty_meta::MetaTy::Opaque {
+            size: busty_store::size_of(pointee, &res.layouts, &store.tuples, &store.pointees),
+            align: busty_store::align_of(pointee, &res.layouts, &store.tuples, &store.pointees),
+        }),
+    })
+}
+
 /// The context one body's statements are encoded against: the locals it keeps, the
 /// borrow temporaries it folds into a bound call, and the two lookups its names need.
 struct Encoding<'a, N: Fn(DefId) -> Option<String>> {
@@ -530,7 +556,7 @@ pub fn encode_body(
         if remap[at].is_none() {
             continue;
         }
-        let Some(spelled) = spell(*ty, name, store) else {
+        let Some(spelled) = spell(*ty, name, store).or_else(|| spell_reference(*ty, store, res)) else {
             return Err(format!(
                 "a local whose type the image cannot spell (`{}`: a tuple, a `Box`, an associated type, a reference to a parameter or a type only the library can name)",
                 ty.name()
