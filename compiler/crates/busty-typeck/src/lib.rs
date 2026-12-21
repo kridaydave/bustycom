@@ -17871,7 +17871,7 @@ self.is_place(base)
                     if !type_args_ok(self, callee_span) {
                         return Err(());
                     }
-                    return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span);
+                    return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span, true);
                 }
             }
             // Not a qualifier over a type: the whole path may name a tuple struct's
@@ -21494,6 +21494,7 @@ self.is_place(base)
         args: &[ExprTree],
         hint: Option<Ty>,
         span: Span,
+        operand_selects: bool,
     ) -> Result<TExpr, ()> {
         let trait_name = self.res.trait_name(self.store, trait_def).to_owned();
         // A member of a dependency's trait that no carried `impl` gives a body is
@@ -21718,6 +21719,31 @@ self.is_place(base)
                 }
             }
         }
+        // A trait with more than one impl for this subject — `impl Pick<u8>` beside
+        // `impl Pick<String>`, or `PartialEq<Rhs>` beside `PartialEq` — is not
+        // settled by the receiver alone: rustc selects the impl by the whole
+        // argument list, and the operand's own type names the trait argument. The
+        // `==` operator already reads its operand this way
+        // (`impl_method_for_operand`); a written `Trait::method(recv, operand)` is
+        // the same question, so it is asked here before the receiver-only lookup,
+        // which would answer whichever impl was declared first and then read
+        // `E0308` on a call rustc runs (`Pick::pick(&w, &String)` read `Pick<u8>`).
+        // The operand is typed inside a probe so no borrow, move or local it makes
+        // survives into the real check below.
+        let operand_ty = match rest.first() {
+            Some(operand) if operand_selects && self.res.impl_count(self.representative(subject), trait_def) > 1 => {
+                self.probe_rolled_back(|c| c.check_expr_temp_ok(operand, None).ok())
+                    .map(|expr| self.representative(expr.ty))
+            }
+            _ => None,
+        };
+        let by_operand = operand_ty.and_then(|ty| {
+            let subject = self.representative(subject);
+            self.res.impl_method_for_operand(subject, trait_def, item, ty).or_else(|| {
+                self.receiver_reference(ty)
+                    .and_then(|(_, pointee)| self.res.impl_method_for_operand(subject, trait_def, item, pointee))
+            })
+        });
         // The impl first: a written `impl Trait for T` is the lowering the rest of
         // the checker already knows — a declared iterator's `next` is the chain's
         // own call and not a method row — and only a shape this build answers
@@ -21725,11 +21751,13 @@ self.is_place(base)
         // spelling. Asked the other way round, a provided method whose *body*
         // writes this form arrives with its receiver still open, the candidate
         // table is empty, and the bound is answered where it should have deferred.
-        let implemented = self.impl_at_subject(subject, trait_def, item).or_else(|| {
-            match self.applicable_method(subject, item, callee_span, true) {
-                Lookup::Found(method, inst) if method.trait_def == Some(trait_def) => Some((method.def, inst)),
-                _ => None,
-            }
+        let implemented = by_operand.or_else(|| {
+            self.impl_at_subject(subject, trait_def, item).or_else(|| {
+                match self.applicable_method(subject, item, callee_span, true) {
+                    Lookup::Found(method, inst) if method.trait_def == Some(trait_def) => Some((method.def, inst)),
+                    _ => None,
+                }
+            })
         });
         let (callee, inst) = match implemented {
             Some((callee, inst)) => (callee, inst),
@@ -21938,7 +21966,7 @@ self.is_place(base)
         // as its first argument, and one without is the associated function.
         if self.res.foreign_member_carried(trait_def, item) {
             if self.res.trait_member_receiver(self.store, trait_def, item).flatten().is_some() {
-                return self.check_trait_qualified_call(trait_def, item, callee_span, args, None, span).map(Some);
+                return self.check_trait_qualified_call(trait_def, item, callee_span, args, None, span, false).map(Some);
             }
             if let Some(self_ty) = self.ty_of(&payload.self_ty, callee_span) {
                 if let Some(call) = self.trait_item_call(self_ty, trait_def, item, args, span, callee_span)? {
@@ -21974,7 +22002,7 @@ self.is_place(base)
         // (`impl<I: Iterator> IntoIterator for I`) there is no associated-function
         // row to find at all.
         if let Some(Some(_)) = self.res.trait_member_receiver(self.store, trait_def, item) {
-            return self.check_trait_qualified_call(trait_def, item, callee_span, args, None, span).map(Some);
+            return self.check_trait_qualified_call(trait_def, item, callee_span, args, None, span, false).map(Some);
         }
         let Some(callee) = self.spell_type_path(&payload.self_ty, item) else { return Ok(None) };
         let call = self.check_call(&callee, callee_span, &[], args, None, span)?;
@@ -22062,7 +22090,7 @@ self.is_place(base)
         // built from (`Unsigned::fmt(self, buf)` in `itoa`).
         if let Some((def, _)) = self.decompose(self_ty) {
             if self.res.trait_of(def).is_some() {
-                return self.check_trait_qualified_call(def, item, callee_span, args, hint, span);
+                return self.check_trait_qualified_call(def, item, callee_span, args, hint, span, true);
             }
         }
         // `f32::from_bits(x)` / `f64::from_bits(x)`: the inverse of `to_bits`,
