@@ -5106,13 +5106,6 @@ struct Checker<'a> {
     /// mark behind. A value built inside the argument is not a place and moves
     /// what it takes.
     borrow_place: bool,
-    /// The span of the expression that *is* a formatting argument, while that one
-    /// expression is being checked. A value the formatter copies and then releases
-    /// is the argument's own expression; a field read one step inside it — a
-    /// receiver (`v[0].v.len()`), an index base (`v[0].v[0]`) — is read where it
-    /// lies and owns nothing, so the two are told apart by the span they were
-    /// written at.
-    format_arg_span: Option<Span>,
     owner_name: String,
     ret: Ty,
     /// `?` uses whose enclosing return type was still an open variable when the
@@ -6313,7 +6306,6 @@ impl<'a> Checker<'a> {
             module,
             borrow_element: false,
             lowering_index: false,
-            format_arg_span: None,
             owner_name,
             ret,
             open_try_slots: Vec::new(),
@@ -24362,9 +24354,7 @@ self.is_place(base)
         // a place path is place-shaped.
         let place_arg = self.is_place(expr);
         let outer = std::mem::replace(&mut self.borrow_place, place_arg);
-        let outer_span = std::mem::replace(&mut self.format_arg_span, Some(expr.span));
         let checked = self.check_borrowed(expr, None);
-        self.format_arg_span = outer_span;
         self.borrow_place = outer;
         checked
     }
@@ -31455,6 +31445,26 @@ self.is_place(base)
             ty = self.project_type(ty, projection.clone())?;
         }
         Some(ty)
+    }
+
+    /// The sequence a value was read out of, when its place runs through an index
+    /// of one: `v[0]`, `v[0].i` and any chain of field reads over them. An indexed
+    /// element lives in the sequence's allocation for as long as the sequence does,
+    /// so every field below the index is a read of that storage — which is what
+    /// says a field read there is a borrow of the element rather than a move out of
+    /// a temporary the expression built.
+    ///
+    /// The chain stops at anything else. A `Box` field, a `Deref` and a call each
+    /// answer their own question about what a copy of them means, and folding them
+    /// into this one would name a sequence for a value that no longer lives in it.
+    fn indexed_sequence_of(&self, expr: &TExpr) -> Option<Ty> {
+        match &expr.kind {
+            TExprKind::IndexRef { base, .. } => self.place_ty(base).map(|ty| self.fmt_subject(ty)),
+            TExprKind::ReadField { base, .. } | TExprKind::FieldMove { base, .. } | TExprKind::DerefRead { base } => {
+                self.indexed_sequence_of(base)
+            }
+            _ => None,
+        }
     }
 
     /// The type of a place, projection by projection: what a borrow of it points
@@ -40153,7 +40163,6 @@ self.is_place(base)
             module: self.module,
             borrow_element: false,
             lowering_index: false,
-            format_arg_span: None,
             owner_name: name.clone(),
             ret: ret_hint.unwrap_or(Ty::Unit),
             out_of_frame_join: false,
@@ -51160,50 +51169,22 @@ self.function_item_of(segments)
                     // when the read is a borrow and refuses the move when it is not
                     // (`E0507`), which is the same question the place case above
                     // answers, in the same words.
-                    if through_reference && self.owns_a_read_value(ty) {
-                        // The sequence an indexed element was read out of, when
-                        // this field read is one projection past that index.
-                        let indexed_sequence = match &base.kind {
-                            TExprKind::IndexRef { base: place, .. } => {
-                                self.place_ty(place).map(|ty| self.fmt_subject(ty))
-                            }
-                            _ => None,
-                        };
-                        // A formatting argument copies the value it prints into a
-                        // temporary the statement releases: `println!("{}", v[0].name)`
-                        // read the field, printed it, and then freed the buffer the
-                        // vector's element still owns — the second release aborted in
-                        // `free`. A receiver, an index base and a written `&` read the
-                        // field where it lies; this build's formatter has no path that
-                        // reads the field of an indexed element without copying it, so
-                        // that one spelling is still refused by name. rustc prints it.
-                        //
-                        // **This refusal is load-bearing, not caution**: it was measured
-                        // on an accepting build of the tree that added it (this guard
-                        // disabled and nothing else changed). `println!("{} {}",
-                        // v[0].name, v[0].n)` over a one-element `Vec<S>` printed
-                        // `elem 5`, then exited **134** with `free(): double free
-                        // detected in tcache 2`, and valgrind named the invalid free in
-                        // the element's glue of a 4-byte block `main` had already freed —
-                        // the formatter's copy released the text and the vector's glue
-                        // released it again. Lifting it needs a formatter path that
-                        // reads the field where it lies (a place walk from the element's
-                        // address), never a wider guard here.
-                        if self.format_arg_span == Some(span) {
-                            if let Some(sequence) = indexed_sequence {
-                                refusal(
-                                    self.diags,
-                                    span,
-                                    &format!(
-                                        "a field read through an index of `{}`, whose element owns a buffer: \
-                                         a formatting argument copies the field out of the element, and the copy \
-                                         would release what the element still owns",
-                                        self.shown(sequence)
-                                    ),
-                                );
-                                return Err(());
-                            }
-                        }
+                    // The sequence an indexed element was read out of, when this
+                    // field read is one projection past that index — `v[0].name` and
+                    // `v[0].i.name` alike, however many fields the chain holds. The
+                    // element lives in the sequence's allocation, so a field of it is
+                    // storage the sequence owns rather than a temporary this read
+                    // built: a copy of it is a second owner of what the element
+                    // holds, and the copy's release frees what the sequence releases
+                    // again. `println!("{}", v[0].i.name)` printed `deep` and then
+                    // aborted with `free(): double free detected in tcache 2`, one
+                    // field below a spelling this checker already refused. A guard
+                    // that stops at the first level admits the deeper read and
+                    // refuses the shallower one, so the field is read where it lies
+                    // at every depth: the lowering walks the place from the element's
+                    // address down.
+                    let indexed_sequence = self.indexed_sequence_of(&base);
+                    if (through_reference || indexed_sequence.is_some()) && self.owns_a_read_value(ty) {
                         if !self.match_scrutinee
                             && self.receiver_borrow == 0
                             && !self.borrow_place

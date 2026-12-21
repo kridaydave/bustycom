@@ -1,30 +1,29 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// phrase = "a field read through an index of `Vec<S>`, whose element owns a buffer"
+// kind = "pass"
 // stdout = "elem 5\n"
 // exit = 0
 // ---
-// `println!("{} {}", v[0].name, v[0].n)`: the formatting argument *is* the field
-// read, and a formatting argument copies the value it prints into a temporary the
-// statement releases. A field of an element that owns a buffer is not this build's
-// to copy — the copy released the text the vector's element still owned, and the
-// second release was `free(): double free detected in tcache 2` (rc 134).
+// `println!("{} {}", v[0].name, v[0].n)`: the formatting argument is a field of an
+// indexed element, and the field is read where the element lies rather than copied
+// out of it.
 //
-// The other spellings of the same read are rustc's programs now: a receiver
-// (`v[0].name.len()`), an index base (`v[0].v[0]`) and a `Copy` field read the field
-// where the element lies (`index_place_of_owning_element_refused`), and a binding
-// that takes the field by value is rustc's `E0507` (`field_read_of_index_move_error`).
-// What is left here is the one spelling with no path to a formatter that does not
-// copy: rustc prints it, this build refuses it by name.
+// This was a `BUSTY002` refusal, and a load-bearing one: measured on an accepting
+// build (the guard disabled and nothing else changed) the program printed `elem 5`
+// and then exited 134 with `free(): double free detected in tcache 2`, valgrind
+// naming the invalid free in the element's glue of a 4-byte block `main` had already
+// freed — the formatter's copy released the text the vector's element still owned.
+// The guard refused this spelling and *admitted the same read one field deeper*
+// (`v[0].i.name`), which crashed the same way: a guard that stops at the first level
+// admits the worse case and refuses the shallower one.
 //
-// The refusal is load-bearing, measured on an accepting build (the guard disabled and
-// nothing else changed): this program prints `elem 5` and then exits 134 with
-// `free(): double free detected in tcache 2`, valgrind naming the invalid free in the
-// element's glue of a block `main` had already freed. Lifting it needs a formatter
-// path that reads the field where it lies, not a wider guard.
+// The lift is the place walk the guard's comment asked for: the lowering walks the
+// place from the element's address down through every field (`busty-mir`'s
+// `read_place`), so the formatter reads the words where they lie for any depth, and
+// the checker treats a field read below an index as a borrow of the element rather
+// than a move out of a temporary.
 //
-// A vector of such an element is still usable through `len`, `push` and a
-// by-value `for`, which is what `struct_field_owns_buffer_drop` exercises.
+// A binding that takes a field by value is still rustc's `E0507`
+// (`expr/field_read_of_index_move_error`), and the deeper reads are
+// `items/element_owns_buffer_deep_field_read`.
 
 struct S {
     name: String,
