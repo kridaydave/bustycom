@@ -1038,6 +1038,10 @@ pub enum TExprKind {
     OptionOr { this: Box<TExpr>, other: Box<TExpr> },
     /// `o.ok_or(e)`: `Ok(payload)` where there is a payload, else `Err(e)`.
     OptionOkOr { option: Box<TExpr>, err: Box<TExpr> },
+    /// `o.ok_or_else(f)`: `Ok(payload)` where there is a payload, else
+    /// `Err(f())`. The closure runs on the empty arm only, which is the whole
+    /// difference from `ok_or`'s argument — a value the call builds either way.
+    OptionOkOrElse { option: Box<TExpr>, closure: Box<TExpr> },
     /// `r.and_then(f)`: `f(value)` where `Ok`, else the `Err` carried through.
     ResultAndThen { value: Box<TExpr>, f: Box<TExpr> },
     /// `r.unwrap_or_else(f)`: the `Ok` payload, or `f(error)`.
@@ -3641,6 +3645,7 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::OptionAndThen { option, f } => { shift_expr(option); shift_expr(f); }
         TExprKind::OptionOr { this, other } => { shift_expr(this); shift_expr(other); }
         TExprKind::OptionOkOr { option, err } => { shift_expr(option); shift_expr(err); }
+        TExprKind::OptionOkOrElse { option, closure } => { shift_expr(option); shift_expr(closure); }
         TExprKind::ResultAndThen { value, f } | TExprKind::ResultUnwrapOrElse { value, f } => {
             shift_expr(value); shift_expr(f);
         }
@@ -17866,7 +17871,7 @@ self.is_place(base)
                     if !type_args_ok(self, callee_span) {
                         return Err(());
                     }
-                    return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span);
+                    return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span, true);
                 }
             }
             // Not a qualifier over a type: the whole path may name a tuple struct's
@@ -21489,6 +21494,7 @@ self.is_place(base)
         args: &[ExprTree],
         hint: Option<Ty>,
         span: Span,
+        operand_selects: bool,
     ) -> Result<TExpr, ()> {
         let trait_name = self.res.trait_name(self.store, trait_def).to_owned();
         // A member of a dependency's trait that no carried `impl` gives a body is
@@ -21713,6 +21719,31 @@ self.is_place(base)
                 }
             }
         }
+        // A trait with more than one impl for this subject — `impl Pick<u8>` beside
+        // `impl Pick<String>`, or `PartialEq<Rhs>` beside `PartialEq` — is not
+        // settled by the receiver alone: rustc selects the impl by the whole
+        // argument list, and the operand's own type names the trait argument. The
+        // `==` operator already reads its operand this way
+        // (`impl_method_for_operand`); a written `Trait::method(recv, operand)` is
+        // the same question, so it is asked here before the receiver-only lookup,
+        // which would answer whichever impl was declared first and then read
+        // `E0308` on a call rustc runs (`Pick::pick(&w, &String)` read `Pick<u8>`).
+        // The operand is typed inside a probe so no borrow, move or local it makes
+        // survives into the real check below.
+        let operand_ty = match rest.first() {
+            Some(operand) if operand_selects && self.res.impl_count(self.representative(subject), trait_def) > 1 => {
+                self.probe_rolled_back(|c| c.check_expr_temp_ok(operand, None).ok())
+                    .map(|expr| self.representative(expr.ty))
+            }
+            _ => None,
+        };
+        let by_operand = operand_ty.and_then(|ty| {
+            let subject = self.representative(subject);
+            self.res.impl_method_for_operand(subject, trait_def, item, ty).or_else(|| {
+                self.receiver_reference(ty)
+                    .and_then(|(_, pointee)| self.res.impl_method_for_operand(subject, trait_def, item, pointee))
+            })
+        });
         // The impl first: a written `impl Trait for T` is the lowering the rest of
         // the checker already knows — a declared iterator's `next` is the chain's
         // own call and not a method row — and only a shape this build answers
@@ -21720,11 +21751,13 @@ self.is_place(base)
         // spelling. Asked the other way round, a provided method whose *body*
         // writes this form arrives with its receiver still open, the candidate
         // table is empty, and the bound is answered where it should have deferred.
-        let implemented = self.impl_at_subject(subject, trait_def, item).or_else(|| {
-            match self.applicable_method(subject, item, callee_span, true) {
-                Lookup::Found(method, inst) if method.trait_def == Some(trait_def) => Some((method.def, inst)),
-                _ => None,
-            }
+        let implemented = by_operand.or_else(|| {
+            self.impl_at_subject(subject, trait_def, item).or_else(|| {
+                match self.applicable_method(subject, item, callee_span, true) {
+                    Lookup::Found(method, inst) if method.trait_def == Some(trait_def) => Some((method.def, inst)),
+                    _ => None,
+                }
+            })
         });
         let (callee, inst) = match implemented {
             Some((callee, inst)) => (callee, inst),
@@ -21933,7 +21966,7 @@ self.is_place(base)
         // as its first argument, and one without is the associated function.
         if self.res.foreign_member_carried(trait_def, item) {
             if self.res.trait_member_receiver(self.store, trait_def, item).flatten().is_some() {
-                return self.check_trait_qualified_call(trait_def, item, callee_span, args, None, span).map(Some);
+                return self.check_trait_qualified_call(trait_def, item, callee_span, args, None, span, false).map(Some);
             }
             if let Some(self_ty) = self.ty_of(&payload.self_ty, callee_span) {
                 if let Some(call) = self.trait_item_call(self_ty, trait_def, item, args, span, callee_span)? {
@@ -21969,7 +22002,7 @@ self.is_place(base)
         // (`impl<I: Iterator> IntoIterator for I`) there is no associated-function
         // row to find at all.
         if let Some(Some(_)) = self.res.trait_member_receiver(self.store, trait_def, item) {
-            return self.check_trait_qualified_call(trait_def, item, callee_span, args, None, span).map(Some);
+            return self.check_trait_qualified_call(trait_def, item, callee_span, args, None, span, false).map(Some);
         }
         let Some(callee) = self.spell_type_path(&payload.self_ty, item) else { return Ok(None) };
         let call = self.check_call(&callee, callee_span, &[], args, None, span)?;
@@ -22057,7 +22090,7 @@ self.is_place(base)
         // built from (`Unsigned::fmt(self, buf)` in `itoa`).
         if let Some((def, _)) = self.decompose(self_ty) {
             if self.res.trait_of(def).is_some() {
-                return self.check_trait_qualified_call(def, item, callee_span, args, hint, span);
+                return self.check_trait_qualified_call(def, item, callee_span, args, hint, span, true);
             }
         }
         // `f32::from_bits(x)` / `f64::from_bits(x)`: the inverse of `to_bits`,
@@ -23888,6 +23921,17 @@ self.is_place(base)
     /// `Vec<u8>` has, sized in bytes. Every other source is `E0277` — the trait
     /// bound rustc names — including a `String`, which rustc's identity
     /// `impl<T> From<T> for T` accepts and this build does not.
+    /// rustc's `E0277` for a `String` constructor with no conversion behind it,
+    /// in the sentence the trait bound names.
+    fn missing_string_from<T>(&mut self, span: Span, from: Ty) -> Result<T, ()> {
+        self.diags.error(
+            Code::TRAIT_NOT_IMPLEMENTED,
+            span,
+            format!("the trait bound `String: From<{}>` is not satisfied", self.shown(from)),
+        );
+        Err(())
+    }
+
     fn check_string_ctor(&mut self, name: &str, args: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
         match (name, args.len()) {
             // `String` is the constructor's type, and the position's expectation is
@@ -23906,6 +23950,32 @@ self.is_place(base)
                 Ok(TExpr { ty, span, kind: TExprKind::StringWithCapacity(Box::new(capacity)) })
             }
             ("from", 1) => {
+                // The argument's type is read in a probe, so a call the declared
+                // conversion answers is checked exactly once: checking it here and
+                // again inside `into_call` marks its value moved twice and reports
+                // `E0382 use of moved value` on a program rustc compiles
+                // (`String::from(name).into()` inside clap_builder's own `From`).
+                let source_ty = self
+                    .argument_types(args)
+                    .and_then(|types| types.first().copied())
+                    .map(|ty| self.representative(ty));
+                if let Some(other) = source_ty {
+                    // Never the identity `impl<T> From<T> for T`: `String::from`
+                    // over a `String` is a refusal this build makes on purpose, and
+                    // taking it here would retire that row rather than answer a
+                    // program that has a conversion of its own.
+                    if other != Ty::Str && other != Ty::String {
+                        let declared = self.res.builtin_trait_def("From").is_some_and(|from_def| {
+                            self.res.implements_args(self.store, Ty::String, from_def, &[other], &[], &[])
+                        });
+                        if declared {
+                            if let Some(call) = self.probe_without_moving(|c| c.into_call(&args[0], span, Some(Ty::String)))? {
+                                let ty = self.expect(span, Ty::String, expected)?;
+                                return Ok(TExpr { ty, ..call });
+                            }
+                        }
+                    }
+                }
                 let source = self.check_expr(&args[0], None)?;
                 match self.representative(source.ty) {
                     Ty::Str => {
@@ -23914,18 +23984,10 @@ self.is_place(base)
                     }
                     // rustc answers `From<i64> for String` with `E0277`, the
                     // trait bound it is missing; this build has the one impl and
-                    // says the same thing with the same code.
-                    other => {
-                        self.diags.error(
-                            Code::TRAIT_NOT_IMPLEMENTED,
-                            span,
-                            format!(
-                                "the trait bound `String: From<{}>` is not satisfied",
-                                self.shown(other)
-                            ),
-                        );
-                        Err(())
-                    }
+                    // says the same thing with the same code. A declared
+                    // `impl From<X> for String` never reaches here: it is asked
+                    // above, before the argument is checked.
+                    other => self.missing_string_from(span, other),
                 }
             }
             // `String::from_utf8(Vec<u8>)` and `String::from_utf8_unchecked`: the
@@ -28804,6 +28866,54 @@ self.is_place(base)
                     };
                     let result = self.res.app(prelude.result, vec![elem_ty, err_ty]);
                     return Ok(TExpr { ty: result, span, kind: TExprKind::OptionOkOr { option: Box::new(receiver_expr), err: Box::new(err) } });
+                }
+                // `o.ok_or_else(|| ..)`: `ok_or` with the error built on the arm
+                // that needs it. rustc's `ok_or` takes its argument by value, so
+                // this method exists for the caller whose error is an allocation
+                // or a `format!` it must not pay for on the `Some` path; the
+                // closure is therefore called on the `None` arm alone. Its
+                // answer is the error type, which is open until its body says.
+                if let ("ok_or_else", 1) = (name, args.len()) {
+                    let Some(prelude) = self.store.prelude else { return Err(()) };
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
+                    let elem_ty = elem.ty(self.store);
+                    let fresh = self.fresh_generic(span);
+                    let hint = FnSig { unsafety: false, params: Vec::new(), ret: fresh };
+                    let closure = match &args[0].kind {
+                        ExprKind::Closure(payload) => {
+                            let ClosureExpr { params, body, by_move, ret } = &**payload;
+                            self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
+                        }
+                        _ => self.check_fn_argument(&args[0], &hint)?,
+                    };
+                    let Some(sig) = self.callable_sig(closure.ty) else {
+                        self.diags.error(
+                            Code::NOT_CALLABLE,
+                            span,
+                            format!("expected a closure, found `{}`", self.shown(closure.ty)),
+                        );
+                        return Err(());
+                    };
+                    if !sig.params.is_empty() {
+                        self.diags.error(
+                            Code::CLOSURE_WRONG_ARG_COUNT,
+                            span,
+                            format!(
+                                "this function takes {} argument{} but 0 were supplied",
+                                sig.params.len(),
+                                if sig.params.len() == 1 { "" } else { "s" }
+                            ),
+                        );
+                        return Err(());
+                    }
+                    // An answer that is still a type variable is a literal at its
+                    // open width, or a closure that declared no return type; the
+                    // key settles the first and the second is the error `ok_or`'s
+                    // argument would be.
+                    let err_ty = self.expect(span, sig.ret, None)?;
+                    let _ = self.unify(fresh, err_ty);
+                    let result = self.res.app(prelude.result, vec![elem_ty, err_ty]);
+                    return Ok(TExpr { ty: result, span, kind: TExprKind::OptionOkOrElse { option: Box::new(receiver_expr), closure: Box::new(closure) } });
                 }
                 // `o.filter(|v| ..)`: the closure reads the payload by reference
                 // and answers whether to keep it. rustc's bound is
@@ -55871,6 +55981,7 @@ impl Finalize<'_> {
             TExprKind::OptionAndThen { option, f } => { self.expr(option, false); self.expr(f, false); }
             TExprKind::OptionOr { this, other } => { self.expr(this, false); self.expr(other, false); }
             TExprKind::OptionOkOr { option, err } => { self.expr(option, false); self.expr(err, false); }
+            TExprKind::OptionOkOrElse { option, closure } => { self.expr(option, false); self.expr(closure, false); }
             TExprKind::ResultAndThen { value, f } | TExprKind::ResultUnwrapOrElse { value, f } => {
                 self.expr(value, false); self.expr(f, false);
             }
