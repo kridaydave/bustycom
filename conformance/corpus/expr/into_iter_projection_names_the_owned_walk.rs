@@ -20,6 +20,7 @@
 //
 // `for_each` rather than only loops, because a `for` loop lowers without naming
 // the projection: it is the value's own method surface that needs the type.
+// ---
 fn sum_of<I: IntoIterator<Item = u8>>(items: I) -> u64 {
     let walk: <I as IntoIterator>::IntoIter = items.into_iter();
     let mut total = 0u64;
