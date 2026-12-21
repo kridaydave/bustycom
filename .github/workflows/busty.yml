@@ -2550,6 +2550,29 @@ jobs:
           # as well.
           COVER: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !contains(github.event.pull_request.labels.*.name, 'heavy') && 'none' || 'all' }}
 
+      - name: Hold the release image to its budget
+        # The floor of every small rung is the compiler's own image, and nothing priced it until
+        # 21 Dec: 60% of the `portable:2k` peak is `.text + .rodata`, a compile enters ~96% of
+        # those pages, and the image grew 1.36 MB in six days while `portable:2k` fell from
+        # 7,520 kB / 11.93x to 8,860 kB / 9.96x with no single landing at fault. Every crate that
+        # lands makes the 10x bar harder, so this is the one place that has to say so.
+        #
+        # Paired against the base, not against a byte count. The absolute image carries the
+        # checkout path (panic messages keep file names through `strip = "symbols"`), so a tree
+        # built in two directories differs by a few kB; the base this job already built from
+        # `origin/master` on this runner is the same tree in the same kind of path, so the
+        # difference between them is this branch's own code. That is also the ratchet the diet
+        # needs and it needs no writer to turn it: once a landing shrinks the image on master,
+        # every later branch is paired against the smaller one.
+        #
+        # It is one `size -A` per binary, ~0.1 s, and it takes no queue slot: this job already
+        # holds both binaries. A fallback with no base to pair against judges against the
+        # recorded floor in `compiler/image-budget.json` and says so.
+        run: |
+          python3 scripts/image_budget.py --check \
+            --bustc "$PWD/compiler/target/release/bustc" \
+            --base "$RUNNER_TEMP/base-compiler/bustc" --text
+
       # The link-path row, under the pull request it measured. Kriday asked for
       # `bustc` against `rustc` at every PR with the numbers in a comment, and the
       # constraints that shape it are that it must not slow the pipeline and must

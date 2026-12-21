@@ -1,0 +1,12 @@
+{
+  "allowance_bytes": 4096,
+  "basis": "release bustc, `size -A` .text + .rodata: the image a compile enters",
+  "fallback_bytes": 8192,
+  "head": "51d58891bae2a588abdcc9a5cc6c330443bc69da",
+  "image": 5412001,
+  "measured": "2026-12-21T02:07Z",
+  "note": "portable:2k reads 60% of its peak as this image and a compile enters ~96% of it, so the budget is the floor of every small rung. 15 Dec: 4,081,836 B and 11.93x; today: this, and 9.96x. `--check` judges a branch against the base built from origin/master on the same runner, so the budget tightens by itself as a diet lands; this figure is the fallback for a run with no base and the record of where the campaign starts. The paired budget is 4 kB (both numbers from one host); the fallback is 8 kB because the same source reads 5,412,001 B here and 5,414,993 B on the graded runner, a 2,992 B cross-host delta.",
+  "rodata": 892892,
+  "target_image": 4912001,
+  "text": 4519109
+}
