@@ -11,4 +11,12 @@ fn main() {
     println!("{}", v.len());
     let from_temporary = String::from("temp").into_bytes();
     println!("{}", from_temporary.len());
+    keeps_capacity();
+}
+
+fn keeps_capacity() {
+    let mut s = String::with_capacity(32);
+    s.push_str("ab");
+    let v = s.into_bytes();
+    println!("cap {} len {}", v.capacity(), v.len());
 }
