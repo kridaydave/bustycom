@@ -6841,33 +6841,6 @@ impl Builder<'_> {
     /// The LLVM struct slot of a variant's first payload field, from the layout
     /// registration fixed. A `Result` payload is read through it, so the index
     /// here and the index the backend writes come from one table.
-    /// The type one of a `Result`-like value's payloads has: the generic
-    /// `Result`'s argument in that variant's position, or — for a nominal type
-    /// that declares its own `Ok`/`Err` variants, which is what an instantiation
-    /// of `Result<(), core::fmt::Error>` becomes — that variant's own field.
-    ///
-    /// A nominal `Result` is `Ty::Adt` at no arguments, so `decompose` answers it
-    /// with an empty argument list; a *generic* template reaching here the same
-    /// way (no instance row) would be answered with its parameters' own types,
-    /// which are not what a payload holds, so that shape is refused instead. The
-    /// callers index a payload type per variant, and an empty answer there was
-    /// the internal error at `lower_result_map`.
-    fn result_payload_ty(&mut self, ty: Ty, variant: u32) -> Result<Ty, ()> {
-        let Some((template, args)) = self.res.decompose(ty) else { return Err(()) };
-        if let Some(payload) = args.get(variant as usize) {
-            return Ok(*payload);
-        }
-        if !self.res.params(template).is_empty() {
-            return Err(());
-        }
-        self.res
-            .adt(template)
-            .and_then(|adt| adt.variants.get(variant as usize))
-            .and_then(|variant| variant.fields.first())
-            .map(|field| field.ty)
-            .ok_or(())
-    }
-
     /// The type of a `Result`'s `Err` payload for the operand of a `?`: the
     /// generic `Result`'s second argument, or a nominal result's own field.
     fn operand_error_ty(&mut self, ty: Ty, err: u32) -> Result<Ty, ()> {
@@ -6899,6 +6872,33 @@ impl Builder<'_> {
         let layout = self.res.layout(def).ok_or(())?;
         let variant_row = layout.variants.get(variant as usize).ok_or(())?;
         Ok(variant_row.first)
+    }
+
+    /// The type one of a `Result`-like value's payloads has: the generic
+    /// `Result`'s argument in that variant's position, or — for a nominal type
+    /// that declares its own `Ok`/`Err` variants, which is what an instantiation
+    /// of `Result<(), core::fmt::Error>` becomes — that variant's own field.
+    ///
+    /// A nominal `Result` is `Ty::Adt` at no arguments, so `decompose` answers it
+    /// with an empty argument list; a *generic* template reaching here the same
+    /// way (no instance row) would be answered with its parameters' own types,
+    /// which are not what a payload holds, so that shape is refused instead. The
+    /// callers ask for a payload type per variant, and an empty answer there was
+    /// the internal error at `lower_result_map`.
+    fn result_payload_ty(&mut self, ty: Ty, variant: u32) -> Result<Ty, ()> {
+        let Some((template, args)) = self.res.decompose(ty) else { return Err(()) };
+        if let Some(payload) = args.get(variant as usize) {
+            return Ok(*payload);
+        }
+        if !self.res.params(template).is_empty() {
+            return Err(());
+        }
+        self.res
+            .adt(template)
+            .and_then(|adt| adt.variants.get(variant as usize))
+            .and_then(|variant| variant.fields.first())
+            .map(|field| field.ty)
+            .ok_or(())
     }
 
     /// `operand?`. The operand is a `Result`; its tag decides whether the value is
