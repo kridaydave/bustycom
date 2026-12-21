@@ -27135,12 +27135,12 @@ self.is_place(base)
                     // `first`, `last`, `as_slice` and `to_vec` are `[T]`'s own
                     // methods, which a `Vec` reaches by deref: the three words it
                     // holds are the pair these read plus a capacity they do not.
-                    "first" | "last" | "as_slice" | "to_vec" => {
+                    "first" | "last" | "as_slice" | "to_vec" | "as_mut" => {
                         if !args.is_empty() {
                             self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
                             return Err(());
                         }
-                        return self.whole_sequence_call(name, place, elem, receiver_expr.ty, span);
+                        return self.whole_sequence_call(name, place, elem, receiver_expr.ty, span, expected);
                     }
                     // `v.clone()`: rustc's `impl<T: Clone> Clone for Vec<T>`
                     // allocates a fresh buffer and clones each element into it. An
@@ -28389,6 +28389,22 @@ self.is_place(base)
                             false => Ty::Str,
                         };
                         return Ok(TExpr { ty, span, kind: TExprKind::StringView { base: place, bytes } });
+                    }
+                    // `s.as_mut()`: rustc's `String::as_mut` hands the text back as
+                    // a `&mut str` over the same buffer, which is the write half of
+                    // `as_str` — no second mechanism, the same pair of words with
+                    // the mood that lets a byte be written through it.
+                    ("as_mut", 0) => {
+                        let Some(place) = view_of(&receiver_expr) else {
+                            refusal(
+                                self.diags,
+                                span,
+                                "`as_mut` on a `String` that is not a place (the view would outlive the string)",
+                            );
+                            return Err(());
+                        };
+                        self.check_place_can_write(&place, span, false)?;
+                        return Ok(TExpr { ty: Ty::StrMut, span, kind: TExprKind::StringView { base: place, bytes: false } });
                     }
                     ("replace", 2) => {
                         let view = str_view(receiver_expr);
@@ -36687,7 +36703,34 @@ self.is_place(base)
     /// The same four answers from a sequence's own place, for a receiver whose
     /// place the caller has already settled — a `Vec` read through a closure's
     /// environment among them.
-    fn whole_sequence_call(&mut self, name: &str, place: TPlace, elem: ElemTy, sequence: Ty, span: Span) -> Result<TExpr, ()> {
+    fn whole_sequence_call(&mut self, name: &str, place: TPlace, elem: ElemTy, sequence: Ty, span: Span, expected: Option<Ty>) -> Result<TExpr, ()> {
+        if name == "as_mut" {
+            // `v.as_mut()`: rustc has two impls behind this name — the reflexive
+            // `impl<T> AsMut<T> for T`, which answers `&mut Vec<T>` itself, and
+            // `AsMut<[T]>`, which answers `&mut [T]` — and the position decides
+            // which. With no position rustc wants an annotation (`E0282`) and so
+            // does this build, rather than guessing one of the two.
+            self.check_place_can_write(&place, span, false)?;
+            let reflexive = match expected.map(|ty| self.representative(ty)) {
+                Some(want @ Ty::RefTo { pointee, mutable: true }) => {
+                    self.store.pointee_of(pointee) == Some(self.representative(sequence))
+                }
+                _ => false,
+            };
+            if reflexive {
+                let want = expected.map(|ty| self.representative(ty)).unwrap_or(Ty::Unit);
+                return Ok(TExpr { ty: want, span, kind: TExprKind::Borrow { place, mutable: true } });
+            }
+            if expected.is_some() {
+                return Ok(self.sequence_view_in(place, sequence, elem, span, true));
+            }
+            refusal(
+                self.diags,
+                span,
+                "an `as_mut` the position does not say the target of (rustc's two `AsMut` impls here answer `&mut [T]` and the container itself, so write the type on the binding)",
+            );
+            return Err(());
+        }
         if name == "to_vec" {
             let view = self.sequence_view(place, sequence, elem, None, None, false, span);
             return self.copied_sequence(elem, view, span);
@@ -36711,9 +36754,29 @@ self.is_place(base)
         inclusive: bool,
         span: Span,
     ) -> TExpr {
-        let ty = Ty::Slice { elem, mutable: false, raw: false };
+        self.sequence_view_with(place, sequence, elem, start, end, inclusive, span, false)
+    }
+
+    /// The whole sequence as one view, with the mood the caller asks for — the
+    /// `&mut [T]` an `as_mut` answers and the `&[T]` everything else does.
+    fn sequence_view_in(&mut self, place: TPlace, sequence: Ty, elem: ElemTy, span: Span, mutable: bool) -> TExpr {
+        self.sequence_view_with(place, sequence, elem, None, None, false, span, mutable)
+    }
+
+    fn sequence_view_with(
+        &mut self,
+        place: TPlace,
+        sequence: Ty,
+        elem: ElemTy,
+        start: Option<Box<TExpr>>,
+        end: Option<Box<TExpr>>,
+        inclusive: bool,
+        span: Span,
+        mutable: bool,
+    ) -> TExpr {
+        let ty = Ty::Slice { elem, mutable, raw: false };
         match self.representative(sequence) {
-            Ty::Array { len, .. } => TExpr { ty, span, kind: TExprKind::MakeSlice { place, mutable: false, elem, len } },
+            Ty::Array { len, .. } => TExpr { ty, span, kind: TExprKind::MakeSlice { place, mutable, elem, len } },
             _ => TExpr { ty, span, kind: TExprKind::SliceRange { base: place, start, end, inclusive, elem } },
         }
     }
