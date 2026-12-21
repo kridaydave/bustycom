@@ -6841,6 +6841,33 @@ impl Builder<'_> {
     /// The LLVM struct slot of a variant's first payload field, from the layout
     /// registration fixed. A `Result` payload is read through it, so the index
     /// here and the index the backend writes come from one table.
+    /// The type one of a `Result`-like value's payloads has: the generic
+    /// `Result`'s argument in that variant's position, or — for a nominal type
+    /// that declares its own `Ok`/`Err` variants, which is what an instantiation
+    /// of `Result<(), core::fmt::Error>` becomes — that variant's own field.
+    ///
+    /// A nominal `Result` is `Ty::Adt` at no arguments, so `decompose` answers it
+    /// with an empty argument list; a *generic* template reaching here the same
+    /// way (no instance row) would be answered with its parameters' own types,
+    /// which are not what a payload holds, so that shape is refused instead. The
+    /// callers index a payload type per variant, and an empty answer there was
+    /// the internal error at `lower_result_map`.
+    fn result_payload_ty(&mut self, ty: Ty, variant: u32) -> Result<Ty, ()> {
+        let Some((template, args)) = self.res.decompose(ty) else { return Err(()) };
+        if let Some(payload) = args.get(variant as usize) {
+            return Ok(*payload);
+        }
+        if !self.res.params(template).is_empty() {
+            return Err(());
+        }
+        self.res
+            .adt(template)
+            .and_then(|adt| adt.variants.get(variant as usize))
+            .and_then(|variant| variant.fields.first())
+            .map(|field| field.ty)
+            .ok_or(())
+    }
+
     /// The type of a `Result`'s `Err` payload for the operand of a `?`: the
     /// generic `Result`'s second argument, or a nominal result's own field.
     fn operand_error_ty(&mut self, ty: Ty, err: u32) -> Result<Ty, ()> {
@@ -7577,7 +7604,6 @@ impl Builder<'_> {
         let place = Place { local, projections: Vec::new() };
         let prelude = self.store.prelude.ok_or(())?;
         let (ok_slot, err_slot) = (self.payload_slot(value.ty, prelude.ok)?, self.payload_slot(value.ty, prelude.err)?);
-        let (out_ok_slot, out_err_slot) = (self.payload_slot(expr.ty, prelude.ok)?, self.payload_slot(expr.ty, prelude.err)?);
         let callee = self.lower_expr(f)?;
         let callee_ty = f.ty;
         let callee_kind = self.callable_callee(callee, callee_ty)?;
@@ -7591,34 +7617,34 @@ impl Builder<'_> {
         let dest = self.temp(expr.ty);
         self.terminate(Terminator::Switch { cond: Operand::Copy(is_ok), then_bb: ok_bb, else_bb: err_bb });
         // The arm `f` transforms is called; the other is carried whole.
-        let transform = |this: &mut Self, bb: Bb, payload_ty: Ty, slot: u32, variant: u32, out_payload_ty: Ty, out_slot: u32| -> Result<(), ()> {
+        let transform = |this: &mut Self, bb: Bb, payload_ty: Ty, slot: u32, variant: u32, out_payload_ty: Ty| -> Result<(), ()> {
             this.switch_to(bb);
             let payload = this.temp(payload_ty);
             this.assign(payload, Rvalue::Read(Place { local, projections: vec![Projection::Field(slot)] }));
             let mapped = this.temp(out_payload_ty);
             this.assign(mapped, Rvalue::Call { callee: callee_kind, args: vec![Operand::Copy(payload)] });
-            let _ = out_slot;
             this.assign(dest, Rvalue::Aggregate { variant: Some(variant), fields: vec![Operand::Copy(mapped)] });
             this.terminate(Terminator::Goto(join));
             Ok(())
         };
-        let (in_ty, in_variant, in_slot, out_ty, out_slot) = if !is_err {
-            let (_, args) = self.res.decompose(value.ty).ok_or(())?;
-            let (_, out_args) = self.res.decompose(expr.ty).ok_or(())?;
-            (args[0], prelude.ok, ok_slot, out_args[0], out_ok_slot)
-        } else {
-            let (_, args) = self.res.decompose(value.ty).ok_or(())?;
-            let (_, out_args) = self.res.decompose(expr.ty).ok_or(())?;
-            (args[1], prelude.err, err_slot, out_args[1], out_err_slot)
-        };
-        let (carry_bb, carry_variant, carry_slot, carry_ty) = if !is_err {
-            (err_bb, prelude.err, err_slot, { let (_, a) = self.res.decompose(value.ty).ok_or(())?; a[1] })
-        } else {
-            (ok_bb, prelude.ok, ok_slot, { let (_, a) = self.res.decompose(value.ty).ok_or(())?; a[0] })
-        };
-        let _ = (in_variant, out_ty);
-        transform(self, if !is_err { ok_bb } else { err_bb }, in_ty, in_slot, in_variant, out_ty, out_slot)?;
-        self.switch_to(carry_bb);
+        // The two payload types are asked of the types themselves, not read out of
+        // a `decompose` argument list: an answer of `Result<(), core::fmt::Error>`
+        // is the floor's nominal `Result`, which has no arguments to read.
+        let (in_variant, in_slot) = if !is_err { (prelude.ok, ok_slot) } else { (prelude.err, err_slot) };
+        let (carry_variant, carry_slot) = if !is_err { (prelude.err, err_slot) } else { (prelude.ok, ok_slot) };
+        let in_ty = self.result_payload_ty(value.ty, in_variant)?;
+        let out_ty = self.result_payload_ty(expr.ty, in_variant)?;
+        let carry_ty = self.result_payload_ty(value.ty, carry_variant)?;
+        // The carried payload is written into the answer's own variant, so the two
+        // types have to be one. They are for every `map`/`map_err` whose answer is
+        // an application of the generic `Result`; an answer of the nominal
+        // `fmt::Result` carries `()` where the receiver may hold something else,
+        // and a value written at the wrong width is not an error a later phase sees.
+        if self.result_payload_ty(expr.ty, carry_variant)? != carry_ty {
+            return Err(());
+        }
+        transform(self, if !is_err { ok_bb } else { err_bb }, in_ty, in_slot, in_variant, out_ty)?;
+        self.switch_to(if !is_err { err_bb } else { ok_bb });
         let carried = self.temp(carry_ty);
         self.assign(carried, Rvalue::Read(Place { local, projections: vec![Projection::Field(carry_slot)] }));
         self.assign(dest, Rvalue::Aggregate { variant: Some(carry_variant), fields: vec![Operand::Copy(carried)] });
