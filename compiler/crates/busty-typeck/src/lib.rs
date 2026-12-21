@@ -200,7 +200,7 @@ const UNIMPLEMENTED_OPTION_METHODS: [&str; 10] = [
     "inspect",
 ];
 
-const UNIMPLEMENTED_VEC_METHODS: [&str; 5] = [
+const UNIMPLEMENTED_VEC_METHODS: [&str; 6] = [
     "get_mut",
     "as_mut_slice",
     "sort_by",
@@ -210,6 +210,9 @@ const UNIMPLEMENTED_VEC_METHODS: [&str; 5] = [
     // transfer of ownership. It is a unit of its own; a `Box<[T]>` here is built
     // from a borrowed slice.
     "into_boxed_slice",
+    // `last_mut` is `[T]`'s `&mut` tail read, reached through a `Vec`'s deref; the
+    // distance tree's `clap_builder` calls it on its `Vec` of matched values.
+    "last_mut",
     // Of the names that are `[T]`'s own, `get`, `first`, `last`, `as_slice` and
     // `to_vec` are answered on the sequence path and are absent here on purpose:
     // they reach a `Vec` through that same call.
@@ -277,6 +280,24 @@ const UNIMPLEMENTED_SLICE_METHODS: [&str; 14] = [
     "starts_with",
     "ends_with",
     "reverse",
+];
+
+/// `str`/`String` methods rustc has and this build does not. A call is `BUSTY002`,
+/// "this build does not implement it", which a build system reads as a gap. The
+/// alternative — `E0599`, "no method named … found" — is a false statement about a
+/// method that *does* exist in Rust, and sends a person looking for a typo in a
+/// program that has none. `to_lowercase`/`to_uppercase` are here because rustc's
+/// answer is a **Unicode** case mapping (a `CaseMap` table, multi-scalar expansions
+/// like `ß`→`SS` included) and this build has no such table; an ASCII-only answer
+/// would compile and print the wrong bytes, which is worse than a refusal.
+const UNIMPLEMENTED_STR_METHODS: [&str; 7] = [
+    "to_lowercase",
+    "to_uppercase",
+    "split_once",
+    "split_inclusive",
+    "eq_ignore_ascii_case",
+    "trim_start_matches",
+    "trim_end_matches",
 ];
 
 /// A trait one of a body's own type parameters had to satisfy, where the
@@ -26028,6 +26049,27 @@ self.is_place(base)
                     .is_some_and(|prelude| matches!(self.res.decompose(base_ty), Some((template, _)) if template == prelude.command)) =>
             {
                 refusal(self.diags, span, &format!("a `Command` method this build does not implement (`{name}`)"));
+                return Err(());
+            }
+            // A `str`/`String` method rustc has and this build does not, named as a
+            // gap rather than as a missing method — a program's own method of the
+            // same name on a type that is not `str`/`String` never reaches this arm.
+            // `to_lowercase`/`to_uppercase` say *why*: their answer is Unicode case
+            // mapping, which this build has no table for.
+            _ if UNIMPLEMENTED_STR_METHODS.contains(&name)
+                && matches!(self.representative(base_ty), Ty::String | Ty::Str | Ty::StrMut)
+                && !self.declared_method_named(base_ty, name) =>
+            {
+                match name {
+                    // The refusal helper appends "is not implemented in this build",
+                    // so the sentence names only what is missing: the Unicode table.
+                    "to_lowercase" | "to_uppercase" => refusal(
+                        self.diags,
+                        span,
+                        &format!("`{name}` on a `str`/`String`: Unicode case mapping"),
+                    ),
+                    _ => refusal(self.diags, span, &format!("`{name}` on a `str`/`String`")),
+                }
                 return Err(());
             }
             // `Result::ok`, which is the one `Result` method whose answer is an
