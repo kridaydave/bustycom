@@ -1497,11 +1497,16 @@ fn a_generic_trait_impl_of_a_dependency_is_refused_by_name() {
 }
 
 /// A method the image **withholds** is a name the dependency exports and this
-/// dependent cannot reach, in two shapes: one that declares type parameters of its
-/// own (`Buffer::format<F>`) and one whose signature names a type only its own crate
-/// can spell (`Holder::peek`). Both are refused in the shape that withheld them, at
-/// both positions a call is written — a method call and a path call — because `E0599`
+/// dependent cannot reach: one whose signature names a type only its own crate can
+/// spell (`Holder::peek`). It is refused in the shape that withheld it, at both
+/// positions a call is written — a method call and a path call — because `E0599`
 /// would say the method does not exist, which is false about a program rustc compiles.
+///
+/// The other shape this used to pin — a generic method's own type parameters
+/// (`Buffer::format<F>`) — is **carried**: its body is `{ let _ = f; self.n }`, one
+/// `read` of a field and a return, so a dependent runs it and prints `7`. Both
+/// positions are checked for that reason too: the format reaching one shape must not
+/// take the other with it.
 #[test]
 fn a_withheld_method_of_a_dependency_is_refused_by_name() {
     let dir = scratch("withheld-method");
@@ -1519,27 +1524,37 @@ fn a_withheld_method_of_a_dependency_is_refused_by_name() {
              pub fn peek(&self) -> Hidden { Hidden { v: self.v } }\n\
          }\n",
     );
-    for (what, source, shape) in [
-        (
-            "a method call to a generic method",
-            "fn main() { let mut b = dep::Buffer::new(); let _ = b.format(1.0f64); }\n",
-            "which is a generic item whose side body file carries no body for it",
-        ),
+    // The generic method's body crosses in the side file: `{ let _ = f; self.n }` is
+    // one `read` of a field and a return, so both spellings of the call run and the
+    // answer is the field the library's own body reads.
+    for (what, source) in [
+        ("a method call to a generic method", "fn main() { let mut b = dep::Buffer::new(); println!(\"{}\", b.format(1.0f64)); }\n"),
         (
             "a path call to a generic method",
-            "fn main() { let mut b = dep::Buffer::new(); let _ = dep::Buffer::format(&mut b, 1.0f64); }\n",
-            "which is a generic item whose side body file carries no body for it",
+            "fn main() { let mut b = dep::Buffer::new(); println!(\"{}\", dep::Buffer::format(&mut b, 1.0f64)); }\n",
+        ),
+    ] {
+        let (code, stderr) = compile_dependent(&dir, source);
+        assert_eq!(code, Some(0), "{what} runs its carried body:\n{stderr}");
+        let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "7\n", "{what} prints the field the body reads");
+    }
+    // The method whose return type no image can spell is still withheld, and the
+    // refusal names the shape rather than the method.
+    for (what, source) in [
+        (
+            "a method call to a method whose return type is unspellable",
+            "fn main() { let h = dep::Holder { v: 3 }; let _ = h.peek(); }\n",
         ),
         (
             "a path call to a method whose return type is unspellable",
             "fn main() { let h = dep::Holder { v: 3 }; let _ = dep::Holder::peek(&h); }\n",
-            "which is of a shape this build's metadata image has no spelling for",
         ),
     ] {
         let (code, stderr) = compile_dependent(&dir, source);
         assert_ne!(code, Some(0), "{what} is not in the image:\n{stderr}");
         assert!(
-            stderr.contains("`dep` exports `") && stderr.contains(shape),
+            stderr.contains("`dep` exports `") && stderr.contains("which is of a shape this build's metadata image has no spelling for"),
             "{what} is refused by the shape that withheld it:\n{stderr}"
         );
         assert!(

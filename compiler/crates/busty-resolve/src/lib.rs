@@ -987,6 +987,11 @@ pub enum ImportedTerm {
 pub enum ImportedOp {
     Copy { to: u32, from: u32 },
     Move { to: u32, from: u32 },
+    /// `to = &(*from).field`: a borrow of a projected place, which a body cannot
+    /// fold into the call it serves because the field is not the receiver itself.
+    Borrow { to: u32, from: u32, deref: bool, field: Option<u32> },
+    /// `to = (*from).field`: a value read out of a projected place.
+    Read { to: u32, from: u32, deref: bool, field: Option<u32> },
     /// `to = <self_local>: <trait_def>::<method>(args…)`: a call a declared bound
     /// promised. `self_ty` is the type the dispatch is made at, in the declaring
     /// crate's parameter positions, and `autoref` the borrow the declaration's
@@ -2261,6 +2266,12 @@ impl Resolution {
             match op {
                 busty_meta::BodyOp::Copy { to, from } => ops.push(ImportedOp::Copy { to: *to, from: *from }),
                 busty_meta::BodyOp::Move { to, from } => ops.push(ImportedOp::Move { to: *to, from: *from }),
+                busty_meta::BodyOp::Borrow { to, from, deref, field } => {
+                    ops.push(ImportedOp::Borrow { to: *to, from: *from, deref: *deref, field: *field })
+                }
+                busty_meta::BodyOp::Read { to, from, deref, field } => {
+                    ops.push(ImportedOp::Read { to: *to, from: *from, deref: *deref, field: *field })
+                }
                 busty_meta::BodyOp::Call { to, path, type_args, args } => {
                     // The callee is resolved from the *declaring* crate's root, the
                     // same walk a local type takes: a path the dependency publishes
@@ -2372,7 +2383,9 @@ impl Resolution {
                 ImportedTerm::Return(Some(ImportedOperand::Int { value: *value, ty }))
             }
             busty_meta::BodyTerm::Return(Some(
-                busty_meta::BodyOp::BoundCall { .. }
+                busty_meta::BodyOp::Borrow { .. }
+                | busty_meta::BodyOp::Read { .. }
+                | busty_meta::BodyOp::BoundCall { .. }
                 | busty_meta::BodyOp::Binary { .. }
                 | busty_meta::BodyOp::Unit { .. }
                 | busty_meta::BodyOp::Call { .. }

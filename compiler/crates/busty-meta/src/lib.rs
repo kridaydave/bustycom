@@ -2395,7 +2395,16 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// converges on is the one more than one jump names. A `BUSTYBODY2` file still
 /// reads, as the single block it was: its statements and its `return` are block 0,
 /// which is the same body this version spells with an explicit `block 0` record.
-pub const BODY_MAGIC: &str = "BUSTYBODY4";
+///
+/// `BUSTYBODY5` adds the two statements a body that hands a **field** to a call is
+/// made of: `borrow`, `to = &(*from).field`, and `read`, `to = (*from).field`. A
+/// whole-local borrow folded into the call it serves was already carried — the
+/// record names the local and the reader forms the borrow — but a borrow of a
+/// *projected* place was not, so `local = &mut (*self).field; call(local, …)` — the
+/// body of `proc_macro2`'s `TokenStream::extend` — was withheld with "an rvalue of
+/// shape borrow". `MetaTy::Ref` cannot spell a reference to a field, which is why
+/// the place is carried as the record rather than a reference local.
+pub const BODY_MAGIC: &str = "BUSTYBODY5";
 
 /// The version whose `call` record is ambiguous with this one's: refused **as
 /// stale**, naming both, rather than read by a heuristic. A record written before
@@ -2460,6 +2469,12 @@ pub enum BodyTerm {
 pub enum BodyOp {
     Copy { to: u32, from: u32 },
     Move { to: u32, from: u32 },
+    /// `to = &(*from).field` — the address of a **projected** place. A whole-local
+    /// borrow that only serves a call is folded into that call instead; this is the
+    /// one a body cannot fold, because the field is not the receiver itself.
+    Borrow { to: u32, from: u32, deref: bool, field: Option<u32> },
+    /// `to = (*from).field` — a value read out of a projected place.
+    Read { to: u32, from: u32, deref: bool, field: Option<u32> },
     /// `to = <self_local>: <trait_path>::<method>(args…)`, where the method is a
     /// row in `trait_path`'s **declaration** and no `impl` in the declaring crate
     /// named a body for it: a parameter's declared bound is the only thing that
@@ -2624,6 +2639,38 @@ pub fn write_bodies(file: &BodyFile) -> Vec<u8> {
 }
 
 /// One block's statements, in the order they run.
+/// One place's spelling on a `borrow`/`read` line: `-` for a local alone, `d` for
+/// one dereference, `f<index>` for one field, and the two joined by a dot for
+/// `(*x).field`. A longer place is not spelled — the writer withholds it.
+fn place_text(deref: bool, field: Option<u32>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if deref {
+        parts.push("d".to_owned());
+    }
+    if let Some(index) = field {
+        parts.push(format!("f{index}"));
+    }
+    match parts.is_empty() {
+        true => "-".to_owned(),
+        false => parts.join("."),
+    }
+}
+
+fn read_place(text: &str) -> Option<(bool, Option<u32>)> {
+    if text == "-" {
+        return Some((false, None));
+    }
+    let mut deref = false;
+    let mut field = None;
+    for part in text.split('.') {
+        match part {
+            "d" => deref = true,
+            other => field = Some(other.strip_prefix('f')?.parse::<u32>().ok()?),
+        }
+    }
+    Some((deref, field))
+}
+
 fn write_ops(out: &mut String, ops: &[BodyOp]) {
     for op in ops {
         match op {
@@ -2635,6 +2682,24 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&to.to_string());
                     out.push('\t');
                     out.push_str(&from.to_string());
+                    out.push('\n');
+                }
+                BodyOp::Borrow { to, from, deref, field } => {
+                    out.push_str("borrow\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&from.to_string());
+                    out.push('\t');
+                    out.push_str(&place_text(*deref, *field));
+                    out.push('\n');
+                }
+                BodyOp::Read { to, from, deref, field } => {
+                    out.push_str("read\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&from.to_string());
+                    out.push('\t');
+                    out.push_str(&place_text(*deref, *field));
                     out.push('\n');
                 }
                 BodyOp::BoundCall { to, self_local, trait_path, method, self_ty, autoref, args } => {
@@ -2789,7 +2854,7 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 // A return operand is a local, and the reader only ever writes
                 // those two shapes; anything else is a body this writer should
                 // not have been handed.
-                BodyOp::BoundCall { .. }
+                BodyOp::Borrow { .. } | BodyOp::Read { .. } | BodyOp::BoundCall { .. }
                 | BodyOp::Binary { .. }
                 | BodyOp::Unit { .. }
                 | BodyOp::Call { .. }
@@ -2828,7 +2893,7 @@ fn op_from(op: &BodyOp) -> u32 {
         BodyOp::Copy { from, .. } | BodyOp::Move { from, .. } => *from,
         // `op_from` is asked about a return operand, which this writer only ever
         // spells as a copy or a move.
-        BodyOp::BoundCall { .. }
+        BodyOp::Borrow { .. } | BodyOp::Read { .. } | BodyOp::BoundCall { .. }
         | BodyOp::Binary { .. }
         | BodyOp::Unit { .. }
         | BodyOp::Call { .. }
@@ -2871,7 +2936,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 BodyOp::Copy { from, .. } | BodyOp::Move { from, .. } => *from < locals,
                 // A constant names no local, so there is no range to check.
                 BodyOp::Const { .. } => true,
-                BodyOp::BoundCall { .. }
+                BodyOp::Borrow { .. } | BodyOp::Read { .. } | BodyOp::BoundCall { .. }
                 | BodyOp::Binary { .. }
                 | BodyOp::Unit { .. }
                 | BodyOp::Call { .. }
@@ -3130,6 +3195,20 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::Panic { to, at, message });
             }
+            Some("borrow") | Some("read") => {
+                let borrow = line.starts_with("borrow");
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|text| text.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let to = number(&mut parts)?;
+                let from = number(&mut parts)?;
+                let (deref, field) = read_place(parts.next().unwrap_or("-")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(match borrow {
+                    true => BodyOp::Borrow { to, from, deref, field },
+                    false => BodyOp::Read { to, from, deref, field },
+                });
+            }
             // The four terminators. Each closes a block, and a block closes once:
             // a second terminator is a file whose control flow cannot be read.
             Some(kind @ ("return" | "goto" | "switch" | "unreachable")) => {
@@ -3266,7 +3345,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let mut bytes = write_bodies(&BodyFile::default());
-        assert_eq!(&bytes[..11], b"BUSTYBODY4\n");
+        assert_eq!(&bytes[..11], b"BUSTYBODY5\n");
         bytes[9] = b'1';
         assert!(read_bodies(&bytes).is_err());
     }
@@ -3446,7 +3525,7 @@ mod tests {
         let text = "BUSTYBODY3\nbody\tf\t2\tu64\nlocal\tparam:0\nlocal\tu64\nblock\t0\ncall\t1\tadd_one\ti1:u8\nreturn\tcopy\t1\n";
         let why = read_bodies(text.as_bytes()).expect_err("a stale file is refused");
         let said = why.to_string();
-        assert!(said.contains("BUSTYBODY3") && said.contains("BUSTYBODY4"), "both versions are named: {said}");
+        assert!(said.contains("BUSTYBODY3") && said.contains("BUSTYBODY5"), "both versions are named: {said}");
         assert!(said.contains("stale"), "and that it is stale rather than broken: {said}");
     }
 
@@ -3456,12 +3535,12 @@ mod tests {
     /// the item it names is not the cause.
     #[test]
     fn a_record_the_reader_cannot_place_names_its_line() {
-        let text = "BUSTYBODY4\nbody\tf\t1\tparam:0\nlocal\tparam:0\nblocc\t0\n";
+        let text = "BUSTYBODY5\nbody\tf\t1\tparam:0\nlocal\tparam:0\nblocc\t0\n";
         let why = read_bodies(text.as_bytes()).expect_err("an unknown record refuses the file");
         let said = why.to_string();
         assert!(said.contains("line 4"), "the sentence names the physical line: {said}");
         assert!(said.contains("blocc"), "and quotes the record: {said}");
-        let unterminated = "BUSTYBODY4\nbody\tf\t1\tparam:0\nlocal\tparam:0\nblock\t0\n";
+        let unterminated = "BUSTYBODY5\nbody\tf\t1\tparam:0\nlocal\tparam:0\nblock\t0\n";
         let why = read_bodies(unterminated.as_bytes()).expect_err("an unterminated block refuses the file");
         assert!(why.to_string().contains("body `f`"), "and a body names itself: {why}");
     }

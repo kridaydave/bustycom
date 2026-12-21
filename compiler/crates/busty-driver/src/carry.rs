@@ -90,6 +90,35 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
     }
 }
 
+/// One place as the format spells it: the local it starts at, whether it steps
+/// through one dereference, and the field it ends in. A longer place — two fields,
+/// two dereferences, an index — is withheld by name rather than carried short.
+fn place_shape(place: &busty_mir::Place) -> Result<(u32, bool, Option<u32>), String> {
+    let mut deref = false;
+    let mut field = None;
+    for projection in &place.projections {
+        match projection {
+            busty_mir::Projection::Deref if !deref && field.is_none() => deref = true,
+            busty_mir::Projection::Field(index) if field.is_none() => field = Some(*index),
+            busty_mir::Projection::Deref => return Err("a place with more than one dereference".to_owned()),
+            busty_mir::Projection::Field(_) => return Err("a place with more than one field".to_owned()),
+        }
+    }
+    Ok((place.local.0, deref, field))
+}
+
+/// The place a carried `borrow`/`read` names, in the shape the record spells.
+fn carried_place(local: u32, deref: bool, field: Option<u32>) -> busty_mir::Place {
+    let mut projections = Vec::new();
+    if deref {
+        projections.push(busty_mir::Projection::Deref);
+    }
+    if let Some(index) = field {
+        projections.push(busty_mir::Projection::Field(index));
+    }
+    busty_mir::Place { local: Local(local), projections }
+}
+
 /// The borrow temporaries that exist only to be a bound call's receiver, by the
 /// local whose place they borrow and whether the borrow is mutable.
 ///
@@ -282,6 +311,20 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
         // carries the local whose place it borrows instead of a reference this
         // format cannot spell.
         Rvalue::Borrow(place) if place.projections.is_empty() && ctx.folded.contains_key(&to.0) => Ok(None),
+        // A borrow the body cannot fold into a call, because the place it names is
+        // a **field** rather than the receiver itself: `local = &mut (*self).field`
+        // is the body of `proc_macro2`'s `TokenStream::extend`. `MetaTy::Ref` cannot
+        // spell a reference to a field, so the place crosses as the record.
+        Rvalue::Borrow(place) => {
+            let (from, deref, field) = place_shape(place)?;
+            Ok(Some(busty_meta::BodyOp::Borrow { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
+        }
+        // `dest = (*from).field`: a value read out of a place, which is what a body
+        // that returns a field the library keeps is made of.
+        Rvalue::Read(place) => {
+            let (from, deref, field) = place_shape(place)?;
+            Ok(Some(busty_meta::BodyOp::Read { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
+        }
         Rvalue::Call { callee: Callee::Bound { trait_def, slot, self_ty }, args } => {
             let Some(method) = ctx.res.trait_method(*trait_def, *slot) else {
                 return Err("a bound call naming a method its trait does not declare".to_owned());
@@ -655,6 +698,14 @@ pub fn instantiate(
         match op {
             busty_resolve::ImportedOp::Copy { to, from } | busty_resolve::ImportedOp::Move { to, from } => {
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::Copy(Local(*from)))));
+            }
+            // The address of a field, and a value read out of one: the place the
+            // record spells, rebuilt at the instantiation's own local indices.
+            busty_resolve::ImportedOp::Borrow { to, from, deref, field } => {
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::Borrow(carried_place(*from, *deref, *field))));
+            }
+            busty_resolve::ImportedOp::Read { to, from, deref, field } => {
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::Read(carried_place(*from, *deref, *field))));
             }
             // A method a declared bound promised: the instantiation is where the
             // type to dispatch at is known, so the callee is the impl's own function
