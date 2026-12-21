@@ -269,3 +269,44 @@ fn an_emitted_instantiation_still_refuses_by_name() {
         "and refused by name rather than left to the linker:\n{stderr}"
     );
 }
+
+/// The guard for the chain's projection source, measured **before** that unit, so
+/// it is a regression guard rather than a description: a concrete iterable must keep
+/// answering exactly what rustc answers. `Vec`, an array and a crate's own
+/// `IntoIterator` impl, through `map`+`collect`, `count`, and `for x in …`.
+///
+/// A change that made the parametric case work by making every case parametric would
+/// be invisible in the withheld record and visible here.
+#[test]
+fn a_concrete_iterable_still_runs() {
+    let dir = scratch("concrete-iterable");
+    let file = dir.join("probe.rs");
+    std::fs::write(
+        &file,
+        "fn mapped<I: IntoIterator<Item = u8>>(it: I) -> Vec<u16> { it.into_iter().map(|x| x as u16).collect() }\n\
+         fn counted<I: IntoIterator<Item = u8>>(it: I) -> usize { it.into_iter().count() }\n\
+         fn summed<I: IntoIterator<Item = u8>>(it: I) -> u64 { let mut n = 0u64; for x in it.into_iter() { n += x as u64; } n }\n\
+         struct W(u8);\n\
+         impl IntoIterator for W {\n\
+             type Item = u8;\n\
+             type IntoIter = std::vec::IntoIter<u8>;\n\
+             fn into_iter(self) -> Self::IntoIter { vec![self.0, 1u8].into_iter() }\n\
+         }\n\
+         fn main() {\n\
+             println!(\"{:?} {} {} {} {}\", mapped(vec![1u8, 2]), counted(vec![1u8, 2, 3]), counted(W(9)), summed(vec![1u8, 2]), summed([3u8, 4]));\n\
+         }\n",
+    )
+    .expect("the program");
+    let binary = dir.join("probe");
+    let build = Command::new(bustc())
+        .args(["--edition=2021", "-o"])
+        .arg(&binary)
+        .arg(&file)
+        .output()
+        .expect("the compiler runs");
+    assert!(build.status.success(), "the program compiles:\n{}", String::from_utf8_lossy(&build.stderr));
+    let ran = Command::new(&binary).output().expect("the program runs");
+    let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(stdout, "[1, 2] 3 2 3 7\n", "which is what rustc prints for it");
+}
