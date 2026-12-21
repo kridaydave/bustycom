@@ -604,6 +604,19 @@ Result::Ok(()) => (),
 Result::Err(_) => panic!("called `Result::unwrap()` on an `Err` value: Error"),
 }
 }
+/// `map_err` on `Result<(), fmt::Error>`: the error's answer, in this
+/// build's own generic `Result`. rustc's `fmt::Result` *is* the generic
+/// `Result` at `((), Error)`, so `write!(..).map_err(|_| ..)` — how `csv`
+/// and `clap_builder` move a formatting failure into their own error type —
+/// is an ordinary method there. Here it is a nominal type, so the one
+/// method that leaves the nominal shape has to be written, and its answer
+/// is the generic `Result` the caller's binding already names.
+pub fn map_err<U, F: FnOnce(Error) -> U>(self, f: F) -> crate::std::result::Result<(), U> {
+match self {
+Result::Ok(()) => crate::std::result::Result::Ok(()),
+Result::Err(error) => crate::std::result::Result::Err(f(error)),
+}
+}
 }
 /// `core::fmt::Error`: rustc's unit struct, the value `fmt::Result`'s `Err`
 /// carries and the one a program writes as `fmt::Error`. It was declared
