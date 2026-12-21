@@ -23837,6 +23837,17 @@ self.is_place(base)
     /// `Vec<u8>` has, sized in bytes. Every other source is `E0277` — the trait
     /// bound rustc names — including a `String`, which rustc's identity
     /// `impl<T> From<T> for T` accepts and this build does not.
+    /// rustc's `E0277` for a `String` constructor with no conversion behind it,
+    /// in the sentence the trait bound names.
+    fn missing_string_from<T>(&mut self, span: Span, from: Ty) -> Result<T, ()> {
+        self.diags.error(
+            Code::TRAIT_NOT_IMPLEMENTED,
+            span,
+            format!("the trait bound `String: From<{}>` is not satisfied", self.shown(from)),
+        );
+        Err(())
+    }
+
     fn check_string_ctor(&mut self, name: &str, args: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
         match (name, args.len()) {
             // `String` is the constructor's type, and the position's expectation is
@@ -23855,6 +23866,32 @@ self.is_place(base)
                 Ok(TExpr { ty, span, kind: TExprKind::StringWithCapacity(Box::new(capacity)) })
             }
             ("from", 1) => {
+                // The argument's type is read in a probe, so a call the declared
+                // conversion answers is checked exactly once: checking it here and
+                // again inside `into_call` marks its value moved twice and reports
+                // `E0382 use of moved value` on a program rustc compiles
+                // (`String::from(name).into()` inside clap_builder's own `From`).
+                let source_ty = self
+                    .argument_types(args)
+                    .and_then(|types| types.first().copied())
+                    .map(|ty| self.representative(ty));
+                if let Some(other) = source_ty {
+                    // Never the identity `impl<T> From<T> for T`: `String::from`
+                    // over a `String` is a refusal this build makes on purpose, and
+                    // taking it here would retire that row rather than answer a
+                    // program that has a conversion of its own.
+                    if other != Ty::Str && other != Ty::String {
+                        let declared = self.res.builtin_trait_def("From").is_some_and(|from_def| {
+                            self.res.implements_args(self.store, Ty::String, from_def, &[other], &[], &[])
+                        });
+                        if declared {
+                            if let Some(call) = self.probe_without_moving(|c| c.into_call(&args[0], span, Some(Ty::String)))? {
+                                let ty = self.expect(span, Ty::String, expected)?;
+                                return Ok(TExpr { ty, ..call });
+                            }
+                        }
+                    }
+                }
                 let source = self.check_expr(&args[0], None)?;
                 match self.representative(source.ty) {
                     Ty::Str => {
@@ -23863,18 +23900,10 @@ self.is_place(base)
                     }
                     // rustc answers `From<i64> for String` with `E0277`, the
                     // trait bound it is missing; this build has the one impl and
-                    // says the same thing with the same code.
-                    other => {
-                        self.diags.error(
-                            Code::TRAIT_NOT_IMPLEMENTED,
-                            span,
-                            format!(
-                                "the trait bound `String: From<{}>` is not satisfied",
-                                self.shown(other)
-                            ),
-                        );
-                        Err(())
-                    }
+                    // says the same thing with the same code. A declared
+                    // `impl From<X> for String` never reaches here: it is asked
+                    // above, before the argument is checked.
+                    other => self.missing_string_from(span, other),
                 }
             }
             // `String::from_utf8(Vec<u8>)` and `String::from_utf8_unchecked`: the
