@@ -23214,6 +23214,51 @@ self.is_place(base)
         false
     }
 
+    /// The item a type parameter *declares* it iterates: `I: IntoIterator<Item =
+    /// T>`, or `Iterator<Item = T>`, written in the declaration's own bounds and
+    /// read through the substitution in force.
+    ///
+    /// This is what rustc reads when it has to name `<I as IntoIterator>::IntoIter`
+    /// without an instantiation: the trait declares `type IntoIter: Iterator<Item =
+    /// Self::Item>`, so every `Iterator` method is available on the projection and
+    /// the item is the one the bound wrote. `None` for anything but a bare
+    /// parameter — a settled argument's item is its own impl's, which `assoc_unique`
+    /// answers — and `None` for a parameter whose bound writes no item, because an
+    /// item nothing names cannot be handed to a closure.
+    fn declared_item_of_param(&mut self, ty: Ty) -> Option<Ty> {
+        let subject = match self.representative(ty) {
+            Ty::Param(index) => Ty::Param(index),
+            // `<I as IntoIterator>::IntoIter`: the walk the parameter's own bound
+            // declares. rustc reads its item from the bound too — `IntoIter: Iterator
+            // <Item = Self::Item>` is a promise the trait makes about the parameter,
+            // not a fact about an instantiation — so the sequence is the one the
+            // parameter stands for and its item is the bound's. A projection of any
+            // other name or trait is not this question.
+            Ty::Assoc(row) => {
+                let row = self.res.projection_row(row)?;
+                let iterating = ["IntoIterator", "Iterator"]
+                    .iter()
+                    .filter_map(|name| self.res.prelude_trait_def(&mut *self.store, name))
+                    .any(|trait_def| trait_def == row.trait_def);
+                let name = self.store.get_str(row.name);
+                match iterating && name.as_deref() == Some("IntoIter") {
+                    true => row.self_ty,
+                    false => return None,
+                }
+            }
+            _ => return None,
+        };
+        let Ty::Param(index) = subject else { return None };
+        let param = self.res.params(self.param_owner).get(index as usize)?.clone();
+        let iterating: Vec<DefId> = ["IntoIterator", "Iterator"]
+            .iter()
+            .filter_map(|name| self.res.prelude_trait_def(&mut *self.store, name))
+            .collect();
+        let written = param.assoc.iter().find(|entry| entry.name == "Item" && iterating.contains(&entry.trait_def))?.ty;
+        let subst = self.subst.clone();
+        Some(self.res.subst_shape(&mut self.store, written, &subst))
+    }
+
     /// A type with every variable inside it followed: `Cell<?0>` where `?0` is
     /// `Wrap<i64>` reads as `Cell<Wrap<i64>>`, so a bound over it is a question
     /// about that type rather than about a variable.
