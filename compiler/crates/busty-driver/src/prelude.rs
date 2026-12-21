@@ -3201,6 +3201,15 @@ self.s.len()
 pub fn to_str(&self) -> Option<&str> {
 Some(self.s.as_str())
 }
+/// `into_string`: the buffer handed to the caller as the `String` it already
+/// is, rather than copied. rustc's fails — answering the `OsString` back —
+/// on a buffer that is not UTF-8, and this build's `OsString` *is* a `String`
+/// (its own doc comment says so), so every call takes the `Ok` arm. The `Err`
+/// type stays rustc's so a caller's `match` has both arms and so a
+/// `map_err(|_| ..)` over the result keeps the shape it has there.
+pub fn into_string(self) -> crate::std::result::Result<String, OsString> {
+crate::std::result::Result::Ok(self.s)
+}
 }
 /// The pair of words a `&OsStr` is, over text the caller owns: the one shape this
 /// build reads a call to for `OsStr::new` and for `__busty_text`. The checker
