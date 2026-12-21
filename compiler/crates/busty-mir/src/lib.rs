@@ -5782,6 +5782,7 @@ impl Builder<'_> {
             // `o.into_iter()`: a vector of one, or an empty one.
             TExprKind::OptionMap { option, f } => self.lower_option_map(expr, option, f),
             TExprKind::OptionOr { this, other } => self.lower_option_or(expr, this, other),
+            TExprKind::BoolThenSome { cond, value } => self.lower_bool_then_some(expr, cond, value),
             TExprKind::OptionAndThen { option, f } => self.lower_option_and_then(expr, option, f),
             TExprKind::OptionOkOr { option, err } => self.lower_option_ok_or(expr, option, err),
             TExprKind::OptionOkOrElse { option, closure } => self.lower_option_ok_or_else(expr, option, closure),
@@ -7491,6 +7492,39 @@ impl Builder<'_> {
         self.switch_to(none_bb);
         self.assign(dest, Rvalue::Use(Operand::Copy(held_other)));
         self.set_flag(held_other, false);
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `cond.then_some(v)`: `Some(v)` where the condition holds, `None` otherwise.
+    ///
+    /// rustc evaluates the receiver and then the argument, so the condition is
+    /// lowered first and the value second — and the value is lowered *before* the
+    /// switch either way, because `then_some` takes it eagerly. The temp holding it
+    /// is registered for the statement's own drop: the `None` arm answers without
+    /// it, so that arm's drop is what frees a payload nothing owns, and the `Some`
+    /// arm clears the flag once the value is in the answer.
+    fn lower_bool_then_some(&mut self, expr: &TExpr, cond: &TExpr, value: &TExpr) -> Result<Operand, ()> {
+        let cond_val = self.lower_expr(cond)?;
+        let value_val = self.lower_expr(value)?;
+        let held = self.temp(value.ty);
+        self.assign(held, Rvalue::Use(value_val));
+        self.defer_temp_drop(held);
+        let elem = match expr.ty {
+            Ty::Option { elem } => elem,
+            Ty::OptRef { elem, .. } => elem,
+            _ => return Err(()),
+        };
+        let (some_bb, none_bb, join) = (self.new_block(), self.new_block(), self.new_block());
+        let dest = self.temp(expr.ty);
+        self.terminate(Terminator::Switch { cond: cond_val, then_bb: some_bb, else_bb: none_bb });
+        self.switch_to(some_bb);
+        self.assign(dest, Rvalue::OptionSome(Operand::Copy(held)));
+        self.set_flag(held, false);
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(none_bb);
+        self.assign(dest, Rvalue::OptionNone { elem });
         self.terminate(Terminator::Goto(join));
         self.switch_to(join);
         Ok(Operand::Copy(dest))
