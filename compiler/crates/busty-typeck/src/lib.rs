@@ -27452,6 +27452,34 @@ self.is_place(base)
                         kind: TExprKind::StrAsBytes(Box::new(receiver_expr)),
                     });
                 }
+                // `s.is_ascii()`: rustc declares the test on `[u8]` and a `&str`'s
+                // bytes are the same two words, so this is written as the byte
+                // slice's own call rather than as a second walk — one answer, one
+                // kernel. `clap_builder`'s `suggestion` reads its first byte this
+                // way, and the same spelling is on 4 crates in the census.
+                if let ("is_ascii", 0) = (name, args.len()) {
+                    let bytes = ExprTree {
+                        span,
+                        kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                            receiver: Box::new(receiver.clone()),
+                            name: "as_bytes".to_owned(),
+                            name_span: span,
+                            type_args: Vec::new(),
+                            args: Vec::new(),
+                        })),
+                    };
+                    let test = ExprTree {
+                        span,
+                        kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                            receiver: Box::new(bytes),
+                            name: "is_ascii".to_owned(),
+                            name_span: span,
+                            type_args: Vec::new(),
+                            args: Vec::new(),
+                        })),
+                    };
+                    return self.check_expr(&test, Some(Ty::Bool));
+                }
                 // `chars` is the `for` head `check_for` reads. Reaching one here
                 // means it was written as a value, which this build has no
                 // iterator type to hand back — `bytes` has one, and
@@ -27683,6 +27711,49 @@ self.is_place(base)
                         kind: TExprKind::StrParse { value: Box::new(receiver_expr), width },
                     });
                 }
+            }
+            // `b.then_some(v)`: rustc's `bool::then_some`, which is
+            // `if self { Some(t) } else { None }` with `t` built either way —
+            // "either way" is the whole difference from `bool::then`'s closure,
+            // so the argument is bound before the branch rather than written
+            // inside it. `clap_builder`'s `range.rs:116` reaches a bound this
+            // way (`self.bounds.get_start().then_some(..)`), and `arg_matcher`
+            // again.
+            Ty::Bool if name == "then_some" && args.len() == 1 => {
+                let flag = "<the flag this then_some reads>";
+                let value = "<the value this then_some carries>";
+                let read = |name: &str| ExprTree {
+                    span,
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+                };
+                let some = ExprTree {
+                    span,
+                    kind: ExprKind::Call(Box::new(CallExpr {
+                        callee: vec!["Some".to_owned()],
+                        callee_span: span,
+                        type_args: Vec::new(),
+                        args: vec![read(value)],
+                    })),
+                };
+                let bind = |name: &str, init: ExprTree| StmtTree {
+                    span,
+                    form: StmtForm::Let(Box::new(LetStmt { name: name.to_owned(), name_span: span, mutable: false, ty: None, init: Some(init) })),
+                };
+                let tree = ExprTree {
+                    span,
+                    kind: ExprKind::Block(Box::new(BodyTree {
+                        stmts: vec![bind(flag, receiver.clone()), bind(value, args[0].clone())],
+                        tail: Some(Box::new(ExprTree {
+                            span,
+                            kind: ExprKind::If(Box::new(IfExpr {
+                                cond: Box::new(read(flag)),
+                                then: BodyTree { stmts: Vec::new(), tail: Some(Box::new(some)) },
+                                otherwise: Some(Box::new(read("None"))),
+                            })),
+                        })),
+                    })),
+                };
+                return self.check_expr(&tree, None);
             }
             // `u8::is_ascii`: rustc's one integer `is_ascii`, and the predicate
             // `proc-macro2`'s lexer writes (`b if b.is_ascii()`). It is the same
@@ -56515,7 +56586,7 @@ fn str_own_method(name: &str, args: usize) -> bool {
         // `as_bytes` and `as_bytes_mut` are left to the `String` arm: it answers
         // the first with the view whose place the tail check refuses when it
         // outlives its frame, and a `str` view taken here would bypass that check.
-        ("chars" | "bytes" | "trim" | "to_string" | "to_str" | "parse", 0) => true,
+        ("chars" | "bytes" | "trim" | "to_string" | "to_str" | "parse" | "is_ascii", 0) => true,
         ("starts_with" | "ends_with" | "contains" | "strip_prefix" | "strip_suffix" | "split_at" | "split", 1) => true,
         ("replace", 2) => true,
         _ => false,
