@@ -177,9 +177,16 @@ impl core::iter::Extend<u8> for Wall {
 
 /// Build the dependency and return its output directory.
 fn dependency(dir: &PathBuf) -> PathBuf {
+    dependency_of(dir, DEP)
+}
+
+/// The same, for one case's own dependency: the ownership question is asked of
+/// bodies this file's shared `DEP` does not need, and a case that measured the
+/// release rule should carry the whole dependency it measured.
+fn dependency_of(dir: &PathBuf, source: &str) -> PathBuf {
     let out = dir.join("out");
     std::fs::create_dir_all(&out).expect("an output directory");
-    std::fs::write(dir.join("dep.rs"), DEP).expect("the dependency");
+    std::fs::write(dir.join("dep.rs"), source).expect("the dependency");
     let (code, _, stderr) = run(&[
         "--crate-name".as_ref(),
         "dep".as_ref(),
@@ -666,6 +673,45 @@ fn an_instantiation_that_would_leak_is_refused() {
         stderr.contains("a value of type `String` is left behind that this build cannot release"),
         "the refusal says which fact stopped it:\n{stderr}"
     );
+}
+
+/// The dependency the two ownership cases share: `hand` hands its argument on and
+/// nothing else, `maybe` hands it on under `if flag` and returns without touching it
+/// otherwise.
+const MOVES: &str = "\
+pub fn hand<T>(value: T) -> u64 { core::mem::drop(value); 1 }
+pub fn maybe<T>(flag: bool, value: T) -> u64 { if flag { core::mem::drop(value); } 2 }
+";
+
+/// The guarantee the exemption must not weaken: a local moved out on **one** path
+/// is still there on the other, so the frame that returns from the other one
+/// leaves the library's buffer behind and this format carries no release for it.
+///
+/// `maybe` moves its argument into `sink` under `if flag` and returns `2` without
+/// touching it otherwise. rustc runs it; the sentence is the one the rule gives,
+/// before and after.
+#[test]
+fn an_owning_local_moved_on_one_path_only_is_still_refused() {
+    let dir = scratch("moved-once");
+    let out = dependency_of(&dir, MOVES);
+    let (code, stdout, stderr) = program(&dir, &out, "fn main() {\n    println!(\"{}\", dep::maybe(true, String::from(\"held\")));\n}\n");
+    assert_ne!(code, Some(0), "the instantiation is refused, not compiled: {stdout}");
+    assert!(
+        stderr.contains("a value of type `String` is left behind that this build cannot release"),
+        "the refusal says which fact stopped it:\n{stderr}"
+    );
+}
+
+/// A local every path moves out is not a local that owns anything at the end: the
+/// argument is handed to the callee, and nothing is left for this frame to release.
+/// `hand` is `sink(value)` and nothing else, so the only path there is moves it.
+#[test]
+fn an_owning_local_moved_out_on_every_path_is_carried() {
+    let dir = scratch("moved-always");
+    let out = dependency_of(&dir, MOVES);
+    let (code, stdout, stderr) = program(&dir, &out, "fn main() {\n    println!(\"{}\", dep::hand(String::from(\"held\")));\n}\n");
+    assert_eq!(code, Some(0), "the instantiation is carried and runs:\n{stderr}");
+    assert_eq!(stdout, "1\n", "which is what rustc prints for it");
 }
 
 /// The same item at a type that owns nothing is the case that **does** run, so the
