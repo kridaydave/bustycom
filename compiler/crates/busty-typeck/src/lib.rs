@@ -35,7 +35,9 @@
 mod iter;
 
 use busty_diag::{Code, Diags, Diagnostic, Label};
-use busty_resolve::{trait_provided_members, ModuleId, Namespace, Resolution};
+use busty_resolve::{
+    builtin_trait_alternatives, builtin_trait_required, trait_provided_members, ModuleId, Namespace, Resolution,
+};
 use busty_span::{Footprint, Span};
 use busty_store::{
     def_sig, AdtDef, AdtKind, CallKind, Capture, DefId, ElemTy, FieldName, FloatTy, FnSig, IntTy, Store, Ty,
@@ -14070,6 +14072,17 @@ self.is_place(base)
             })
             .and_then(|(callee, inst)| self.res.method_by_def(callee).map(|row| (row.clone(), inst)));
         let Some((found, inst)) = found else {
+            // rustc *provides* `lt`/`le`/`gt`/`ge` from `partial_cmp`, and an impl
+            // is written to the trait's required method: an `impl PartialOrd` that
+            // states `partial_cmp` alone — which is what every hand-written impl in
+            // a real crate states, and what a caller's type has — answers all four
+            // operators through it. Asked before the refusal, because the refusal
+            // is about an impl the program does have.
+            if !matches!(op, BinOp::Eq | BinOp::Ne) {
+                if let Some(answer) = self.partial_cmp_operator(op, left, right, subject, borrowed, operand_str, span) {
+                    return Some(answer);
+                }
+            }
             // No impl to call: rustc's operator-trait code, the same one the
             // numeric path gives an operand that has no operator.
             self.diags.error(
@@ -14115,6 +14128,130 @@ self.is_place(base)
             _ => call.kind,
         };
         Some(Ok((Ty::Bool, kind)))
+    }
+
+    /// `<`, `<=`, `>` and `>=` where the impl left the operator's own method to the
+    /// trait: rustc *provides* `lt`/`le`/`gt`/`ge` from `partial_cmp`, and every
+    /// hand-written `impl PartialOrd` in a real crate writes `partial_cmp` alone —
+    /// so `a < b` on such a type is a comparison rustc runs and this build refused.
+    ///
+    /// The question asked here is the provided body's own, not a direction invented
+    /// for the operator: `lt` is `partial_cmp(self, other) == Some(Less)`, and the
+    /// two inclusive forms are `Less or Equal` / `Greater or Equal` rather than
+    /// `!Greater` / `!Less`. That difference is the whole reason this is not written
+    /// as a negation: an **unordered** pair — the `None` a `NaN` answers, or any
+    /// partial relation — makes all four `false` in rustc, and `!gt`/`!lt` would
+    /// make two of them `true`. A program that compiles and prints the wrong value
+    /// is the class no lane here can catch, so the `None` is read as "neither".
+    ///
+    /// `None` when the impl wrote none of the five (the caller's E0277 is the true
+    /// sentence), or when the answer would not build at all.
+    fn partial_cmp_operator(
+        &mut self,
+        op: BinOp,
+        left: ComparisonOperand,
+        right: ComparisonOperand,
+        subject: Ty,
+        borrowed: Ty,
+        operand_str: Option<bool>,
+        span: Span,
+    ) -> Option<Result<(Ty, TExprKind), ()>> {
+        let trait_def = self.res.builtin_trait_def("PartialOrd")?;
+        let right_ty = self.representative(right.ty());
+        let operand = match right_ty {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::AppRef { app, .. } => Ty::App(app),
+            other => other,
+        };
+        let (callee, inst) = self.res.impl_method_for_operand_written(subject, trait_def, "partial_cmp", operand, operand_str)?;
+        let found = self.res.method_by_def(callee)?.clone();
+        let shape = self.shape_of_sig(&found.sig, &inst);
+        let receiver = left.reference(borrowed, span);
+        let argument_ty = shape.params.get(1).copied().unwrap_or(borrowed);
+        let argument = right.reference(argument_ty, span);
+        let checked = match self.coerce(span, argument_ty, argument) {
+            Ok(checked) => checked,
+            Err(()) => return Some(Err(())),
+        };
+        let call = TExpr {
+            ty: shape.ret,
+            span,
+            kind: TExprKind::MethodCall {
+                callee: found.def,
+                inst,
+                receiver: Box::new(receiver),
+                autoref: None,
+                args: vec![checked],
+            },
+        };
+        // `<=` and `>=` ask the answer twice, so the call runs once into a slot of
+        // its own — a readable `partial_cmp` asked twice is one comparison and two
+        // evaluations of whatever the operands were.
+        let answer_ty = shape.ret;
+        let mut stmts = Vec::new();
+        let place = self.materialise_operand(ComparisonOperand::Value(call, answer_ty), answer_ty, span, &mut stmts);
+        let kind = match op {
+            BinOp::Lt => self.ordering_answer_is(&place, answer_ty, "Less", span)?,
+            BinOp::Gt => self.ordering_answer_is(&place, answer_ty, "Greater", span)?,
+            BinOp::Le | BinOp::Ge => {
+                let strict = match op == BinOp::Le {
+                    true => "Less",
+                    false => "Greater",
+                };
+                let strict = self.ordering_answer_is(&place, answer_ty, strict, span)?;
+                let equal = self.ordering_answer_is(&place, answer_ty, "Equal", span)?;
+                TExprKind::If {
+                    cond: Box::new(TExpr { ty: Ty::Bool, span, kind: strict }),
+                    then: TBlock {
+                        stmts: Vec::new(),
+                        tail: Some(Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(true) })),
+                        ty: Ty::Bool,
+                        diverges: false,
+                    },
+                    otherwise: Some(Box::new(TExpr { ty: Ty::Bool, span, kind: equal })),
+                }
+            }
+            _ => return None,
+        };
+        let answer = self.in_operand_slots(stmts, TExpr { ty: Ty::Bool, span, kind }, span);
+        Some(Ok((Ty::Bool, answer.kind)))
+    }
+
+    /// Whether the `Option<Ordering>` `partial_cmp` answered in `place` is
+    /// `Some(<variant>)`: the comparison rustc's provided `lt`/`le`/`gt`/`ge` make,
+    /// written as the `Option` equality this build already lowers for an ordered
+    /// payload. `None` for an `Ordering` whose variants this build cannot name.
+    fn ordering_answer_is(&mut self, place: &TPlace, option_ty: Ty, variant: &str, span: Span) -> Option<TExprKind> {
+        let literal = self.some_ordering(variant, span)?;
+        let read = TExpr { ty: option_ty, span, kind: TExprKind::Read { place: place.clone() } };
+        match self.comparison_call(
+            BinOp::Eq,
+            ComparisonOperand::Value(read, option_ty),
+            ComparisonOperand::Value(literal, option_ty),
+            span,
+        )? {
+            Ok((Ty::Bool, kind)) => Some(kind),
+            _ => None,
+        }
+    }
+
+    /// `Some(core::cmp::Ordering::<variant>)`: the value rustc's provided comparison
+    /// methods match the answer against. Built exactly as `partial_ordering_value`
+    /// builds its `Some`s, so the two spellings of one value cannot disagree.
+    fn some_ordering(&mut self, variant: &str, span: Span) -> Option<TExpr> {
+        let ordering_path = ["core".to_owned(), "cmp".to_owned(), "Ordering".to_owned()];
+        let ordering = self
+            .res
+            .item_path(self.store, self.module, &ordering_path, false, Namespace::Type, Span::DUMMY)
+            .ok()?;
+        let index = self.variant_index(ordering, variant)?;
+        let value = TExpr {
+            ty: Ty::Adt(ordering),
+            span,
+            kind: TExprKind::Struct { def: ordering, inst: Vec::new(), variant: Some(index), fields: Vec::new() },
+        };
+        let option_ty = Ty::Option { elem: ElemTy::Adt(ordering) };
+        Some(TExpr { ty: option_ty, span, kind: TExprKind::Some(Box::new(value)) })
     }
 
     /// The storage a reference operand names: the place a comparison reads
@@ -21506,6 +21643,25 @@ self.is_place(base)
                 return Ok(call);
             }
         }
+        // `PartialEq::ne(&a, &b)` and the four orderings beside it: the member is one
+        // rustc *provides*, so no impl row names it and the lookup below would find
+        // none — the same default the method spelling reads. The written `&` is part
+        // of the call (`ne` takes `&Self`, and a bare value is the argument error the
+        // ordinary path reports), and an impl that wrote neither of the trait's shapes
+        // keeps the E0277 that follows.
+        if matches!(item, "ne" | "lt" | "le" | "gt" | "ge") && rest.len() == 1 {
+            if let ExprKind::Ref { inner, mutable: false } = &receiver_arg.kind {
+                let wrote = |member: &str| self.res.impl_method_in(self.store, subject, trait_def, member).is_some();
+                let owing = builtin_trait_required(&trait_name).iter().any(|member| wrote(member))
+                    || builtin_trait_alternatives(&trait_name)
+                        .is_some_and(|sets| sets.iter().copied().flatten().any(|member| wrote(member)));
+                if owing {
+                    if let Some(call) = self.provided_comparison_method(inner, item, &rest[0], span)? {
+                        return Ok(call);
+                    }
+                }
+            }
+        }
         // The impl first: a written `impl Trait for T` is the lowering the rest of
         // the checker already knows — a declared iterator's `next` is the chain's
         // own call and not a method row — and only a shape this build answers
@@ -24636,6 +24792,224 @@ self.is_place(base)
         Ok(Some(TExpr { ty, span, kind }))
     }
 
+    /// `a.ne(&b)`, `a.lt(&b)`, `a.le(&b)`, `a.gt(&b)` and `a.ge(&b)` for a type whose
+    /// impl left the method to the trait: rustc's provided bodies, each of which is
+    /// the operator this build already lowers for that pair — `ne` is `a != b`,
+    /// `lt` is `a < b`. So the call cannot disagree with the operator, and an
+    /// unordered pair answers what the operator answers rather than `false` here and
+    /// `false` there for two different reasons.
+    ///
+    /// `None` when the receiver's impl wrote the method itself (the ordinary lookup
+    /// runs and finds it), when it wrote neither, or when the pair is not a shape
+    /// this build compares — the operator's own refusal is then the true answer.
+    fn provided_comparison_method(
+        &mut self,
+        receiver: &ExprTree,
+        name: &str,
+        argument: &ExprTree,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let (trait_name, required) = match name {
+            "ne" => ("PartialEq", "eq"),
+            _ => ("PartialOrd", "partial_cmp"),
+        };
+        let Some(subject) =
+            self.probe_rolled_back(|c| c.check_expr(receiver, None).ok().map(|left| c.representative(left.ty)))
+        else {
+            return Ok(None);
+        };
+        let Some(trait_def) = self.res.builtin_trait_def(trait_name) else { return Ok(None) };
+        // A method the impl wrote itself is the ordinary lookup's, and it wins.
+        if self.res.impl_method_for_operand(subject, trait_def, name, subject).is_some() {
+            return Ok(None);
+        }
+        // A type the crate declares is answered only where its impl wrote the method
+        // rustc *requires*: a type with no impl at all is rustc's E0599, and the
+        // operator's E0277 would be a different, louder sentence about a program that
+        // is missing the impl rather than missing a default.
+        let declared = matches!(subject, Ty::Adt(_) | Ty::App(_));
+        if declared && self.res.impl_method_for_operand(subject, trait_def, required, subject).is_none() {
+            return Ok(None);
+        }
+        let mark = self.diags.checkpoint();
+        let Some(left) = self.comparison_operand_of(receiver) else {
+            self.diags.rewind(mark);
+            return Ok(None);
+        };
+        // Every one of the five declares `&Rhs`, so a written `&` is the reference
+        // the method takes and is read through: `a.ne(&b)` compares `a` with `b`.
+        let inner = match &argument.kind {
+            ExprKind::Ref { inner, mutable: false } => inner.as_ref(),
+            _ => argument,
+        };
+        let Some(right) = self.comparison_operand_of(inner) else {
+            self.diags.rewind(mark);
+            return Ok(None);
+        };
+        let op = match name {
+            "ne" => BinOp::Ne,
+            "lt" => BinOp::Lt,
+            "le" => BinOp::Le,
+            "gt" => BinOp::Gt,
+            _ => BinOp::Ge,
+        };
+        // A scalar has no impl at all, and rustc still provides the ordering members even
+        // though no row names them: `1u8.lt(&2)` is `1u8 < 2`, the instruction the
+        // operator already lowers. `ne` is the equality's and #1661's builtin route
+        // answers it before this; the four orderings have no such route, so they are the
+        // operator's own shape here. `ne` still gets the negated-equality form, which is
+        // the shape the impl path builds and the one this build is certain to lower.
+        if let ty @ (Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char) = self.representative(subject) {
+            let (l, r) = (left.value(ty, span), right.value(ty, span));
+            let kind = match op {
+                BinOp::Ne => TExprKind::Binary(
+                    BinOp::Eq,
+                    Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(l), Box::new(r)) }),
+                    Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) }),
+                ),
+                _ => TExprKind::Binary(op, Box::new(l), Box::new(r)),
+            };
+            return Ok(Some(TExpr { ty: Ty::Bool, span, kind }));
+        }
+        match self.comparison_call(op, left, right, span) {
+            Some(Ok((ty, kind))) => Ok(Some(TExpr { ty, span, kind })),
+            // The pair is a type the crate declares and the operator refused it: the
+            // refusal names the missing impl, which is the true answer here too.
+            Some(Err(())) if declared => Err(()),
+            // A builtin shape whose operator has no answer: the ordinary lookup's
+            // E0599 is what rustc reports for the method, so nothing is emitted here.
+            _ => {
+                self.diags.rewind(mark);
+                Ok(None)
+            }
+        }
+    }
+
+    /// `a.min(b)`, `a.max(b)` and `a.clamp(min, max)` for a type whose `impl Ord`
+    /// wrote `cmp` and left the three members rustc provides to the trait — the
+    /// blank `E0599` this answers.
+    ///
+    /// Each body is rustc's own: `min` is `if other < self { other } else { self }`,
+    /// `max` the same with `>`, and `clamp` asserts `min <= max` first and then asks
+    /// the two comparisons in that order. All three take `self` and the others **by
+    /// value**, which is what the declarations say, so the values are bound into
+    /// slots the condition borrows and one branch of each `if` moves out of.
+    ///
+    /// `None` when the impl wrote the member itself (the ordinary lookup finds it),
+    /// wrote no `cmp`, or the receiver is not a type this build compares by impl.
+    fn provided_ord_method(
+        &mut self,
+        receiver: &ExprTree,
+        name: &str,
+        args: &[ExprTree],
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let wanted = match name {
+            "min" | "max" => 1,
+            "clamp" => 2,
+            _ => return Ok(None),
+        };
+        if args.len() != wanted {
+            return Ok(None);
+        }
+        let Some(subject) =
+            self.probe_rolled_back(|c| c.check_expr(receiver, None).ok().map(|left| c.representative(left.ty)))
+        else {
+            return Ok(None);
+        };
+        if !matches!(subject, Ty::Adt(_) | Ty::App(_)) {
+            return Ok(None);
+        }
+        let Some(ord) = self.res.builtin_trait_def("Ord") else { return Ok(None) };
+        if self.res.impl_method_for_operand(subject, ord, name, subject).is_some()
+            || self.res.impl_method_for_operand(subject, ord, "cmp", subject).is_none()
+        {
+            return Ok(None);
+        }
+        let mark = self.diags.checkpoint();
+        let mut stmts = Vec::new();
+        let mut places = Vec::new();
+        let mut taken = subject;
+        for expr in std::iter::once(receiver).chain(args.iter()) {
+            let Some(value) = self.check_expr(expr, None).ok() else {
+                self.diags.rewind(mark);
+                return Ok(None);
+            };
+            taken = self.representative(value.ty);
+            places.push(self.materialise_operand(ComparisonOperand::Value(value, taken), taken, span, &mut stmts));
+        }
+        let compare = |this: &mut Self, op: BinOp, left: usize, right: usize| match this.comparison_call(
+            op,
+            ComparisonOperand::Place(places[left].clone(), taken),
+            ComparisonOperand::Place(places[right].clone(), taken),
+            span,
+        ) {
+            Some(Ok((Ty::Bool, kind))) => Some(kind),
+            _ => None,
+        };
+        let take = |slot: usize| TExpr { ty: taken, span, kind: TExprKind::Move { place: places[slot].clone() } };
+        let branch = |kind: TExprKind| TBlock { stmts: Vec::new(), tail: Some(Box::new(TExpr { ty: taken, span, kind })), ty: taken, diverges: false };
+        let cond = |kind: TExprKind| TExpr { ty: Ty::Bool, span, kind };
+        let kind = match name {
+            "min" | "max" => {
+                let op = match name == "min" {
+                    true => BinOp::Lt,
+                    false => BinOp::Gt,
+                };
+                let Some(other_below) = compare(self, op, 1, 0) else {
+                    self.diags.rewind(mark);
+                    return Ok(None);
+                };
+                TExprKind::If {
+                    cond: Box::new(cond(other_below)),
+                    then: branch(take(1).kind),
+                    otherwise: Some(Box::new(take(0))),
+                }
+            }
+            _ => {
+                // `assert!(min <= max)`: a pair `clamp` cannot order is a panic in
+                // rustc, and the sentence is the one `assert!` writes.
+                let (Some(within), Some(below), Some(above)) =
+                    (compare(self, BinOp::Le, 1, 2), compare(self, BinOp::Lt, 0, 1), compare(self, BinOp::Gt, 0, 2))
+                else {
+                    self.diags.rewind(mark);
+                    return Ok(None);
+                };
+                let over = TExprKind::If {
+                    cond: Box::new(cond(above)),
+                    then: branch(take(2).kind),
+                    otherwise: Some(Box::new(take(0))),
+                };
+                let inside = TExprKind::If { cond: Box::new(cond(below)), then: branch(take(1).kind), otherwise: Some(Box::new(TExpr { ty: taken, span, kind: over })) };
+                TExprKind::If {
+                    cond: Box::new(cond(within)),
+                    then: branch(inside),
+                    otherwise: Some(Box::new(TExpr {
+                        ty: Ty::Never,
+                        span,
+                        kind: TExprKind::Panic { message: "assertion failed: min <= max".to_owned() },
+                    })),
+                }
+            }
+        };
+        let answer = self.in_operand_slots(stmts, TExpr { ty: taken, span, kind }, span);
+        Ok(Some(TExpr { ty: taken, span, kind: answer.kind }))
+    }
+
+    /// The operand a comparison of this expression would read: a place for a place
+    /// (so the comparison borrows rather than moves what it looks at), and the value
+    /// of anything else. `None` when the expression is neither, which leaves the
+    /// caller's own diagnostic to answer.
+    fn comparison_operand_of(&mut self, expr: &ExprTree) -> Option<ComparisonOperand> {
+        match self.is_place(expr) {
+            true => match self.check_place(expr) {
+                Ok((place, ty)) => Some(ComparisonOperand::Place(place, ty)),
+                Err(()) => None,
+            },
+            false => self.check_expr(expr, None).ok().map(|value| ComparisonOperand::Value(value.clone(), value.ty)),
+        }
+    }
+
     fn check_method_call(
         &mut self,
         receiver: &ExprTree,
@@ -24735,6 +25109,27 @@ self.is_place(base)
                 if let Some(call) = self.builtin_eq_call(name, receiver, receiver_ty, &args[0], span)? {
                     return Ok(call);
                 }
+            }
+        }
+        // The comparison methods rustc's traits *provide* from the one an impl must
+        // write — `ne` from `eq`, and `lt`/`le`/`gt`/`ge` from `partial_cmp`. This
+        // build's builtin trait rows declare the required method and carry no
+        // bodies, so a type whose `impl PartialEq` states `eq` alone had no `ne` at
+        // all (`E0599`, which is a false sentence about a program rustc compiles).
+        // Each answer is the operator the provided body asks, so the method and the
+        // operator cannot disagree about the pair.
+        if matches!(name, "ne" | "lt" | "le" | "gt" | "ge") && args.len() == 1 && type_args.is_empty() {
+            if let Some(call) = self.provided_comparison_method(receiver, name, &args[0], span)? {
+                return Ok(call);
+            }
+        }
+        // `Ord`'s provided members from the `cmp` an impl must write: `min`, `max`
+        // and `clamp`, each answered by rustc's own body. A primitive's three are
+        // the builtin table's; a type the crate declares has no row for them at all,
+        // which is the `E0599` this answers.
+        if matches!(name, "min" | "max" | "clamp") && type_args.is_empty() {
+            if let Some(call) = self.provided_ord_method(receiver, name, args, span)? {
+                return Ok(call);
             }
         }
         // `len()` on an array or a slice is built in: the length is the array's
