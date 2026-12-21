@@ -1036,6 +1036,12 @@ pub enum TExprKind {
     /// taken eagerly (the loser is released), which is the whole difference from
     /// `or_else`'s closure.
     OptionOr { this: Box<TExpr>, other: Box<TExpr> },
+    /// `cond.then_some(v)`: `Some(v)` when the condition holds, `None` otherwise.
+    /// `v` is an argument and so a *value* taken at the call — its side effects
+    /// happen either way — and the payload's type is the argument's own, which is
+    /// what makes `true.then_some(5)` an `Option<_>` whose element the argument
+    /// decides.
+    BoolThenSome { cond: Box<TExpr>, value: Box<TExpr> },
     /// `o.ok_or(e)`: `Ok(payload)` where there is a payload, else `Err(e)`.
     OptionOkOr { option: Box<TExpr>, err: Box<TExpr> },
     /// `o.ok_or_else(f)`: `Ok(payload)` where there is a payload, else
@@ -3644,6 +3650,7 @@ fn shift_expr(expr: &mut TExpr) {
         }
         TExprKind::OptionAndThen { option, f } => { shift_expr(option); shift_expr(f); }
         TExprKind::OptionOr { this, other } => { shift_expr(this); shift_expr(other); }
+        TExprKind::BoolThenSome { cond, value } => { shift_expr(cond); shift_expr(value); }
         TExprKind::OptionOkOr { option, err } => { shift_expr(option); shift_expr(err); }
         TExprKind::OptionOkOrElse { option, closure } => { shift_expr(option); shift_expr(closure); }
         TExprKind::ResultAndThen { value, f } | TExprKind::ResultUnwrapOrElse { value, f } => {
@@ -25390,6 +25397,17 @@ self.is_place(base)
                 return Ok(call);
             }
         }
+        // `cond.then_some(v)`: rustc's `bool::then_some<T>(self, t: T) -> Option<T>`,
+        // `then`'s eager sibling — a `bool` declares it in inherent position, so no
+        // trait lookup names it and no impl row here carries it. `v` is an argument
+        // and therefore a value taken at the call whether or not the condition holds.
+        // clap_builder's `ValueRange::num_values` is
+        // `self.is_fixed().then_some(self.start_inclusive)` (`range.rs:116`).
+        if name == "then_some" && args.len() == 1 && type_args.is_empty() {
+            if let Some(call) = self.bool_then_some_call(receiver, &args[0], span, expected)? {
+                return Ok(call);
+            }
+        }
         // `ptr.add(n)` / `ptr.offset(n)` / `ptr.wrapping_add(n)`: inherent raw
         // pointer arithmetic, no trait declares it. `add` takes a `usize`,
         // `offset` an `isize`; both answer the pointer `n` elements on.
@@ -36244,6 +36262,56 @@ self.is_place(base)
         };
         let ty = self.expect(span, to, expected)?;
         Ok(Some(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(value), to } }))
+    }
+
+    /// `cond.then_some(v)` where the receiver is a `bool`: `Some(v)` under the
+    /// condition, `None` without it. `None` when the receiver is any other type, so
+    /// a crate's own `then_some` reaches the ordinary impl lookup untouched.
+    ///
+    /// The payload is the argument's type, which is the inference shape rustc gives
+    /// the call: `let v: Option<u8> = true.then_some(5)` reads the `5` as the `u8`
+    /// the answer's element names, and an answer nothing hints takes the argument's
+    /// own type.
+    fn bool_then_some_call(
+        &mut self,
+        receiver: &ExprTree,
+        arg: &ExprTree,
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Result<Option<TExpr>, ()> {
+        let is_bool = self.probe_rolled_back(|c| {
+            c.check_borrowed(receiver, None).ok().map(|cond| c.representative(cond.ty) == Ty::Bool)
+        });
+        if is_bool != Some(true) {
+            return Ok(None);
+        }
+        let hint = match expected.map(|ty| self.representative(ty)) {
+            Some(Ty::Option { elem }) => Some(elem.ty(self.store)),
+            Some(Ty::OptRef { elem, mutable, raw }) => Some(Ty::optref_payload(elem, mutable, raw)),
+            _ => None,
+        };
+        let cond = self.check_expr(receiver, Some(Ty::Bool))?;
+        let value = self.check_expr_temp_ok(arg, hint)?;
+        let ty = match self.representative(value.ty) {
+            Ty::Ref { def, mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable, raw: false },
+            Ty::PrimRef { elem, mutable } => Ty::OptRef { elem, mutable, raw: false },
+            Ty::RawPtr { elem, mutable } => Ty::OptRef { elem, mutable, raw: true },
+            other => match ElemTy::of(self.store, other) {
+                Some(elem) => Ty::Option { elem },
+                None => {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "`then_some` whose argument is `{}` (this build has no `Option` of that payload)",
+                            self.shown(other)
+                        ),
+                    );
+                    return Err(());
+                }
+            },
+        };
+        Ok(Some(TExpr { ty, span, kind: TExprKind::BoolThenSome { cond: Box::new(cond), value: Box::new(value) } }))
     }
 
     fn sequence_len_call(&mut self, receiver_expr: TExpr, name: &str, span: Span) -> Option<TExpr> {
@@ -55998,6 +56066,7 @@ impl Finalize<'_> {
             }
             TExprKind::OptionAndThen { option, f } => { self.expr(option, false); self.expr(f, false); }
             TExprKind::OptionOr { this, other } => { self.expr(this, false); self.expr(other, false); }
+            TExprKind::BoolThenSome { cond, value } => { self.expr(cond, false); self.expr(value, false); }
             TExprKind::OptionOkOr { option, err } => { self.expr(option, false); self.expr(err, false); }
             TExprKind::OptionOkOrElse { option, closure } => { self.expr(option, false); self.expr(closure, false); }
             TExprKind::ResultAndThen { value, f } | TExprKind::ResultUnwrapOrElse { value, f } => {

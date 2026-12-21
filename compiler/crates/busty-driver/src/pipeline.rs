@@ -1856,6 +1856,71 @@ Result::Ok(())
 }
 }"#;
 
+/// `impl Display for` the scalars, which rustc's core writes one width at a time and
+/// this build had only for the text types.
+///
+/// A `Display` body in the ecosystem forwards to its field's own: clap_builder's
+/// `impl std::fmt::Display for ValueRange` is `self.start_inclusive.fmt(f)` and
+/// `"..".fmt(f)` (`src/builder/range.rs:194`), and with no row for the integer the
+/// call was `E0599 no method named fmt found for usize` — the trait is in scope
+/// there through the impl header the body is written in, so the row was the only
+/// thing missing. `str`, `String` and the error types already carry theirs.
+///
+/// Each body is the leaf `{}` of that scalar already prints through
+/// (`write_int`/`write_uint`/`write_float`/`write_bool`), which is what makes the
+/// bytes an impl writes the bytes a format string writes. The widths are the eleven
+/// `debug_int!`/`debug_uint!` cover: `Display for i128`/`u128` needs a leaf that
+/// prints a value wider than the one `write_int` takes, and `Debug` has the same gap.
+///
+/// Spliced only for a crate that names `Display`: a body reaches these rows by
+/// writing `impl … Display for …`, and no crate writes that header without the word.
+const CORE_DISPLAY_IMPLS: &str = r#"
+macro_rules! display_int {
+($($ty:ident),*) => {
+$(
+impl Display for $ty {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_int(*self as i64);
+Result::Ok(())
+}
+}
+)*
+};
+}
+macro_rules! display_uint {
+($($ty:ident),*) => {
+$(
+impl Display for $ty {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_uint(*self as u64);
+Result::Ok(())
+}
+}
+)*
+};
+}
+display_int!(i8, i16, i32, i64, isize);
+display_uint!(u8, u16, u32, u64, usize);
+impl Display for bool {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_bool(*self);
+Result::Ok(())
+}
+}
+impl Display for f32 {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_float(*self as f64);
+Result::Ok(())
+}
+}
+impl Display for f64 {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_float(*self);
+Result::Ok(())
+}
+}
+"#;
+
 /// `core::fmt`'s four radix traits — `Octal`, `LowerHex`, `UpperHex`, `Binary` —
 /// and rustc's rows for the twelve integer widths.
 ///
@@ -5307,6 +5372,9 @@ pub(crate) struct Floor {
     pub marker: bool,
     /// The scalar `Debug` impls, which are reached from a format string and not a name.
     pub debug_format: bool,
+    /// The scalar `Display` impls, which a `Display` body reaches by forwarding
+    /// (`self.0.fmt(f)`) and no format string does: `{}` of a number is a leaf.
+    pub display_rows: bool,
     /// `core::fmt`'s four radix traits and the integer rows for them, which a
     /// crate reaches only by naming one: a `{:x}` of an integer is a leaf, so
     /// nothing but `impl LowerHex for …`, a `T: Octal` bound or
@@ -5391,6 +5459,7 @@ impl Floor {
             hint: true,
             marker: true,
             debug_format: true,
+            display_rows: true,
             radix: true,
             box_rows: true,
             proc_macro: true,
@@ -5437,6 +5506,7 @@ fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
         ("hint", CORE_HINT, wants.hint),
         ("marker", CORE_MARKER, wants.marker),
         ("debug", CORE_DEBUG_IMPLS, wants.builders || wants.debug_format),
+        ("display", CORE_DISPLAY_IMPLS, wants.display_rows),
         ("radix_impls", CORE_RADIX_IMPLS, wants.radix),
         ("box_rows", CORE_BOX_ROWS, wants.box_rows),
         ("iter_adaptors", CORE_ITER_ADAPTORS, wants.iter_adaptors),
@@ -5495,6 +5565,7 @@ fn splice_floor(wants: Floor) -> String {
             + stripped(CORE_PRELUDE_AFTER_CASEMAP)
             + if wants.builders { stripped(CORE_FMT_BUILDERS) } else { 0 }
             + if wants.builders || wants.debug_format { stripped(CORE_DEBUG_IMPLS) } else { 0 }
+            + if wants.display_rows { stripped(CORE_DISPLAY_IMPLS) } else { 0 }
             + if wants.radix { stripped(CORE_RADIX_IMPLS) } else { 0 }
             + stripped(CORE_PRELUDE_AFTER_FMT)
             + if wants.box_rows { stripped(CORE_BOX_ROWS) } else { 0 }
@@ -5573,6 +5644,11 @@ fn splice_floor(wants: Floor) -> String {
     // builders' decision and the placeholder scan together.
     if wants.builders || wants.debug_format {
         crate::prelude::push_without_comment_lines(&mut text, CORE_DEBUG_IMPLS);
+    }
+    // The scalar `Display` impls are named and never reached from a format string:
+    // `{}` of a number is a leaf, so only a body that forwards to them parses them.
+    if wants.display_rows {
+        crate::prelude::push_without_comment_lines(&mut text, CORE_DISPLAY_IMPLS);
     }
     // The radix rows are named and never reached from a format string, so they
     // follow the crate's own words alone.
@@ -7275,6 +7351,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     hint: crate::prelude::names_hint(texts.clone()),
                     marker: crate::prelude::names_marker(texts.clone()),
                     debug_format: crate::prelude::names_debug_format(texts.clone()),
+                    display_rows: crate::prelude::names_display(texts.clone()),
                     radix: crate::prelude::names_radix(texts.clone()),
                     box_rows: crate::prelude::names_boxed(texts.clone()),
                     vec_into_iter: crate::prelude::names_vec_into_iter(texts.clone()),
@@ -14543,6 +14620,32 @@ mod tests {
     /// other part holds it at that pre-split default instead of restating it.
     fn alloc_surface() -> Floor {
         Floor { alloc_crate: true, ..Floor::default() }
+    }
+
+    /// The scalar `Display` impls are spliced for a crate that names `Display`, and
+    /// only for one: `{}` of a number is a leaf, so the rows exist for a body that
+    /// *forwards* to them and a crate with no `impl Display` never reaches them.
+    ///
+    /// The text rows are not this fragment's to lose — `Display for str` and the
+    /// error types live in the always-spliced floor — so the elided arm has to keep
+    /// them, which is the half of the cut that would break a present-day crate.
+    #[test]
+    fn the_scalar_display_impls_are_spliced_only_when_a_crate_names_display() {
+        let with = core_prelude(Floor { display_rows: true, ..alloc_surface() });
+        let without = core_prelude(alloc_surface());
+        for row in ["macro_rules! display_int {", "macro_rules! display_uint {", "impl Display for bool {"] {
+            assert!(with.contains(row), "the demanded floor lacks `{row}`");
+            assert!(!without.contains(row), "the elided floor still carries `{row}`");
+        }
+        for kept in ["impl Display for str {", "pub trait Display {"] {
+            assert!(without.contains(kept), "the elided floor lost `{kept}`");
+        }
+        // The word is read out of code and not prose: a comment that names the trait
+        // asks for nothing, and an `impl Display` header is what asks for the rows.
+        assert!(crate::prelude::names_display(std::iter::once("impl Display for V {\n")));
+        assert!(crate::prelude::names_display(std::iter::once("fn f<T: std::fmt::Display>(t: T) {}\n")));
+        assert!(!crate::prelude::names_display(std::iter::once("// Display is a trait\nfn f() {}\n")));
+        assert!(!crate::prelude::names_display(std::iter::once("fn f() {}\n")));
     }
 
     /// The self-check that a crate's own bodies all reached codegen, **and** the
