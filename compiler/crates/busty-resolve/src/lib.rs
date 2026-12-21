@@ -6112,6 +6112,18 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // item `IntoIterator` does: the element, by value.
             let is_into_iter = self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator");
             let is_iter = self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator");
+            // `<Vec<T> as IntoIterator>::IntoIter` is the owned walk the same
+            // sequence's `into_iter()` answers — one def instantiated at the
+            // element, so the written type and the call's type are the same type.
+            // Answered here because rustc's `impl<T> IntoIterator for Vec<T>` is a
+            // prelude row this build has none of: without it the projection has no
+            // binding and every use of the written type refuses `E0277` about a
+            // bound that holds.
+            if is_into_iter && name == "IntoIter" {
+                if let Some(walk) = self.sequence_into_iter_walk(store, self_ty) {
+                    return vec![walk];
+                }
+            }
             if (is_into_iter || is_iter) && name == "Item" {
                 if let Some(item) = self.builtin_iter_item(self_ty) {
                     return vec![item];
@@ -6181,6 +6193,24 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             }
         }
         out
+    }
+
+    /// The type a sequence's `IntoIterator::IntoIter` binds: `alloc::vec::IntoIter<T>`
+    /// for the shapes this build walks by value (a `Vec` and the sequence a chain
+    /// materialised, which is the vector it collected into), where `T` is the
+    /// element. Exactly the def [`busty_typeck`]'s `v.into_iter()` constructs, so a
+    /// binding written as the projection and a call's own type unify.
+    ///
+    /// `None` for every other subject, including an array, whose `IntoIter` is
+    /// `core::array::IntoIter<T, N>` — a type this build does not declare, so the
+    /// projection over an array keeps refusing rather than being told a wrong type.
+    fn sequence_into_iter_walk(&mut self, store: &mut Store, self_ty: Ty) -> Option<Ty> {
+        let walk = self.builtins.vec_into_iter?;
+        let elem = match self_ty {
+            Ty::Vec { elem } | Ty::ChainSeq { elem } => elem.ty(store),
+            _ => return None,
+        };
+        Some(Ty::Adt(self.instantiate(store, walk, &[elem])?))
     }
 
     /// Whether this trait is the floor's `IntoIterator`, whose impls the `for` lowering
