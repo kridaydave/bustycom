@@ -276,3 +276,4 @@ mem_take_of_struct.rs	E0277	`Counter: Default` is not satisfied
 max_of_unordered.rs	E0277	the trait bound
 from_impl_ambiguous_by_argument.rs	E0283	names more than one impl
 retain_shared_write.rs	E0596	as it is behind a `&` reference
+exclusive_borrow_under_a_second_reference.rs	E0499	cannot borrow `m` as mutable more than once at a time

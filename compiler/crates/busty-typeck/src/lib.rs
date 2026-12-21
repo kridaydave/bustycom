@@ -200,7 +200,7 @@ const UNIMPLEMENTED_OPTION_METHODS: [&str; 10] = [
     "inspect",
 ];
 
-const UNIMPLEMENTED_VEC_METHODS: [&str; 5] = [
+const UNIMPLEMENTED_VEC_METHODS: [&str; 6] = [
     "get_mut",
     "as_mut_slice",
     "sort_by",
@@ -210,6 +210,9 @@ const UNIMPLEMENTED_VEC_METHODS: [&str; 5] = [
     // transfer of ownership. It is a unit of its own; a `Box<[T]>` here is built
     // from a borrowed slice.
     "into_boxed_slice",
+    // `last_mut` is `[T]`'s `&mut` tail read, reached through a `Vec`'s deref; the
+    // distance tree's `clap_builder` calls it on its `Vec` of matched values.
+    "last_mut",
     // Of the names that are `[T]`'s own, `get`, `first`, `last`, `as_slice` and
     // `to_vec` are answered on the sequence path and are absent here on purpose:
     // they reach a `Vec` through that same call.
@@ -277,6 +280,24 @@ const UNIMPLEMENTED_SLICE_METHODS: [&str; 14] = [
     "starts_with",
     "ends_with",
     "reverse",
+];
+
+/// `str`/`String` methods rustc has and this build does not. A call is `BUSTY002`,
+/// "this build does not implement it", which a build system reads as a gap. The
+/// alternative — `E0599`, "no method named … found" — is a false statement about a
+/// method that *does* exist in Rust, and sends a person looking for a typo in a
+/// program that has none. `to_lowercase`/`to_uppercase` are here because rustc's
+/// answer is a **Unicode** case mapping (a `CaseMap` table, multi-scalar expansions
+/// like `ß`→`SS` included) and this build has no such table; an ASCII-only answer
+/// would compile and print the wrong bytes, which is worse than a refusal.
+const UNIMPLEMENTED_STR_METHODS: [&str; 7] = [
+    "to_lowercase",
+    "to_uppercase",
+    "split_once",
+    "split_inclusive",
+    "eq_ignore_ascii_case",
+    "trim_start_matches",
+    "trim_end_matches",
 ];
 
 /// A trait one of a body's own type parameters had to satisfy, where the
@@ -407,6 +428,27 @@ struct SharedBorrow {
     place: TPlace,
     scope: usize,
     holder: Option<LocalId>,
+}
+
+/// An exclusive borrow of a place, recorded with the binding that holds it and the
+/// statement that wrote it. Two of them over one place whose lives meet are rustc's
+/// E0499, "cannot borrow `m` as mutable more than once at a time"; the one that is
+/// written second is the one it names.
+///
+/// The life is the holder's last read, exactly as for a shared borrow, and a borrow
+/// no binding holds — `f(&mut m)` — lives for its statement. `let d = &mut m; let e =
+/// &mut m;` with no later read of `d` is a program rustc runs, so the pair is decided
+/// after the body is walked, in [`Checker::conflicting_mutable_borrows`].
+#[derive(Clone)]
+struct MutBorrow {
+    place: TPlace,
+    scope: usize,
+    /// How the place reads in a diagnostic: `m`, `p.v`.
+    text: String,
+    holder: Option<LocalId>,
+    /// Which statement wrote the borrow, which is the life of one no binding holds.
+    statement: usize,
+    span: Span,
 }
 
 /// A write to a place a live shared borrow covered, held until the borrowing
@@ -5201,6 +5243,10 @@ struct Checker<'a> {
     /// a write asks which, since `let r = &v; v.push(1);` is E0502 for a shared
     /// borrow and E0499 for an exclusive one.
     shared_borrows: Vec<SharedBorrow>,
+    /// The *exclusive* borrows, in the form a second one asks about: the same two
+    /// questions as `shared_borrows`, and one more — which statement took it, since
+    /// a `&mut` handed to a call lives only for that statement.
+    mut_borrows: Vec<MutBorrow>,
     /// A write that a live shared borrow covered, waiting for that borrow's last
     /// use. rustc's conflict is decided on the borrow's *region*, which runs from
     /// the borrow to its last use, and this build checks a body in source order —
@@ -5859,6 +5905,10 @@ pub fn check_body(
     // Two `&mut` borrows of one element place need the last read of the binding that
     // holds the first, so the question is asked once the whole body has been walked.
     checker.conflicting_element_borrows();
+    // And two exclusive borrows of one place: the same question one level up, and
+    // the one `&&mut m` reached — the borrow of the place sits under a borrow of a
+    // reference value, and only the pair check sees the two loans together.
+    checker.conflicting_mutable_borrows();
     if checker.diags.has_errors() {
         return None;
     }
@@ -6222,6 +6272,7 @@ impl<'a> Checker<'a> {
             pattern_scrutinee: PatternScrutinee::Write,
             frozen_roots: Vec::new(),
             shared_borrows: Vec::new(),
+            mut_borrows: Vec::new(),
             pending_writes: Vec::new(),
             in_probe: 0,
             borrows: Vec::new(),
@@ -9429,7 +9480,18 @@ impl<'a> Checker<'a> {
         self.stmt_borrows.push((place.clone(), mutable, self.frame));
         let scope = *self.scopes.last().unwrap_or(&0);
         self.borrows.push((place.clone(), scope));
-        if !mutable {
+        if mutable {
+            // An element borrow is decided by `conflicting_element_borrows`, which
+            // names the place `arr[_]`; a second exclusive borrow of the container
+            // is the same conflict, so the two lists do not both record it.
+            // One expression is walked more than once while a call's receiver or an
+            // argument is settled; the second visit is the same borrow, not a second
+            // one, exactly as the element borrows are told apart.
+            if element_of.is_none() && !self.mut_borrows.iter().any(|seen| seen.span == span && seen.place.local == place.local) {
+                let text = self.borrow_place_text(&place);
+                self.mut_borrows.push(MutBorrow { place, scope, text, holder: None, statement: self.statement, span });
+            }
+        } else {
             self.shared_borrows.push(SharedBorrow { place, scope, holder: None });
         }
         Ok(())
@@ -9438,14 +9500,28 @@ impl<'a> Checker<'a> {
     /// The binding a `let` has just taken the borrow with, if its initialiser is
     /// one: the borrows recorded since `mark` are this binding's, and the first
     /// read of it is what says the borrow outlived a write made in between.
-    fn bind_borrow_holder(&mut self, stmt: &TStmt, mark: usize, elements: usize) {
+    fn bind_borrow_holder(&mut self, written: &StmtTree, stmt: &TStmt, mark: usize, muts: usize, elements: usize) {
         let TStmt::Let { local, init: Some(init) } = stmt else { return };
         // `&v` and `&v[i]` are the two shapes a binding holds: the second is an
         // `IndexRef`, whose base is the place `note_borrow_of` recorded.
-        if !matches!(init.kind, TExprKind::Borrow { .. } | TExprKind::IndexRef { .. }) {
+        //
+        // The written initialiser is asked as well, and it is what answers `&&v`:
+        // a borrow of a reference value is narrowed to a slot the statement owns,
+        // so the binding it initialises holds a `Borrow` of that slot and the borrow
+        // of the *place* is one level down, recorded before the narrowing. Reading
+        // only the narrowed shape leaves that borrow holderless, which is the same
+        // as saying no binding outlives it — `let d = &&m; m = 1;` and `let d =
+        // &&mut m; let e = &mut m;` both escaped that way.
+        let written_borrow = matches!(written.form, StmtForm::Let(ref written) if matches!(written.init.as_ref().map(|init| &init.kind), Some(ExprKind::Ref { .. })));
+        if !written_borrow && !matches!(init.kind, TExprKind::Borrow { .. } | TExprKind::IndexRef { .. }) {
             return;
         }
         for borrow in &mut self.shared_borrows[mark..] {
+            if borrow.holder.is_none() {
+                borrow.holder = Some(*local);
+            }
+        }
+        for borrow in &mut self.mut_borrows[muts..] {
             if borrow.holder.is_none() {
                 borrow.holder = Some(*local);
             }
@@ -9500,6 +9576,39 @@ impl<'a> Checker<'a> {
             }
             let live = self.element_borrows[..later].iter().any(|first| {
                 if first.span == second.span || !places_overlap(&first.base, &second.base) {
+                    return false;
+                }
+                match first.holder {
+                    Some(holder) => self.last_read.get(holder as usize).copied().unwrap_or(0) >= second.span.lo,
+                    None => first.statement == second.statement,
+                }
+            });
+            if !live {
+                continue;
+            }
+            reported.push(second.span);
+            let message = format!("cannot borrow `{}` as mutable more than once at a time", second.text);
+            self.diags.error(Code::BORROW_TWICE, second.span, message);
+        }
+    }
+
+    /// Refuse the second of two exclusive borrows of one place whose lives meet:
+    /// rustc's `E0499`. Two `&mut m` in one body are two loans of one place, and the
+    /// first is alive until the last read of the binding that holds it — the same
+    /// region rule `conflicting_element_borrows` applies to an element, and the one
+    /// that separates `let d = &mut m; *d = 1; let e = &mut m; *e = 2;` (legal once
+    /// nothing reads `d` again) from the same pair with the read last. A borrow
+    /// handed straight to a call is alive for its statement, so `f(&mut m, &mut m)`
+    /// is refused by the same-statement rule the shared borrows already use.
+    fn conflicting_mutable_borrows(&mut self) {
+        let mut reported: Vec<Span> = Vec::new();
+        for later in 0..self.mut_borrows.len() {
+            let second = self.mut_borrows[later].clone();
+            if reported.contains(&second.span) {
+                continue;
+            }
+            let live = self.mut_borrows[..later].iter().any(|first| {
+                if first.span == second.span || !places_overlap(&first.place, &second.place) {
                     return false;
                 }
                 match first.holder {
@@ -11304,6 +11413,7 @@ self.is_place(base)
                 continue;
             }
             let borrows_before = self.shared_borrows.len();
+            let muts_before = self.mut_borrows.len();
             let elements_before = self.element_borrows.len();
             let checked = match self.check_stmt(stmt) {
                 Ok(checked) => checked,
@@ -11314,7 +11424,7 @@ self.is_place(base)
                     return Err(());
                 }
             };
-            self.bind_borrow_holder(&checked, borrows_before, elements_before);
+            self.bind_borrow_holder(stmt, &checked, borrows_before, muts_before, elements_before);
             if self.stmt_diverges(&checked) {
                 diverged = true;
             }
@@ -26030,6 +26140,27 @@ self.is_place(base)
                 refusal(self.diags, span, &format!("a `Command` method this build does not implement (`{name}`)"));
                 return Err(());
             }
+            // A `str`/`String` method rustc has and this build does not, named as a
+            // gap rather than as a missing method — a program's own method of the
+            // same name on a type that is not `str`/`String` never reaches this arm.
+            // `to_lowercase`/`to_uppercase` say *why*: their answer is Unicode case
+            // mapping, which this build has no table for.
+            _ if UNIMPLEMENTED_STR_METHODS.contains(&name)
+                && matches!(self.representative(base_ty), Ty::String | Ty::Str | Ty::StrMut)
+                && !self.declared_method_named(base_ty, name) =>
+            {
+                match name {
+                    // The refusal helper appends "is not implemented in this build",
+                    // so the sentence names only what is missing: the Unicode table.
+                    "to_lowercase" | "to_uppercase" => refusal(
+                        self.diags,
+                        span,
+                        &format!("`{name}` on a `str`/`String`: Unicode case mapping"),
+                    ),
+                    _ => refusal(self.diags, span, &format!("`{name}` on a `str`/`String`")),
+                }
+                return Err(());
+            }
             // `Result::ok`, which is the one `Result` method whose answer is an
             // `Option` of the payload. It cannot be declared in the prelude's
             // source: `Option<T>` with `T` a parameter has no payload type here,
@@ -32486,6 +32617,45 @@ self.is_place(base)
         spelled.unwrap_or(base)
     }
 
+    /// What a diagnostic calls the place an exclusive borrow took. rustc spells the
+    /// borrow's operand as written: `m`, `p.v`, and `*r` for a bare dereference —
+    /// but a field reached through one loses the dereference, because it is the
+    /// compiler's (`&mut (*r).v` is named "`r.v`").
+    fn borrow_place_text(&self, place: &TPlace) -> String {
+        let base = self.locals[place.local as usize].name.clone();
+        let derefs = place.projections.iter().take_while(|projection| matches!(projection, TProjection::Deref)).count();
+        if derefs == 0 {
+            return self.place_field_text(place);
+        }
+        let starred = |text: &str| format!("{}{text}", "*".repeat(derefs));
+        let mut ty = self.locals[place.local as usize].ty;
+        for _ in 0..derefs {
+            ty = match self.representative(ty) {
+                Ty::Ref { def, .. } => Ty::Adt(def),
+                Ty::AppRef { app, .. } => Ty::App(app),
+                Ty::PrimRef { elem, .. } => elem.ty(self.store),
+                Ty::RawPtr { elem, .. } => elem.ty(self.store),
+                _ => return starred(&base),
+            };
+        }
+        let trailing = &place.projections[derefs..];
+        if trailing.is_empty() {
+            return starred(&base);
+        }
+        let mut text = base;
+        for projection in trailing {
+            let TProjection::Field(index) = projection else { return starred(&text) };
+            let Ty::Adt(def) = self.representative(ty) else { return starred(&text) };
+            let Some(field) = self.res.adt(def).and_then(|adt| adt.variants.first().and_then(|variant| variant.fields.get(*index as usize).cloned())) else {
+                return starred(&text);
+            };
+            text.push('.');
+            text.push_str(&field.name.clone().unwrap_or_else(|| index.to_string()));
+            ty = field.ty;
+        }
+        text
+    }
+
     /// `operand?`: the operand must be a `Result<T, E>`, and the expression's type
     /// is `T`. The error `E` is converted into the enclosing body's own with
     /// `From::from` — rustc's desugaring is `Err(From::from(e))` — when the two
@@ -38627,6 +38797,7 @@ self.is_place(base)
             pattern_scrutinee: PatternScrutinee::Write,
             frozen_roots: Vec::new(),
             shared_borrows: Vec::new(),
+            mut_borrows: Vec::new(),
             pending_writes: Vec::new(),
             in_probe: 0,
             borrows: Vec::new(),
@@ -41961,6 +42132,24 @@ self.is_place(base)
     /// use is behind the write is refused here, exactly as `move_while_borrowed_error`
     /// already states for the move side.
     fn check_write_through_shared_borrow(&mut self, place: &TPlace, span: Span, assignment: bool) -> Result<(), ()> {
+        // A store into a place an exclusive borrow is holding is the same conflict
+        // stated the other way round — rustc's E0506, "cannot assign to `m` because
+        // it is borrowed" — and it is decided the same way: at the last read of the
+        // binding that holds the loan, because `let d = &mut m; m = 1;` with no
+        // further use of `d` is a program rustc runs. A *borrow* rather than a store
+        // is not asked here: a second `&mut` is E0499 and belongs to
+        // `conflicting_mutable_borrows`, which names the borrowing expression.
+        if assignment {
+            let blocked = self
+                .mut_borrows
+                .iter()
+                .find(|borrow| self.scopes.contains(&borrow.scope) && places_overlap(&borrow.place, place))
+                .and_then(|borrow| borrow.holder);
+            if let Some(holder) = blocked {
+                self.pending_writes.push(PendingWrite { holder, span, place: place.clone(), assignment });
+                return Ok(());
+            }
+        }
         let Some(borrow) = self.live_shared_borrow_of(place) else { return Ok(()) };
         let Some(holder) = borrow.holder else { return Ok(()) };
         self.pending_writes.push(PendingWrite { holder, span, place: place.clone(), assignment });
@@ -45571,7 +45760,9 @@ self.is_place(base)
             return None;
         }
         match item.as_str() {
-            "new" => {}
+            // `HashSet::default()`/`BTreeSet::default()` reach here as `default`
+            // once the type has no other alias in front of it; it is `new`.
+            "new" | "default" => {}
             other => {
                 refusal(self.diags, span, &format!("a `HashMap` constructor this build does not implement (`{other}`)"));
                 return Some(Err(()));
@@ -45751,7 +45942,8 @@ self.is_place(base)
             return None;
         }
         match item.as_str() {
-            "new" => {}
+            // `BTreeMap::default()` is `BTreeMap::new()`: an empty table.
+            "new" | "default" => {}
             other => {
                 refusal(self.diags, span, &format!("a `BTreeMap` constructor this build does not implement (`{other}`)"));
                 return Some(Err(()));
@@ -45815,7 +46007,7 @@ self.is_place(base)
             return None;
         }
         match item.as_str() {
-            "new" => {}
+            "new" | "default" => {}
             other => {
                 refusal(self.diags, span, &format!("a `BTreeSet` constructor this build does not implement (`{other}`)"));
                 return Some(Err(()));
@@ -45876,7 +46068,7 @@ self.is_place(base)
             return None;
         }
         match item.as_str() {
-            "new" => {}
+            "new" | "default" => {}
             other => {
                 refusal(self.diags, span, &format!("a `HashSet` constructor this build does not implement (`{other}`)"));
                 return Some(Err(()));
