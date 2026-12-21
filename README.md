@@ -181,10 +181,10 @@ each exits or is killed with. A case that busty refuses under `BUSTY002`, the co
 implemented yet, is counted `refused`: a result, not a failure. A `pass` case that busty compiles
 into a different program, crashes on, or refuses under any other code — `BUSTY001` and a compiler
 error code included — is `failed`, a bug; an `error` case is the one place a refusal is a pass,
-because rejection is what it asks for. Of 2768 cases, 2669 pass, 99 are refusals and 0 fail. The
-2669 passes are of two kinds: 2053 are programs that wrote the bytes rustc's binary wrote, and 616
+because rejection is what it asks for. Of 2770 cases, 2671 pass, 99 are refusals and 0 fail. The
+2671 passes are of two kinds: 2054 are programs that wrote the bytes rustc's binary wrote, and 617
 are invalid programs both compilers refused with the same code — a refusal is never counted as a
-pass of a program that must run. The floor is a minimum of 2669 cases passing of 2768 cases in the
+pass of a program that must run. The floor is a minimum of 2671 cases passing of 2770 cases in the
 corpus, and this run sits 0 pass and 0 cases above those rungs; the corpus cannot shrink, and the
 scheduled writer raises the rungs to what master measures, so a branch that adds a case states no
 count and edits no line of the floor.
@@ -197,7 +197,7 @@ count and edits no line of the floor.
 | bytes | 14 | 14 | 0 | 0 |
 | collections | 43 | 31 | 12 | 0 |
 | crate | 321 | 304 | 17 | 0 |
-| errors | 354 | 341 | 13 | 0 |
+| errors | 355 | 342 | 13 | 0 |
 | expr | 607 | 596 | 11 | 0 |
 | ffi | 15 | 13 | 2 | 0 |
 | fmt | 124 | 119 | 5 | 0 |
@@ -212,14 +212,14 @@ count and edits no line of the floor.
 | ptr | 9 | 9 | 0 | 0 |
 | slice | 31 | 31 | 0 | 0 |
 | str | 75 | 74 | 1 | 0 |
-| string | 56 | 55 | 1 | 0 |
+| string | 57 | 56 | 1 | 0 |
 | thread | 3 | 3 | 0 | 0 |
 | unions | 4 | 4 | 0 | 0 |
 | unsafe | 58 | 58 | 0 | 0 |
 | vec | 91 | 86 | 5 | 0 |
-| **total** | **2768** | **2669** | **99** | **0** |
+| **total** | **2770** | **2671** | **99** | **0** |
 
-The corpus is `conformance/corpus` at sha256 `d16c01c3a551f3e4`, 2768 cases — one file each, or a
+The corpus is `conformance/corpus` at sha256 `1b9058bf5ac3b3e6`, 2770 cases — one file each, or a
 directory of files for a crate with modules: a header naming the behaviour the case demands, then
 the source. This scoreboard was written with `bustc` (which answers `rustc 1.99.0 (busty compiler
 0.1.0)`) against `rustc 1.100.1 (20ddd0171 2026-11-25)`; the gate re-derives every case against

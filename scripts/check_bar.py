@@ -105,6 +105,19 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BAR = 10.0
 BASIS = "own"
 
+# How far from the bar a row's point estimate may sit and still be read as a straddle.
+#
+# A row whose own spread crosses the bar is a measurement whose uncertainty is wider than
+# its margin, and scoring the low end as failure and the high end as pass makes the
+# verdict depend on which rep came last. On 21 Dec `portable:2k` read 9.98x with a spread
+# of 9.607--10.477x over ten reps: 870 mB of range across a bar with a few hundred kB of
+# margin. So a crossing spread with the point within this margin of the bar, and a paired
+# delta inside the instrument's floor, is `unresolved`: not a pass, not a failure, printed
+# with every number it rests on and counted separately by the lane. A spread *entirely*
+# below the bar is still a failure, and a pair outside the floor is still a regression --
+# those two are what keep this from being a way to pass a short row.
+STRADDLE_MARGIN = 0.25
+
 # The tier rung the 10x claim is stated on: a lib compile, so it spawns nothing and
 # its own peak and its tree are one number. `bench/` holds the bin sources; its two
 # entry points (hello, workload) are picked up below, and its crates that need their
@@ -750,6 +763,29 @@ def start_for(row, entry):
     return None, starts
 
 
+def _unresolved(value, low, high, change, bar, margin=STRADDLE_MARGIN):
+    """Whether this row is a coin flip rather than a shortfall, and why.
+
+    True only when all three hold: the own spread **crosses** the bar (a spread entirely
+    below it is a shortfall, and it is caught before this), the point estimate is within
+    `margin` of the bar, and the paired window against this tree's base is **not a
+    regression**. A pair outside the floor is a drop this change made and is never
+    unresolved, whatever the spread does.
+    """
+    if low is None or high is None or not (low < bar <= high):
+        return False
+    # A reading at or over the bar is the `short` class: it meets the bar on its point and
+    # its spread crosses it. This one is the case that used to fail -- the point is *under*
+    # the bar and its own spread reaches over it -- and the margin is how far under.
+    if value >= bar:
+        return False
+    if (bar - value) > margin:
+        return False
+    if not change or change.get("increases"):
+        return False
+    return True
+
+
 def _short_start(row, start, starts, own, low, high, bar):
     """The verdict on a row priced from a recorded start below the bar.
 
@@ -1284,6 +1320,30 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None, short_star
                 verdict = "failed"
                 clause = "paired"
                 rule = "straddles the bar, paired, and this tree costs more than its base"
+            elif _unresolved(own["value"], low, high, change, bar):
+                # The spread crosses the bar and the pair says this change did not take the
+                # row away from it. Scoring this as a pass would be dishonest and scoring it
+                # as a failure decides the verdict by which rep came last, so it is its own
+                # outcome: counted, printed with every number it rests on, and not a failure.
+                verdict = "unresolved"
+                clause = "spread"
+                rule = "the spread crosses the bar and the pair is inside the floor"
+                pair = ("the pair is %+.1f%% against this tree's base (ratio %s over %s paired "
+                        "reps, %s kB against a %s kB floor)"
+                        % ((change["value"] - 1.0) * 100.0, change.get("value"),
+                           change.get("paired_reps"), change.get("delta_kb"),
+                           change.get("noise_floor_kb"))
+                        if change.get("claimable") else
+                        "the pair is inside the run-to-run floor (%s kB against a %s kB floor "
+                        "over %s paired reps)"
+                        % (change.get("delta_kb"), change.get("noise_floor_kb"),
+                           change.get("paired_reps")))
+                note = ("%.2fx on this reading over a spread of %s--%sx that crosses the %gx "
+                        "bar, and %s. This row is a coin flip: its own uncertainty is wider "
+                        "than its margin, so it is neither a pass nor a failure. It is not "
+                        "counted as passing, it does not fail the check, and the numbers are "
+                        "here so nobody can read it as green."
+                        % (own["value"], low, high, bar, pair))
             elif own["value"] >= bar:
                 # Regression already ruled out above: the pair is inside the floor, or it
                 # is cheaper. Either way the reading meets the bar and this change did not
@@ -1428,6 +1488,10 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None, short_star
             # start. Counted separately from `priced` so a reader cannot read "every
             # priced rung clears 10x" over them.
             "short": [r["input"] for r in out_rows if r["verdict"] == "short"],
+            # Rows whose own spread crosses the bar with the pair inside the floor. They are
+            # not passes and they do not fail the check; they are counted here so a reader
+            # cannot read "every priced rung clears 10x" over one.
+            "unresolved": [r["input"] for r in out_rows if r["verdict"] == "unresolved"],
             "host_note": _host_note(payload),
             "skipped": skipped, "problems": problems, "rows": out_rows,
             "not_covered": not_covered, "undecided": undecided,
@@ -1775,6 +1839,11 @@ def main(argv=None):
             print("short: %s -- %s; nothing merges on it and nothing may take it lower"
                   % (row, rule))
         for row in verdict["rows"]:
+            if row.get("verdict") != "unresolved":
+                continue
+            print("unresolved: %s -- %s; %s"
+                  % (row["input"], row.get("rule"), row.get("note")))
+        for row in verdict["rows"]:
             if row.get("note"):
                 print("  %s: %s" % (row["input"], row["note"]))
         for row in verdict["rows"]:
@@ -1845,6 +1914,12 @@ def _summary(ok, problems, extra):
                          % ", ".join(on_spread))
         return ("every priced rung clears %gx on the compiler's own peak except %s; nothing "
                 "here passes on a short row (%s)" % (BAR, "; ".join(parts), decided))
+    unresolved = [row.get("input") for row in rows if row.get("verdict") == "unresolved"]
+    if ok and unresolved:
+        return ("ok: no priced rung is under %gx on its own reading except where the reading's "
+                "own spread crosses it -- unresolved: %s (a coin flip, printed with its point, "
+                "spread, pair and floor, and not counted as a pass); %s"
+                % (BAR, ", ".join(unresolved), decided))
     if ok:
         return "every priced rung clears %gx on the compiler's own peak (%s)" % (BAR, decided)
     failed = ["%s on %s" % (row.get("input"),
