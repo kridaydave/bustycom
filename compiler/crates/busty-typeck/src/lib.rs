@@ -24555,6 +24555,24 @@ self.is_place(base)
         Ok(Some(self.in_operand_slots(stmts, answer, span)))
     }
 
+    /// Whether this operand is a reference to the prelude's `OsStr`: the one
+    /// second text type a `str` comparison reaches by the view coercion instead of
+    /// by an impl the prelude writes for the pair. The probe is rolled back —
+    /// the operand is checked here only to read its type, and the caller reads it
+    /// once, for the comparison.
+    fn is_os_str_operand(&mut self, expr: &ExprTree) -> bool {
+        let Some(os_str) = self.store.prelude.map(|prelude| prelude.os_str) else {
+            return false;
+        };
+        self.probe_rolled_back(|checker| {
+            checker.check_expr(expr, None).ok().is_some_and(|checked| {
+                checker
+                    .receiver_reference(checker.representative(checked.ty))
+                    .is_some_and(|(_, pointee)| checker.representative(pointee) == Ty::Adt(os_str))
+            })
+        })
+    }
+
     /// One comparison operand read as the `&str` view of its own bytes: the
     /// coercion `&OsStr`, `&String`, `&Path` and `&[u8]`'s text already take at
     /// a `&str` position, applied to the argument a trait-qualified comparison
@@ -24673,7 +24691,25 @@ self.is_place(base)
                 return Ok(None);
             }
         };
-        let right = match self.check_borrowed(&right_expr, Some(Ty::Str)) {
+        // The prelude's `OsStr` is the other text view, and rustc's
+        // `impl PartialEq<OsStr> for str` compares its bytes with a `str`'s — the
+        // pair clap_builder's own text type asks for inside
+        // `impl PartialEq<OsStr> for str` (`PartialEq::eq(self,
+        // other.as_os_str())`). Checking the operand against `str` answers a
+        // `&OsStr` binding with the binding's own type, so the operand has to be
+        // read as the `&str` view of its bytes instead: the same coercion the
+        // operator spelling (`"hi" == osstr`) takes. Only the prelude's `OsStr`,
+        // and only `eq`/`ne`: rustc pairs the two types for those two names and
+        // for nothing else — `"hi".cmp(osstr)` and `Ord::cmp("hi", osstr)` are
+        // `E0308` there, and a reading that answered them would compile a program
+        // rustc refuses. The `str`/`String` pair rustc also has is a different
+        // arm of this table and is not read here.
+        let right = if matches!(name, "eq" | "ne") && self.is_os_str_operand(&right_expr) {
+            self.text_argument(&right_expr, span)
+        } else {
+            self.check_borrowed(&right_expr, Some(Ty::Str))
+        };
+        let right = match right {
             Ok(right) => right,
             Err(()) => {
                 self.diags.rewind(unobserved);
