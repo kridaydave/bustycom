@@ -1071,7 +1071,7 @@ pub enum TExprKind {
     /// `s.find(p)`: the byte index of the first occurrence of the pattern, or
     /// none. `s` is the text and `p` the pattern as the `&str` the byte kernels
     /// compare (`pattern_arg` has already turned a one-byte `char` into one).
-    StrFind { base: Box<TExpr>, pat: Box<TExpr> },
+    StrFind { base: Box<TExpr>, pat: Box<TExpr>, reverse: bool },
     /// A float's own method (`to_bits`, `abs`): bits out, or the magnitude.
     FloatMethod { op: FloatMethod, value: Box<TExpr> },
     /// `f32::from_bits(u)` / `f64::from_bits(u)`: the float those bits name.
@@ -3646,7 +3646,7 @@ fn shift_expr(expr: &mut TExpr) {
         }
         TExprKind::StrToString(inner) | TExprKind::FloatMethod { value: inner, .. } | TExprKind::FloatFromBits { value: inner, .. } => shift_expr(inner),
         TExprKind::StrAsciiCase { value: inner, .. } => shift_expr(inner),
-        TExprKind::StrFind { base, pat } => {
+        TExprKind::StrFind { base, pat, .. } => {
             shift_expr(base);
             shift_expr(pat);
         }
@@ -26617,7 +26617,17 @@ self.is_place(base)
                     return Ok(TExpr {
                         ty: Ty::Option { elem: ElemTy::Int(IntTy::Usize) },
                         span,
-                        kind: TExprKind::StrFind { base: Box::new(receiver_expr), pat: Box::new(pat) },
+                        kind: TExprKind::StrFind { base: Box::new(receiver_expr), pat: Box::new(pat), reverse: false },
+                    });
+                }
+                // `rfind` is `find` from the end: the byte index of the last
+                // occurrence, `Option<usize>`, an empty pattern found at `len`.
+                if let ("rfind", 1) = (name, args.len()) {
+                    let pat = self.pattern_arg(&args[0], span)?;
+                    return Ok(TExpr {
+                        ty: Ty::Option { elem: ElemTy::Int(IntTy::Usize) },
+                        span,
+                        kind: TExprKind::StrFind { base: Box::new(receiver_expr), pat: Box::new(pat), reverse: true },
                     });
                 }
                 // `to_str` on a `&str`: this build spells a borrowed OS name as a
@@ -27159,7 +27169,28 @@ self.is_place(base)
                         return Ok(TExpr {
                             ty: Ty::Option { elem: ElemTy::Int(IntTy::Usize) },
                             span,
-                            kind: TExprKind::StrFind { base: Box::new(view), pat: Box::new(pat) },
+                            kind: TExprKind::StrFind { base: Box::new(view), pat: Box::new(pat), reverse: false },
+                        });
+                    }
+                    // `String::rfind`: the view's last occurrence, as a byte index.
+                    ("rfind", 1) => {
+                        let view = match view_of(&receiver_expr) {
+                            Some(place) => TExpr {
+                                ty: Ty::Str,
+                                span: receiver_expr.span,
+                                kind: TExprKind::StringView { base: place, bytes: false },
+                            },
+                            None => TExpr {
+                                ty: Ty::Str,
+                                span: receiver_expr.span,
+                                kind: TExprKind::StrViewOf { value: Box::new(receiver_expr), field: None },
+                            },
+                        };
+                        let pat = self.pattern_arg(&args[0], span)?;
+                        return Ok(TExpr {
+                            ty: Ty::Option { elem: ElemTy::Int(IntTy::Usize) },
+                            span,
+                            kind: TExprKind::StrFind { base: Box::new(view), pat: Box::new(pat), reverse: true },
                         });
                     }
                     // rustc's `Extend<char> for String` (and its `&char` twin): the
@@ -54706,7 +54737,7 @@ impl Finalize<'_> {
             }
             TExprKind::StrToString(inner) | TExprKind::FloatMethod { value: inner, .. } | TExprKind::FloatFromBits { value: inner, .. } => self.expr(inner, false),
             TExprKind::StrAsciiCase { value, .. } => self.expr(value, false),
-            TExprKind::StrFind { base, pat } => {
+            TExprKind::StrFind { base, pat, .. } => {
                 self.expr(base, false);
                 self.expr(pat, false);
             }

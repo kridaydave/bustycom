@@ -526,7 +526,7 @@ pub enum Rvalue {
     StrRepeat { base: Operand, count: Operand },
     /// `s.find(p)`: the byte index of the first occurrence, or none. The runtime
     /// answers `-1` for a miss and the emitter tags the `Option`.
-    StrFind { base: Operand, pat: Operand },
+    StrFind { base: Operand, pat: Operand, reverse: bool },
     /// `v.join(sep)` over text elements: the sequence's buffer, how many
     /// elements it holds, the stride between them and the separator. The
     /// runtime reads each element's own bytes, so nothing is copied out of the
@@ -763,7 +763,7 @@ pub fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::StrReplace { base, from, to } => vec![base, from, to],
         Rvalue::StrAsciiCase { base, .. } => vec![base],
         Rvalue::StrRepeat { base, count } => vec![base, count],
-        Rvalue::StrFind { base, pat } => vec![base, pat],
+        Rvalue::StrFind { base, pat, .. } => vec![base, pat],
         Rvalue::StrJoin { sep, .. } => vec![sep],
         Rvalue::VecEq { .. } | Rvalue::VecOrd { .. } => Vec::new(),
         Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim { base: operand, .. } | Rvalue::CowIntoOwned(operand) => vec![operand],
@@ -5830,11 +5830,11 @@ impl Builder<'_> {
                 self.assign(dest, Rvalue::StrReplace { base, from, to });
                 Ok(Operand::Copy(dest))
             }
-            TExprKind::StrFind { base, pat } => {
+            TExprKind::StrFind { base, pat, reverse } => {
                 let base = self.lower_expr(base)?;
                 let pat = self.lower_expr(pat)?;
                 let dest = self.temp(expr.ty);
-                self.assign(dest, Rvalue::StrFind { base, pat });
+                self.assign(dest, Rvalue::StrFind { base, pat, reverse: *reverse });
                 Ok(Operand::Copy(dest))
             }
             TExprKind::StrAsciiCase { value, upper } => {
@@ -10298,7 +10298,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(base));
                             read.extend(operand_local(count));
                         }
-                        Rvalue::StrFind { base, pat } => {
+                        Rvalue::StrFind { base, pat, .. } => {
                             read.extend(operand_local(base));
                             read.extend(operand_local(pat));
                         }
