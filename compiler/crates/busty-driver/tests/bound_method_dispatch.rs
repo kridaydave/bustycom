@@ -80,9 +80,9 @@ fn a_call_on_a_parameter_is_its_declared_bound() {
 
 /// A method on an **associated type** comes from that type's own declared bound:
 /// `IntoIterator` writes `type IntoIter: Iterator`, so `next` is `Iterator`'s. The
-/// evidence is the call itself: the row now reports a type it could not equate
-/// (`expected `u8`, found `{associated type}``) where it used to report that no
-/// method of the name existed.
+/// evidence is the call itself: the row now reports the type the call *answered*
+/// (`the associated type `IntoIter`, which this instantiation does not settle`) where
+/// it used to report that no method of the name existed.
 #[test]
 fn a_call_on_an_associated_type_is_its_declared_bound() {
     let text = side_body(
@@ -101,8 +101,8 @@ fn a_call_on_an_associated_type_is_its_declared_bound() {
         "`next` is `Iterator`'s, promised by `IntoIterator::IntoIter`'s own bound: {withheld}"
     );
     assert!(
-        withheld.contains("associated type") && withheld.contains("expected"),
-        "and the call happened, so the row reports what it returned: {withheld}"
+        withheld.contains("associated type `IntoIter`") && withheld.contains("does not settle"),
+        "and the call happened, so the row reports the type it answered: {withheld}"
     );
 }
 

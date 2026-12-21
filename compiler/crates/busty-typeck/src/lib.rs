@@ -7378,10 +7378,54 @@ impl<'a> Checker<'a> {
         };
         let Some(row) = self.res.projection_row(id) else { return ty };
         let self_ty = self.representative(row.self_ty);
+        let name = self.store.get_str(row.name).unwrap_or_default().to_owned();
+        let over = self.res.projection_row(id).map(|row| row.trait_def);
+        // `<I as IntoIterator>::IntoIter as Iterator>::Item` **is**
+        // `<I as IntoIterator>::Item`: `IntoIterator` declares
+        // `type IntoIter: Iterator<Item = Self::Item>`, so the item of the iterator is
+        // the item of the source, and the source's own declaration is where it is
+        // written (`I: IntoIterator<Item = u8>`). Read from the declaration and not
+        // from any impl, and read **before** the settled test below: the self type of
+        // this projection is itself a projection, so no impl can answer it and the
+        // body that reads an item would stop at `expected u8, found {associated type}`.
+        if name == "Item" {
+            // The row names the trait that declared the projection — `Iterator` for
+            // `Self::Item` — and the self type is the thing whose item is asked for.
+            // `<I as IntoIterator>::IntoIter` reads as the parameter here (this build
+            // collapses a projection over a parameter), so the source is the parameter
+            // itself, and its own declaration is where the item is written
+            // (`I: IntoIterator<Item = u8>`). Read before the settled test: no impl
+            // answers a projection whose self type is open, and a body that reads an
+            // item would stop at `expected u8, found {associated type}`.
+            let iterating = |trait_def: DefId, checker: &mut Self| {
+                ["Iterator", "IntoIterator"]
+                    .iter()
+                    .filter_map(|name| checker.res.prelude_trait_def(&mut *checker.store, name))
+                    .any(|iterating| iterating == trait_def)
+            };
+            let source = match self_ty {
+                Ty::Param(_) | Ty::ParamRef { .. } => Some(self_ty),
+                Ty::Assoc(inner) => self.into_iter_source(inner),
+                _ => None,
+            };
+            if let (Some(trait_def), Some(source)) = (over, source) {
+                if iterating(trait_def, self) {
+                    if let Some(item) = self.declared_item_of(source) {
+                        return match reference {
+                            None => item,
+                            Some(mutable) => match item {
+                                Ty::Adt(def) => Ty::Ref { def, mutable },
+                                Ty::App(app) => Ty::AppRef { app, mutable },
+                                _ => ty,
+                            },
+                        };
+                    }
+                }
+            }
+        }
         if !self.self_settled(self_ty) {
             return ty;
         }
-        let name = self.store.get_str(row.name).unwrap_or_default().to_owned();
         let Some(resolved) = self.res.assoc_unique(&mut *self.store, self_ty, row.trait_def, &name) else {
             return ty;
         };
@@ -7405,6 +7449,51 @@ impl<'a> Checker<'a> {
                 },
             },
         }
+    }
+
+    /// The **source** a projection names, when the projection is
+    /// `<X as IntoIterator>::IntoIter`: `IntoIterator` is the one declaration that
+    /// ties an associated type to another trait's member (`type IntoIter:
+    /// Iterator<Item = Self::Item>`), so the row's own self type is the thing whose
+    /// item the iterator hands over.
+    fn into_iter_source(&mut self, id: u32) -> Option<Ty> {
+        let (self_ty, row_trait) = {
+            let row = self.res.projection_row(id)?;
+            (row.self_ty, row.trait_def)
+        };
+        let into_iterator = self.res.prelude_trait_def(&mut *self.store, "IntoIterator")?;
+        (row_trait == into_iterator).then_some(self_ty)
+    }
+
+    /// The **item** a source's own declaration writes: `I: IntoIterator<Item = u8>`
+    /// gives `u8` for the parameter, and a concrete type asks the impl walk. `None`
+    /// when nothing declares it, which leaves the projection open for the
+    /// finalisation to refuse by name rather than guessing.
+    fn declared_item_of(&mut self, source: Ty) -> Option<Ty> {
+        let source = self.representative(source);
+        if let Ty::Param(index) = source {
+            let param = self.res.params(self.param_owner).get(index as usize)?.clone();
+            for entry in &param.assoc {
+                if entry.name != "Item" {
+                    continue;
+                }
+                let iterating = ["IntoIterator", "Iterator"]
+                    .iter()
+                    .filter_map(|name| self.res.prelude_trait_def(&mut *self.store, name))
+                    .any(|trait_def| trait_def == entry.trait_def);
+                if iterating {
+                    return Some(entry.ty);
+                }
+            }
+            return None;
+        }
+        for name in ["IntoIterator", "Iterator"] {
+            let Some(trait_def) = self.res.prelude_trait_def(&mut *self.store, name) else { continue };
+            if let Some(written) = self.res.assoc_unique(&mut *self.store, source, trait_def, "Item") {
+                return Some(written);
+            }
+        }
+        None
     }
 
     /// Whether `ty` holds no parameter and no inference variable, so a bound over
