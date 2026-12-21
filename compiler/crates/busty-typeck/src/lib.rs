@@ -25501,10 +25501,20 @@ self.is_place(base)
                 match self.lookup_local(&payload.segments[0]) {
                     Some(local) => {
                         self.note_static_use(local, &payload.segments[0], receiver.span)?;
-                        (
-                            TExpr { ty: self.locals[local as usize].ty, span: receiver.span, kind: TExprKind::Local(local) },
-                            Some(local),
-                        )
+                        // A name this body **captured** lives in the closure's
+                        // environment, never in a frame slot of the body's own: the
+                        // slot the checker declares for it is stored by nothing, so a
+                        // receiver read there answered whatever the frame happened to
+                        // hold. `n.wrapping_add(*x)` over a captured `n` printed
+                        // 25769803781 where rustc prints 6, while `n + *x` on the same
+                        // local was right — the operator's read went through
+                        // `read_of_local`, which resolves the capture, and this one
+                        // did not. Built as that same read so the two cannot disagree.
+                        let kind = match self.capture_of(local) {
+                            Some(access) => TExprKind::Read { place: self.capture_place(access) },
+                            None => TExprKind::Local(local),
+                        };
+                        (TExpr { ty: self.locals[local as usize].ty, span: receiver.span, kind }, Some(local))
                     }
                     None => (self.check_expr(receiver, None)?, None),
                 }
