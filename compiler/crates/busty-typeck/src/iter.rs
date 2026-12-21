@@ -47,7 +47,7 @@
 use busty_diag::Code;
 use busty_span::Span;
 use busty_store::{DefId, ElemTy, FloatTy, FnSig, IntTy, Store, Ty};
-use busty_syntax::{BinOp, ClosureExpr, ExprKind, ExprTree, MethodCallExpr, TySrc};
+use busty_syntax::{BinOp, ClosureExpr, ClosureParamTree, ExprKind, ExprTree, MethodCallExpr, PatTree, PathExpr, TySrc};
 
 use crate::{refusal, Checker, LocalDecl, LocalId, Lookup, TBlock, TExpr, TExprKind, TPat, TPlace, TProjection, TStmt};
 
@@ -1816,19 +1816,66 @@ match name.as_str() {
                 );
                 return Err(());
             };
-            // The one thing neither adapter can do is make a value out of an
-            // element the sequence still owns: a copy of that element's header is a
-            // second owner of one buffer, which is a release too many.
+            // A pointee that owns its storage cannot be *copied* out of an element
+            // the sequence still owns: the copy's header is a second owner of one
+            // buffer, which is a release too many.
             if self.copy_is_a_second_owner(behind.ty(self.store), 0) {
-                refusal(
-                    self.diags,
+                if name == "copied" {
+                    // rustc's `copied` requires `T: Copy`, and a type that owns a
+                    // buffer is not one.
+                    self.diags.error(
+                        Code::TRAIT_NOT_IMPLEMENTED,
+                        span,
+                        format!("the trait bound `{}: Copy` is not satisfied", self.shown(behind.ty(self.store))),
+                    );
+                    return Err(());
+                }
+                // `cloned` on such an item is the item's own `Clone` — rustc's
+                // `cloned` is `map(|x| x.clone())`, and for a `String` or a struct
+                // holding one that is the deep copy, not the byte copy the item
+                // read would make. Answered by the same step `map` builds, so the
+                // `Clone` asked here is the one an `x.clone()` written at the site
+                // would ask, and a pointee with no reachable `Clone` refuses with
+                // `map`'s own sentence.
+                let item_name = "<the item this cloned clones>";
+                let name_tree = |name: &str| ExprTree {
                     span,
-                    &format!(
-                        "a `{name}` whose pointee owns something (`{}`): this build copies the value out of the item, and a second owner of one buffer is a release too many",
-                        self.shown(behind.ty(self.store))
-                    ),
-                );
-                return Err(());
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+                };
+                let cloned = ExprTree {
+                    span,
+                    kind: ExprKind::Closure(Box::new(ClosureExpr {
+                        params: vec![ClosureParamTree {
+                            pattern: PatTree::Binding { name: item_name.to_owned(), mutable: false, by_ref: None, span },
+                            ty: None,
+                            span,
+                        }],
+                        body: Box::new(ExprTree {
+                            span,
+                            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                                receiver: Box::new(name_tree(item_name)),
+                                name: "clone".to_owned(),
+                                name_span: span,
+                                type_args: Vec::new(),
+                                args: Vec::new(),
+                            })),
+                        }),
+                        by_move: false,
+                        ret: None,
+                    })),
+                };
+                let want = FnSig { unsafety: false, params: vec![item], ret: self.fresh_generic(span) };
+                let (f, ret) = self.iter_closure(&cloned, &want, None, span)?;
+                let Some(to) = ElemTy::of(self.store, self.representative(ret)) else {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!("a `cloned` that answers `{}`, which a chain cannot hold (an element here is a number, a `bool`, a `char`, a struct or a `String`)", self.shown(ret)),
+                    );
+                    return Err(());
+                };
+                chain.steps.push(Step::Map { f, to, by_ref: None });
+                return Ok(());
             }
             chain.steps.push(Step::Copied { to: behind, cloned: name == "cloned" });
             return Ok(());
