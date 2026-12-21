@@ -637,8 +637,15 @@ pub fn instantiate(
     // leaves the second behind on the first, and this format carries no release
     // for it.
     let leaving = returned_local(imported);
+    // The second exemption is the other half of the same fact: a local this frame
+    // hands to something else on **every** path out holds nothing at the end, so
+    // there is nothing for a release to free. `quote`'s `extend` is the shape —
+    // its parameter is moved by `into_iter()` and the walk owns it from there —
+    // and a local moved on one path only is *not* in this set, because the frame
+    // that returns the other way would still be holding it.
+    let handed_on = handed_on_everywhere(imported);
     for (at, ty) in locals.iter().enumerate() {
-        if Some(at as u32) == leaving {
+        if Some(at as u32) == leaving || handed_on.get(at).copied().unwrap_or(false) {
             continue;
         }
         if may_own(*ty) {
@@ -900,6 +907,129 @@ fn returned_local(imported: &ImportedBody) -> Option<u32> {
         }
     }
     seen
+}
+
+/// The locals every path out of the body hands to something else.
+///
+/// A must-analysis over the carried blocks: the entry block has moved nothing,
+/// `IN[b]` is the intersection of its predecessors' `OUT`, and `OUT[b]` adds the
+/// locals `b` moves out. A block no path reaches keeps the universal set, so an
+/// unreachable block cannot make a local look handed on. What the question needs is
+/// each **returning** block's `OUT` intersected — a local moved out before the
+/// frame returns on every path. A body with no return block at all hands nothing
+/// over, because whatever it was given is still live when it diverges.
+///
+/// What counts as handing a local over is the shape the record keeps: a `Move`
+/// operation, and a local passed to a call by value — an ordinary call's argument,
+/// or a receiver with no borrow on it. A local behind a borrow is the caller's
+/// still.
+fn handed_on_everywhere(imported: &ImportedBody) -> Vec<bool> {
+    let count = imported.locals.len();
+    let mut moved_in: Vec<Vec<bool>> = Vec::with_capacity(imported.blocks.len());
+    for block in &imported.blocks {
+        let mut moved = vec![false; count];
+        let mut hand = |local: u32, moved: &mut Vec<bool>| {
+            if let Some(slot) = moved.get_mut(local as usize) {
+                *slot = true;
+            }
+        };
+        for op in &block.ops {
+            match op {
+                busty_resolve::ImportedOp::Move { from, .. } => hand(*from, &mut moved),
+                busty_resolve::ImportedOp::Call { args, .. } => {
+                    for arg in args {
+                        if let busty_resolve::ImportedOperand::Local(local) = arg {
+                            hand(*local, &mut moved);
+                        }
+                    }
+                }
+                busty_resolve::ImportedOp::MethodCall { self_local, autoref, args, .. } => {
+                    if autoref.is_none() {
+                        hand(*self_local, &mut moved);
+                    }
+                    for arg in args {
+                        if let busty_resolve::ImportedOperand::Local(local) = arg {
+                            hand(*local, &mut moved);
+                        }
+                    }
+                }
+                busty_resolve::ImportedOp::BoundCall { self_local, autoref, args, .. } => {
+                    if autoref.is_none() {
+                        hand(*self_local, &mut moved);
+                    }
+                    for arg in args {
+                        hand(*arg, &mut moved);
+                    }
+                }
+                _ => {}
+            }
+        }
+        moved_in.push(moved);
+    }
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); imported.blocks.len()];
+    for (at, block) in imported.blocks.iter().enumerate() {
+        let targets: Vec<usize> = match &block.term {
+            busty_resolve::ImportedTerm::Goto(target) => vec![*target as usize],
+            busty_resolve::ImportedTerm::Switch { then_bb, else_bb, .. } => vec![*then_bb as usize, *else_bb as usize],
+            busty_resolve::ImportedTerm::Return(_) | busty_resolve::ImportedTerm::Unreachable => Vec::new(),
+        };
+        for target in targets {
+            if let Some(list) = preds.get_mut(target) {
+                list.push(at);
+            }
+        }
+    }
+    let known = |set: &Option<Vec<bool>>| set.clone().unwrap_or_else(|| vec![true; count]);
+    let mut input: Vec<Option<Vec<bool>>> = vec![None; imported.blocks.len()];
+    let mut output: Vec<Vec<bool>> = vec![vec![false; count]; imported.blocks.len()];
+    input[0] = Some(vec![false; count]);
+    loop {
+        let mut changed = false;
+        for at in 0..imported.blocks.len() {
+            if at > 0 {
+                let mut moved = match preds[at].first() {
+                    Some(first) => known(&input[*first]),
+                    None => vec![true; count],
+                };
+                for pred in preds[at].iter().skip(1) {
+                    let pred_out = output[*pred].clone();
+                    for (slot, other) in moved.iter_mut().zip(pred_out) {
+                        *slot = *slot && other;
+                    }
+                }
+                if input[at].as_ref() != Some(&moved) {
+                    input[at] = Some(moved);
+                    changed = true;
+                }
+            }
+            let mut out = input[at].clone().unwrap_or_else(|| vec![true; count]);
+            for (slot, here) in out.iter_mut().zip(&moved_in[at]) {
+                *slot = *slot || *here;
+            }
+            if output[at] != out {
+                output[at] = out;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut handed = vec![true; count];
+    let mut returns = false;
+    for (at, block) in imported.blocks.iter().enumerate() {
+        if !matches!(block.term, busty_resolve::ImportedTerm::Return(_)) {
+            continue;
+        }
+        returns = true;
+        for (slot, out) in handed.iter_mut().zip(&output[at]) {
+            *slot = *slot && *out;
+        }
+    }
+    match returns {
+        true => handed,
+        false => vec![false; count],
+    }
 }
 
 /// The type a method table is keyed by: the declared type under any reference the
