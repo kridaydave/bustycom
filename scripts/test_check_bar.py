@@ -324,14 +324,15 @@ class TheSpreadDecides(unittest.TestCase):
         self.assertIn("9.96x", message)
         self.assertIn("--against", message)
 
-    def test_a_straddling_reading_whose_tree_did_not_move_still_blocks(self):
+    def test_a_straddling_reading_whose_tree_did_not_move_is_unresolved(self):
         # #337's own measurement: 15 paired reps, 9,692 kB on both arms, delta 0. The pair
-        # says this change did not move the row, which is true and is no longer a pass.
+        # says this change did not move the row. Since the unresolved verdict (21 Dec) that
+        # is a coin flip rather than a failure -- and the pair is still recorded beside it.
         verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]),
                                   against={"bin:hello": _change(ratio=1.000, claimable=False,
                                                                 reps=15, delta=0.0)})
-        self.assertFalse(verdict["ok"], "a short row passed on an unchanged A/B")
-        self.assertEqual(verdict["rows"][0]["verdict"], "failed")
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertEqual(verdict["rows"][0]["verdict"], "unresolved")
         self.assertEqual(verdict["rows"][0]["against"]["value"], 1.0,
                          "the pair is still recorded, it just does not decide")
 
@@ -344,42 +345,71 @@ class TheSpreadDecides(unittest.TestCase):
         self.assertIn("costs +2.1% more", message)
         self.assertIn("1.021", message)
 
-    def test_a_straddling_reading_whose_tree_is_cheaper_still_blocks(self):
+    def test_a_straddling_reading_whose_tree_is_cheaper_is_unresolved(self):
+        # Cheaper than its base and still under the bar on the point, with a spread that
+        # crosses it: no regression, so no failure -- and not a pass either.
         verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]),
                                   against={"bin:hello": _change(ratio=0.883, claimable=True,
                                                                 increases=False, delta=-702.0)})
-        self.assertFalse(verdict["ok"],
-                         "a short row passed because the change made it cheaper")
-        self.assertIn("cheaper", " ".join(verdict["problems"]),
-                      "the failure does not say the shortfall predates the change")
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertEqual(verdict["rows"][0]["verdict"], "unresolved")
+        self.assertIn("-11.7%", verdict["rows"][0]["note"],
+                      "the unresolved note does not carry the pair's delta")
 
 
 
-    def test_a_paired_reading_still_short_of_the_bar_blocks(self):
-        # The pair explains the shortfall only when the branch is not short in the
-        # window the pair measured. Here it is short in both: 9.96x absolute, 9.72x
-        # paired, so an unchanged A/B buys nothing.
+    def test_a_paired_reading_still_short_of_the_bar_is_unresolved(self):
+        # An unchanged A/B on a straddling row buys no pass, and since 21 Dec it does not
+        # buy a failure either: the row is a coin flip and the pair says the change did not
+        # move it. What still fails is a delta outside the floor, below.
         verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]),
                                   against={"bin:hello": _change(ratio=1.000, claimable=False,
                                                                 absolute=9.72, rustc_kb=77_760,
                                                                 branch_kb=8_000)})
-        self.assertFalse(verdict["ok"])
-        message = " ".join(verdict["problems"])
-        self.assertIn("9.72x", message)
-        self.assertIn("still under the 10x bar", message)
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertEqual(verdict["rows"][0]["verdict"], "unresolved")
 
     def test_a_paired_reading_over_the_bar_does_not_carry_a_short_one(self):
         # Kriday, 14 Dec 13:04Z: 10x is the minimum with no exceptions, and the reading
         # that is judged is the artifact's own. A paired window over the line beside a
-        # point estimate under it is a second number about the same tree, not a licence.
+        # point estimate under it is a second number about the same tree, not a licence --
+        # the row is `unresolved` and counted as such, never as a pass.
         verdict = check_bar.judge(_payload([_row(own=9.96, own_range=(9.81, 10.14))]),
                                   against={"bin:hello": _change(ratio=1.000, claimable=False,
                                                                 absolute=10.42, rustc_kb=77_760,
                                                                 branch_kb=7_460)})
-        self.assertFalse(verdict["ok"],
-                         "a short own reading passed because its pair read over the bar")
-        self.assertIn("**9.96x**", " ".join(verdict["problems"]),
-                      "the failure does not name the reading it refuses")
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertEqual(verdict["rows"][0]["verdict"], "unresolved")
+        self.assertEqual(verdict["unresolved"], ["bin:hello"],
+                         "an unresolved row must be counted, not read as a pass")
+        self.assertIn("9.96x", verdict["rows"][0]["note"],
+                      "the unresolved note does not name the reading it refuses")
+
+    def test_an_unresolved_row_is_printed_with_its_point_spread_pair_and_floor(self):
+        # The rule has to be visible on every run, not only in this file: the lane prints
+        # `unresolved: <row> -- <rule>; <note>`, and the note carries the four numbers.
+        with tempfile.TemporaryDirectory() as d:
+            artifact = os.path.join(d, "a.json")
+            with open(artifact, "w", encoding="utf-8") as f:
+                json.dump(_payload([_row(own=9.96, own_range=(9.81, 10.14),
+                                         own_reps=10)]), f)
+            original = check_bar.ab
+            check_bar.ab = lambda branch, base, entry, reps, **kw: _change(
+                ratio=1.0, claimable=False, delta=0.0, floor=180.0, reps=10)
+            try:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = check_bar.main(["--artifact", artifact, "--against", "/base",
+                                           "--reps", "10", "--out", d, "--text"])
+            finally:
+                check_bar.ab = original
+        printed = out.getvalue()
+        self.assertEqual(code, 0, "an unresolved row must not fail the lane")
+        self.assertIn("unresolved: bin:hello", printed)
+        self.assertIn("9.96x", printed)
+        self.assertIn("9.81", printed)
+        self.assertIn("10.14", printed)
+        self.assertIn("unresolved", printed.split("ok:")[-1] if "ok:" in printed else printed)
 
     def test_the_verdict_names_which_rule_fired(self):
         cases = {
@@ -392,11 +422,13 @@ class TheSpreadDecides(unittest.TestCase):
             "straddles the bar, paired, and this tree costs more than its base": (
                 _payload([_row(own=9.96, own_range=(9.81, 10.14))]),
                 {"bin:hello": _change(ratio=1.02, claimable=True, increases=True, delta=160.0)}),
-            "straddles the bar, paired, and the difference is inside the floor": (
+            "the spread crosses the bar and the pair is inside the floor": (
                 _payload([_row(own=9.96, own_range=(9.81, 10.14))]),
                 {"bin:hello": _change(ratio=1.000, claimable=False)}),
+            # 0.6x under the bar with a spread that still reaches 10.2: outside the straddle
+            # margin, so it is a shortfall in the paired window rather than a coin flip.
             "straddles the bar, paired, and still short of it in the paired window": (
-                _payload([_row(own=9.96, own_range=(9.81, 10.14))]),
+                _payload([_row(own=9.40, own_range=(9.30, 10.20))]),
                 {"bin:hello": _change(ratio=1.0, claimable=False, absolute=9.72)}),
         }
         for expected, (payload, against) in cases.items():
@@ -443,14 +475,17 @@ class TheReadingDecides(unittest.TestCase):
         self.assertEqual(verdict["rows"][0]["clause"], "paired")
         self.assertIn("costs +1.2% more", " ".join(verdict["problems"]))
 
-    def test_a_reading_under_the_bar_is_still_short_in_the_paired_window(self):
-        # The absolute rule is untouched wherever the reading itself is short: 9.96x on
-        # the point, 9.72x in the window, an unchanged pair -- a shortfall the pair does
-        # not explain away.
+    def test_a_reading_under_the_bar_whose_spread_crosses_it_is_unresolved(self):
+        # 9.96x on the point, 9.81--10.14 on the spread, an unchanged pair: the reading is
+        # under the bar and four reps of its own spread are over it. That is the coin flip
+        # the unresolved verdict exists for -- not a pass, not a failure, and the numbers
+        # are printed. What still fails is a spread entirely below the bar, or a pair
+        # outside the floor (the case below).
         verdict = check_bar.judge(
             _payload([_row(own=9.96, own_range=(9.81, 10.14))]),
             against={"bin:hello": _change(ratio=1.0, claimable=False, absolute=9.72)})
-        self.assertFalse(verdict["ok"])
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertEqual(verdict["rows"][0]["verdict"], "unresolved")
 
     def test_a_row_under_on_every_rep_is_not_bought_by_a_flat_pair(self):
         verdict = check_bar.judge(
@@ -587,14 +622,20 @@ class TheBaseIsRead(unittest.TestCase):
         self.assertFalse(verdict["ok"])
         self.assertEqual(verdict["rows"][0]["clause"], "own")
 
-    def test_a_straddle_inherited_from_its_base_blocks_too(self):
-        # #676's own second mint: 9.95x on the point, 9.76--10.17 on the spread.
+    def test_a_straddle_inherited_from_its_base_is_unresolved_not_failed(self):
+        # #676's own second mint: 9.95x on the point, 9.76--10.17 on the spread, and the
+        # base it lands on under the bar too. Since 21 Dec that is `unresolved`: the row's
+        # own uncertainty is wider than its margin, the point is 0.05x under the bar, and
+        # the pair is no regression -- so the verdict is a coin flip, printed with every
+        # number it rests on, and not a failure (Captain's ruling, BUST-978).
         verdict = check_bar.judge(_payload([_row(own=9.95, own_range=(9.76, 10.17))]),
                                   against={"bin:hello": self._pair(absolute=9.94)})
-        self.assertFalse(verdict["ok"], "a straddling short row passed as inherited")
-        self.assertEqual(verdict["rows"][0]["clause"], "own")
-        self.assertEqual(verdict["rows"][0]["rule"],
-                         "straddles the bar, and the base it lands on is under it too")
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertEqual(verdict["rows"][0]["verdict"], "unresolved")
+        self.assertEqual(verdict["unresolved"], ["bin:hello"])
+        note = verdict["rows"][0]["note"]
+        for number in ("9.95", "9.76", "10.17", "10x"):
+            self.assertIn(number, note, "the unresolved row does not print %r" % number)
 
     def test_the_summary_counts_no_clause_but_the_reading(self):
         # With the exception withdrawn there is one clause left that can decide a row:
@@ -866,9 +907,10 @@ class TheSampleSizeIsPartOfTheVerdict(unittest.TestCase):
         finally:
             check_bar.ab = original
         self.assertEqual(seen.get("reps"), 7, "the pair was read over a different sample")
-        self.assertEqual(code, 2,
-                         "the row reads 9.95x, so the job must exit on the bar (2); the sample "
-                         "size is what this case is about, not the verdict")
+        self.assertEqual(code, 0,
+                         "9.95x over a 9.85--10.05x spread with an unchanged pair is unresolved, "
+                         "and an unresolved row does not fail the job; the sample size is what "
+                         "this case is about, not the verdict")
 
     def test_an_explicit_ab_rep_count_is_honoured(self):
         seen = {}
