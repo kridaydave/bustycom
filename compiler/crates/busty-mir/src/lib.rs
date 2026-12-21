@@ -6290,19 +6290,24 @@ impl Builder<'_> {
                                 let value = self.temp(capture.ty);
                                 self.assign(value, Rvalue::Read(source.clone()));
                                 self.emit(Statement::Store { place, value: Operand::Copy(value) });
-                                // A by-value capture *takes* the value: the closure's
-                                // environment owns it from here, exactly as a `move`
-                                // out of the binding would. The slot it came from is
-                                // therefore cut, or the binding and the environment
-                                // both owned one buffer — the binding's own release
-                                // freed it under the environment, and a closure body
-                                // that moved the capture out again freed it a third
-                                // time (`let t = s;` printed its string and aborted
-                                // with `free(): double free detected in tcache 2`).
-                                if source.projections.is_empty() {
-                                    self.set_flag(source.local, false);
+                                // A by-value capture *takes* the value only when it is
+                                // not `Copy`: the closure's environment owns a moving
+                                // capture from here, exactly as a `move` out of the
+                                // binding would, so the slot it came from is cut, or the
+                                // binding and the environment both owned one buffer —
+                                // the binding's own release freed it under the
+                                // environment, and a closure body that moved the capture
+                                // out again freed it a third time (`let t = s;` printed
+                                // its string and aborted with `free(): double free
+                                // detected in tcache 2`). A `Copy` capture is a copy:
+                                // the binding keeps its value and the program may still
+                                // read it, so cutting the place would zero a live local.
+                                if !self.res.is_copy(self.store, capture.ty) {
+                                    if source.projections.is_empty() {
+                                        self.set_flag(source.local, false);
+                                    }
+                                    self.emit(Statement::Inert(source));
                                 }
-                                self.emit(Statement::Inert(source));
                             }
                         }
                         // The environment holds what the captures took, so it is

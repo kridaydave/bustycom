@@ -279,3 +279,4 @@ retain_shared_write.rs	E0596	as it is behind a `&` reference
 exclusive_borrow_under_a_second_reference.rs	E0499	cannot borrow `m` as mutable more than once at a time
 from_impl_with_an_open_parameter.rs	E0277	`S: From<T>` is not satisfied
 exclusive_borrow_live_across_a_later_call.rs	E0499	cannot borrow `m` as mutable more than once at a time
+closure_move_of_a_string_then_read.rs	E0382	use of moved value: `s`
