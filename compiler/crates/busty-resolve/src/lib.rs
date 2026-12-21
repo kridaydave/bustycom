@@ -966,8 +966,9 @@ pub struct ImportedBlock {
 
 #[derive(Clone, Debug)]
 pub enum ImportedTerm {
-    /// Leave the frame with this local's value, or with `()`.
-    Return(Option<u32>),
+    /// Leave the frame with this operand — a local, or a constant the body
+    /// returns — or with `()`.
+    Return(Option<ImportedOperand>),
     Goto(u32),
     /// `cond` is a local holding the condition the block's statements computed.
     Switch { cond: u32, then_bb: u32, else_bb: u32 },
@@ -998,6 +999,9 @@ pub enum ImportedOp {
     /// here to the row the image registers for it and minted at its own type
     /// arguments where it declares any.
     MethodCall { to: u32, self_local: u32, self_ty: Ty, method: String, type_args: Vec<Ty>, autoref: Option<bool>, args: Vec<ImportedOperand> },
+    /// `to = <constant>`: a value spelled without a local, and the value a
+    /// **return** carries where the body returns a literal.
+    Const { to: u32, value: i128, ty: Ty },
     /// `to = ()`: the arm an `if` without an `else` falls through with.
     Unit { to: u32 },
     /// `to = <left> <op> <right>`, with `op` still the symbol the file spells: a
@@ -2308,6 +2312,10 @@ impl Resolution {
                         args: carried,
                     })
                 }
+                busty_meta::BodyOp::Const { to, value, ty } => {
+                    let Some(ty) = resolve_meta_ty(store, self, ty, &paths, &mut opaques) else { return false };
+                    ops.push(ImportedOp::Const { to: *to, value: *value, ty })
+                }
                 busty_meta::BodyOp::Unit { to } => ops.push(ImportedOp::Unit { to: *to }),
                 busty_meta::BodyOp::Binary { to, op, left, right } => {
                     let mut operand = |operand: &busty_meta::MetaOperand, opaques: &mut Opaques| -> Option<ImportedOperand> {
@@ -2351,7 +2359,11 @@ impl Resolution {
             // file spells. The block it leaves is the reader's own index.
             busty_meta::BodyTerm::Return(None) => ImportedTerm::Return(None),
             busty_meta::BodyTerm::Return(Some(busty_meta::BodyOp::Copy { from, .. } | busty_meta::BodyOp::Move { from, .. })) => {
-                ImportedTerm::Return(Some(*from))
+                ImportedTerm::Return(Some(ImportedOperand::Local(*from)))
+            }
+            busty_meta::BodyTerm::Return(Some(busty_meta::BodyOp::Const { value, ty, .. })) => {
+                let Some(ty) = resolve_meta_ty(store, self, ty, &paths, &mut opaques) else { return false };
+                ImportedTerm::Return(Some(ImportedOperand::Int { value: *value, ty }))
             }
             busty_meta::BodyTerm::Return(Some(
                 busty_meta::BodyOp::BoundCall { .. }

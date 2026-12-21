@@ -146,6 +146,19 @@ pub fn through_generic_method<T: Pick>(pair: &Pair, v: T) -> u64 {
     pair.keep_it(v.yes())
 }
 
+pub fn literal<T: Copy>(v: T) -> u64 {
+    let _ = v;
+    7
+}
+
+pub fn early_literal<T: Copy>(flag: bool, v: T) -> u64 {
+    let _ = v;
+    if flag {
+        return 1;
+    }
+    2
+}
+
 pub struct Wall(pub u64);
 
 impl core::iter::Extend<u8> for Wall {
@@ -209,7 +222,7 @@ fn the_side_body_file_carries_what_the_image_withholds() {
     let side = out.join("libdep.bmeta");
     assert!(side.exists(), "the side body file is written beside the image: {}", side.display());
     let text = std::fs::read_to_string(&side).expect("readable");
-    assert!(text.starts_with("BUSTYBODY3\n"), "the file names its own format and version: {text}");
+    assert!(text.starts_with("BUSTYBODY4\n"), "the file names its own format and version: {text}");
     assert!(text.contains("body\tident\t1\tparam:0"), "a carried body, with its parameter list: {text}");
     assert!(text.contains("body\ttake\t2\tparam:0"), "and one with two value parameters: {text}");
     assert!(text.contains("block\t0\n"), "every body is blocks, in index order: {text}");
@@ -431,6 +444,32 @@ fn a_program_calls_a_dependencys_generic_function_that_calls_a_method() {
     assert_eq!(stdout, "33 11\n", "which is what rustc prints for it");
 }
 
+/// A body that **returns a constant** crosses — `let x = 5;`, `return 7` — which
+/// is ordinary code in every crate: the value is spelled with its type, so a reader
+/// cannot default it to something the library did not write.
+#[test]
+fn a_program_calls_a_dependencys_generic_function_that_returns_a_constant() {
+    let dir = scratch("constant");
+    let out = dependency(&dir);
+    let side = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
+    for item in ["literal", "early_literal"] {
+        assert!(
+            side.lines().any(|line| line.starts_with(&format!("body\t{item}\t"))),
+            "a body whose return is a constant is carried, not withheld: {side}"
+        );
+    }
+    assert!(side.contains("const\t"), "and the constant is a record of its own: {side}");
+    let (code, stdout, stderr) = program(
+        &dir,
+        &out,
+        "fn main() {\n\
+             println!(\"{} {} {}\", dep::literal(1u8), dep::early_literal(true, 1u8), dep::early_literal(false, 1u8));\n\
+         }\n",
+    );
+    assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
+    assert_eq!(stdout, "7 1 2\n", "which is what rustc prints for it");
+}
+
 /// The neighbour: a body this format does not spell is refused **by name** at the
 /// call, not compiled from part of itself.
 #[test]
@@ -599,9 +638,12 @@ fn the_side_file_is_read_only_when_an_instantiation_needs_it() {
     // refusal by name rather than a body compiled from nothing.
     let (code, stdout, stderr) = program(&dir, &out, "fn main() {\n    println!(\"{}\", dep::ident(3u64));\n}\n");
     assert_ne!(code, Some(0), "the call needs the file and says so: {stdout}");
+    // The file is refused **by name, with the file's path and what was wrong with
+    // it**: one unreadable record refuses the whole file, so a sentence naming the
+    // item it happened to be reading would send its reader to the wrong place.
     assert!(
-        stderr.contains("carries no body for it"),
-        "the refusal names the item and the file that did not carry it:\n{stderr}"
+        stderr.contains("side body file") && stderr.contains("libdep.bmeta") && stderr.contains("cannot be read"),
+        "the refusal names the file and that it could not be read:\n{stderr}"
     );
 }
 

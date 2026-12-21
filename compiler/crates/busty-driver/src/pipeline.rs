@@ -11340,8 +11340,28 @@ fn queue_instances(
                 if !resolution.loaded_bodies.contains_key(&krate) {
                     if let Some(file) = resolution.body_files.get(&krate).cloned() {
                         if let Ok(bytes) = std::fs::read(&file) {
-                            if let Ok(bodies) = busty_meta::read_bodies(&bytes) {
-                                resolution.loaded_bodies.insert(krate.clone(), bodies);
+                            match busty_meta::read_bodies(&bytes) {
+                                Ok(bodies) => {
+                                    resolution.loaded_bodies.insert(krate.clone(), bodies);
+                                }
+                                // One record this reader cannot place refuses the
+                                // whole *file*, not one body — so every item of the
+                                // crate would refuse with the same bare sentence.
+                                // Naming the file and the record is the difference
+                                // between a minute and a day: a body written by a
+                                // newer compiler and a body this build misreads look
+                                // identical from the dependent's side.
+                                Err(why) => {
+                                    s.diags.error(
+                                        Code::UNSUPPORTED,
+                                        Span::DUMMY,
+                                        format!(
+                                            "`{krate}`'s side body file `{}` cannot be read, so none of its generic items is carried: {why}",
+                                            file.display(),
+                                        ),
+                                    );
+                                    return false;
+                                }
                             }
                         }
                     }
