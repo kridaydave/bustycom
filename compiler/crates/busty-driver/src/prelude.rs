@@ -3283,34 +3283,6 @@ eq(self.__busty_text(), other)
 }
 }
 impl Eq for OsStr {}
-// rustc's four cross impls between `OsStr` and `str`, which every one of them
-// answers by comparing the bytes. A crate that writes its own text type's four
-// reaches them through the *qualified* spelling —
-// `PartialEq::eq(self, other.as_os_str())` inside `impl PartialEq<OsStr> for str`
-// names `impl PartialEq<OsStr> for str`, and it is clap_builder's
-// `src/builder/os_str.rs:196-210` — and `Self = str` is an unsized subject an impl
-// row has to name here, because the operator path's byte walk is keyed on the
-// subject's own head and never looks a row up.
-impl PartialEq<str> for OsStr {
-pub fn eq(&self, other: &str) -> bool {
-eq(self.__busty_text(), other)
-}
-}
-impl PartialEq<OsStr> for str {
-pub fn eq(&self, other: &OsStr) -> bool {
-eq(self, other.__busty_text())
-}
-}
-impl PartialEq<&str> for OsStr {
-pub fn eq(&self, other: &&str) -> bool {
-eq(self.__busty_text(), *other)
-}
-}
-impl PartialEq<OsStr> for &str {
-pub fn eq(&self, other: &OsStr) -> bool {
-eq(*self, other.__busty_text())
-}
-}
 impl Debug for OsString {
 pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 f.write_str_debug(self.s.as_bytes());
