@@ -34486,6 +34486,15 @@ self.is_place(base)
                 },
             },
         };
+        // The conversions `From` carries over this build's builtin text and
+        // sequence types, which no impl table holds: rustc's
+        // `impl From<String> for Vec<u8>`, `impl From<&str> for Vec<u8>` and
+        // `impl From<String> for Box<str>` are ordinary library impls there and
+        // here the constructor each of them calls is the answer. Read before the
+        // receiver is lowered so the desugar can name it twice.
+        if let Some(call) = self.builtin_from_call(receiver, target, span)? {
+            return Ok(Some(call));
+        }
         let receiver_expr = self.check_expr(receiver, None)?;
         let recv_ty = self.representative(receiver_expr.ty);
         if recv_ty == target {
@@ -34558,6 +34567,100 @@ self.is_place(base)
             return Ok(Some(TExpr { ty: sig.ret, span, kind: TExprKind::Intrinsic { id, receiver: None, args: vec![arg] } }));
         }
         Ok(Some(TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, inst, args: vec![arg] } }))
+    }
+
+    /// `x.into()` / `x.into_bytes()` / `y.into_boxed_str()` where the target is one
+    /// of the conversions rustc's library writes as a `From` impl over this build's
+    /// builtin types: `Vec<u8>: From<String>`, `Vec<u8>: From<&str>`,
+    /// `Vec<T>: From<&[T]>` and `Box<str>: From<String>`.
+    ///
+    /// Each is the constructor rustc's own body is: `String::into_bytes` moves the
+    /// buffer into the vector, a `&str`'s bytes are copied out of the slice, and
+    /// `String::into_boxed_str` hands the buffer to the box. `None` for every
+    /// other pair, which leaves the ordinary `From` lookup — and for a pair rustc
+    /// has no impl for (`String: From<Vec<u8>>` is one) nothing is answered here
+    /// either, so the refusal stays.
+    fn builtin_from_call(&mut self, receiver: &ExprTree, target: Ty, span: Span) -> Result<Option<TExpr>, ()> {
+        let Some(tree) = self.builtin_from_tree(receiver, target, span)? else { return Ok(None) };
+        Ok(Some(self.check_expr(&tree, Some(target))?))
+    }
+
+    /// The desugared expression [`builtin_from_call`] answers with, or `None` when
+    /// this pair is not one of those rows. The receiver is *probed*, so nothing it
+    /// names is moved or borrowed by the question.
+    fn builtin_from_tree(&mut self, receiver: &ExprTree, target: Ty, span: Span) -> Result<Option<ExprTree>, ()> {
+        let written = self.probe_rolled_back(|c| c.check_expr(receiver, None).map(|value| c.representative(value.ty)).ok());
+        let Some(written) = written else { return Ok(None) };
+        let as_bytes = |on: ExprTree| ExprTree {
+            span,
+            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                receiver: Box::new(on),
+                name: "as_bytes".to_owned(),
+                name_span: span,
+                type_args: Vec::new(),
+                args: Vec::new(),
+            })),
+        };
+        if let Ty::Vec { elem } = target {
+            if elem.ty(self.store) == Ty::Int(IntTy::U8) {
+                // `String` moves its buffer; a `&str` copies its bytes out of the
+                // slice, which is `Vec::from(text.as_bytes())` — the same impl
+                // `Vec::from(&[u8])` already answers.
+                match written {
+                    Ty::String => {
+                        return Ok(Some(ExprTree {
+                            span,
+                            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                                receiver: Box::new(receiver.clone()),
+                                name: "into_bytes".to_owned(),
+                                name_span: span,
+                                type_args: Vec::new(),
+                                args: Vec::new(),
+                            })),
+                        }));
+                    }
+                    Ty::Str | Ty::StrMut => {
+                        return Ok(Some(ExprTree {
+                            span,
+                            kind: ExprKind::Call(Box::new(CallExpr {
+                                callee: vec!["Vec".to_owned(), "from".to_owned()],
+                                callee_span: span,
+                                type_args: Vec::new(),
+                                args: vec![as_bytes(receiver.clone())],
+                            })),
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+            // `Vec<T>: From<&[T]>` where the element clones: the slice's own
+            // constructor, which is the copy `Vec::from(slice)` already makes.
+            if matches!(written, Ty::Slice { .. } | Ty::Array { .. }) {
+                return Ok(Some(ExprTree {
+                    span,
+                    kind: ExprKind::Call(Box::new(CallExpr {
+                        callee: vec!["Vec".to_owned(), "from".to_owned()],
+                        callee_span: span,
+                        type_args: Vec::new(),
+                        args: vec![receiver.clone()],
+                    })),
+                }));
+            }
+            return Ok(None);
+        }
+        if target == Ty::BoxStr && written == Ty::String {
+            return Ok(Some(ExprTree {
+                span,
+                kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                    receiver: Box::new(receiver.clone()),
+                    name: "into_boxed_str".to_owned(),
+                    name_span: span,
+                    type_args: Vec::new(),
+                    args: Vec::new(),
+                })),
+            }));
+        }
+        Ok(None)
     }
 
     /// The one `Into<U>` the *declared* type of a receiver's origin names, when the
@@ -49330,6 +49433,21 @@ self.is_place(base)
                 format!("this function takes 1 argument but {} were supplied", args.len()),
             );
             return Err(());
+        }
+        // `Vec<u8>: From<String>` and `Vec<u8>: From<&str>`: the text's bytes —
+        // moved out of the string's buffer for an owned `String`, copied out of
+        // the slice for a `&str`. rustc has both impls and every crate that hands
+        // a built string to a byte sink writes one.
+        let written = self.probe_rolled_back(|check| check.check_expr(&args[0], None).map(|value| check.representative(value.ty)).ok());
+        if matches!(written, Some(Ty::String) | Some(Ty::Str) | Some(Ty::StrMut)) {
+            let target = Ty::Vec { elem: ElemTy::Int(IntTy::U8) };
+            let Some(tree) = self.builtin_from_tree(&args[0], target, span)? else {
+                refusal(self.diags, span, "a `Vec::from` of text whose bytes this build cannot read");
+                return Err(());
+            };
+            let call = self.check_expr(&tree, Some(target))?;
+            let ty = self.expect(span, target, expected)?;
+            return Ok(TExpr { ty, ..call });
         }
         let source = self.check_expr(&args[0], None)?;
         let source_ty = self.representative(source.ty);
