@@ -1024,9 +1024,6 @@ pub struct Prelude {
     /// `std::str::Lines`: what `lines()` answers — the text and a byte cursor,
     /// its `next` walking `'\n'`-terminated segments.
     pub lines: DefId,
-    /// `std::iter::once`: the one-item vector a build script chains with, and a
-    /// call the checker rewrites rather than a body it checks.
-    pub iter_once: DefId,
     /// `std::str::ParseIntError`: the `Err` arm of an integer `parse`.
     pub parse_error: DefId,
     /// `core::str::FromStr`: the trait a non-integer `parse` reaches its answer

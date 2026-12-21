@@ -1184,8 +1184,6 @@ pub enum TExprKind {
     OptionIntoIter { option: Box<TExpr> },
     /// `a.chain(b)` over two vectors: `a`'s elements, then `b`'s.
     VecChain { first: Box<TExpr>, second: Box<TExpr> },
-    /// `iter::once(v)`: a vector of one.
-    VecOnce { value: Box<TExpr> },
     /// `o.is_some()` / `o.is_none()`: the tag of the `Option` a `pop` returned.
     OptionTag { value: Box<TExpr>, negated: bool },
     /// `o.or_else(|| ..)`: the option itself when it holds a payload, the
@@ -3731,7 +3729,6 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(first);
             shift_expr(second);
         }
-        TExprKind::VecOnce { value } => shift_expr(value),
         TExprKind::VecNext(value) => shift_expr(value),
         TExprKind::Int(_)
         | TExprKind::Float(_)
@@ -5782,6 +5779,15 @@ pub fn check_body(
     refused_consts: &[DefId],
     prelude: &[busty_span::FileId],
     missing: &mut Vec<MissingBound>,
+    // Whether this check is run to produce a **carried** body rather than an
+    // object. A carried body crosses to a dependent that instantiates it, so a
+    // local whose type is an open projection is left open for that instantiation
+    // to substitute; a body finalised to be **emitted** cannot be, and still
+    // refuses. The flag is set by the call site that decides which of the two this
+    // is — never inferred from whether a type happens to be unsettled, because a
+    // body that is emitted with an open projection would type-check and then fail
+    // in codegen.
+    carrying: bool,
 ) -> Option<CheckedBody> {
     let row = store.bodies.get(body as usize)?.clone();
     let def = store.defs.get(row.owner as usize)?.clone();
@@ -6046,7 +6052,7 @@ pub fn check_body(
         }
     }
     checked.closures = pending.into_iter().map(|closure| closure.body).collect();
-    if !finalize_body(&mut checked, &vars, &generic, &deferred_none, &deferred_vec, &deferred_map, store, res, diags, lints) {
+    if !finalize_body(&mut checked, &vars, &generic, &deferred_none, &deferred_vec, &deferred_map, store, res, diags, lints, carrying) {
         return None;
     }
     Some(checked)
@@ -6076,7 +6082,7 @@ fn finalize_closure_body(
     while merged.len() < body.generic.len() {
         merged.push(body.generic[merged.len()]);
     }
-    if !finalize_body(body, vars, &merged, deferred_none, deferred_vec, deferred_map, store, res, diags, lints) {
+    if !finalize_body(body, vars, &merged, deferred_none, deferred_vec, deferred_map, store, res, diags, lints, false) {
         return false;
     }
     // The shim's signature is the one the body settled: a return type nothing
@@ -7378,10 +7384,54 @@ impl<'a> Checker<'a> {
         };
         let Some(row) = self.res.projection_row(id) else { return ty };
         let self_ty = self.representative(row.self_ty);
+        let name = self.store.get_str(row.name).unwrap_or_default().to_owned();
+        let over = self.res.projection_row(id).map(|row| row.trait_def);
+        // `<I as IntoIterator>::IntoIter as Iterator>::Item` **is**
+        // `<I as IntoIterator>::Item`: `IntoIterator` declares
+        // `type IntoIter: Iterator<Item = Self::Item>`, so the item of the iterator is
+        // the item of the source, and the source's own declaration is where it is
+        // written (`I: IntoIterator<Item = u8>`). Read from the declaration and not
+        // from any impl, and read **before** the settled test below: the self type of
+        // this projection is itself a projection, so no impl can answer it and the
+        // body that reads an item would stop at `expected u8, found {associated type}`.
+        if name == "Item" {
+            // The row names the trait that declared the projection — `Iterator` for
+            // `Self::Item` — and the self type is the thing whose item is asked for.
+            // `<I as IntoIterator>::IntoIter` reads as the parameter here (this build
+            // collapses a projection over a parameter), so the source is the parameter
+            // itself, and its own declaration is where the item is written
+            // (`I: IntoIterator<Item = u8>`). Read before the settled test: no impl
+            // answers a projection whose self type is open, and a body that reads an
+            // item would stop at `expected u8, found {associated type}`.
+            let iterating = |trait_def: DefId, checker: &mut Self| {
+                ["Iterator", "IntoIterator"]
+                    .iter()
+                    .filter_map(|name| checker.res.prelude_trait_def(&mut *checker.store, name))
+                    .any(|iterating| iterating == trait_def)
+            };
+            let source = match self_ty {
+                Ty::Param(_) | Ty::ParamRef { .. } => Some(self_ty),
+                Ty::Assoc(inner) => self.into_iter_source(inner),
+                _ => None,
+            };
+            if let (Some(trait_def), Some(source)) = (over, source) {
+                if iterating(trait_def, self) {
+                    if let Some(item) = self.declared_item_of(source) {
+                        return match reference {
+                            None => item,
+                            Some(mutable) => match item {
+                                Ty::Adt(def) => Ty::Ref { def, mutable },
+                                Ty::App(app) => Ty::AppRef { app, mutable },
+                                _ => ty,
+                            },
+                        };
+                    }
+                }
+            }
+        }
         if !self.self_settled(self_ty) {
             return ty;
         }
-        let name = self.store.get_str(row.name).unwrap_or_default().to_owned();
         let Some(resolved) = self.res.assoc_unique(&mut *self.store, self_ty, row.trait_def, &name) else {
             return ty;
         };
@@ -7405,6 +7455,51 @@ impl<'a> Checker<'a> {
                 },
             },
         }
+    }
+
+    /// The **source** a projection names, when the projection is
+    /// `<X as IntoIterator>::IntoIter`: `IntoIterator` is the one declaration that
+    /// ties an associated type to another trait's member (`type IntoIter:
+    /// Iterator<Item = Self::Item>`), so the row's own self type is the thing whose
+    /// item the iterator hands over.
+    fn into_iter_source(&mut self, id: u32) -> Option<Ty> {
+        let (self_ty, row_trait) = {
+            let row = self.res.projection_row(id)?;
+            (row.self_ty, row.trait_def)
+        };
+        let into_iterator = self.res.prelude_trait_def(&mut *self.store, "IntoIterator")?;
+        (row_trait == into_iterator).then_some(self_ty)
+    }
+
+    /// The **item** a source's own declaration writes: `I: IntoIterator<Item = u8>`
+    /// gives `u8` for the parameter, and a concrete type asks the impl walk. `None`
+    /// when nothing declares it, which leaves the projection open for the
+    /// finalisation to refuse by name rather than guessing.
+    fn declared_item_of(&mut self, source: Ty) -> Option<Ty> {
+        let source = self.representative(source);
+        if let Ty::Param(index) = source {
+            let param = self.res.params(self.param_owner).get(index as usize)?.clone();
+            for entry in &param.assoc {
+                if entry.name != "Item" {
+                    continue;
+                }
+                let iterating = ["IntoIterator", "Iterator"]
+                    .iter()
+                    .filter_map(|name| self.res.prelude_trait_def(&mut *self.store, name))
+                    .any(|trait_def| trait_def == entry.trait_def);
+                if iterating {
+                    return Some(entry.ty);
+                }
+            }
+            return None;
+        }
+        for name in ["IntoIterator", "Iterator"] {
+            let Some(trait_def) = self.res.prelude_trait_def(&mut *self.store, name) else { continue };
+            if let Some(written) = self.res.assoc_unique(&mut *self.store, source, trait_def, "Item") {
+                return Some(written);
+            }
+        }
+        None
     }
 
     /// Whether `ty` holds no parameter and no inference variable, so a bound over
@@ -17855,9 +17950,6 @@ self.is_place(base)
                     };
                     return self.check_value_call(&callee_expr, args, span);
                 };
-                if let Some(rw) = self.check_iter_once(def, args, span)? {
-                    return Ok(rw);
-                }
                 self.require_unsafe_callee(def, span)?;
                 let (shape, checked, inst) = self.bind_generics(&sig, def, type_args, args, span, hint)?;
                 if Some(def) == self.store.prelude.map(|prelude| prelude.thread_spawn) {
@@ -18018,9 +18110,6 @@ self.is_place(base)
             }
             return Err(());
         };
-        if let Some(rw) = self.check_iter_once(def, args, span)? {
-            return Ok(rw);
-        }
         // A call is unsafe when the function's own declaration says so, and this is
         // the path a bare name takes: the multi-segment path and the method path
         // each asked, and this one did not, so `unsafe fn f() {}` called as `f()`
@@ -18064,44 +18153,6 @@ self.is_place(base)
         }
         let ty = self.call_answer(def, sig.ret, &settled_inst);
         Ok(TExpr { ty, span, kind: TExprKind::Call { callee: def, inst, args: checked } })
-    }
-
-    /// `iter::once(value)`: a one-item vector, which is this build's model of
-    /// rustc's iterator over one item. The prelude's declaration is a stub, because
-    /// a body generic in `T` cannot hold a `Vec<T>` here — so the call is rewritten
-    /// into the vector it builds, whichever spelling resolved to it.
-    fn check_iter_once(&mut self, def: DefId, args: &[ExprTree], span: Span) -> Result<Option<TExpr>, ()> {
-        if self.store.prelude.map(|p| p.iter_once) != Some(def) {
-            return Ok(None);
-        }
-        if args.len() != 1 {
-            self.diags.error(
-                Code::WRONG_ARG_COUNT,
-                span,
-                format!("this function takes 1 argument but {} were supplied", args.len()),
-            );
-            return Err(());
-        }
-        let value = self.check_expr(&args[0], None)?;
-        // A vector of an element that only integer or float fallback would settle is
-        // a type this backend cannot lay out, and the failure would name the backend
-        // rather than the program. rustc accepts `iter::once(7)` and settles the
-        // element at `i32`; a build script's elements are prose (`OsString`, `&str`),
-        // so the fallback-only shape is refused by name with the spelling that works
-        // rather than left to codegen.
-        if matches!(self.representative(value.ty), Ty::IntVar(_) | Ty::FloatVar(_)) {
-            refusal(
-                self.diags,
-                span,
-                "an `iter::once` whose element type is only settled by fallback (write the type: `iter::once(7i32)`)",
-            );
-            return Err(());
-        }
-        let Some(elem) = ElemTy::of(self.store, self.representative(value.ty)) else {
-            refusal(self.diags, span, &format!("`iter::once` of a `{}`", self.shown(value.ty)));
-            return Err(());
-        };
-        Ok(Some(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::VecOnce { value: Box::new(value) } }))
     }
 
     /// A zero-sized argument this build cannot pass: one whose value has a shape
@@ -26297,7 +26348,16 @@ self.is_place(base)
                             span: other.span,
                             kind: TExprKind::OptionIntoIter { option: Box::new(other) },
                         },
-                        _ => self.coerce(span, receiver_expr.ty, other)?,
+                        // The rest of rustc's `IntoIterator` here is a walk this
+                        // build materialises: `iter::once(x)` and a crate's own
+                        // `impl Iterator` are gathered at the collection the step's
+                        // item names, exactly as an adapter above one walks them.
+                        // A shape `collect` cannot gather falls to the coercion,
+                        // which reports the mismatch rustc would.
+                        _ => match self.iter_value_call(other.clone(), "collect", &[], &[], span, Some(receiver_expr.ty))? {
+                            Some(gathered) => gathered,
+                            None => self.coerce(span, receiver_expr.ty, other)?,
+                        },
                     };
                     if self.representative(second.ty) != self.representative(receiver_expr.ty) {
                         self.diags.error(
@@ -53581,6 +53641,7 @@ fn finalize_body(
     res: &mut Resolution,
     diags: &mut Diags,
     lints: busty_diag::Lints,
+    carrying: bool,
 ) -> bool {
     // What each binding is known to hold, for the two errors rustc reports at
     // compile time: `let a: i8 = 100; let b: i8 = 100; a + b` is rustc's
@@ -53606,6 +53667,7 @@ fn finalize_body(
         res,
         diags,
         ok: true,
+        carrying,
         values,
         bools,
         mutable,
@@ -53801,6 +53863,10 @@ struct Finalize<'a> {
     span: Span,
     diags: &'a mut Diags,
     ok: bool,
+    /// Whether this body is being finalised to be **carried** rather than emitted,
+    /// which is the one thing an open projection is allowed for: the dependent
+    /// substitutes it at the instantiation. See `check_body`'s parameter.
+    carrying: bool,
     /// The value of each binding the folder knows, by `LocalId`.
     values: Vec<Option<i128>>,
     /// The truth of each binding the folder knows, by `LocalId`: a guard held in
@@ -54264,6 +54330,14 @@ impl Finalize<'_> {
             None
         };
         let Some(binding) = binding else {
+            // A body being carried leaves the projection open: the dependent
+            // substitutes it at the instantiation the body is compiled at, and this
+            // build's own finaliser is not that instantiation. A body being
+            // **emitted** has no such later step, so an unsettled projection is
+            // refused exactly as before.
+            if self.carrying {
+                return fallback;
+            }
             if self.ok {
                 let what = match reference {
                     Some(_) => format!("a reference to the associated type `{name}` (a reference here is to a struct, an enum or a number)"),
@@ -55906,7 +55980,6 @@ impl Finalize<'_> {
                 self.expr(first, false);
                 self.expr(second, false);
             }
-            TExprKind::VecOnce { value } => self.expr(value, false),
             TExprKind::VecNext(value) => self.expr(value, false),
             TExprKind::ForVec { vec, body, .. } => {
                 self.expr(vec, false);
