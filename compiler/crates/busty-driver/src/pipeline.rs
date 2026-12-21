@@ -8457,6 +8457,28 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 None => busty_codegen::item_symbol(&prefix, job.instance),
             },
         };
+
+/// The first **projection** this body carries as a local whose instantiation did not
+/// settle, worded the way the checker's finaliser words it.
+///
+/// Narrow on purpose: only `Ty::Assoc` is read, because it is the shape a carried
+/// generic body leaves open (`<I as IntoIterator>::IntoIter`) and the only one this
+/// stage can name. Every other open type keeps the codegen guard's own message,
+/// which is a defect of the monomorphiser rather than a construct.
+fn open_projection_in(res: &busty_resolve::Resolution, store: &busty_store::Store, mir: &busty_mir::MirBody) -> Option<String> {
+    for ty in &mir.locals {
+        let id = match ty {
+            busty_store::Ty::Assoc(id) => *id,
+            busty_store::Ty::AssocRef { assoc, .. } => *assoc,
+            _ => continue,
+        };
+        let Some(row) = res.projection_row(id) else { continue };
+        let name = store.get_str(row.name).unwrap_or_default().to_owned();
+        return Some(format!("the associated type `{name}`, which this instantiation does not settle"));
+    }
+    None
+}
+
         let codegen_item = CodegenItem {
             def: job.instance,
             symbol: &symbol,
@@ -8480,6 +8502,16 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             type_names: &type_names,
         };
         let owner = job.instance;
+        // A body about to be **emitted** with an open projection is a refusal, not an
+        // internal error: the program reaches a shape this build cannot represent, and
+        // `BUSTY001` says the compiler broke rather than that it lacks a capability.
+        // The sentence is the checker's own for the same projection, so the two stages
+        // agree — `#1676` let a body this far and the codegen guard reported it as a
+        // defect of this build instead.
+        if let Some(what) = open_projection_in(&resolution, &s.store, &mir) {
+            s.diags.error(Code::UNSUPPORTED, Span::DUMMY, format!("{what} is not implemented in this build"));
+            return finish(s, inv, input_path.as_deref());
+        }
         match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
             Some(object) => {
                 if s.store.defs.get(owner as usize).map(|row| Some(row.file) != s.prelude_file).unwrap_or(true) {
