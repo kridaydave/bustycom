@@ -113,6 +113,18 @@ class FloorTest(unittest.TestCase):
         self.assertEqual(waived["allowed_bytes"], 4096 + 1_936)
         self.assertEqual(waived["allowance_bytes"], 4096)
         self.assertEqual(waived["waiver_reason"], "a wall closed")
+        # The runner sets `GITHUB_HEAD_REF` for every `pull_request` event, so the waiver must
+        # reach a run whose workflow was taken from the base branch and carries no flag.
+        saved = os.environ.pop("IMAGE_BUDGET_HEAD_REF", None)
+        os.environ["GITHUB_HEAD_REF"] = "typeck/a-wall"
+        try:
+            from_env = budget.check(head, base)
+        finally:
+            os.environ.pop("GITHUB_HEAD_REF", None)
+            if saved is not None:
+                os.environ["IMAGE_BUDGET_HEAD_REF"] = saved
+        self.assertTrue(from_env["ok"], from_env)
+        self.assertEqual(from_env["waived_bytes"], 1_936)
         # Over a waiver as well is still a red, and the sentence says which two numbers it was
         # judged against rather than pretending the allowance moved.
         over = budget.check(parts(4_009_000, 800_000), base, "typeck/a-wall")

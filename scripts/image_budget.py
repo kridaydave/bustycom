@@ -158,7 +158,10 @@ def waiver_for(floor, head_ref):
 def check(head, base, head_ref=None):
     """Judge this tree's image against its base's, and against the recorded floor when there is none."""
     floor = floor_of()
-    head_ref = head_ref or os.environ.get("IMAGE_BUDGET_HEAD_REF")
+    # `GITHUB_HEAD_REF` is set by the runner for every `pull_request` event, so a waiver
+    # works without any workflow edit: the definition a `pull_request` run executes can be
+    # the base branch's, and a waiver this file does not depend on the workflow to reach.
+    head_ref = head_ref or os.environ.get("IMAGE_BUDGET_HEAD_REF") or os.environ.get("GITHUB_HEAD_REF")
     waived, waiver_reason = waiver_for(floor, head_ref)
     allowance = int(floor.get("allowance_bytes", ALLOWANCE_BYTES))
     fallback = int(floor.get("fallback_bytes", FALLBACK_BYTES))
