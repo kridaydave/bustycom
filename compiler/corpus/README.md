@@ -2451,21 +2451,24 @@ without `PartialEq` are `E0277`, a `Copy` over a field that is not `Copy` is
 `E0204`, and a float field under `Eq` is `E0277` naming the float — each one a row
 in `refusals.tsv` that a real rustc build re-checks.
 
-- **`Path`, `PathBuf`, `OsString` and `OsStr` own their text; rustc borrows it.**
+- **`Path` and `OsStr` are the borrowed unsized views rustc's are; `PathBuf` and
+  `OsString` own their text.**
   rustc's `Path` and `OsStr` are unsized, so `Path::new(&s)` hands back a `&Path`
   into `s`, `file_name` a `&OsStr` into the path, and `OsString: Deref<Target=OsStr>`
   a view of one value as the other. This build has one string representation — a
-  `String` of UTF-8 bytes — and no unsized type beyond `str`, so all four are sized
-  values that hold their own bytes: `Path::new(..)` answers a `Path`, while
-  `parent`, `file_name` and `extension` answer values rather than borrows, and
-  `display()` answers a copy of the path rather than a `Display` adapter. What a
-  program *reads* is the same — `p42_path_ffi` compares 327 lines of it against
-  rustc's own — and what changes is ownership: `let p: &Path = Path::new(s);` does
-  not compile here, a program cannot put a non-UTF-8 byte into an `OsString` at
-  all, and `OsString::to_str` is always `Some`. A `&OsString` passed where a `&OsStr`
-  is wanted, and a `&PathBuf` where a `&Path` is — rustc's `Deref` impls — are
-  accepted, because all four have one layout and the borrow is the same pointer
-  under another type. An `OsString`, `OsStr`, `Path` or `PathBuf`, by value or
+  `String` of UTF-8 bytes — and both borrowed forms are that pair of words too:
+  `Path::new(..)` answers a `&Path` over the bytes it was handed (`&str`,
+  `&String`, `&OsStr`, `&OsString`, `&Path` or `&PathBuf`), and `parent`,
+  `file_name` and `extension` answer borrows into the path itself. What still
+  changes is ownership where no borrow can be spelled: `display()` answers a
+  `PathBuf` holding the same bytes rather than a `Display` adapter, because an
+  unsized value cannot be a return value, and a `PathBuf`'s `parent` answers the
+  owned `PathBuf`. What a program *reads* is the same — `p42_path_ffi` compares
+  327 lines of it against rustc's own — a program cannot put a non-UTF-8 byte into
+  an `OsString` at all, and `OsString::to_str` is always `Some`. A `&OsString`
+  passed where a `&OsStr` is wanted, and a `&PathBuf` where a `&Path` is — rustc's
+  `Deref` impls — are accepted, because both spellings are the same pair of words
+  over the same bytes. An `OsString`, `OsStr`, `Path` or `PathBuf`, by value or
   behind a reference, is also accepted wherever a `&str` parameter is declared:
   those are the `impl AsRef<OsStr>` bounds rustc writes on the same calls. One
   case is *not* a divergence: `env::var_os` answers an `Option<OsString>` whose
