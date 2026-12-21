@@ -690,7 +690,7 @@ impl<'a> Checker<'a> {
                     // same call the vector's dispatch makes on a receiver written
                     // as one (`whole_sequence_call`); the element type is the row's.
                     let answered = match self.representative(target) {
-                        Ty::Vec { elem } => Some(self.whole_sequence_call(name, place, elem, target, span)?),
+                        Ty::Vec { elem } => Some(self.whole_sequence_call(name, place, elem, target, span, None)?),
                         _ => self.slice_sequence_call(name, value, span)?,
                     };
                     if let Some(answered) = answered {
@@ -2800,7 +2800,7 @@ match name.as_str() {
                 if chain.steps.is_empty() {
                     if let Some(bound) = chain.bound.clone() {
                         let elem = chain.elem();
-                        return self.whole_sequence_call("first", bound, elem, Ty::Vec { elem }, span);
+                        return self.whole_sequence_call("first", bound, elem, Ty::Vec { elem }, span, None);
                     }
                 }
                 // A chain that is not a binding — a lookahead over steps that have
