@@ -604,6 +604,19 @@ Result::Ok(()) => (),
 Result::Err(_) => panic!("called `Result::unwrap()` on an `Err` value: Error"),
 }
 }
+/// `map_err` on `Result<(), fmt::Error>`: the error's answer, in this
+/// build's own generic `Result`. rustc's `fmt::Result` *is* the generic
+/// `Result` at `((), Error)`, so `write!(..).map_err(|_| ..)` — how `csv`
+/// and `clap_builder` move a formatting failure into their own error type —
+/// is an ordinary method there. Here it is a nominal type, so the one
+/// method that leaves the nominal shape has to be written, and its answer
+/// is the generic `Result` the caller's binding already names.
+pub fn map_err<U, F: FnOnce(Error) -> U>(self, f: F) -> crate::std::result::Result<(), U> {
+match self {
+Result::Ok(()) => crate::std::result::Result::Ok(()),
+Result::Err(error) => crate::std::result::Result::Err(f(error)),
+}
+}
 }
 /// `core::fmt::Error`: rustc's unit struct, the value `fmt::Result`'s `Err`
 /// carries and the one a program writes as `fmt::Error`. It was declared
@@ -3696,17 +3709,45 @@ pub fn into_inner(self) -> I {
 self.iter
 }
 }
-/// One value, as a vector of one — rustc's `iter::once` in the materialised
-/// model this build's adapters use: a build script chains it with the
-/// `Vec`s it already has rather than over an iterator protocol.
+/// `mem::replace`'s primitive, declared in this module because `Once::next` is the
+/// one body that takes a value out of a place without the crate writing a `mem`
+/// word — and `core::mem` is spliced only for a crate that names it, so reaching
+/// the module's own `replace` from here would keep that fragment for every crate
+/// that takes a `Once`. The signature is the one `core::mem::replace` declares and
+/// the body is the stub codegen answers by this name.
+fn __busty_replace<T>(dest: &mut T, src: T) -> T {
+loop {}
+}
+/// `core::iter::Once`: one value, once. rustc's adapter is a struct holding the
+/// value in an `Option` — `next` takes it, every later call answers `None` — and
+/// its field is private, so a crate builds one through `iter::once`.
 ///
-/// The declared return type is the argument's own and the body hands it back
-/// untouched, because every call is rewritten by the checker into the
-/// one-element vector it builds, so neither is ever reached. They cannot be
-/// written honestly: a `Vec` of a bare type parameter is not a type this
-/// build has.
-pub fn once<T>(value: T) -> T {
-value
+/// It carries no buffer of its own: not a `Vec`, not a `String`, nothing beside
+/// the value it was handed. That is the fact `iter::once` exists for here — a
+/// chain over this value materialises through its `next` exactly as a chain over
+/// a crate's own `impl Iterator` does, and a `once(x)` is the thin adapter rustc
+/// names rather than a sequence of one.
+#[derive(Clone, Debug)]
+pub struct Once<T> {
+value: Option<T>,
+}
+/// `iter::once(value)`: a walk over one value, rustc's `Once<T>`.
+pub fn once<T>(value: T) -> Once<T> {
+Once { value: Some(value) }
+}
+impl<T> Iterator for Once<T> {
+type Item = T;
+fn next(&mut self) -> Option<T> {
+__busty_replace(&mut self.value, None)
+}
+/// rustc's own: one item before `next`, none after it.
+fn size_hint(&self) -> (usize, Option<usize>) {
+if self.value.is_some() {
+(1, Some(1))
+} else {
+(0, Some(0))
+}
+}
 }
 }
 // `core::hash`: the sink a `Hash` implementation mixes a value into, and the
@@ -8149,6 +8190,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 // asked: the body is checked once, open, before its objects, and
                 // anything this check would record is already recorded there.
                 &mut Vec::new(),
+                    true,
             );
             {
                 let attempt_diags = std::mem::replace(&mut s.diags, std::mem::take(&mut saved_diags));
@@ -11176,6 +11218,7 @@ fn carry_generic_bodies(
             refused_consts,
             &preludes,
             &mut missing,
+                true,
         );
         report_missing_bounds(s, resolution, def, std::mem::take(&mut missing));
         // The abstract check's own first sentence is the reason, not a summary of
@@ -11272,6 +11315,7 @@ fn carry_generic_bodies(
             refused_consts,
             &preludes,
             &mut missing,
+                true,
         );
         report_missing_bounds(s, resolution, def, std::mem::take(&mut missing));
     }
