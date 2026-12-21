@@ -24,6 +24,12 @@
       "reason": "the comparison traits' provided members: 9,728 B of .text growth against the 4,096 B a landing gets, measured against the base this lands on (eb272f44). The same patch paired 11,824 B against 6ef13977 before #1661 moved the base's image by ~6 kB, so a waiver must be measured against the base it lands on and not the one it was first measured against. The spend is one mechanism -- the four operators answered from partial_cmp, Ord's min/max/clamp from cmp, and the trait-qualified route -- with #1661's builtin eq/ne route kept for the scalar shapes it owns.",
       "ref": "bust-partial-ord-defaults",
       "repay": "the ItemData side-table cut"
+    },
+    {
+      "bytes": 512,
+      "reason": "the scalar `Display` rows and the `then_some` arm: measured 4,288 B against the 4,096 B a landing gets, paired against the base built from origin/master 426eebc6c on one host. The spend is two mechanisms that cannot be split without refusing a shape the other fixes: the demand-spliced `Display` rows, +896 B of .rodata parsed only by a crate that names `Display`, and the `then_some` arm, its lowering and the niche'd `Option<&T>` answer, +3,392 B of .text. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "b971-then-some-scalar-display",
+      "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
     }
   ]
 }

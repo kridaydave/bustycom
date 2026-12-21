@@ -5782,8 +5782,10 @@ impl Builder<'_> {
             // `o.into_iter()`: a vector of one, or an empty one.
             TExprKind::OptionMap { option, f } => self.lower_option_map(expr, option, f),
             TExprKind::OptionOr { this, other } => self.lower_option_or(expr, this, other),
+            TExprKind::BoolThenSome { cond, value } => self.lower_bool_then_some(expr, cond, value),
             TExprKind::OptionAndThen { option, f } => self.lower_option_and_then(expr, option, f),
             TExprKind::OptionOkOr { option, err } => self.lower_option_ok_or(expr, option, err),
+            TExprKind::OptionOkOrElse { option, closure } => self.lower_option_ok_or_else(expr, option, closure),
             TExprKind::ResultAndThen { value, f } => self.lower_result_and_then(expr, value, f),
             TExprKind::ResultUnwrapOrElse { value, f } => self.lower_result_unwrap_or_else(expr, value, f),
             TExprKind::ResultUnwrapOr { value, default } => self.lower_result_unwrap_or(expr, value, default),
@@ -7300,6 +7302,40 @@ impl Builder<'_> {
         Ok(Operand::Copy(dest))
     }
 
+    /// `o.ok_or_else(f)`: the same branch as `ok_or`, with the error built by a
+    /// closure call on the empty arm instead of a value the call already paid for.
+    fn lower_option_ok_or_else(&mut self, expr: &TExpr, option: &TExpr, closure: &TExpr) -> Result<Operand, ()> {
+        let value = self.lower_expr(option)?;
+        let held = self.temp(option.ty);
+        self.assign(held, Rvalue::Use(value));
+        // The closure is *made* here and *called* on the empty arm: a capture is
+        // part of the call's value either way, and no body of it runs unless the
+        // tag is clear.
+        let callee = self.lower_expr(closure)?;
+        let callee_kind = self.callable_callee(callee, closure.ty)?;
+        let Ty::Option { elem } = option.ty else { return Err(()) };
+        let prelude = self.store.prelude.ok_or(())?;
+        let (_, out_args) = self.res.decompose(expr.ty).ok_or(())?;
+        let err_ty = *out_args.get(1).ok_or(())?;
+        let (ok_bb, err_bb, join) = (self.new_block(), self.new_block(), self.new_block());
+        let dest = self.temp(expr.ty);
+        let tag = self.temp(Ty::Bool);
+        self.assign(tag, Rvalue::OptionTag { value: Place::of(held), negated: false });
+        self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: ok_bb, else_bb: err_bb });
+        self.switch_to(ok_bb);
+        let payload = self.temp(elem.ty(self.store));
+        self.assign(payload, Rvalue::OptionPayload(Place::of(held)));
+        self.assign(dest, Rvalue::Aggregate { variant: Some(prelude.ok), fields: vec![Operand::Copy(payload)] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(err_bb);
+        let err = self.temp(err_ty);
+        self.assign(err, Rvalue::Call { callee: callee_kind, args: Vec::new() });
+        self.assign(dest, Rvalue::Aggregate { variant: Some(prelude.err), fields: vec![Operand::Copy(err)] });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
     /// `r.and_then(f)`: `f(value)` where `Ok`, else the `Err` carried whole.
     /// The closure answers a `Result` whole, so the `Ok` arm is its answer.
     fn lower_result_and_then(&mut self, expr: &TExpr, value: &TExpr, f: &TExpr) -> Result<Operand, ()> {
@@ -7456,6 +7492,39 @@ impl Builder<'_> {
         self.switch_to(none_bb);
         self.assign(dest, Rvalue::Use(Operand::Copy(held_other)));
         self.set_flag(held_other, false);
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `cond.then_some(v)`: `Some(v)` where the condition holds, `None` otherwise.
+    ///
+    /// rustc evaluates the receiver and then the argument, so the condition is
+    /// lowered first and the value second — and the value is lowered *before* the
+    /// switch either way, because `then_some` takes it eagerly. The temp holding it
+    /// is registered for the statement's own drop: the `None` arm answers without
+    /// it, so that arm's drop is what frees a payload nothing owns, and the `Some`
+    /// arm clears the flag once the value is in the answer.
+    fn lower_bool_then_some(&mut self, expr: &TExpr, cond: &TExpr, value: &TExpr) -> Result<Operand, ()> {
+        let cond_val = self.lower_expr(cond)?;
+        let value_val = self.lower_expr(value)?;
+        let held = self.temp(value.ty);
+        self.assign(held, Rvalue::Use(value_val));
+        self.defer_temp_drop(held);
+        let elem = match expr.ty {
+            Ty::Option { elem } => elem,
+            Ty::OptRef { elem, .. } => elem,
+            _ => return Err(()),
+        };
+        let (some_bb, none_bb, join) = (self.new_block(), self.new_block(), self.new_block());
+        let dest = self.temp(expr.ty);
+        self.terminate(Terminator::Switch { cond: cond_val, then_bb: some_bb, else_bb: none_bb });
+        self.switch_to(some_bb);
+        self.assign(dest, Rvalue::OptionSome(Operand::Copy(held)));
+        self.set_flag(held, false);
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(none_bb);
+        self.assign(dest, Rvalue::OptionNone { elem });
         self.terminate(Terminator::Goto(join));
         self.switch_to(join);
         Ok(Operand::Copy(dest))
