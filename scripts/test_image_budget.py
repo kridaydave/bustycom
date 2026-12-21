@@ -40,7 +40,8 @@ class FloorTest(unittest.TestCase):
         self.saved = budget.FLOOR
         budget.FLOOR = self.floor
         with open(self.floor, "w") as f:
-            json.dump({"allowance_bytes": 4096, "image": 4_800_000, "target_image": 4_300_000}, f)
+            json.dump({"allowance_bytes": 4096, "fallback_bytes": 8192, "image": 4_800_000,
+                       "target_image": 4_300_000}, f)
 
     def tearDown(self):
         budget.FLOOR = self.saved
@@ -80,6 +81,20 @@ class FloorTest(unittest.TestCase):
         over = budget.check(parts(4_000_000, 810_000), None)
         self.assertFalse(over["ok"])
         self.assertIn("no base to pair against", over["error"])
+
+    def test_the_paired_budget_is_tighter_than_the_cross_host_fallback(self):
+        # The paired judge compares two builds made on one host, so 4 kB is all a landing gets. The
+        # fallback compares against a floor recorded elsewhere, and the measured cross-host delta on
+        # identical source is 2,992 B, so it must not fire below that.
+        paired = budget.check(parts(4_000_000, 805_000), parts(4_000_000, 800_000))
+        self.assertFalse(paired["ok"])
+        self.assertEqual(paired["allowance_bytes"], 4096)
+        near = budget.check(parts(4_000_000, 802_900), None)
+        self.assertTrue(near["ok"], near)
+        self.assertEqual(near["allowance_bytes"], 8192)
+        far = budget.check(parts(4_000_000, 810_000), None)
+        self.assertFalse(far["ok"])
+        self.assertIn("2,992 B measured", far["error"])
 
     def test_the_record_refuses_without_the_writer_flag(self):
         with self.assertRaises(SystemExit) as raised, contextlib.redirect_stdout(io.StringIO()):

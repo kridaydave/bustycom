@@ -49,10 +49,16 @@ FLOOR = os.path.join(ROOT, "compiler", "image-budget.json")
 # the image is (see the module doc).
 SECTIONS = (".text", ".rodata")
 
-# The build's own variance against its base on one runner, and the headroom a landing gets above it.
-# Two builds of one tree in two directories differ by a few hundred bytes of path-embedded strings; a
-# landing that means to spend more than this has to say so in the file, deliberately.
+# The headroom a landing gets above the base built from `origin/master` on the same runner. Both numbers
+# come from one host, so the only difference between them is the source this branch changed.
 ALLOWANCE_BYTES = 4096
+
+# The headroom when there is no base to pair against and the judge is the committed floor, which was
+# recorded on a different host. The same source and the same pinned rustc read **5,412,001 B** on one
+# 4-vCPU class and **5,414,993 B** on the graded runner: 2,992 B of path and `cc` variance that no change
+# of ours put there. The fallback runs on the day a base build failed, which is exactly the day a phantom
+# red costs the most, so it clears that delta with room rather than sitting 1 kB above it.
+FALLBACK_BYTES = 8192
 
 _SECTION = re.compile(r"^(\.\w[\w.]*)\s+(\d+)\s+(\d+)")
 
@@ -130,6 +136,7 @@ def check(head, base):
     """Judge this tree's image against its base's, and against the recorded floor when there is none."""
     floor = floor_of()
     allowance = int(floor.get("allowance_bytes", ALLOWANCE_BYTES))
+    fallback = int(floor.get("fallback_bytes", FALLBACK_BYTES))
     result = {
         "ok": True,
         "head": head,
@@ -159,12 +166,14 @@ def check(head, base):
         grown = head["image"] - recorded
         result["growth_bytes"] = grown
         result["judged"] = "against the recorded floor, with no base to pair against"
-        if grown > ALLOWANCE_BYTES:
+        result["allowance_bytes"] = fallback
+        if grown > fallback:
             result["ok"] = False
             result["error"] = (
                 "this tree's release image is %d bytes and the recorded floor is %d, with no base to pair "
-                "against: the fallback keeps the build-variance tolerance (%d B) and no more."
-                % (head["image"], recorded, ALLOWANCE_BYTES))
+                "against: the fallback allows %d B for the cross-host delta the two were recorded on "
+                "(5,414,993 - 5,412,001 = 2,992 B measured) and no more."
+                % (head["image"], recorded, fallback))
     if result["ok"] and result.get("target_image"):
         result["to_target_bytes"] = head["image"] - result["target_image"]
     return result
