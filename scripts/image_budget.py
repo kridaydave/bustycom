@@ -132,9 +132,34 @@ def record(measured, as_writer, reason):
     return payload
 
 
-def check(head, base):
+def waiver_for(floor, head_ref):
+    """The bytes a named landing is excused, and why — never a wider tolerance.
+
+    A landing that closes a wall sometimes cannot pay for itself in the same commit. The
+    budget is paired, so a cut on the trunk does not repay it: an overage is absolute until
+    the branch is cut or the raise is recorded. What is *not* allowed is widening
+    `allowance_bytes`, because that would excuse every later landing too.
+
+    So a waiver names a head **branch**, and applies only while that branch exists. A head
+    sha cannot be the key: the commit that adds the waiver changes the head, so a sha written
+    in the entry is never the sha the lane reads. The branch dies with the landing — it is
+    deleted once squashed — and the next overage needs its own reason. The cap is the bytes
+    the entry names, so a waiver cannot be reused as a general loosening by a branch that
+    happens to share the name.
+    """
+    if not head_ref:
+        return 0, None
+    for entry in floor.get("waivers", []):
+        if entry.get("ref") == head_ref:
+            return int(entry.get("bytes", 0)), entry.get("reason")
+    return 0, None
+
+
+def check(head, base, head_ref=None):
     """Judge this tree's image against its base's, and against the recorded floor when there is none."""
     floor = floor_of()
+    head_ref = head_ref or os.environ.get("IMAGE_BUDGET_HEAD_REF")
+    waived, waiver_reason = waiver_for(floor, head_ref)
     allowance = int(floor.get("allowance_bytes", ALLOWANCE_BYTES))
     fallback = int(floor.get("fallback_bytes", FALLBACK_BYTES))
     result = {
@@ -142,16 +167,20 @@ def check(head, base):
         "head": head,
         "base": base,
         "allowance_bytes": allowance,
+        "waived_bytes": waived,
         "floor_image": floor.get("image"),
         "target_image": floor.get("target_image"),
     }
+    if waived:
+        result["allowed_bytes"] = allowance + waived
+        result["waiver_reason"] = waiver_reason
     if base:
         grown = head["image"] - base["image"]
         result["growth_bytes"] = grown
         result["growth_text"] = head["parts"][".text"] - base["parts"][".text"]
         result["growth_rodata"] = head["parts"][".rodata"] - base["parts"][".rodata"]
         result["judged"] = "paired against the base built on this runner"
-        if grown > allowance:
+        if grown > allowance + waived:
             result["ok"] = False
             result["error"] = (
                 "this tree's release image is %d bytes larger than its base's (%+d text, %+d rodata), and the "
@@ -159,6 +188,10 @@ def check(head, base):
                 "compile enters ~96%% of it, so this much new code lowers every small rung's ratio. Cut it, or "
                 "raise the budget deliberately with --record --as-writer --reason."
                 % (grown, result["growth_text"], result["growth_rodata"], allowance))
+            if waived:
+                result["error"] += (
+                    " This head holds a recorded waiver of %d B, so it was judged against %d."
+                    % (waived, allowance + waived))
     else:
         recorded = floor.get("image")
         if not recorded:
@@ -187,6 +220,8 @@ def main(argv):
     ap.add_argument("--record", action="store_true", help="write the committed floor from --bustc")
     ap.add_argument("--as-writer", action="store_true")
     ap.add_argument("--reason", help="why a landing raises the budget; required when it does")
+    ap.add_argument("--head-ref", help="this head's branch, so a waiver written for one landing applies "
+                                       "to that landing and no other (default: IMAGE_BUDGET_HEAD_REF)")
     ap.add_argument("--text", action="store_true")
     ap.add_argument("--compact", action="store_true")
     args = ap.parse_args(argv)
@@ -200,7 +235,7 @@ def main(argv):
     # fault: the fallback judges against the recorded floor and says which judge it used, so a
     # missing base cannot red a branch over a number nobody measured.
     base = measure(args.base) if args.base and os.path.isfile(args.base) else None
-    result = check(head, base)
+    result = check(head, base, args.head_ref)
     if args.base and base is None:
         result["base_absent"] = args.base
     if args.text:
@@ -211,6 +246,9 @@ def main(argv):
                   % (base["parts"][".text"], base["parts"][".rodata"], base["image"], base["binary"]))
         print("this landing   %+d B against %s (budget %+d B)"
               % (result["growth_bytes"], "its base" if base else "the recorded floor", result["allowance_bytes"]))
+        if result.get("waived_bytes"):
+            print("waived         %+d B for this head, so %+d B allowed: %s"
+                  % (result["waived_bytes"], result["allowed_bytes"], result.get("waiver_reason")))
         if "to_target_bytes" in result:
             print("to the target  %+d B (campaign target %d B)" % (result["to_target_bytes"], result["target_image"]))
         print(("under budget" if result["ok"] else "OVER BUDGET") + ": " + str(result.get("error") or "the image fits"))
