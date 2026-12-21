@@ -2406,15 +2406,37 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// the place is carried as the record rather than a reference local.
 pub const BODY_MAGIC: &str = "BUSTYBODY5";
 
-/// The version whose `call` record is ambiguous with this one's: refused **as
-/// stale**, naming both, rather than read by a heuristic. A record written before
-/// type arguments crossed has three fields, and the third is an argument list where
-/// this version reads a type-argument list.
-const BODY_MAGIC_AMBIGUOUS: &str = "BUSTYBODY3";
+/// What this reader does with one version of the side body file.
+#[derive(Clone, Copy)]
+enum BodyVersion {
+    /// The version this build writes.
+    Current,
+    /// A version whose records this reader spells exactly as it writes them, so the
+    /// file still reads: `BUSTYBODY5` **adds** `borrow` and `read`, and a file written
+    /// before them simply lacks those statements rather than spelling any record
+    /// differently. Reading it is the correct answer — refusing a file this reader can
+    /// read would withhold bodies a dependent used to have.
+    Reads,
+    /// The one-block layout: statements and `return` with no `block` record, read as
+    /// block 0.
+    OneBlock,
+    /// A layout this reader cannot read without guessing, and what that version wrote:
+    /// refused **as stale**, naming both versions, rather than by a heuristic.
+    Stale(&'static str),
+}
 
-/// The side body file's previous magic: one block, one trailing return. Read, never
-/// written.
-const BODY_MAGIC_ONE_BLOCK: &str = "BUSTYBODY2";
+/// Every magic this reader answers for — one row per version, added by the bump that
+/// makes the row necessary. The point of the table rather than a chain of `match` arms
+/// is that a bump cannot forget it: a version with no row is [`MetaError::Corrupt`]
+/// ("the bytes are not this format"), which names neither version and tells a
+/// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
+/// file from the immediately previous compiler was called corrupt.
+const BODY_VERSIONS: [(&str, BodyVersion); 4] = [
+    (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY4", BodyVersion::Reads),
+    ("BUSTYBODY3", BodyVersion::Stale("before a call's type arguments crossed, so its `call` record's argument list sits where this version reads a type-argument list")),
+    ("BUSTYBODY2", BodyVersion::OneBlock),
+];
 
 /// One generic item's body, as much of it as this format spells.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2979,15 +3001,15 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
     let magic = lines.next().ok_or(MetaError::Corrupt)?;
     // The previous version's file is one block whose statements and `return` this
     // reader still spells exactly: it is the same body with `block 0` left implicit.
-    let one_block = match magic {
-        BODY_MAGIC => false,
-        BODY_MAGIC_ONE_BLOCK => true,
-        BODY_MAGIC_AMBIGUOUS => {
+    let one_block = match BODY_VERSIONS.iter().find(|(written, _)| *written == magic) {
+        Some((_, BodyVersion::Current | BodyVersion::Reads)) => false,
+        Some((_, BodyVersion::OneBlock)) => true,
+        Some((_, BodyVersion::Stale(wrote))) => {
             return Err(MetaError::Record(format!(
-                "the file is `{BODY_MAGIC_AMBIGUOUS}`, written before a call's type arguments crossed, and this reader is `{BODY_MAGIC}`: its `call` record's argument list sits where this version reads a type-argument list, so it is refused as stale rather than guessed at"
+                "the file is `{magic}`, written {wrote}, and this reader is `{BODY_MAGIC}`: it is refused as stale rather than guessed at"
             )))
         }
-        _ => return Err(MetaError::Corrupt),
+        None => return Err(MetaError::Corrupt),
     };
     let mut file = BodyFile::default();
     let mut open: Option<BodyBuilder> = None;
@@ -3514,6 +3536,31 @@ mod tests {
         assert!(text.contains("binary\t2\t>\tl0\ti5:i64\n"), "the record spells both sides: {text}");
         let read = read_bodies(&written).expect("round trip");
         assert_eq!(read.bodies, vec![body]);
+    }
+
+    /// `BUSTYBODY5` **adds** two records and changes none, so a file from the version
+    /// before it still reads — and it must: refusing a file this reader spells would
+    /// withhold bodies a dependent's library already carried.
+    ///
+    /// The table is what makes this true for `BUSTYBODY4` at all. Before it, a version
+    /// with no `match` arm fell to `Corrupt` — "the bytes are not this format" — which
+    /// is true, names neither version, and sends the reader looking at the wrong thing.
+    #[test]
+    fn a_file_from_the_version_before_borrow_and_read_still_reads() {
+        let text = "BUSTYBODY4\nbody\tf\t2\tu64\nlocal\tparam:0\nlocal\tu64\nblock\t0\ncopy\t1\t0\nreturn\tcopy\t1\n";
+        let file = read_bodies(text.as_bytes()).expect("the previous version's records are this version's");
+        let body = file.body("f").expect("the body reads");
+        let block = body.blocks.first().expect("one block");
+        assert_eq!(block.ops, vec![BodyOp::Copy { to: 1, from: 0 }]);
+        assert_eq!(block.term, BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 1 })));
+    }
+
+    /// A magic with no row at all is the one answer left: `Corrupt`, because this
+    /// reader has nothing to say about it.
+    #[test]
+    fn a_magic_the_table_does_not_name_is_corrupt() {
+        let text = "BUSTYBODY9\nbody\tf\t2\tu64\n";
+        assert!(matches!(read_bodies(text.as_bytes()), Err(MetaError::Corrupt)));
     }
 
     /// A file written before a `call`'s type arguments crossed is refused **as
