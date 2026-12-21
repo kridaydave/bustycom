@@ -737,6 +737,22 @@ impl<'a> Checker<'a> {
                 return self.apply_iter(name, chain, written, args, span, expected).map(Some);
             }
         }
+        // `it.into_iter()` on a **type parameter** answers the projection its
+        // declaration promises: `I: IntoIterator` gives
+        // `<I as IntoIterator>::IntoIter`, and that is the type whose `Iterator`
+        // bound declares `map`, `next`, `for_each` and the rest. Answering the
+        // parameter instead — which is what this arm did — erases the only fact the
+        // next call in a chain needs, so `streams.into_iter().map(f)` found no `map`
+        // at all and every generic body that chains over its own parameter was
+        // withheld. The projection is answered as a type and never as a value: the
+        // call is a type-level answer at this position, and the walk below is the
+        // one that lowers a sequence.
+        if name == "into_iter" {
+            if let Some(projected) = self.param_into_iter_projection(&receiver) {
+                self.iter_no_args(args, span)?;
+                return Ok(Some(projected));
+            }
+        }
         // `it.into_iter()` where `it` is an iterator: rustc's blanket
         // `impl<I: Iterator> IntoIterator for I` answers the value itself, and that
         // is the rule `Resolution::implements` already applies to the *bound*
@@ -1321,6 +1337,25 @@ match name.as_str() {
         // than a second walk over endpoints the first call already answered.
         self.move_out(read.local, span)?;
         Ok(Some(Source::Range { start: field(start_field), end: field(end_field), inclusive: false, elem }))
+    }
+
+    /// `<I as IntoIterator>::IntoIter` for a bare parameter whose declaration binds
+    /// `IntoIterator`, or `None` for every other receiver.
+    ///
+    /// Gated on the **type**, never on `open_param`: `Checker::open` is false inside
+    /// a method's open check by construction (`open` requires `self_ty.is_none()`),
+    /// and every body this exists for — `proc_macro2`'s `TokenStream::extend`,
+    /// `TokenStream::from_iter` — is a method.
+    fn param_into_iter_projection(&mut self, receiver: &TExpr) -> Option<TExpr> {
+        let Ty::Param(index) = self.representative(receiver.ty) else { return None };
+        let param = self.res.params(self.param_owner).get(index as usize)?.clone();
+        let into_iterator = self.res.prelude_trait_def(&mut *self.store, "IntoIterator")?;
+        let declares = self.res.param_bounds(&param).into_iter().any(|(bound, _)| bound == into_iterator);
+        if !declares {
+            return None;
+        }
+        let ty = self.res.projection_applied(&mut *self.store, receiver.ty, into_iterator, "IntoIter", None);
+        Some(TExpr { ty, span: receiver.span, kind: receiver.kind.clone() })
     }
 
     /// Whether `ty` is one of rustc's iterators, which is what its blanket

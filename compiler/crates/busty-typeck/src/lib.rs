@@ -5782,6 +5782,15 @@ pub fn check_body(
     refused_consts: &[DefId],
     prelude: &[busty_span::FileId],
     missing: &mut Vec<MissingBound>,
+    // Whether this check is run to produce a **carried** body rather than an
+    // object. A carried body crosses to a dependent that instantiates it, so a
+    // local whose type is an open projection is left open for that instantiation
+    // to substitute; a body finalised to be **emitted** cannot be, and still
+    // refuses. The flag is set by the call site that decides which of the two this
+    // is — never inferred from whether a type happens to be unsettled, because a
+    // body that is emitted with an open projection would type-check and then fail
+    // in codegen.
+    carrying: bool,
 ) -> Option<CheckedBody> {
     let row = store.bodies.get(body as usize)?.clone();
     let def = store.defs.get(row.owner as usize)?.clone();
@@ -6046,7 +6055,7 @@ pub fn check_body(
         }
     }
     checked.closures = pending.into_iter().map(|closure| closure.body).collect();
-    if !finalize_body(&mut checked, &vars, &generic, &deferred_none, &deferred_vec, &deferred_map, store, res, diags, lints) {
+    if !finalize_body(&mut checked, &vars, &generic, &deferred_none, &deferred_vec, &deferred_map, store, res, diags, lints, carrying) {
         return None;
     }
     Some(checked)
@@ -6076,7 +6085,7 @@ fn finalize_closure_body(
     while merged.len() < body.generic.len() {
         merged.push(body.generic[merged.len()]);
     }
-    if !finalize_body(body, vars, &merged, deferred_none, deferred_vec, deferred_map, store, res, diags, lints) {
+    if !finalize_body(body, vars, &merged, deferred_none, deferred_vec, deferred_map, store, res, diags, lints, false) {
         return false;
     }
     // The shim's signature is the one the body settled: a return type nothing
@@ -7378,10 +7387,54 @@ impl<'a> Checker<'a> {
         };
         let Some(row) = self.res.projection_row(id) else { return ty };
         let self_ty = self.representative(row.self_ty);
+        let name = self.store.get_str(row.name).unwrap_or_default().to_owned();
+        let over = self.res.projection_row(id).map(|row| row.trait_def);
+        // `<I as IntoIterator>::IntoIter as Iterator>::Item` **is**
+        // `<I as IntoIterator>::Item`: `IntoIterator` declares
+        // `type IntoIter: Iterator<Item = Self::Item>`, so the item of the iterator is
+        // the item of the source, and the source's own declaration is where it is
+        // written (`I: IntoIterator<Item = u8>`). Read from the declaration and not
+        // from any impl, and read **before** the settled test below: the self type of
+        // this projection is itself a projection, so no impl can answer it and the
+        // body that reads an item would stop at `expected u8, found {associated type}`.
+        if name == "Item" {
+            // The row names the trait that declared the projection — `Iterator` for
+            // `Self::Item` — and the self type is the thing whose item is asked for.
+            // `<I as IntoIterator>::IntoIter` reads as the parameter here (this build
+            // collapses a projection over a parameter), so the source is the parameter
+            // itself, and its own declaration is where the item is written
+            // (`I: IntoIterator<Item = u8>`). Read before the settled test: no impl
+            // answers a projection whose self type is open, and a body that reads an
+            // item would stop at `expected u8, found {associated type}`.
+            let iterating = |trait_def: DefId, checker: &mut Self| {
+                ["Iterator", "IntoIterator"]
+                    .iter()
+                    .filter_map(|name| checker.res.prelude_trait_def(&mut *checker.store, name))
+                    .any(|iterating| iterating == trait_def)
+            };
+            let source = match self_ty {
+                Ty::Param(_) | Ty::ParamRef { .. } => Some(self_ty),
+                Ty::Assoc(inner) => self.into_iter_source(inner),
+                _ => None,
+            };
+            if let (Some(trait_def), Some(source)) = (over, source) {
+                if iterating(trait_def, self) {
+                    if let Some(item) = self.declared_item_of(source) {
+                        return match reference {
+                            None => item,
+                            Some(mutable) => match item {
+                                Ty::Adt(def) => Ty::Ref { def, mutable },
+                                Ty::App(app) => Ty::AppRef { app, mutable },
+                                _ => ty,
+                            },
+                        };
+                    }
+                }
+            }
+        }
         if !self.self_settled(self_ty) {
             return ty;
         }
-        let name = self.store.get_str(row.name).unwrap_or_default().to_owned();
         let Some(resolved) = self.res.assoc_unique(&mut *self.store, self_ty, row.trait_def, &name) else {
             return ty;
         };
@@ -7405,6 +7458,51 @@ impl<'a> Checker<'a> {
                 },
             },
         }
+    }
+
+    /// The **source** a projection names, when the projection is
+    /// `<X as IntoIterator>::IntoIter`: `IntoIterator` is the one declaration that
+    /// ties an associated type to another trait's member (`type IntoIter:
+    /// Iterator<Item = Self::Item>`), so the row's own self type is the thing whose
+    /// item the iterator hands over.
+    fn into_iter_source(&mut self, id: u32) -> Option<Ty> {
+        let (self_ty, row_trait) = {
+            let row = self.res.projection_row(id)?;
+            (row.self_ty, row.trait_def)
+        };
+        let into_iterator = self.res.prelude_trait_def(&mut *self.store, "IntoIterator")?;
+        (row_trait == into_iterator).then_some(self_ty)
+    }
+
+    /// The **item** a source's own declaration writes: `I: IntoIterator<Item = u8>`
+    /// gives `u8` for the parameter, and a concrete type asks the impl walk. `None`
+    /// when nothing declares it, which leaves the projection open for the
+    /// finalisation to refuse by name rather than guessing.
+    fn declared_item_of(&mut self, source: Ty) -> Option<Ty> {
+        let source = self.representative(source);
+        if let Ty::Param(index) = source {
+            let param = self.res.params(self.param_owner).get(index as usize)?.clone();
+            for entry in &param.assoc {
+                if entry.name != "Item" {
+                    continue;
+                }
+                let iterating = ["IntoIterator", "Iterator"]
+                    .iter()
+                    .filter_map(|name| self.res.prelude_trait_def(&mut *self.store, name))
+                    .any(|trait_def| trait_def == entry.trait_def);
+                if iterating {
+                    return Some(entry.ty);
+                }
+            }
+            return None;
+        }
+        for name in ["IntoIterator", "Iterator"] {
+            let Some(trait_def) = self.res.prelude_trait_def(&mut *self.store, name) else { continue };
+            if let Some(written) = self.res.assoc_unique(&mut *self.store, source, trait_def, "Item") {
+                return Some(written);
+            }
+        }
+        None
     }
 
     /// Whether `ty` holds no parameter and no inference variable, so a bound over
@@ -53510,6 +53608,7 @@ fn finalize_body(
     res: &mut Resolution,
     diags: &mut Diags,
     lints: busty_diag::Lints,
+    carrying: bool,
 ) -> bool {
     // What each binding is known to hold, for the two errors rustc reports at
     // compile time: `let a: i8 = 100; let b: i8 = 100; a + b` is rustc's
@@ -53535,6 +53634,7 @@ fn finalize_body(
         res,
         diags,
         ok: true,
+        carrying,
         values,
         bools,
         mutable,
@@ -53730,6 +53830,10 @@ struct Finalize<'a> {
     span: Span,
     diags: &'a mut Diags,
     ok: bool,
+    /// Whether this body is being finalised to be **carried** rather than emitted,
+    /// which is the one thing an open projection is allowed for: the dependent
+    /// substitutes it at the instantiation. See `check_body`'s parameter.
+    carrying: bool,
     /// The value of each binding the folder knows, by `LocalId`.
     values: Vec<Option<i128>>,
     /// The truth of each binding the folder knows, by `LocalId`: a guard held in
@@ -54193,6 +54297,14 @@ impl Finalize<'_> {
             None
         };
         let Some(binding) = binding else {
+            // A body being carried leaves the projection open: the dependent
+            // substitutes it at the instantiation the body is compiled at, and this
+            // build's own finaliser is not that instantiation. A body being
+            // **emitted** has no such later step, so an unsettled projection is
+            // refused exactly as before.
+            if self.carrying {
+                return fallback;
+            }
             if self.ok {
                 let what = match reference {
                     Some(_) => format!("a reference to the associated type `{name}` (a reference here is to a struct, an enum or a number)"),
