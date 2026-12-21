@@ -9897,7 +9897,6 @@ pub fn classify(
     let fs_create_dir = item(fs, "create_dir", false);
     let fs_remove_dir = item(fs, "remove_dir", false);
     let str_error = item(io, "__busty_strerror", false);
-    let iter_once = item(iter_mod, "once", false);
     let fs_create_dir_all = item(fs, "create_dir_all", false);
     let fs_remove_file = item(fs, "remove_file", false);
     // `fs::write`'s `contents` is rustc's `C: AsRef<[u8]>`; this build spells it
@@ -10280,7 +10279,6 @@ pub fn classify(
         split,
         split_by,
         lines,
-        iter_once,
         parse_error,
         parse_float_error,
         parse_float,

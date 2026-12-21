@@ -955,7 +955,23 @@ impl<'a> Checker<'a> {
                 // item forever. A value written at an expression has no binding to
                 // advance, so `"ab".chars().next()` keeps the chain's answer, which is
                 // its first item.
-                Ty::Adt(def) => {
+                // An applied type whose arguments are still open is the same
+                // value as the instantiation it settles to — `iter::once(5i32)`
+                // answers `Once<{integer}>` while the body is being checked — so
+                // the conflation is the instantiation, and an argument that does
+                // not settle leaves the ordinary lookup to report the name.
+                Ty::Adt(_) | Ty::App(_) => {
+                    let Some((template, args)) = self.res.decompose(self.representative(receiver.ty)) else { return Ok(None) };
+                    let Some(def) = self.res.instantiate(&mut *self.store, template, &args) else { return Ok(None) };
+                    // A type whose instantiation is still open is no head at all: the
+                    // call it indexes is the ordinary one, which reports rustc's
+                    // unsatisfied bound — `Backwards<Plain>` names `impl<I: Iterator>
+                    // Iterator for Backwards<I>` and `Plain` is not one, so the answer
+                    // is E0599 about a method that exists, never a projection this
+                    // build cannot read (`errors/iter_impl_bound_unmet`).
+                    if !self.res.is_closed(Ty::Adt(def)) {
+                        return Ok(None);
+                    }
                     // A crate's own `impl Iterator` is a head too: anyhow's
                     // `Chain::skip(1)` is over the crate's two-element walk, and
                     // rustc resolves `skip` through the trait's provided method.
@@ -1077,7 +1093,6 @@ impl<'a> Checker<'a> {
             // the value the expression answers with no binding to empty.
             TExprKind::VecLit { .. }
             | TExprKind::VecNew { .. }
-            | TExprKind::VecOnce { .. }
             | TExprKind::VecFromSlice(_)
             | TExprKind::Block(_)
             | TExprKind::Call { .. }
@@ -1386,6 +1401,15 @@ match name.as_str() {
     /// answer and must not be taken here — `for x in b` over a crate's own
     /// `IntoIterator` walks `b.into_iter()`, not `b`.
     fn answers_into_iter(&self, receiver: &TExpr) -> bool {
+        // A parameter's own declaration decides this call: `I: IntoIterator`
+        // does not promise `I: Iterator`, so `it.into_iter()` is the bound's
+        // method and the associated `IntoIter` is what the walk steps. Asked of
+        // the impl rows instead, an unbounded generic impl answers "possibly"
+        // for any open subject — `impl<T> Iterator for Once<T>` made `I:
+        // Iterator` read true, and the call was answered with `I` itself.
+        if matches!(receiver.ty, Ty::Param(_)) {
+            return false;
+        }
         let Some(def) = self.res.traits.iter().find(|decl| decl.name == "Iterator").map(|decl| decl.def) else {
             return false;
         };
@@ -1499,7 +1523,6 @@ match name.as_str() {
                 // a binding, without a binding to empty.
                 TExprKind::VecLit { .. }
                 | TExprKind::VecNew { .. }
-                | TExprKind::VecOnce { .. }
                 | TExprKind::VecFromSlice(_)
                 | TExprKind::Block(_)
                 | TExprKind::Call { .. }
@@ -1624,7 +1647,7 @@ match name.as_str() {
     /// trait's, not the type's). A `Vec`'s own `chain` is the surface below's, and
     /// a sequence that is not an iterator has no `chain` in rustc either.
     fn chain_over_a_shipped_walk(&self, name: &str, receiver: &TExpr) -> bool {
-        name == "chain" && matches!(self.representative(receiver.ty), Ty::Adt(_))
+        name == "chain" && matches!(self.representative(receiver.ty), Ty::Adt(_) | Ty::App(_))
     }
 
     /// The item a shipped sequence walk named as a type answers: `slice::Iter<T>`
@@ -2628,9 +2651,20 @@ match name.as_str() {
             // same way. Read with no demand so the second side keeps its own
             // answer, then gathered at the collection this step's item names.
             let other = self.check_expr(&args[0], None)?;
-            let second = match self.iter_value_call(other.clone(), "collect", &[], &[], span, Some(mixed))? {
-                Some(collected) => collected,
-                None => self.coerce(span, mixed, other)?,
+            let Ty::Vec { elem: held } = mixed else { unreachable!("a chain gathers into a vector") };
+            let second = match self.representative(other.ty) {
+                // An `Option` is rustc's `IntoIterator` of nought or one, and the
+                // vector it materialises into is the answer — the same rule the
+                // vector's own `chain` surface applies to the same argument.
+                Ty::Option { elem: payload } if payload == held => TExpr {
+                    ty: Ty::Vec { elem: held },
+                    span: other.span,
+                    kind: TExprKind::OptionIntoIter { option: Box::new(other) },
+                },
+                _ => match self.iter_value_call(other.clone(), "collect", &[], &[], span, Some(mixed))? {
+                    Some(collected) => collected,
+                    None => self.coerce(span, mixed, other)?,
+                },
             };
             if self.representative(second.ty) != self.representative(mixed) {
                 self.diags.error(
