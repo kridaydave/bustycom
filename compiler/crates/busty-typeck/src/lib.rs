@@ -441,9 +441,10 @@ struct SharedBorrow {
 /// written second is the one it names.
 ///
 /// The life is the holder's last read, exactly as for a shared borrow, and a borrow
-/// no binding holds — `f(&mut m)` — lives for its statement. `let d = &mut m; let e =
-/// &mut m;` with no later read of `d` is a program rustc runs, so the pair is decided
-/// after the body is walked, in [`Checker::conflicting_mutable_borrows`].
+/// no binding holds — `f(&mut m)` — lives until the call it was written into
+/// returns. `let d = &mut m; let e = &mut m;` with no later read of `d` is a program
+/// rustc runs, so the pair is decided after the body is walked, in
+/// [`Checker::conflicting_mutable_borrows`].
 #[derive(Clone)]
 struct MutBorrow {
     place: TPlace,
@@ -451,7 +452,14 @@ struct MutBorrow {
     /// How the place reads in a diagnostic: `m`, `p.v`.
     text: String,
     holder: Option<LocalId>,
-    /// Which statement wrote the borrow, which is the life of one no binding holds.
+    /// The call whose arguments were being checked, which is the life of a borrow
+    /// no binding holds: `backslash_x(&mut chars)` and `backslash_u(&mut chars)` in
+    /// two arms of one `match` are both statement-less, but the first call has
+    /// returned before the second loan is taken.
+    frame: usize,
+    /// Which statement wrote the borrow. A loan written outside any call has frame
+    /// `0`, which encloses every later frame, so the statement is what bounds it —
+    /// and a loan's temporary lives exactly that long.
     statement: usize,
     span: Span,
 }
@@ -5279,6 +5287,13 @@ struct Checker<'a> {
     /// `vec/deref_ref_place.rs`, and rustc runs it.
     frame: usize,
     next_frame: usize,
+    /// The frame each frame was entered under, by frame id: `frame_parent[f]` is the
+    /// call whose argument f's call is written inside, and `0` is the statement's
+    /// own. A borrow with no holder is alive at a later borrow while its call is
+    /// still collecting arguments — `f(&mut m, g(&mut m))` keeps the first loan
+    /// alive across the second — and dead once the call it was written into has
+    /// been made, which is `f(g(&mut m), &mut m)` and every sibling `match` arm.
+    frame_parent: Vec<usize>,
     /// The borrows this statement has taken so far, with whether each is mutable.
     /// Two borrows inside one statement are both alive at the same moment
     /// whatever a later statement does with them, so an overlap here is the one
@@ -6283,6 +6298,7 @@ impl<'a> Checker<'a> {
             borrows: Vec::new(),
             frame: 0,
             next_frame: 1,
+            frame_parent: vec![0],
             stmt_borrows: Vec::new(),
             element_borrows: Vec::new(),
             statement: 0,
@@ -9494,7 +9510,7 @@ impl<'a> Checker<'a> {
             // one, exactly as the element borrows are told apart.
             if element_of.is_none() && !self.mut_borrows.iter().any(|seen| seen.span == span && seen.place.local == place.local) {
                 let text = self.borrow_place_text(&place);
-                self.mut_borrows.push(MutBorrow { place, scope, text, holder: None, statement: self.statement, span });
+                self.mut_borrows.push(MutBorrow { place, scope, text, holder: None, frame: self.frame, statement: self.statement, span });
             }
         } else {
             self.shared_borrows.push(SharedBorrow { place, scope, holder: None });
@@ -9602,9 +9618,15 @@ impl<'a> Checker<'a> {
     /// first is alive until the last read of the binding that holds it — the same
     /// region rule `conflicting_element_borrows` applies to an element, and the one
     /// that separates `let d = &mut m; *d = 1; let e = &mut m; *e = 2;` (legal once
-    /// nothing reads `d` again) from the same pair with the read last. A borrow
-    /// handed straight to a call is alive for its statement, so `f(&mut m, &mut m)`
-    /// is refused by the same-statement rule the shared borrows already use.
+    /// nothing reads `d` again) from the same pair with the read last.
+    ///
+    /// A borrow handed straight to a call has no binding to ask, so its region ends
+    /// where the call does: `f(&mut m, &mut m)` is two loans held at one call, while
+    /// `f(g(&mut m), &mut m)` and two `&mut chars` in sibling arms of one `match` are
+    /// sequential, because the call each was written into has returned. **The test
+    /// that separates a real hole from an over-refusal is whether the first loan's
+    /// last use precedes the second loan's creation on the same path** — for a caller
+    /// the last use is the call, and [`Self::frame_encloses`] is that reading.
     fn conflicting_mutable_borrows(&mut self) {
         let mut reported: Vec<Span> = Vec::new();
         for later in 0..self.mut_borrows.len() {
@@ -9618,7 +9640,7 @@ impl<'a> Checker<'a> {
                 }
                 match first.holder {
                     Some(holder) => self.last_read.get(holder as usize).copied().unwrap_or(0) >= second.span.lo,
-                    None => first.statement == second.statement,
+                    None => first.statement == second.statement && self.frame_encloses(first.frame, second.frame),
                 }
             });
             if !live {
@@ -9627,6 +9649,23 @@ impl<'a> Checker<'a> {
             reported.push(second.span);
             let message = format!("cannot borrow `{}` as mutable more than once at a time", second.text);
             self.diags.error(Code::BORROW_TWICE, second.span, message);
+        }
+    }
+
+    /// Whether `first`'s call is `second`'s call or one it is written inside, which
+    /// is whether a borrow made under `first` is still held when a borrow under
+    /// `second` is taken. A call's own frame is 0, so a borrow written outside any
+    /// call is held at every later borrow in the statement.
+    fn frame_encloses(&self, first: usize, second: usize) -> bool {
+        let mut at = second;
+        loop {
+            if at == first {
+                return true;
+            }
+            match self.frame_parent.get(at).copied() {
+                Some(parent) if parent != at => at = parent,
+                _ => return false,
+            }
         }
     }
 
@@ -18481,6 +18520,7 @@ self.is_place(base)
         let saved = self.frame;
         self.frame = self.next_frame;
         self.next_frame += 1;
+        self.frame_parent.push(saved);
         let answer = self.check_args_in_frame(sig, args, span, hints, callee);
         self.frame = saved;
         answer
@@ -38991,6 +39031,7 @@ self.is_place(base)
             borrows: Vec::new(),
             frame: 0,
             next_frame: 1,
+            frame_parent: vec![0],
             stmt_borrows: Vec::new(),
             element_borrows: Vec::new(),
             statement: 0,
@@ -51900,7 +51941,6 @@ self.function_item_of(segments)
                         let value_tree = value;
                         let target_name = place.base.clone();
                         let (place, place_ty) = self.check_place_target(place)?;
-                        self.check_write_through_shared_borrow(&place, span, true)?;
                         let place_ty = self.representative(place_ty);
                         // `a op= b` where the crate implemented the compound trait is
                         // that trait's method: rustc calls `AddAssign::add_assign(&mut
@@ -51932,6 +51972,13 @@ self.function_item_of(segments)
                         let value = self.check_expr(value, Some(place_ty));
                         self.assign_place = outer;
                         let value = value?;
+                        // The store is asked about after the value, because rustc
+                        // evaluates an assignment's right-hand side first: `s = &s[i..]`
+                        // reads the borrow it is about to store, and a read before the
+                        // store is not a use that outlives it. `scan_for_bare_cr = rest`
+                        // in `proc-macro2`'s `doc_comment` is that shape, and asking
+                        // before the value fires its E0506 on the store's own operand.
+                        self.check_write_through_shared_borrow(&place, span, true)?;
                         // An assignment is a coercion site, and the one conversion
                         // this build makes here is the box's: `a = Box::new([1u8, 2])`
                         // on a `Box<[u8]>` binding writes the two-word pair. Without
