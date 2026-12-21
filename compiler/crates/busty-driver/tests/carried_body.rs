@@ -166,6 +166,38 @@ pub fn magnitude<T: Pick>(v: T) -> u64 {
         v.no()
     }
 }
+pub struct Counter {
+    pub n: u64,
+}
+
+pub struct Machine {
+    pub counter: Counter,
+}
+
+pub fn bump(target: &mut Counter, by: u64) {
+    target.n = target.n + by;
+}
+
+pub fn count_of<T>(held: T, counter: &Counter) -> u64 {
+    let _ = held;
+    counter.n
+}
+
+impl Machine {
+    pub fn new() -> Machine {
+        Machine { counter: Counter { n: 0 } }
+    }
+
+    pub fn keep_and_bump<T>(&mut self, held: T, by: u64) {
+        let _kept = held;
+        bump(&mut self.counter, by);
+    }
+
+    pub fn value(&self) -> u64 {
+        self.counter.n
+    }
+}
+
 pub struct Wall(pub u64);
 
 impl core::iter::Extend<u8> for Wall {
@@ -266,7 +298,7 @@ fn the_side_body_file_carries_what_the_image_withholds() {
     let side = out.join("libdep.bmeta");
     assert!(side.exists(), "the side body file is written beside the image: {}", side.display());
     let text = std::fs::read_to_string(&side).expect("readable");
-    assert!(text.starts_with("BUSTYBODY4\n"), "the file names its own format and version: {text}");
+    assert!(text.starts_with("BUSTYBODY5\n"), "the file names its own format and version: {text}");
     assert!(text.contains("body\tident\t1\tparam:0"), "a carried body, with its parameter list: {text}");
     assert!(text.contains("body\ttake\t2\tparam:0"), "and one with two value parameters: {text}");
     assert!(text.contains("block\t0\n"), "every body is blocks, in index order: {text}");
@@ -799,4 +831,48 @@ fn a_traits_default_body_is_refused_by_naming_the_body_not_the_impl() {
         !stderr.contains("has no impl for"),
         "the sentence must not claim an impl is absent when it is in the image: {stderr}"
     );
+}
+
+/// A body that **borrows a field** and hands it to a call crosses.
+///
+/// `&mut self.counter` is a borrow of a *projected* place — through the `&mut self`
+/// dereference and into one field — and it is the one borrow a body cannot fold into
+/// the call it serves, because the field is not the receiver itself. `MetaTy::Ref`
+/// cannot spell a reference to a field, so the place is the record. Before
+/// `BUSTYBODY5` this body was withheld with "an rvalue of shape borrow", which is the
+/// sentence `proc_macro2`'s `TokenStream::extend` was refused on.
+#[test]
+fn a_borrow_of_a_field_passed_to_a_call_crosses() {
+    let dir = scratch("field-borrow");
+    let out = dependency(&dir);
+    let bodies = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side body file");
+    assert!(bodies.starts_with("BUSTYBODY5\n"), "the file names the format that spells a place: {bodies}");
+    assert!(bodies.contains("borrow\t"), "the borrow is a carried statement: {bodies}");
+    assert!(bodies.contains("\td.f0\n"), "and its place is one dereference and one field: {bodies}");
+    assert!(!bodies.contains("withheld\tMachine::keep_and_bump"), "the body is carried, not withheld: {bodies}");
+    let (code, stdout, stderr) = program(
+        &dir,
+        &out,
+        "fn main() {\n    let mut machine = dep::Machine::new();\n    machine.keep_and_bump(7u8, 5);\n    machine.keep_and_bump(1u8, 2);\n    println!(\"{}\", machine.value());\n}\n",
+    );
+    assert_eq!(code, Some(0), "a program using the carried body compiles and runs:\n{stderr}");
+    assert_eq!(stdout, "7\n", "5 then 2 added to a field, which only the carried call computes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A **field read** is a value the body carries: `counter.n` through a borrow is one
+/// dereference and one field, and it is what a body that returns a field the library
+/// keeps is made of.
+#[test]
+fn a_field_read_is_a_value_the_body_carries() {
+    let dir = scratch("field-read");
+    let out = dependency(&dir);
+    let bodies = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side body file");
+    assert!(bodies.contains("read\t"), "the read is a carried statement: {bodies}");
+    assert!(!bodies.contains("withheld\tcount_of"), "the body is carried, not withheld: {bodies}");
+    let (code, stdout, stderr) =
+        program(&dir, &out, "fn main() {\n    let c = dep::Counter { n: 41 };\n    println!(\"{}\", dep::count_of(1u8, &c));\n}\n");
+    assert_eq!(code, Some(0), "a program using the read crosses:\n{stderr}");
+    assert_eq!(stdout, "41\n");
+    let _ = std::fs::remove_dir_all(&dir);
 }

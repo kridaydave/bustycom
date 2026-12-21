@@ -594,7 +594,7 @@ invisible to a source scan.
 ## What a generic item's body is: the side `.bmeta`
 
 A generic item's body crosses in a **file of its own**, `lib<stem>.bmeta`, written
-beside `lib<stem>.rmeta` by the crate that declares the item (`BUSTYBODY2`,
+beside `lib<stem>.rmeta` by the crate that declares the item (`BUSTYBODY5`,
 `busty_meta::BODY_MAGIC`). It is not in the image, and the reason is the 10x
 peak-memory block: an image is read by **every** dependent that links the crate,
 while a body is read only by one that instantiates the template it belongs to.
@@ -618,7 +618,7 @@ nobody instantiated had no checked form to send. Running it here, on the public
 generic surface only, is what makes the file exist; a body that fails it stays a
 refusal at the dependent's call, with the same sentence the withheld path gives.
 
-**What the format spells.** `BUSTYBODY4` is a symbolic body: types are the image's
+**What the format spells.** `BUSTYBODY5` is a symbolic body: types are the image's
 own spellings (`param:<pos>` for one the declaration's parameters fill), places are
 local indices, and the statements are one vocabulary:
 
@@ -627,6 +627,8 @@ body    <path> <value-parameter count> <return ty>
 local   <ty>                      # one per local, parameters first
 block   <index>                   # opens a block; blocks are in index order
 copy    <to> <from>               # a whole-local assignment
+borrow  <to> <from> <place>       # `to = &(*from).field`, the address of a projected place
+read    <to> <from> <place>       # `to = (*from).field`, a value read out of one
 const   <to> <value> <ty>         # `to = <constant>`, and the value a `return` carries
 unit    <to>                      # `to = ()`: the arm an `if` without an `else` falls through with
 call    <to> <path> <tys> <args,...>   # tys: `-` or the type arguments; args are l<local> or i<value>:<ty>
@@ -640,6 +642,16 @@ return  copy <from> | const <value>:<ty> | -   # leaves the frame
 unreachable                       # a block no path reaches
 withheld <path> <reason>
 ```
+
+A `<place>` is `-` for a local alone, `d` for one dereference, `f<index>` for one
+field, and the two joined by a dot for `(*self).field`. `BUSTYBODY5` adds the two
+records a body that hands a **field** to a call is made of. A whole-local borrow
+that only serves a call is already folded into that call — the record names the
+local and the reader forms the borrow — but a borrow of a projected place is not,
+because the field is not the receiver itself, and `MetaTy` has no spelling for a
+reference to a field. `proc_macro2`'s `TokenStream::extend`, whose body is
+`tts.stream.extend(...)` over `&mut (*self).0`, is the shape: it was withheld with
+"an rvalue of shape borrow" until this version.
 
 A body is **blocks**, each ending in exactly one terminator — `return`, `goto`,
 `switch` or `unreachable` — so the `if`/`else` a body contains is carried as the
