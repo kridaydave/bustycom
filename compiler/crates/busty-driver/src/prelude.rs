@@ -3265,6 +3265,23 @@ pub fn eq(&self, other: &OsStr) -> bool {
 eq(self.__busty_text(), other.__busty_text())
 }
 }
+// rustc's `impl PartialEq<OsStr> for str` and `impl PartialEq<str> for OsStr`:
+// the two cross-type comparisons between a `str` and an OS string, each side's
+// bytes read as the other's text. A crate that writes them by hand — clap's
+// `impl PartialEq<std::ffi::OsStr> for Str { PartialEq::eq(self.as_str(), other) }`
+// and `impl PartialEq<OsStr> for str { PartialEq::eq(self, other.as_os_str()) }` —
+// reaches these, where the only impl for a `str` subject was its own type and the
+// call read `expected &Str, found &OsStr`.
+impl PartialEq<std::ffi::OsStr> for str {
+pub fn eq(&self, other: &std::ffi::OsStr) -> bool {
+eq(self, other.__busty_text())
+}
+}
+impl PartialEq<str> for std::ffi::OsStr {
+pub fn eq(&self, other: &str) -> bool {
+eq(self.__busty_text(), other)
+}
+}
 impl Eq for OsStr {}
 impl Debug for OsString {
 pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
