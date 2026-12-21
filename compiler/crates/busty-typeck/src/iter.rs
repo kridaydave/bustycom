@@ -925,22 +925,16 @@ impl<'a> Checker<'a> {
                 // not settle leaves the ordinary lookup to report the name.
                 Ty::Adt(_) | Ty::App(_) => {
                     let Some((template, args)) = self.res.decompose(self.representative(receiver.ty)) else { return Ok(None) };
-                    // An element only integer or float fallback would settle —
-                    // `iter::once(7)` — is a type this build has no pass to
-                    // settle, and the refusal names the spelling that works
-                    // rather than the `Item` a projection cannot answer for.
-                    if args.iter().any(|arg| matches!(self.representative(*arg), Ty::IntVar(_) | Ty::FloatVar(_))) {
-                        refusal(
-                            self.diags,
-                            span,
-                            &format!(
-                                "a walk over `{}` whose item is only settled by fallback (write the element's type: `once(7i32)` rather than `once(7)`)",
-                                self.shown(receiver.ty)
-                            ),
-                        );
-                        return Err(());
-                    }
                     let Some(def) = self.res.instantiate(&mut *self.store, template, &args) else { return Ok(None) };
+                    // A type whose instantiation is still open is no head at all: the
+                    // call it indexes is the ordinary one, which reports rustc's
+                    // unsatisfied bound — `Backwards<Plain>` names `impl<I: Iterator>
+                    // Iterator for Backwards<I>` and `Plain` is not one, so the answer
+                    // is E0599 about a method that exists, never a projection this
+                    // build cannot read (`errors/iter_impl_bound_unmet`).
+                    if !self.res.is_closed(Ty::Adt(def)) {
+                        return Ok(None);
+                    }
                     // A crate's own `impl Iterator` is a head too: anyhow's
                     // `Chain::skip(1)` is over the crate's two-element walk, and
                     // rustc resolves `skip` through the trait's provided method.
