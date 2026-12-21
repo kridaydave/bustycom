@@ -7475,6 +7475,18 @@ pub fn names_debug<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     texts.into_iter().any(|text| WORDS.iter().any(|word| code_names(text, word)))
 }
 
+/// Whether the crate's code names `Display`, which is what reaches the scalar
+/// `Display` impls.
+///
+/// Nothing else does: `{}` of a number is a leaf that writes its own digits, so the
+/// rows exist for a body that *forwards* — `impl Display for ItsType` whose `fmt`
+/// hands the formatter one of its fields — and a crate with no such impl never
+/// names the trait. The scan reads the crate's **code**, not its prose, by the same
+/// rule [`names_debug`] does.
+pub fn names_display<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    texts.into_iter().any(|text| code_names(text, "Display"))
+}
+
 /// Whether one text's *code* names `word` as a whole identifier, skipping comments
 /// and the inside of a literal — neither is something a compile resolves. A `'` that
 /// opens a lifetime is not a character literal, so the code after it is still read; a
