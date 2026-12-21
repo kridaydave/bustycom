@@ -1432,6 +1432,33 @@ long busty_str_find(
     return -1;
 }
 
+/* `str::rfind`: the byte index of the *last* occurrence of `pat` in `text`, or -1.
+ * `find` scanned from the front; this scans from the back and stops at the first
+ * hit, which is the highest index. An empty pattern is found at `text_len`, which
+ * is rustc's rule (`"abc".rfind("")` is `Some(3)`); a pattern longer than the text
+ * never matches. The index is a byte offset, not a scalar offset, because the
+ * compare is on bytes — a multi-byte scalar before the match counts its bytes. */
+long busty_str_rfind(
+    const char *text,
+    size_t text_len,
+    const char *pat,
+    size_t pat_len
+) {
+    if (pat_len == 0) {
+        return (long)text_len;
+    }
+    if (pat_len > text_len) {
+        return -1;
+    }
+    for (size_t at = text_len - pat_len + 1; at > 0; at--) {
+        size_t index = at - 1;
+        if (memcmp(text + index, pat, pat_len) == 0) {
+            return (long)index;
+        }
+    }
+    return -1;
+}
+
 /* `str::repeat`: `count` copies of the text in one fresh buffer. The emitter has
  * already refused a byte count past `isize::MAX` with rustc's `capacity overflow`
  * panic, so `text_len * count` is representable here; an empty text or a zero
