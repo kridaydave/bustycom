@@ -3862,6 +3862,35 @@ fn places_overlap(a: &TPlace, b: &TPlace) -> bool {
     inside || holds
 }
 
+/// The number of `&`s a written expression opens with: `&&x` is 2, `&mut x` is 1,
+/// and anything else is 0.
+fn written_borrows(expr: &busty_syntax::ExprTree) -> usize {
+    match &expr.kind {
+        busty_syntax::ExprKind::Ref { inner, .. } => 1 + written_borrows(inner),
+        _ => 0,
+    }
+}
+
+/// The borrow depth of a chain of `&`s ending in an unsuffixed literal — the only
+/// shape whose width an operator may take from the other side. `&&7` is `Some(2)`;
+/// `&&7u8`, `&&n` and a plain `7` are `None`.
+fn borrows_an_unsuffixed_literal(expr: &busty_syntax::ExprTree) -> Option<usize> {
+    let mut depth = 0;
+    let mut inner = expr;
+    while let busty_syntax::ExprKind::Ref { inner: next, .. } = &inner.kind {
+        depth += 1;
+        inner = next;
+    }
+    if depth == 0 {
+        return None;
+    }
+    matches!(
+        inner.kind,
+        busty_syntax::ExprKind::Int { suffix: None, .. } | busty_syntax::ExprKind::Float { suffix: None, .. }
+    )
+    .then_some(depth)
+}
+
 fn option_ref_place(expr: &TExpr) -> Option<TPlace> {
     match &expr.kind {
         TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
@@ -14104,14 +14133,29 @@ self.is_place(base)
                 place.projections.push(TProjection::Deref);
                 Some(place)
             }
-            ComparisonOperand::Value(expr, _) => match &expr.kind {
-                // `&place` borrows that place: its bytes *are* the pointee.
-                TExprKind::Borrow { place, .. } => Some(place.clone()),
-                _ => option_ref_place(expr).map(|mut place| {
-                    place.projections.push(TProjection::Deref);
-                    place
-                }),
-            },
+            ComparisonOperand::Value(expr, _) => {
+                // One dereference of a promoted borrow is the borrow: `&&v` is the
+                // temporary a `TempRef` holds over `&v`, so `*(&&v)` is `&v` and the
+                // pointee the comparison reads is `v`. Simplifying to the borrow
+                // itself is what gives a double borrow a place to read at all —
+                // without it `&&Vec == &&Vec` had no storage and refused `E0277` on
+                // a program rustc runs.
+                let simplified = match &expr.kind {
+                    TExprKind::Deref(inner) => match &inner.kind {
+                        TExprKind::TempRef { value, .. } if matches!(value.kind, TExprKind::Borrow { .. }) => &**value,
+                        _ => expr,
+                    },
+                    _ => expr,
+                };
+                match &simplified.kind {
+                    // `&place` borrows that place: its bytes *are* the pointee.
+                    TExprKind::Borrow { place, .. } => Some(place.clone()),
+                    _ => option_ref_place(simplified).map(|mut place| {
+                        place.projections.push(TProjection::Deref);
+                        place
+                    }),
+                }
+            }
         }
     }
 
@@ -14138,6 +14182,55 @@ self.is_place(base)
         right: ComparisonOperand,
         span: Span,
     ) -> Option<Result<(Ty, TExprKind), ()>> {
+        self.reference_comparison_at(op, left, right, span, 0)
+    }
+
+    /// [`Self::reference_comparison`] at one dereference in. `depth` is how many
+    /// layers the recursion has taken, and it is what tells a pair the *program*
+    /// wrote as `&a == &b` (depth 0) from one a double borrow reached (depth 1 and
+    /// deeper) — only the second is this arm's to compare through a text view.
+    fn reference_comparison_at(
+        &mut self,
+        op: BinOp,
+        left: ComparisonOperand,
+        right: ComparisonOperand,
+        span: Span,
+        depth: usize,
+    ) -> Option<Result<(Ty, TExprKind), ()>> {
+        // One layer first: whatever this arm answers about the pointees is the
+        // answer, exactly as it was before the recursion below existed.
+        if let Some(made) = self.reference_pair_comparison(op, left.clone(), right.clone(), span, depth) {
+            return Some(made);
+        }
+        // rustc's blanket impl is
+        // `impl<A: ?Sized, B: ?Sized> PartialEq<&B> for &A where A: PartialEq<B>`,
+        // which is recursive: `&&b == &&true` is `&b == &true` asked again, and only
+        // its bottom layer is an instruction. So a pair the layer above could not
+        // answer — a scalar behind two borrows, or a pointee whose own comparison
+        // needs a place the value path has none of — is asked of the layer below,
+        // as the operand one dereference in. A pointee that is not itself a
+        // reference is where the recursion stops.
+        let left_pointee = self.representative(self.reference_pointee(self.representative(left.ty()))?);
+        if self.reference_pointee(left_pointee).is_none() {
+            return None;
+        }
+        let left = left.pointee(left_pointee, span);
+        let right = right.pointee(left_pointee, span);
+        self.reference_comparison_at(op, left, right, span, depth + 1)
+    }
+
+    /// [`Self::reference_comparison`] at one layer: the pair of pointees this
+    /// operand pair names, compared by whatever answers them — an instruction for a
+    /// number behind the reference, an `option_ref_place` for `&Option<T>`, and the
+    /// place a non-`Copy` pointee lives in.
+    fn reference_pair_comparison(
+        &mut self,
+        op: BinOp,
+        left: ComparisonOperand,
+        right: ComparisonOperand,
+        span: Span,
+        depth: usize,
+    ) -> Option<Result<(Ty, TExprKind), ()>> {
         let left_ty = self.representative(left.ty());
         let right_ty = self.representative(right.ty());
         let left_pointee = self.representative(self.reference_pointee(left_ty)?);
@@ -14150,7 +14243,26 @@ self.is_place(base)
         // text branch below is the table that answers those pairs by kind, so the
         // shapes it owns are left to it.
         if self.is_text_ref(left_ty) || self.is_text_ref(right_ty) || self.is_text_ty(left_pointee) {
-            return None;
+            // Unless the pointee is the text: behind two borrows the operand is not
+            // a text type at all, so the table that answers text pairs by kind never
+            // sees one — `&&String == &&String` is `String`'s byte walk, and it is
+            // answered here from the two pointees the references name.
+            // Only a pair the recursion reached — a double borrow's inner layer. A
+            // `&OsString == &OsString` or a `&String` pair a `derive(PartialEq)`
+            // writes is the program's own single reference, depth 0, and belongs to
+            // the text table upstream; reading its bytes through the dereference
+            // this arm builds crashed three corpus cases (two SIGSEGV and a double
+            // release), because a text value read through `*(&text)` is not the view
+            // that table takes.
+            let text_pair = depth > 0
+                && left_pointee == right_pointee
+                && (matches!(left_pointee, Ty::Str | Ty::String) || self.is_text_ty(left_pointee) || self.text_kind_of(left_pointee).is_some());
+            if !text_pair {
+                return None;
+            }
+            let left = left.clone().pointee(left_pointee, span);
+            let right = right.clone().pointee(left_pointee, span);
+            return self.comparison_call(op, left, right, span);
         }
         let pointee = left_pointee;
         if self.copy_on_read(pointee) {
@@ -14186,16 +14298,6 @@ self.is_place(base)
                     };
                     return Some(Ok((Ty::Bool, kind)));
                 }
-            }
-            // A reference behind the reference: rustc's blanket impl is
-            // `impl<A: ?Sized, B: ?Sized> PartialEq<&B> for &A where A: PartialEq<B>`,
-            // so `&&b == &&true` is `&b == &true` asked again and only its bottom
-            // layer is an instruction. A pointee with a comparison of its own was
-            // answered above — a struct's `eq`, a `Vec`'s walk — so what reaches
-            // here is only the pair above could not answer, which was `E0277` on a
-            // program rustc runs.
-            if self.reference_pointee(pointee).is_some() {
-                return self.reference_comparison(op, left, right, span);
             }
             return None;
         }
@@ -16067,6 +16169,23 @@ self.is_place(base)
                     false => self.without_naming(|checker| checker.check_expr(right, Some(left_ty)))?,
                 }
             }
+            // A comparison whose right side is a borrow of an unsuffixed literal
+            // takes that literal's width from the left, which is the unification
+            // rustc does: `&&n < &&7` over a `u8` is `&&u8` against `&&7`, and
+            // without the hint the literal falls back to `i32` and the pair is
+            // `can't compare `&&u8` with `&&i32``. The borrow depths must be the
+            // left's own — one borrow of a literal is one borrow of a number, and
+            // two is two — and the left's innermost type must already be settled,
+            // so nothing here can name an open binding.
+            (None, _) if op.is_comparison() => match borrows_an_unsuffixed_literal(right_tree) {
+                Some(depth)
+                    if depth == self.borrowed_layers(left_ty).0
+                        && matches!(self.borrowed_layers(left_ty).1, Some(Ty::Int(_) | Ty::Float(_))) =>
+                {
+                    self.check_expr(right, Some(left_ty))?
+                }
+                _ => self.check_expr(right, None)?,
+            },
             _ => self.check_expr(right, None)?,
         };
         // Both operands are read, and a comparison borrowed both: the occurrences
@@ -18307,6 +18426,24 @@ self.is_place(base)
                 .map(|bound| self.representative(bound)),
             _ => None,
         }
+    }
+
+    /// How many borrows stand in front of a type, and the type they reach:
+    /// `&&u8` is `(2, Some(u8))`, `&Vec<T>` is `(1, Some(Vec<T>))`, and `u8` is
+    /// `(0, None)`. One walk over [`Self::reference_pointee`], so the depth a
+    /// comparison takes a literal's width from is the same one the deref recursion
+    /// peels.
+    fn borrowed_layers(&self, ty: Ty) -> (usize, Option<Ty>) {
+        let mut depth = 0;
+        let mut current = ty;
+        while let Some(pointee) = self.reference_pointee(current) {
+            depth += 1;
+            current = pointee;
+            if depth >= 8 {
+                break;
+            }
+        }
+        (depth, (depth > 0).then_some(self.representative(current)))
     }
 
     /// The type a pattern matches when its scrutinee is a reference, and the
@@ -45971,6 +46108,71 @@ self.is_place(base)
     /// `HashMap::new()`: the key's and the value's types come from the annotation,
     /// as a vector's element does — rustc's E0282 is what a program without one
     /// gets here too.
+    /// `Type::default()` — rustc's `Default`, keyed on the **resolved type** and
+    /// not on a path table. `BTreeMap::default()`, `std::collections::BTreeMap::default()`,
+    /// an imported `BTreeMap::default()` and a `type Alias = BTreeMap<..>; Alias::default()`
+    /// are one resolution: the path before `default` names a type, and that type's
+    /// `Default` is its empty value. A map, set or vector is `new`; an `Option` is
+    /// `None`; a `String` is `String::new`. The value is **empty**, which the tests
+    /// assert (`len()==0`, `is_empty`, `cap()==0`), not merely valid.
+    ///
+    /// `Box::default()` (`Box::new(T::default())`, which needs the inner type) and
+    /// `[T; N]: Default` (a const-generic impl) are not answered here and stay open.
+    fn check_default_ctor(
+        &mut self,
+        callee: &[String],
+        args: &[ExprTree],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Option<Result<TExpr, ()>> {
+        let (item, type_segs) = callee.split_last()?;
+        if item != "default" || type_segs.is_empty() {
+            return None;
+        }
+        // The type the whole path names, resolved the way any type path is — so a
+        // full path, an imported name and an alias all arrive here as the same type.
+        let canonical = match self.try_type_path(type_segs, span) {
+            Some(def) => match self.res.builtin_kind(def) {
+                Some((busty_store::BuiltinKind::HashMap, _)) => "HashMap",
+                Some((busty_store::BuiltinKind::BTreeMap, _)) => "BTreeMap",
+                Some((busty_store::BuiltinKind::HashSet, _)) => "HashSet",
+                Some((busty_store::BuiltinKind::BTreeSet, _)) => "BTreeSet",
+                _ => return None,
+            },
+            // `Vec`, `Option` and `String` are built-in types with no item to
+            // resolve; their last path segment is the name.
+            None => match type_segs.last().map(String::as_str) {
+                Some("Vec") => "Vec",
+                Some("Option") => "Option",
+                Some("String") => "String",
+                Some("HashMap") => "HashMap",
+                Some("BTreeMap") => "BTreeMap",
+                Some("HashSet") => "HashSet",
+                Some("BTreeSet") => "BTreeSet",
+                _ => return None,
+            },
+        };
+        if !args.is_empty() {
+            self.diags.error(
+                Code::WRONG_ARG_COUNT,
+                span,
+                format!("this function takes 0 arguments but {} were supplied", args.len()),
+            );
+            return Some(Err(()));
+        }
+        let rewritten = vec![canonical.to_owned(), "new".to_owned()];
+        match canonical {
+            "HashMap" => self.check_map_ctor(&rewritten, args, expected, span),
+            "BTreeMap" => self.check_btree_ctor(&rewritten, args, expected, span),
+            "HashSet" => self.check_hashset_ctor(&rewritten, args, expected, span),
+            "BTreeSet" => self.check_btreeset_ctor(&rewritten, args, expected, span),
+            "Vec" => Some(self.check_vec_ctor(&rewritten, args, expected, span)?),
+            "Option" => Some(self.check_none(expected, span)),
+            "String" => Some(self.check_string_ctor("new", args, expected, span)),
+            _ => None,
+        }
+    }
+
     fn check_map_ctor(
         &mut self,
         callee: &[String],
@@ -48397,6 +48599,9 @@ self.is_place(base)
             }
             // A vector constructor is recognised before any path is resolved:
             // `Vec` is a built-in type here, so nothing declares `new`.
+            if let Some(made) = self.check_default_ctor(callee, args, expected, span) {
+                return made;
+            }
             if let Some(made) = self.check_vec_ctor(callee, args, expected, span) {
                 return made;
             }
@@ -50457,11 +50662,17 @@ self.function_item_of(segments)
                     // every `&` over it is this arm.
                     let reference_value = matches!(inner.kind, ExprKind::Ref { .. });
                     if (self.temp_ref_ok || literal || array || unit_value || reference_value || matches!(inner.kind, ExprKind::StructLit { .. }) || call_borrow) && !through_read {
-                        // The expected reference's pointee settles an unsuffixed
-                        // literal (`unwrap_or(&0)` against `&i64`): checked with
-                        // no expectation it stays an open variable and has no
-                        // closed element spelling to borrow.
+                        // A borrow inside a borrow that is at least as deep as the
+                        // position's own reference is the borrow a deref coercion
+                        // peels, not the pointee it peels to: `let r: &u8 = &&7;`
+                        // and `f(&&2)` where a `&i32` is wanted take the position's
+                        // type itself — the outer `&` is what the conversion
+                        // removes — so the hint is that type and the inner borrow
+                        // asks its own question of it. Handing it the pointee
+                        // instead made `&&2i32` a demand for an `i32` the inner
+                        // borrow cannot be.
                         let pointee_hint = expected.map(|want| self.representative(want)).and_then(|want| match want {
+                            _ if reference_value && written_borrows(inner) >= self.borrowed_layers(want).0 => Some(want),
                             Ty::Ref { def, .. } => Some(Ty::Adt(def)),
                             Ty::AppRef { app, .. } => Some(Ty::App(app)),
                             Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
