@@ -1036,6 +1036,12 @@ pub enum TExprKind {
     /// taken eagerly (the loser is released), which is the whole difference from
     /// `or_else`'s closure.
     OptionOr { this: Box<TExpr>, other: Box<TExpr> },
+    /// `cond.then_some(v)`: `Some(v)` when the condition holds, `None` otherwise.
+    /// `v` is an argument and so a *value* taken at the call — its side effects
+    /// happen either way — and the payload's type is the argument's own, which is
+    /// what makes `true.then_some(5)` an `Option<_>` whose element the argument
+    /// decides.
+    BoolThenSome { cond: Box<TExpr>, value: Box<TExpr> },
     /// `o.ok_or(e)`: `Ok(payload)` where there is a payload, else `Err(e)`.
     OptionOkOr { option: Box<TExpr>, err: Box<TExpr> },
     /// `o.ok_or_else(f)`: `Ok(payload)` where there is a payload, else
@@ -3644,6 +3650,7 @@ fn shift_expr(expr: &mut TExpr) {
         }
         TExprKind::OptionAndThen { option, f } => { shift_expr(option); shift_expr(f); }
         TExprKind::OptionOr { this, other } => { shift_expr(this); shift_expr(other); }
+        TExprKind::BoolThenSome { cond, value } => { shift_expr(cond); shift_expr(value); }
         TExprKind::OptionOkOr { option, err } => { shift_expr(option); shift_expr(err); }
         TExprKind::OptionOkOrElse { option, closure } => { shift_expr(option); shift_expr(closure); }
         TExprKind::ResultAndThen { value, f } | TExprKind::ResultUnwrapOrElse { value, f } => {
@@ -23214,6 +23221,51 @@ self.is_place(base)
         false
     }
 
+    /// The item a type parameter *declares* it iterates: `I: IntoIterator<Item =
+    /// T>`, or `Iterator<Item = T>`, written in the declaration's own bounds and
+    /// read through the substitution in force.
+    ///
+    /// This is what rustc reads when it has to name `<I as IntoIterator>::IntoIter`
+    /// without an instantiation: the trait declares `type IntoIter: Iterator<Item =
+    /// Self::Item>`, so every `Iterator` method is available on the projection and
+    /// the item is the one the bound wrote. `None` for anything but a bare
+    /// parameter — a settled argument's item is its own impl's, which `assoc_unique`
+    /// answers — and `None` for a parameter whose bound writes no item, because an
+    /// item nothing names cannot be handed to a closure.
+    fn declared_item_of_param(&mut self, ty: Ty) -> Option<Ty> {
+        let subject = match self.representative(ty) {
+            Ty::Param(index) => Ty::Param(index),
+            // `<I as IntoIterator>::IntoIter`: the walk the parameter's own bound
+            // declares. rustc reads its item from the bound too — `IntoIter: Iterator
+            // <Item = Self::Item>` is a promise the trait makes about the parameter,
+            // not a fact about an instantiation — so the sequence is the one the
+            // parameter stands for and its item is the bound's. A projection of any
+            // other name or trait is not this question.
+            Ty::Assoc(row) => {
+                let row = self.res.projection_row(row)?;
+                let iterating = ["IntoIterator", "Iterator"]
+                    .iter()
+                    .filter_map(|name| self.res.prelude_trait_def(&mut *self.store, name))
+                    .any(|trait_def| trait_def == row.trait_def);
+                let name = self.store.get_str(row.name);
+                match iterating && name.as_deref() == Some("IntoIter") {
+                    true => row.self_ty,
+                    false => return None,
+                }
+            }
+            _ => return None,
+        };
+        let Ty::Param(index) = subject else { return None };
+        let param = self.res.params(self.param_owner).get(index as usize)?.clone();
+        let iterating: Vec<DefId> = ["IntoIterator", "Iterator"]
+            .iter()
+            .filter_map(|name| self.res.prelude_trait_def(&mut *self.store, name))
+            .collect();
+        let written = param.assoc.iter().find(|entry| entry.name == "Item" && iterating.contains(&entry.trait_def))?.ty;
+        let subst = self.subst.clone();
+        Some(self.res.subst_shape(&mut self.store, written, &subst))
+    }
+
     /// A type with every variable inside it followed: `Cell<?0>` where `?0` is
     /// `Wrap<i64>` reads as `Cell<Wrap<i64>>`, so a bound over it is a question
     /// about that type rather than about a variable.
@@ -24668,6 +24720,24 @@ self.is_place(base)
         Ok(Some(self.in_operand_slots(stmts, answer, span)))
     }
 
+    /// Whether this operand is a reference to the prelude's `OsStr`: the one
+    /// second text type a `str` comparison reaches by the view coercion instead of
+    /// by an impl the prelude writes for the pair. The probe is rolled back —
+    /// the operand is checked here only to read its type, and the caller reads it
+    /// once, for the comparison.
+    fn is_os_str_operand(&mut self, expr: &ExprTree) -> bool {
+        let Some(os_str) = self.store.prelude.map(|prelude| prelude.os_str) else {
+            return false;
+        };
+        self.probe_rolled_back(|checker| {
+            checker.check_expr(expr, None).ok().is_some_and(|checked| {
+                checker
+                    .receiver_reference(checker.representative(checked.ty))
+                    .is_some_and(|(_, pointee)| checker.representative(pointee) == Ty::Adt(os_str))
+            })
+        })
+    }
+
     /// One comparison operand read as the `&str` view of its own bytes: the
     /// coercion `&OsStr`, `&String`, `&Path` and `&[u8]`'s text already take at
     /// a `&str` position, applied to the argument a trait-qualified comparison
@@ -24786,7 +24856,25 @@ self.is_place(base)
                 return Ok(None);
             }
         };
-        let right = match self.check_borrowed(&right_expr, Some(Ty::Str)) {
+        // The prelude's `OsStr` is the other text view, and rustc's
+        // `impl PartialEq<OsStr> for str` compares its bytes with a `str`'s — the
+        // pair clap_builder's own text type asks for inside
+        // `impl PartialEq<OsStr> for str` (`PartialEq::eq(self,
+        // other.as_os_str())`). Checking the operand against `str` answers a
+        // `&OsStr` binding with the binding's own type, so the operand has to be
+        // read as the `&str` view of its bytes instead: the same coercion the
+        // operator spelling (`"hi" == osstr`) takes. Only the prelude's `OsStr`,
+        // and only `eq`/`ne`: rustc pairs the two types for those two names and
+        // for nothing else — `"hi".cmp(osstr)` and `Ord::cmp("hi", osstr)` are
+        // `E0308` there, and a reading that answered them would compile a program
+        // rustc refuses. The `str`/`String` pair rustc also has is a different
+        // arm of this table and is not read here.
+        let right = if matches!(name, "eq" | "ne") && self.is_os_str_operand(&right_expr) {
+            self.text_argument(&right_expr, span)
+        } else {
+            self.check_borrowed(&right_expr, Some(Ty::Str))
+        };
+        let right = match right {
             Ok(right) => right,
             Err(()) => {
                 self.diags.rewind(unobserved);
@@ -25306,6 +25394,17 @@ self.is_place(base)
         }
         if name == "cast" && args.is_empty() && type_args.len() == 1 {
             if let Some(call) = self.probe_borrowing(|c| c.raw_ptr_cast_call(receiver, &type_args[0], span, expected))? {
+                return Ok(call);
+            }
+        }
+        // `cond.then_some(v)`: rustc's `bool::then_some<T>(self, t: T) -> Option<T>`,
+        // `then`'s eager sibling — a `bool` declares it in inherent position, so no
+        // trait lookup names it and no impl row here carries it. `v` is an argument
+        // and therefore a value taken at the call whether or not the condition holds.
+        // clap_builder's `ValueRange::num_values` is
+        // `self.is_fixed().then_some(self.start_inclusive)` (`range.rs:116`).
+        if name == "then_some" && args.len() == 1 && type_args.is_empty() {
+            if let Some(call) = self.bool_then_some_call(receiver, &args[0], span, expected)? {
                 return Ok(call);
             }
         }
@@ -27574,6 +27673,34 @@ self.is_place(base)
                         kind: TExprKind::StrAsBytes(Box::new(receiver_expr)),
                     });
                 }
+                // `s.is_ascii()`: rustc declares the test on `[u8]` and a `&str`'s
+                // bytes are the same two words, so this is written as the byte
+                // slice's own call rather than as a second walk — one answer, one
+                // kernel. `clap_builder`'s `suggestion` reads its first byte this
+                // way, and the same spelling is on 4 crates in the census.
+                if let ("is_ascii", 0) = (name, args.len()) {
+                    let bytes = ExprTree {
+                        span,
+                        kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                            receiver: Box::new(receiver.clone()),
+                            name: "as_bytes".to_owned(),
+                            name_span: span,
+                            type_args: Vec::new(),
+                            args: Vec::new(),
+                        })),
+                    };
+                    let test = ExprTree {
+                        span,
+                        kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                            receiver: Box::new(bytes),
+                            name: "is_ascii".to_owned(),
+                            name_span: span,
+                            type_args: Vec::new(),
+                            args: Vec::new(),
+                        })),
+                    };
+                    return self.check_expr(&test, Some(Ty::Bool));
+                }
                 // `chars` is the `for` head `check_for` reads. Reaching one here
                 // means it was written as a value, which this build has no
                 // iterator type to hand back — `bytes` has one, and
@@ -27805,6 +27932,49 @@ self.is_place(base)
                         kind: TExprKind::StrParse { value: Box::new(receiver_expr), width },
                     });
                 }
+            }
+            // `b.then_some(v)`: rustc's `bool::then_some`, which is
+            // `if self { Some(t) } else { None }` with `t` built either way —
+            // "either way" is the whole difference from `bool::then`'s closure,
+            // so the argument is bound before the branch rather than written
+            // inside it. `clap_builder`'s `range.rs:116` reaches a bound this
+            // way (`self.bounds.get_start().then_some(..)`), and `arg_matcher`
+            // again.
+            Ty::Bool if name == "then_some" && args.len() == 1 => {
+                let flag = "<the flag this then_some reads>";
+                let value = "<the value this then_some carries>";
+                let read = |name: &str| ExprTree {
+                    span,
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+                };
+                let some = ExprTree {
+                    span,
+                    kind: ExprKind::Call(Box::new(CallExpr {
+                        callee: vec!["Some".to_owned()],
+                        callee_span: span,
+                        type_args: Vec::new(),
+                        args: vec![read(value)],
+                    })),
+                };
+                let bind = |name: &str, init: ExprTree| StmtTree {
+                    span,
+                    form: StmtForm::Let(Box::new(LetStmt { name: name.to_owned(), name_span: span, mutable: false, ty: None, init: Some(init) })),
+                };
+                let tree = ExprTree {
+                    span,
+                    kind: ExprKind::Block(Box::new(BodyTree {
+                        stmts: vec![bind(flag, receiver.clone()), bind(value, args[0].clone())],
+                        tail: Some(Box::new(ExprTree {
+                            span,
+                            kind: ExprKind::If(Box::new(IfExpr {
+                                cond: Box::new(read(flag)),
+                                then: BodyTree { stmts: Vec::new(), tail: Some(Box::new(some)) },
+                                otherwise: Some(Box::new(read("None"))),
+                            })),
+                        })),
+                    })),
+                };
+                return self.check_expr(&tree, None);
             }
             // `u8::is_ascii`: rustc's one integer `is_ascii`, and the predicate
             // `proc-macro2`'s lexer writes (`b if b.is_ascii()`). It is the same
@@ -36163,6 +36333,56 @@ self.is_place(base)
         };
         let ty = self.expect(span, to, expected)?;
         Ok(Some(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(value), to } }))
+    }
+
+    /// `cond.then_some(v)` where the receiver is a `bool`: `Some(v)` under the
+    /// condition, `None` without it. `None` when the receiver is any other type, so
+    /// a crate's own `then_some` reaches the ordinary impl lookup untouched.
+    ///
+    /// The payload is the argument's type, which is the inference shape rustc gives
+    /// the call: `let v: Option<u8> = true.then_some(5)` reads the `5` as the `u8`
+    /// the answer's element names, and an answer nothing hints takes the argument's
+    /// own type.
+    fn bool_then_some_call(
+        &mut self,
+        receiver: &ExprTree,
+        arg: &ExprTree,
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Result<Option<TExpr>, ()> {
+        let is_bool = self.probe_rolled_back(|c| {
+            c.check_borrowed(receiver, None).ok().map(|cond| c.representative(cond.ty) == Ty::Bool)
+        });
+        if is_bool != Some(true) {
+            return Ok(None);
+        }
+        let hint = match expected.map(|ty| self.representative(ty)) {
+            Some(Ty::Option { elem }) => Some(elem.ty(self.store)),
+            Some(Ty::OptRef { elem, mutable, raw }) => Some(Ty::optref_payload(elem, mutable, raw)),
+            _ => None,
+        };
+        let cond = self.check_expr(receiver, Some(Ty::Bool))?;
+        let value = self.check_expr_temp_ok(arg, hint)?;
+        let ty = match self.representative(value.ty) {
+            Ty::Ref { def, mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable, raw: false },
+            Ty::PrimRef { elem, mutable } => Ty::OptRef { elem, mutable, raw: false },
+            Ty::RawPtr { elem, mutable } => Ty::OptRef { elem, mutable, raw: true },
+            other => match ElemTy::of(self.store, other) {
+                Some(elem) => Ty::Option { elem },
+                None => {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "`then_some` whose argument is `{}` (this build has no `Option` of that payload)",
+                            self.shown(other)
+                        ),
+                    );
+                    return Err(());
+                }
+            },
+        };
+        Ok(Some(TExpr { ty, span, kind: TExprKind::BoolThenSome { cond: Box::new(cond), value: Box::new(value) } }))
     }
 
     fn sequence_len_call(&mut self, receiver_expr: TExpr, name: &str, span: Span) -> Option<TExpr> {
@@ -55917,6 +56137,7 @@ impl Finalize<'_> {
             }
             TExprKind::OptionAndThen { option, f } => { self.expr(option, false); self.expr(f, false); }
             TExprKind::OptionOr { this, other } => { self.expr(this, false); self.expr(other, false); }
+            TExprKind::BoolThenSome { cond, value } => { self.expr(cond, false); self.expr(value, false); }
             TExprKind::OptionOkOr { option, err } => { self.expr(option, false); self.expr(err, false); }
             TExprKind::OptionOkOrElse { option, closure } => { self.expr(option, false); self.expr(closure, false); }
             TExprKind::ResultAndThen { value, f } | TExprKind::ResultUnwrapOrElse { value, f } => {
@@ -56699,7 +56920,7 @@ fn str_own_method(name: &str, args: usize) -> bool {
         // `as_bytes` and `as_bytes_mut` are left to the `String` arm: it answers
         // the first with the view whose place the tail check refuses when it
         // outlives its frame, and a `str` view taken here would bypass that check.
-        ("chars" | "bytes" | "trim" | "to_string" | "to_str" | "parse", 0) => true,
+        ("chars" | "bytes" | "trim" | "to_string" | "to_str" | "parse" | "is_ascii", 0) => true,
         ("starts_with" | "ends_with" | "contains" | "strip_prefix" | "strip_suffix" | "split_at" | "split", 1) => true,
         ("replace", 2) => true,
         _ => false,

@@ -3265,6 +3265,23 @@ pub fn eq(&self, other: &OsStr) -> bool {
 eq(self.__busty_text(), other.__busty_text())
 }
 }
+// rustc's `impl PartialEq<OsStr> for str` and `impl PartialEq<str> for OsStr`:
+// the two cross-type comparisons between a `str` and an OS string, each side's
+// bytes read as the other's text. A crate that writes them by hand — clap's
+// `impl PartialEq<std::ffi::OsStr> for Str { PartialEq::eq(self.as_str(), other) }`
+// and `impl PartialEq<OsStr> for str { PartialEq::eq(self, other.as_os_str()) }` —
+// reaches these, where the only impl for a `str` subject was its own type and the
+// call read `expected &Str, found &OsStr`.
+impl PartialEq<std::ffi::OsStr> for str {
+pub fn eq(&self, other: &std::ffi::OsStr) -> bool {
+eq(self, other.__busty_text())
+}
+}
+impl PartialEq<str> for std::ffi::OsStr {
+pub fn eq(&self, other: &str) -> bool {
+eq(self.__busty_text(), other)
+}
+}
 impl Eq for OsStr {}
 impl Debug for OsString {
 pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -7473,6 +7490,18 @@ pub fn names_debug<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     const WORDS: &[&str] =
         &["Debug", "derive", "pad", "debug_struct", "debug_tuple", "debug_list", "DebugStruct", "DebugTuple", "DebugList"];
     texts.into_iter().any(|text| WORDS.iter().any(|word| code_names(text, word)))
+}
+
+/// Whether the crate's code names `Display`, which is what reaches the scalar
+/// `Display` impls.
+///
+/// Nothing else does: `{}` of a number is a leaf that writes its own digits, so the
+/// rows exist for a body that *forwards* — `impl Display for ItsType` whose `fmt`
+/// hands the formatter one of its fields — and a crate with no such impl never
+/// names the trait. The scan reads the crate's **code**, not its prose, by the same
+/// rule [`names_debug`] does.
+pub fn names_display<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    texts.into_iter().any(|text| code_names(text, "Display"))
 }
 
 /// Whether one text's *code* names `word` as a whole identifier, skipping comments
