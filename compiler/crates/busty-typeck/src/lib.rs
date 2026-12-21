@@ -265,7 +265,7 @@ fn mutating_target_method(name: &str) -> bool {
 /// which would say no such method exists on a type that has it. `first`, `last`,
 /// `get`, `as_slice` and `to_vec` are registered; these are the rest of the
 /// slice surface a distance-tree crate reaches for.
-const UNIMPLEMENTED_SLICE_METHODS: [&str; 15] = [
+const UNIMPLEMENTED_SLICE_METHODS: [&str; 14] = [
     "windows",
     "chunks",
     "chunks_mut",
@@ -280,9 +280,6 @@ const UNIMPLEMENTED_SLICE_METHODS: [&str; 15] = [
     "starts_with",
     "ends_with",
     "reverse",
-    // `split_first`/`split_last` answer an `Option` of the head and its tail;
-    // `serde_json` calls `rest.split_first()` on a `&[u8]`.
-    "split_first",
 ];
 
 /// `str`/`String` methods rustc has and this build does not. A call is `BUSTY002`,
@@ -293,10 +290,9 @@ const UNIMPLEMENTED_SLICE_METHODS: [&str; 15] = [
 /// answer is a **Unicode** case mapping (a `CaseMap` table, multi-scalar expansions
 /// like `ß`→`SS` included) and this build has no such table; an ASCII-only answer
 /// would compile and print the wrong bytes, which is worse than a refusal.
-const UNIMPLEMENTED_STR_METHODS: [&str; 8] = [
+const UNIMPLEMENTED_STR_METHODS: [&str; 7] = [
     "to_lowercase",
     "to_uppercase",
-    "rfind",
     "split_once",
     "split_inclusive",
     "eq_ignore_ascii_case",
