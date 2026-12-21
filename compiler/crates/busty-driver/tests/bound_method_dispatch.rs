@@ -310,3 +310,50 @@ fn a_concrete_iterable_still_runs() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(stdout, "[1, 2] 3 2 3 7\n", "which is what rustc prints for it");
 }
+
+/// **Never a segfault, and it is the shape that crashed the trunk on 21 Dec.** A
+/// function taking a sequence's projection **by value** (`<Vec<u8> as
+/// IntoIterator>::IntoIter`) with the argument unused in the callee: `#1682` made
+/// this compile and exit 139, where rustc prints `5`. The body cannot reach the
+/// value, so a fault here is the call boundary and nothing else.
+///
+/// The guard accepts either answer — refused by name, or compiled and printing
+/// rustc's bytes — and rejects only a crash. Written this way it passes before a
+/// re-land (by refusing) and after one (by printing `5`), which is what a guard
+/// against a regression has to do.
+#[test]
+fn a_by_value_projection_argument_never_crashes() {
+    let dir = scratch("by-value-projection");
+    let file = dir.join("probe.rs");
+    std::fs::write(
+        &file,
+        "fn take(_it: <Vec<u8> as IntoIterator>::IntoIter) -> usize { 5 }\n\
+         fn main() { let v: Vec<u8> = vec![1u8, 2]; println!(\"{}\", take(v.into_iter())); }\n",
+    )
+    .expect("the program");
+    let binary = dir.join("probe");
+    let build = Command::new(bustc())
+        .args(["--edition=2021", "-o"])
+        .arg(&binary)
+        .arg(&file)
+        .output()
+        .expect("the compiler runs");
+    let stderr = String::from_utf8_lossy(&build.stderr).into_owned();
+    if !build.status.success() {
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            stderr.contains("error["),
+            "a refusal is an answer, a crash is not, and a silent failure is neither:\n{stderr}"
+        );
+        return;
+    }
+    let ran = Command::new(&binary).output().expect("the program runs");
+    let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        ran.status.code(),
+        Some(0),
+        "the program this build compiled must not fault (a crash is exit 139): {stdout}"
+    );
+    assert_eq!(stdout, "5\n", "and it prints what rustc prints");
+}
