@@ -1903,7 +1903,7 @@ impl Builder<'_> {
                 // allocator when the argument has been written — otherwise a
                 // `println!("{}", make())` would leak one buffer per call.
                 TFmtPart::OwnedStr { expr: value, debug } => {
-                    let (place, owned) = match self.owner_place(value) {
+                    let (place, owned) = match self.owner_place(value)? {
                         Some(place) => (place, false),
                         None => {
                             let operand = self.lower_expr(value)?;
@@ -2378,7 +2378,7 @@ impl Builder<'_> {
                 // copied the vector's words and then released them, freeing the
                 // buffer the group still names — the second print of that field
                 // read freed memory and the program aborted in `free`.
-                if self.place_of_expr(expr).is_some() || reads_through_a_reference(expr) {
+                if self.read_place(expr)?.is_some() || reads_through_a_reference(expr) {
                     self.set_flag(temp, false);
                     return Ok((Operand::Copy(temp), None));
                 }
@@ -2421,7 +2421,7 @@ impl Builder<'_> {
             // value the statement built is released once its bytes are out — the
             // same arrangement the unspec'd arm makes.
             TFmtPart::OwnedStr { expr, .. } => {
-                let (place, owned) = match self.owner_place(expr) {
+                let (place, owned) = match self.owner_place(expr)? {
                     Some(place) => (place, false),
                     None => {
                         let operand = self.lower_expr(expr)?;
@@ -2921,7 +2921,7 @@ impl Builder<'_> {
                 TStmt::Let { local, init } => {
                     match init {
                         Some(init) => {
-                            if let Some(from) = self.owner_place(init) {
+                            if let Some(from) = self.owner_place(init)? {
                                 self.set_flag(from.local, false);
                                 self.emit(Statement::MoveVec { from, to: Local(*local) });
                                 // The buffer moved: the new binding owns it, and
@@ -4012,16 +4012,79 @@ impl Builder<'_> {
     /// The place a value that owns a heap buffer is read from, when the expression
     /// is one: a vector's or a string's three words move whole, so a move is a
     /// statement of its own rather than a load and a store.
-    fn owner_place(&self, expr: &TExpr) -> Option<Place> {
+    fn owner_place(&mut self, expr: &TExpr) -> Result<Option<Place>, ()> {
         if !matches!(expr.ty, Ty::Vec { .. } | Ty::String) {
-            return None;
+            return Ok(None);
         }
         // A move out of a field is its own statement pair — the read, then the cut
         // that empties the slot it came from — so it is not a place a `MoveVec`
         // could take; the `let` that lowered it writes the binding from the copy
         // the pair left. Everything else that names storage is that storage, and
         // printing reads it where it lives.
-        self.place_of_expr(expr)
+        self.read_place(expr)
+    }
+
+    /// The place an expression reads **through**, walked to the bottom: the same
+    /// walk as [`Self::place_of_expr`] plus the one projection that can only be
+    /// taken at runtime — an index of a sequence, whose element address is an
+    /// `ElementRef` into a temporary.
+    ///
+    /// An indexed element lives in the sequence's allocation, so a field read out
+    /// of it is storage the sequence owns, not a temporary the read may copy and
+    /// release. `println!("{}", v[0].i.name)` over a two-field chain copied the
+    /// `String` and then freed it, and the vector's own glue freed it again:
+    /// `free(): double free detected in tcache 2`. The checker refuses the move
+    /// that would empty the element, so every expression that reaches here is a
+    /// read of where the value lies.
+    fn read_place(&mut self, expr: &TExpr) -> Result<Option<Place>, ()> {
+        match &expr.kind {
+            // An index whose element is *borrowed where it sits*: the value is the
+            // element's address, and the caller's own `Deref` reads through it —
+            // the same arrangement `receiver_place` gives a field read.
+            TExprKind::IndexRef { base, index, .. } => {
+                let at = Self::bracket_before(index.span);
+                let place = self.place(base);
+                let index = self.lower_expr(index)?;
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::ElementRef { base: place, index });
+                self.panics_at(at);
+                Ok(Some(Place { local: temp, projections: Vec::new() }))
+            }
+            // An index read as a value (`buf[i]`): the place is the element itself,
+            // which is the address the `ElementRef` computes, dereferenced.
+            TExprKind::Index { base, index } => {
+                let at = Self::bracket_before(index.span);
+                let place = self.place(base);
+                let index = self.lower_expr(index)?;
+                let temp = self.temp(Ty::PrimRef {
+                    elem: match self.elem_of(expr.ty) {
+                        Some(elem) if !elem.is_open() => elem,
+                        _ => return Ok(None),
+                    },
+                    mutable: false,
+                });
+                self.assign(temp, Rvalue::ElementRef { base: place, index });
+                self.panics_at(at);
+                Ok(Some(Place { local: temp, projections: vec![Projection::Deref] }))
+            }
+            TExprKind::ReadField { base, deref, index } => {
+                let Some(mut place) = self.read_place(base)? else { return Ok(None) };
+                if *deref {
+                    place.projections.push(Projection::Deref);
+                }
+                place.projections.push(Projection::Field(*index));
+                Ok(Some(place))
+            }
+            TExprKind::Deref(inner) => {
+                if let TExprKind::Borrow { place, .. } = &inner.kind {
+                    return Ok(Some(self.place(place)));
+                }
+                let Some(mut place) = self.read_place(inner)? else { return Ok(None) };
+                place.projections.push(Projection::Deref);
+                Ok(Some(place))
+            }
+            _ => Ok(self.place_of_expr(expr)),
+        }
     }
 
     /// The storage an expression names, or `None` when it builds a value.
@@ -4323,7 +4386,7 @@ impl Builder<'_> {
                     // A vector passed by value is moved into the callee: the
                     // argument leaves the local empty, and whatever the callee does
                     // with the buffer is the whole ownership.
-                    match self.owner_place(arg) {
+                    match self.owner_place(arg)? {
                         Some(from) => {
                             let temp = self.temp(arg.ty);
                             self.emit(Statement::MoveVec { from, to: temp });
@@ -5529,7 +5592,7 @@ impl Builder<'_> {
             // place — and the borrow is taken of the field inside it, so the
             // reference points into the value rather than at a copy of the field.
             TExprKind::FieldRef { base, deref, index, mutable: _ } => {
-                let mut place = match self.place_of_expr(base) {
+                let mut place = match self.read_place(base)? {
                     Some(place) => place,
                     None => {
                         let value = self.lower_expr(base)?;
@@ -5563,7 +5626,7 @@ impl Builder<'_> {
                 // Clearing the copy's drop flag does not help — the release on
                 // this path is not consulting it — so the copy is not made at
                 // all when the base can be named as a place.
-                if let Some(mut place) = self.place_of_expr(base) {
+                if let Some(mut place) = self.read_place(base)? {
                     if *deref {
                         place.projections.push(Projection::Deref);
                     }
@@ -6645,7 +6708,7 @@ impl Builder<'_> {
                     None => None,
                     // A returned vector leaves its binding empty, so the frame's
                     // own drop does not free the buffer the caller now owns.
-                    Some(value) => match self.owner_place(value) {
+                    Some(value) => match self.owner_place(value)? {
                         Some(from) => {
                             let temp = self.temp(value.ty);
                             self.emit(Statement::MoveVec { from, to: temp });
