@@ -37,6 +37,7 @@ harness() {
     python3 scripts/test_stub_body_audit.py -v &&
     python3 scripts/test_head_to_head.py -v &&
     python3 scripts/test_check_bar.py -v &&
+    python3 scripts/test_image_budget.py -v &&
     python3 scripts/test_wall_time.py -v &&
     python3 scripts/test_settle_host.py -v &&
     python3 scripts/test_pr_memory_comment.py -v &&

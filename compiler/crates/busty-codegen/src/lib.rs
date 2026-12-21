@@ -464,7 +464,7 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::StrReplace { base, from, to } => vec![base, from, to],
                     Rvalue::StrAsciiCase { base, .. } => vec![base],
                     Rvalue::StrRepeat { base, count } => vec![base, count],
-                    Rvalue::StrFind { base, pat } => vec![base, pat],
+                    Rvalue::StrFind { base, pat, .. } => vec![base, pat],
                     Rvalue::StrJoin { sep, .. } => vec![sep],
                     Rvalue::VecEq { .. } | Rvalue::VecOrd { .. } => Vec::new(),
                     Rvalue::StrToString(operand) | Rvalue::CowView(operand) | Rvalue::StrTrim { base: operand, .. } | Rvalue::CowIntoOwned(operand) => vec![operand],
@@ -2539,6 +2539,7 @@ impl LlvmBackend {
         }
         if uses_str_find {
             declares.push_str("declare i64 @busty_str_find(ptr noundef, i64 noundef, ptr noundef, i64 noundef)\n");
+            declares.push_str("declare i64 @busty_str_rfind(ptr noundef, i64 noundef, ptr noundef, i64 noundef)\n");
         }
         if used_str_trim {
             declares.push_str("declare ptr @busty_str_trim(ptr noundef, i64 noundef, ptr noundef, i64 noundef)\n");
@@ -3825,8 +3826,8 @@ impl LlvmBackend {
                     Rvalue::StrRepeat { base, count } => {
                         emit_str_repeat(item, *dest, base, count, &mut temps, &mut ir, site)?;
                     }
-                    Rvalue::StrFind { base, pat } => {
-                        emit_str_find(item, *dest, base, pat, dest_ty, &mut temps, &mut ir)?;
+                    Rvalue::StrFind { base, pat, reverse } => {
+                        emit_str_find(item, *dest, base, pat, *reverse, dest_ty, &mut temps, &mut ir)?;
                     }
                     Rvalue::StrJoin { base, sep, stride } => {
                         emit_str_join(item, *dest, base, sep, *stride, &mut temps, &mut ir)?;
@@ -6004,7 +6005,7 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
             note(base, site, uses);
             note(count, site, uses);
         }
-        Rvalue::StrFind { base, pat } => {
+        Rvalue::StrFind { base, pat, .. } => {
             note(base, site, uses);
             note(pat, site, uses);
         }
@@ -11286,6 +11287,7 @@ fn emit_str_find(
     dest: Local,
     base: &Operand,
     pat: &Operand,
+    reverse: bool,
     dest_ty: Ty,
     temps: &mut TempCounter,
     ir: &mut String,
@@ -11298,9 +11300,10 @@ fn emit_str_find(
     if !is_text(pat_ty) {
         return Err(format!("`find` pattern `{}`", pat_ty.name()));
     }
+    let leaf = if reverse { "busty_str_rfind" } else { "busty_str_find" };
     let index = temps.next();
     ir.push_str(&format!(
-        "  %{index} = call i64 @busty_str_find(ptr noundef {text_data}, i64 {text_len}, ptr noundef {pat_data}, i64 {pat_len})\n"
+        "  %{index} = call i64 @{leaf}(ptr noundef {text_data}, i64 {text_len}, ptr noundef {pat_data}, i64 {pat_len})\n"
     ));
     let found = temps.next();
     ir.push_str(&format!("  %{found} = icmp sge i64 %{index}, 0\n"));
