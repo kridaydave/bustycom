@@ -166,7 +166,7 @@ const UNIMPLEMENTED_COMMAND_METHODS: [&str; 5] = [
 /// the reader no such method exists on a type that has it in rustc's library: a
 /// call to one is `BUSTY002`, "not built yet", which is what a build system reads
 /// as a gap rather than a mistake.
-const UNIMPLEMENTED_TEXT_METHODS: [&str; 16] = [
+const UNIMPLEMENTED_TEXT_METHODS: [&str; 15] = [
     "as_os_str",
     "to_path_buf",
     "components",
@@ -181,7 +181,6 @@ const UNIMPLEMENTED_TEXT_METHODS: [&str; 16] = [
     "symlink_metadata",
     "read_dir",
     "metadata",
-    "into_string",
     "as_bytes",
 ];
 
