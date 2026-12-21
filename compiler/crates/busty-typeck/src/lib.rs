@@ -1038,6 +1038,10 @@ pub enum TExprKind {
     OptionOr { this: Box<TExpr>, other: Box<TExpr> },
     /// `o.ok_or(e)`: `Ok(payload)` where there is a payload, else `Err(e)`.
     OptionOkOr { option: Box<TExpr>, err: Box<TExpr> },
+    /// `o.ok_or_else(f)`: `Ok(payload)` where there is a payload, else
+    /// `Err(f())`. The closure runs on the empty arm only, which is the whole
+    /// difference from `ok_or`'s argument — a value the call builds either way.
+    OptionOkOrElse { option: Box<TExpr>, closure: Box<TExpr> },
     /// `r.and_then(f)`: `f(value)` where `Ok`, else the `Err` carried through.
     ResultAndThen { value: Box<TExpr>, f: Box<TExpr> },
     /// `r.unwrap_or_else(f)`: the `Ok` payload, or `f(error)`.
@@ -3643,6 +3647,7 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::OptionAndThen { option, f } => { shift_expr(option); shift_expr(f); }
         TExprKind::OptionOr { this, other } => { shift_expr(this); shift_expr(other); }
         TExprKind::OptionOkOr { option, err } => { shift_expr(option); shift_expr(err); }
+        TExprKind::OptionOkOrElse { option, closure } => { shift_expr(option); shift_expr(closure); }
         TExprKind::ResultAndThen { value, f } | TExprKind::ResultUnwrapOrElse { value, f } => {
             shift_expr(value); shift_expr(f);
         }
@@ -28728,6 +28733,54 @@ self.is_place(base)
                     };
                     let result = self.res.app(prelude.result, vec![elem_ty, err_ty]);
                     return Ok(TExpr { ty: result, span, kind: TExprKind::OptionOkOr { option: Box::new(receiver_expr), err: Box::new(err) } });
+                }
+                // `o.ok_or_else(|| ..)`: `ok_or` with the error built on the arm
+                // that needs it. rustc's `ok_or` takes its argument by value, so
+                // this method exists for the caller whose error is an allocation
+                // or a `format!` it must not pay for on the `Some` path; the
+                // closure is therefore called on the `None` arm alone. Its
+                // answer is the error type, which is open until its body says.
+                if let ("ok_or_else", 1) = (name, args.len()) {
+                    let Some(prelude) = self.store.prelude else { return Err(()) };
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
+                    let elem_ty = elem.ty(self.store);
+                    let fresh = self.fresh_generic(span);
+                    let hint = FnSig { unsafety: false, params: Vec::new(), ret: fresh };
+                    let closure = match &args[0].kind {
+                        ExprKind::Closure(payload) => {
+                            let ClosureExpr { params, body, by_move, ret } = &**payload;
+                            self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
+                        }
+                        _ => self.check_fn_argument(&args[0], &hint)?,
+                    };
+                    let Some(sig) = self.callable_sig(closure.ty) else {
+                        self.diags.error(
+                            Code::NOT_CALLABLE,
+                            span,
+                            format!("expected a closure, found `{}`", self.shown(closure.ty)),
+                        );
+                        return Err(());
+                    };
+                    if !sig.params.is_empty() {
+                        self.diags.error(
+                            Code::CLOSURE_WRONG_ARG_COUNT,
+                            span,
+                            format!(
+                                "this function takes {} argument{} but 0 were supplied",
+                                sig.params.len(),
+                                if sig.params.len() == 1 { "" } else { "s" }
+                            ),
+                        );
+                        return Err(());
+                    }
+                    // An answer that is still a type variable is a literal at its
+                    // open width, or a closure that declared no return type; the
+                    // key settles the first and the second is the error `ok_or`'s
+                    // argument would be.
+                    let err_ty = self.expect(span, sig.ret, None)?;
+                    let _ = self.unify(fresh, err_ty);
+                    let result = self.res.app(prelude.result, vec![elem_ty, err_ty]);
+                    return Ok(TExpr { ty: result, span, kind: TExprKind::OptionOkOrElse { option: Box::new(receiver_expr), closure: Box::new(closure) } });
                 }
                 // `o.filter(|v| ..)`: the closure reads the payload by reference
                 // and answers whether to keep it. rustc's bound is
@@ -55734,6 +55787,7 @@ impl Finalize<'_> {
             TExprKind::OptionAndThen { option, f } => { self.expr(option, false); self.expr(f, false); }
             TExprKind::OptionOr { this, other } => { self.expr(this, false); self.expr(other, false); }
             TExprKind::OptionOkOr { option, err } => { self.expr(option, false); self.expr(err, false); }
+            TExprKind::OptionOkOrElse { option, closure } => { self.expr(option, false); self.expr(closure, false); }
             TExprKind::ResultAndThen { value, f } | TExprKind::ResultUnwrapOrElse { value, f } => {
                 self.expr(value, false); self.expr(f, false);
             }
