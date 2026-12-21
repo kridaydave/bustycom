@@ -1184,8 +1184,6 @@ pub enum TExprKind {
     OptionIntoIter { option: Box<TExpr> },
     /// `a.chain(b)` over two vectors: `a`'s elements, then `b`'s.
     VecChain { first: Box<TExpr>, second: Box<TExpr> },
-    /// `iter::once(v)`: a vector of one.
-    VecOnce { value: Box<TExpr> },
     /// `o.is_some()` / `o.is_none()`: the tag of the `Option` a `pop` returned.
     OptionTag { value: Box<TExpr>, negated: bool },
     /// `o.or_else(|| ..)`: the option itself when it holds a payload, the
@@ -3731,7 +3729,6 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(first);
             shift_expr(second);
         }
-        TExprKind::VecOnce { value } => shift_expr(value),
         TExprKind::VecNext(value) => shift_expr(value),
         TExprKind::Int(_)
         | TExprKind::Float(_)
@@ -17855,9 +17852,6 @@ self.is_place(base)
                     };
                     return self.check_value_call(&callee_expr, args, span);
                 };
-                if let Some(rw) = self.check_iter_once(def, args, span)? {
-                    return Ok(rw);
-                }
                 self.require_unsafe_callee(def, span)?;
                 let (shape, checked, inst) = self.bind_generics(&sig, def, type_args, args, span, hint)?;
                 if Some(def) == self.store.prelude.map(|prelude| prelude.thread_spawn) {
@@ -18018,9 +18012,6 @@ self.is_place(base)
             }
             return Err(());
         };
-        if let Some(rw) = self.check_iter_once(def, args, span)? {
-            return Ok(rw);
-        }
         // A call is unsafe when the function's own declaration says so, and this is
         // the path a bare name takes: the multi-segment path and the method path
         // each asked, and this one did not, so `unsafe fn f() {}` called as `f()`
@@ -18064,44 +18055,6 @@ self.is_place(base)
         }
         let ty = self.call_answer(def, sig.ret, &settled_inst);
         Ok(TExpr { ty, span, kind: TExprKind::Call { callee: def, inst, args: checked } })
-    }
-
-    /// `iter::once(value)`: a one-item vector, which is this build's model of
-    /// rustc's iterator over one item. The prelude's declaration is a stub, because
-    /// a body generic in `T` cannot hold a `Vec<T>` here — so the call is rewritten
-    /// into the vector it builds, whichever spelling resolved to it.
-    fn check_iter_once(&mut self, def: DefId, args: &[ExprTree], span: Span) -> Result<Option<TExpr>, ()> {
-        if self.store.prelude.map(|p| p.iter_once) != Some(def) {
-            return Ok(None);
-        }
-        if args.len() != 1 {
-            self.diags.error(
-                Code::WRONG_ARG_COUNT,
-                span,
-                format!("this function takes 1 argument but {} were supplied", args.len()),
-            );
-            return Err(());
-        }
-        let value = self.check_expr(&args[0], None)?;
-        // A vector of an element that only integer or float fallback would settle is
-        // a type this backend cannot lay out, and the failure would name the backend
-        // rather than the program. rustc accepts `iter::once(7)` and settles the
-        // element at `i32`; a build script's elements are prose (`OsString`, `&str`),
-        // so the fallback-only shape is refused by name with the spelling that works
-        // rather than left to codegen.
-        if matches!(self.representative(value.ty), Ty::IntVar(_) | Ty::FloatVar(_)) {
-            refusal(
-                self.diags,
-                span,
-                "an `iter::once` whose element type is only settled by fallback (write the type: `iter::once(7i32)`)",
-            );
-            return Err(());
-        }
-        let Some(elem) = ElemTy::of(self.store, self.representative(value.ty)) else {
-            refusal(self.diags, span, &format!("`iter::once` of a `{}`", self.shown(value.ty)));
-            return Err(());
-        };
-        Ok(Some(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::VecOnce { value: Box::new(value) } }))
     }
 
     /// A zero-sized argument this build cannot pass: one whose value has a shape
@@ -26297,7 +26250,16 @@ self.is_place(base)
                             span: other.span,
                             kind: TExprKind::OptionIntoIter { option: Box::new(other) },
                         },
-                        _ => self.coerce(span, receiver_expr.ty, other)?,
+                        // The rest of rustc's `IntoIterator` here is a walk this
+                        // build materialises: `iter::once(x)` and a crate's own
+                        // `impl Iterator` are gathered at the collection the step's
+                        // item names, exactly as an adapter above one walks them.
+                        // A shape `collect` cannot gather falls to the coercion,
+                        // which reports the mismatch rustc would.
+                        _ => match self.iter_value_call(other.clone(), "collect", &[], &[], span, Some(receiver_expr.ty))? {
+                            Some(gathered) => gathered,
+                            None => self.coerce(span, receiver_expr.ty, other)?,
+                        },
                     };
                     if self.representative(second.ty) != self.representative(receiver_expr.ty) {
                         self.diags.error(
@@ -55835,7 +55797,6 @@ impl Finalize<'_> {
                 self.expr(first, false);
                 self.expr(second, false);
             }
-            TExprKind::VecOnce { value } => self.expr(value, false),
             TExprKind::VecNext(value) => self.expr(value, false),
             TExprKind::ForVec { vec, body, .. } => {
                 self.expr(vec, false);
