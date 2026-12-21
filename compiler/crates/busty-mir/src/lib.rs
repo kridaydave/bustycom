@@ -364,6 +364,11 @@ pub enum Rvalue {
     /// [`Ty::BoxUnsized`] local holds. The vector's own words are emptied in the
     /// same step, so the one block has one owner and no release runs over it.
     CStrBox(Place),
+    /// `String::into_boxed_str(self)`: the buffer's address beside its live
+    /// length — the pair a [`Ty::BoxStr`] local holds — moved out of the `String`
+    /// without copying. The string's three words are emptied in the same step, so
+    /// the one block has one owner and no release runs over it.
+    StrBox(Place),
     /// `String::into_bytes(self)`: the string's three words — buffer, length,
     /// capacity — are the three words a `Vec<u8>` is, moved out where they sit.
     /// The string's header is emptied in the same step so the buffer has one
@@ -723,7 +728,7 @@ pub fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         | Rvalue::VecFromSlice(operand) => {
             vec![operand]
         }
-        Rvalue::CStrBox(_) | Rvalue::StrIntoBytes(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) => Vec::new(),
+        Rvalue::CStrBox(_) | Rvalue::StrBox(_) | Rvalue::StrIntoBytes(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) => Vec::new(),
         Rvalue::MakeDyn { value, .. } => vec![value],
         Rvalue::Cast { value, .. } => vec![value],
         Rvalue::ElementGet { index, .. } => vec![index],
@@ -1232,7 +1237,7 @@ fn reads_through_a_reference(expr: &TExpr) -> bool {
 
 fn owns_something(store: &Store, ty: Ty) -> bool {
     match ty {
-        Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::Adt(_) | Ty::Array { .. } | Ty::Dyn { owned: true, .. } => true,
+        Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::BoxStr | Ty::Adt(_) | Ty::Array { .. } | Ty::Dyn { owned: true, .. } => true,
         // An `Option` owns what its payload owns: `Some(rc)` releases the handle
         // when the value goes, `None` releases nothing — the tag's business at
         // the drop site.
@@ -6336,6 +6341,15 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::CStrBox(place));
                 Ok(Operand::Copy(temp))
             }
+            // `String::into_boxed_str`: the buffer's address beside its live
+            // length, taken out of the `String`'s own words, which are emptied in
+            // the same step.
+            TExprKind::StrBox { place } => {
+                let place = self.place(place);
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::StrBox(place));
+                Ok(Operand::Copy(temp))
+            }
             // `String::into_bytes`: the string's three words, read as the
             // `Vec<u8>` they already are.
             TExprKind::StrIntoBytes { place } => {
@@ -10229,7 +10243,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         | Rvalue::VecFromSlice(operand)
                         | Rvalue::MakeDyn { value: operand, .. } => read.extend(operand_local(operand)),
                         Rvalue::MakeStr(place) => read.push(place.local),
-                        Rvalue::CStrBox(place) | Rvalue::StrIntoBytes(place) | Rvalue::CStrRef(place) | Rvalue::CStrBytes(place) => read.push(place.local),
+                        Rvalue::CStrBox(place) | Rvalue::StrBox(place) | Rvalue::StrIntoBytes(place) | Rvalue::CStrRef(place) | Rvalue::CStrBytes(place) => read.push(place.local),
                         Rvalue::StrCharStep { base, .. } => read.push(base.local),
                         Rvalue::StringNew => {}
                         Rvalue::StringWithCapacity(cap) => read.extend(operand_local(cap)),

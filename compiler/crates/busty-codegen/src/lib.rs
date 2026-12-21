@@ -411,7 +411,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::BoxUnsize { value: operand, .. }
                     | Rvalue::VecFromSlice(operand)
                     | Rvalue::MakeDyn { value: operand, .. } => vec![operand],
-                    Rvalue::CStrBox(_) | Rvalue::StrIntoBytes(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) => Vec::new(),
+                    Rvalue::CStrBox(_) | Rvalue::StrBox(_) | Rvalue::StrIntoBytes(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) => Vec::new(),
                     Rvalue::Binary(_, left, right) => vec![left, right],
                     // An address can also be a call's argument, which is how a
                     // function item is passed to a `fn(..)` parameter.
@@ -3587,6 +3587,29 @@ impl LlvmBackend {
                         ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{data}, 0\n"));
                         let pair = temps.next();
                         ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} %{first}, i64 %{total}, 1\n"));
+                        ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
+                    }
+                    // `String::into_boxed_str`: the buffer's address beside its
+                    // live length, taken out of the `String`'s three words. The
+                    // header is emptied in the same step — the same zero `String`'s
+                    // own release leaves — so the one block the box now owns is
+                    // released once, by the box, and the string frees nothing.
+                    Rvalue::StrBox(place) => {
+                        let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        if ty != Ty::String {
+                            return Err(format!("a boxed `str` from a `{}`, which holds no buffer", ty.name()));
+                        }
+                        let data = temps.next();
+                        ir.push_str(&format!("  %{data} = load ptr, ptr {pointer}\n"));
+                        let length_at = temps.next();
+                        ir.push_str(&format!("  %{length_at} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 1\n"));
+                        let length = temps.next();
+                        irwrite::load_ty(&mut ir, &length, "i64", &irwrite::ssa(&length_at));
+                        ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr {pointer}\n"));
+                        let first = temps.next();
+                        ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{data}, 0\n"));
+                        let pair = temps.next();
+                        ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} %{first}, i64 %{length}, 1\n"));
                         ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
                     }
                     // `String::into_bytes`: the string's three words are a
@@ -8713,6 +8736,9 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
         // `free` of the data word, and an element that itself owns storage is a
         // release this build has not written (and one nothing constructs).
         Ty::BoxSlice { .. } => true,
+        // A boxed `str` is the same pair again, over bytes: the buffer is the
+        // block `free` takes and the length is not an allocation.
+        Ty::BoxStr => true,
         // An object that owns its value is released through the vtable's own drop
         // slot: the site does not know the concrete type, so the question "is there
         // anything to do" is answered by the table and not here.
@@ -8800,7 +8826,7 @@ fn sequence_element_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
 /// elements' glue through a call, and this language refuses an array whose element
 /// is a box.
 fn frees_heap_directly(ty: Ty) -> bool {
-    matches!(ty, Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxUnsized(_))
+    matches!(ty, Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxUnsized(_) | Ty::BoxStr)
 }
 
 /// The vtable rows this module's body builds, in the order it builds them and
@@ -8851,7 +8877,7 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
     for variant in &layout.variants {
         for field in &variant.fields {
             let frees = match *field {
-                Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxUnsized(_) => true,
+                Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxStr | Ty::BoxUnsized(_) => true,
                 Ty::Adt(inner) => adt_frees(item, inner, seen),
                 Ty::Vec { .. } => true,
                 // The text buffer a `String` owns is freed from this module's glue,
@@ -8878,7 +8904,7 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
 /// walk as [`adt_frees`], over the types the store names rather than a layout.
 fn container_frees(item: &CodegenItem<'_>, ty: Ty, seen: &mut Vec<DefId>) -> bool {
     match ty {
-        Ty::Box(_) | Ty::BoxUnsized(_) | Ty::Vec { .. } | Ty::String => true,
+        Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxStr | Ty::Vec { .. } | Ty::String => true,
         Ty::Adt(inner) => adt_frees(item, inner, seen),
         Ty::Array { elem, len } => len > 0 && container_frees(item, elem_ty(item, elem), seen),
         Ty::Option { elem } => container_frees(item, elem_ty(item, elem), seen),
@@ -8949,6 +8975,24 @@ pub(crate) fn emit_drop(
             ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"));
             // The one word a cut leaves is the block's address, and the zeroes
             // name no block: the release of that is the null branch.
+            let gone = temps.next();
+            ir.push_str(&format!("  %{gone} = icmp eq ptr %{data}, null\n"));
+            let live = temps.next();
+            let done = temps.next();
+            ir.push_str(&format!("  br i1 %{gone}, label %{done}, label %{live}\n{live}:\n"));
+            ir.push_str(&format!("  call void @free(ptr %{data})\n"));
+            ir.push_str(&format!("  br label %{done}\n{done}:\n"));
+        }
+        // A boxed `str` owns the buffer its address word points at and nothing
+        // else: `String::into_boxed_str` moved the string's block here, and the
+        // string emptied its own words in the same step, so this is where that
+        // block goes back. The length word is not an allocation, exactly as a
+        // boxed slice's is not.
+        Ty::BoxStr => {
+            let pair = temps.next();
+            ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
+            let data = temps.next();
+            ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"));
             let gone = temps.next();
             ir.push_str(&format!("  %{gone} = icmp eq ptr %{data}, null\n"));
             let live = temps.next();
