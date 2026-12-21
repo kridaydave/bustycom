@@ -19876,6 +19876,17 @@ self.is_place(base)
                 if target == Ty::Str || self.representative(call.ty) == Ty::Str {
                     return Ok(call);
                 }
+                // A `Deref` whose `Target` is not `str` but *names* text one step
+                // on is the same answer: `clap_builder`'s own `OsStr` derefs to
+                // `std::ffi::OsStr`, whose reference is the two words a `&str` is,
+                // so the `deref` call retyped is the view. This is what makes
+                // `Path::new(self)` compile inside
+                // `impl AsRef<Path> for OsStr { fn as_ref(&self) -> &Path { Path::new(self) } }`
+                // — rustc resolves it by `S: AsRef<OsStr>`, and the one deref the
+                // impl declares lands on a type whose bytes are already text.
+                if let Some(view) = self.text_view(span, call.clone()) {
+                    return Ok(view);
+                }
             }
             // Nothing here is text: a `&[u8]` value (`fn f(x: &str)` called with
             // one is rustc's E0308) and a borrow this build cannot view are the
@@ -19921,7 +19932,20 @@ self.is_place(base)
             if borrowed {
                 let wants_os = self.store.prelude.is_some_and(|prelude| want == prelude.os_str);
                 if !wants_os {
-                    return Ok(TExpr { ty: expected, ..found });
+                    // `&Path` is unsized as rustc's is, so the answer is the pair
+                    // of words over the buffer's bytes — the rule the `&OsStr` arm
+                    // below states — and not the one-word address the owned
+                    // `PathBuf` was borrowed at.
+                    if let Some(place) = self.receiver_place(&found) {
+                        let text = self.text_pair_of(place, span);
+                        return Ok(TExpr { ty: expected, span, kind: TExprKind::TextView(Box::new(text)) });
+                    }
+                    refusal(
+                        self.diags,
+                        span,
+                        "a `&PathBuf` where a `&Path` is wanted, from a value that is not a place (the view would outlive it)",
+                    );
+                    return Err(());
                 }
                 // `&OsStr` is the address beside the length, and a `&OsString`
                 // is one word naming the place they live in, so the pair is that
@@ -20551,8 +20575,11 @@ self.is_place(base)
     }
 
     /// The `&str` view of a text type's own bytes, read off the one field it
-    /// keeps them in: `OsString`, `Path` and `PathBuf` are each a single
-    /// `String`, so the pair a `&str` (and a `&OsStr`) is, is that field's.
+    /// keeps them in: `OsString` and `PathBuf` are each a single `String`, so the
+    /// pair a `&str` (and a `&OsStr`, and a `&Path`) is, is that field's.
+    /// `OsStr` and `Path` are unsized and keep no field at all — their reference
+    /// *is* the pair — so a method on one of those is answered by the value
+    /// retyped instead of by this.
     /// The place must already name the value — `receiver_place` answers that
     /// question — because the view points into it rather than copying.
     fn text_pair_of(&self, mut place: TPlace, span: Span) -> TExpr {
@@ -20758,6 +20785,12 @@ self.is_place(base)
             // with. It is what makes an `OsStr` comparable, hashable and printable
             // through the same byte walk every other text type uses.
             Ty::Ref { def, mutable: false } if self.store.prelude.is_some_and(|prelude| def == prelude.os_str) => {
+                Some(TExpr { ty: Ty::Str, ..found })
+            }
+            // `&Path` is the same pair over the same bytes, for the same reason:
+            // an unsized path's reference is an address beside a length, so its
+            // text is that value retyped rather than a field read out of it.
+            Ty::Ref { def, mutable: false } if self.store.prelude.is_some_and(|prelude| def == prelude.path) => {
                 Some(TExpr { ty: Ty::Str, ..found })
             }
             Ty::Ref { def, mutable: false } if self.is_text_def(def) => {
@@ -22125,6 +22158,35 @@ self.is_place(base)
                     let ty = self.expect(span, borrowed, hint)?;
                     let text = self.check_expr(&args[0], Some(Ty::Str))?;
                     let text = self.coerce(span, Ty::Str, text)?;
+                    return Ok(TExpr { ty, span, kind: TExprKind::TextView(Box::new(text)) });
+                }
+            }
+        }
+        // `Path::new<S: AsRef<OsStr> + ?Sized>(s: &S) -> &Path`: rustc's path
+        // constructor **borrows** too, and this build's `Path` is the borrowed
+        // unsized form rustc's is, so the answer is the argument's text under the
+        // type the signature promises. rustc takes *any* `S` that names OS bytes,
+        // which here is every text type — `&str`, `&String`, `&OsStr`,
+        // `&OsString`, `&Path` and `&PathBuf` are one address beside a length — so
+        // the call is that text (`text_view` is the one place that reads it) and
+        // nothing is copied. It is the shape clap_builder's
+        // `impl AsRef<Path> for OsStr { fn as_ref(&self) -> &Path { Path::new(self) } }`
+        // asks for, and the `&str`-only arm above would refuse it as
+        // `E0308: expected &str, found &OsStr`.
+        if item == "new" && args.len() == 1 {
+            if let Some(prelude) = self.store.prelude {
+                if matches!(self.representative(self_ty), Ty::Adt(def) if def == prelude.path) {
+                    let borrowed = Ty::Ref { def: prelude.path, mutable: false };
+                    let ty = self.expect(span, borrowed, hint)?;
+                    let found = self.check_expr(&args[0], None)?;
+                    let text = match self.text_view(span, found.clone()) {
+                        Some(text) => text,
+                        None => {
+                            let kind = found.kind.clone();
+                            let fallback = TExpr { ty: found.ty, span: found.span, kind };
+                            self.coerce(span, Ty::Str, fallback)?
+                        }
+                    };
                     return Ok(TExpr { ty, span, kind: TExprKind::TextView(Box::new(text)) });
                 }
             }
@@ -25941,14 +26003,22 @@ self.is_place(base)
         // has no field to read an unsized body out of.
         if name == "__busty_text" && args.is_empty() {
             if let Some(prelude) = self.store.prelude {
-                if matches!(base_ty, Ty::Adt(def) if def == prelude.os_str) {
+                if matches!(base_ty, Ty::Adt(def) if def == prelude.os_str || def == prelude.path) {
                     return Ok(TExpr { ty: Ty::Str, span, kind: TExprKind::TextView(Box::new(receiver_expr)) });
                 }
             }
         }
         if name == "as_os_str" && args.is_empty() {
             if let Some(prelude) = self.store.prelude {
-                if matches!(base_ty, Ty::Adt(def) if def == prelude.os_string || def == prelude.path || def == prelude.path_buf) {
+                // A `Path` receiver already *is* the pair of words — its text is
+                // the path's own bytes, not a field of a value — so the `&OsStr`
+                // answer is that pair retyped, the rule `OsStr`'s own view follows.
+                if matches!(base_ty, Ty::Adt(def) if def == prelude.path) {
+                    let borrowed = Ty::Ref { def: prelude.os_str, mutable: false };
+                    let ty = self.expect(span, borrowed, expected)?;
+                    return Ok(TExpr { ty, span, kind: TExprKind::TextView(Box::new(receiver_expr)) });
+                }
+                if matches!(base_ty, Ty::Adt(def) if def == prelude.os_string || def == prelude.path_buf) {
                     if let Some(place) = self.receiver_place(&receiver_expr) {
                         let borrowed = Ty::Ref { def: prelude.os_str, mutable: false };
                         let ty = self.expect(span, borrowed, expected)?;
@@ -25959,16 +26029,24 @@ self.is_place(base)
             }
         }
         // `as_path` on a `PathBuf`: rustc's `Deref<Target = Path>`, which this
-        // build does not declare. `PathBuf` and `Path` have one layout — a single
-        // `String` — so the receiver's own borrow, retyped, is the answer, exactly
-        // the retyping `as_os_str` above answers with.
+        // build does not declare. `Path` is unsized here as it is in rustc, so a
+        // `&Path` is an address beside a length and the answer is the buffer's own
+        // `String` read as that pair — the rule `as_os_str` above answers with. A
+        // `Path` receiver is the pair already, so its own `as_path` is the value
+        // retyped and nothing is read.
         if name == "as_path" && args.is_empty() {
             if let Some(prelude) = self.store.prelude {
+                if matches!(base_ty, Ty::Adt(def) if def == prelude.path) {
+                    let borrowed = Ty::Ref { def: prelude.path, mutable: false };
+                    let ty = self.expect(span, borrowed, expected)?;
+                    return Ok(TExpr { ty, span, kind: TExprKind::TextView(Box::new(receiver_expr)) });
+                }
                 if matches!(base_ty, Ty::Adt(def) if def == prelude.path_buf) {
                     if let Some(place) = self.receiver_place(&receiver_expr) {
                         let borrowed = Ty::Ref { def: prelude.path, mutable: false };
                         let ty = self.expect(span, borrowed, expected)?;
-                        return Ok(TExpr { ty, span, kind: TExprKind::Borrow { place, mutable: false } });
+                        let text = self.text_pair_of(place, span);
+                        return Ok(TExpr { ty, span, kind: TExprKind::TextView(Box::new(text)) });
                     }
                 }
             }
@@ -26015,10 +26093,10 @@ self.is_place(base)
                             }
                             _ => None,
                         };
-                        // An `&OsStr` receiver is the pair already, so its text
-                        // is the value retyped; the three owning types are the
-                        // `String` field behind their own dereference.
-                        let text = if matches!(text_receiver, Ty::Adt(def) if def == prelude.os_str) {
+                        // An `&OsStr` or `&Path` receiver is the pair already, so
+                        // its text is the value retyped; the two owning types are
+                        // the `String` field behind their own dereference.
+                        let text = if matches!(text_receiver, Ty::Adt(def) if def == prelude.os_str || def == prelude.path) {
                             Some(TExpr { ty: Ty::Str, span, kind: TExprKind::TextView(Box::new(receiver_expr.clone())) })
                         } else {
                             view_place.map(|base| TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base, bytes: false } })
