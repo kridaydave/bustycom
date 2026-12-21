@@ -5179,6 +5179,29 @@ fn end_bound(&self) -> Bound<&T> {
 Bound::Included(&self.end)
 }
 }
+/// The same bounds over endpoints that are *already* references —
+/// `&lo..=&hi`, a `RangeInclusive<&i64>` — which is rustc's
+/// `impl<T: ?Sized> RangeBounds<T> for RangeInclusive<&T>`.
+///
+/// The two rows do not overlap, and rustc's reason is the one here: reading
+/// this impl's `T` as the other's `T` would ask `T = &T`, a type with no
+/// solution. A range built from a caller's own bindings is how
+/// `clap_builder`'s `value_parser.rs:366` hands its bounds to a parser, and
+/// nothing in the general impl reaches it: there the payload *is* the item,
+/// so an `i64` endpoint is the only one that fits `RangeBounds<i64>`.
+///
+/// The body reads `self.start` rather than `&self.start` because the field
+/// is already the reference the bound wants — `Bound::Included(&self.start)`
+/// here would be a `&&T`, which is the wrong type and a second level of
+/// indirection.
+impl<T> RangeBounds<T> for RangeInclusive<&T> {
+fn start_bound(&self) -> Bound<&T> {
+Bound::Included(self.start)
+}
+fn end_bound(&self) -> Bound<&T> {
+Bound::Included(self.end)
+}
+}
 impl<T> RangeBounds<T> for RangeFull {
 fn start_bound(&self) -> Bound<&T> {
 Bound::Unbounded
