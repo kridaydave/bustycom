@@ -8036,6 +8036,25 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 )
             });
         }
+        // Two references meet when they are the same reference and their
+        // pointees meet: `&T` with `&u8` is `T = u8`, and `&T` with `&mut u8` is
+        // nothing. Read as one opaque type the pair was taken to meet whatever
+        // the pointees were, which left the occur check above unable to see
+        // `T = &..T` at all.
+        if let (Some((our_kind, our_mut, our_pointee)), Some((their_kind, their_mut, their_pointee))) =
+            (header_reference(left.ty), header_reference(right.ty))
+        {
+            return our_kind == their_kind
+                && our_mut == their_mut
+                && self.header_unify(
+                    store,
+                    HeaderBinding { ty: our_pointee, ..left },
+                    HeaderBinding { ty: their_pointee, ..right },
+                    n1,
+                    binds,
+                    depth + 1,
+                );
+        }
         // A container whose element binds the way an argument does: the same
         // element question `[T; 2]` and `Vec<T>` ask at a call site.
         match (header_element(left.ty), header_element(right.ty)) {
@@ -8093,6 +8112,15 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         }
         if let Some((_, args)) = self.shape(value.ty) {
             return args.iter().any(|arg| self.header_mentions(HeaderBinding { ty: *arg, ..value }, target, n1, binds, depth + 1));
+        }
+        // A reference's pointee is part of what a binding names, and an occur
+        // check that stopped at the `&` missed the one shape this build's own
+        // floor asks for: `impl<T> RangeBounds<T> for RangeInclusive<&T>` beside
+        // `impl<T> RangeBounds<T> for RangeInclusive<T>` binds
+        // `T = &T`, which is no type at all and therefore not an overlap.
+        // rustc's check walks through a reference like any other constructor.
+        if let Some((_, _, pointee)) = header_reference(value.ty) {
+            return self.header_mentions(HeaderBinding { ty: pointee, ..value }, target, n1, binds, depth + 1);
         }
         match header_element(value.ty) {
             Some((_, _, elem)) => self.header_mentions(HeaderBinding { ty: elem, ..value }, target, n1, binds, depth + 1),
@@ -25818,6 +25846,26 @@ struct HeaderBinding {
 
 /// The element of a container whose element binds as an argument does, with a
 /// kind tag and the width that has to match too (`[T; 2]` is not `[T; 8]`).
+/// The pointee a reference in a header wraps, with the spelling of the reference
+/// (which constructor, and whether it writes `mut`) so two of them meet only
+/// when they are the same reference.
+///
+/// The index shapes (`Ty::RefTo`, `Ty::Ptr`, `Ty::Box`) are not decoded here:
+/// they need the store, and this table is read where only the type is in hand —
+/// a header that wrote one is one this build cannot prove apart, which is the
+/// reading the header walk already gives an undecomposable shape.
+fn header_reference(ty: Ty) -> Option<(u8, bool, Ty)> {
+    match ty {
+        // `&T` over a type parameter is the spelling this row turns on, and it
+        // is its own value: the pointee is a parameter, not a settled type.
+        Ty::ParamRef { index, mutable } => Some((0, mutable, Ty::Param(index))),
+        Ty::Ref { def, mutable } => Some((1, mutable, Ty::Adt(def))),
+        Ty::PrimRef { elem, mutable } => Some((2, mutable, elem.inline_ty()?)),
+        Ty::AppRef { app, mutable } => Some((3, mutable, Ty::App(app))),
+        _ => None,
+    }
+}
+
 fn header_element(ty: Ty) -> Option<(u8, u64, Ty)> {
     match ty {
         Ty::Vec { elem } => Some((1, 0, elem.inline_ty()?)),
