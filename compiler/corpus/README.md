@@ -299,6 +299,7 @@ comparison. Neither is a discovery.
 | `p104_into_boxed_str` | `String::into_boxed_str(self) -> Box<str>` moves the buffer into the box rather than copying it — the length, the printed text, the deref to `&str`, and the receiver being a temporary bound to a slot each print what rustc prints |
 | `p106_rfind` | `str::rfind`/`String::rfind` from the end — the byte index of the last occurrence (proven by a multi-byte character before the match), the empty pattern at the length, and the absent pattern as `None`, each printing what rustc prints |
 | `p107_default_containers` | `Default` on a container is the empty value — `BTreeMap`/`HashMap`/`BTreeSet` default have no entries (`len` 0, `get` none, `contains_key` false) — and `String::default()` is empty; the call resolving is not enough, the emptiness is asserted |
+| `p108_default_by_type` | `Default` keyed on the resolved type, not a path table — Vec::default capacity 0, Option::default None, String::default empty, plus bare Default::default; the emptiness is asserted under both compilers |
 | `p103_method_receiver_behind_a_second_reference` | one deref worked and two did not — `b.as_str()` on a `&String` behind another reference (`let r = &s; let b = &r;`): the names no impl row declares (`as_str`, `as_bytes`, `get`, `split`, `trim`, `count_ones`, `is_some`) reached through every layer of references and through a box, the user type whose own method and whose `for &&Num` impl must still be found on the receiver as written, and the shared-borrow writes that stay `E0596` |
 
 <!-- /corpus:programs -->
