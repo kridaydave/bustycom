@@ -6069,17 +6069,6 @@ impl Builder<'_> {
             // `a.chain(b)`: one vector holding `a`'s elements and then `b`'s. Both
             // are consumed — the elements are read out by index, which is the copy
             // a by-value `for` makes, and the buffers go back without element glue.
-            // `iter::once(v)`: a vector with one element in it.
-            TExprKind::VecOnce { value } => {
-                let Ty::Vec { elem } = expr.ty else { return Err(()) };
-                let inner = self.lower_expr(value)?;
-                let dest = self.temp(expr.ty);
-                self.assign(dest, Rvalue::VecWithCapacity { elem, cap: Operand::Int(1, Ty::Int(IntTy::Usize)) });
-                self.panics_at(expr.span);
-                self.emit(Statement::Push { base: Place { local: dest, projections: Vec::new() }, value: inner });
-                self.panics_at(expr.span);
-                Ok(Operand::Copy(dest))
-            }
             TExprKind::VecLit { elem, items, repeat } => {
                 let dest = self.temp(expr.ty);
                 let count = match repeat {
