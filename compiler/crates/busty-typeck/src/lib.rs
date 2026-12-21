@@ -45582,7 +45582,9 @@ self.is_place(base)
             return None;
         }
         match item.as_str() {
-            "new" => {}
+            // `HashSet::default()`/`BTreeSet::default()` reach here as `default`
+            // once the type has no other alias in front of it; it is `new`.
+            "new" | "default" => {}
             other => {
                 refusal(self.diags, span, &format!("a `HashMap` constructor this build does not implement (`{other}`)"));
                 return Some(Err(()));
@@ -45762,7 +45764,8 @@ self.is_place(base)
             return None;
         }
         match item.as_str() {
-            "new" => {}
+            // `BTreeMap::default()` is `BTreeMap::new()`: an empty table.
+            "new" | "default" => {}
             other => {
                 refusal(self.diags, span, &format!("a `BTreeMap` constructor this build does not implement (`{other}`)"));
                 return Some(Err(()));
@@ -45826,7 +45829,7 @@ self.is_place(base)
             return None;
         }
         match item.as_str() {
-            "new" => {}
+            "new" | "default" => {}
             other => {
                 refusal(self.diags, span, &format!("a `BTreeSet` constructor this build does not implement (`{other}`)"));
                 return Some(Err(()));
@@ -45887,7 +45890,7 @@ self.is_place(base)
             return None;
         }
         match item.as_str() {
-            "new" => {}
+            "new" | "default" => {}
             other => {
                 refusal(self.diags, span, &format!("a `HashSet` constructor this build does not implement (`{other}`)"));
                 return Some(Err(()));

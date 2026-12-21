@@ -1601,6 +1601,10 @@ key: K,
 pub struct BTreeMap<K, V> {
 p: __ptr<u8>,
 }
+/// `BTreeMap::default()`: rustc's empty map, which is `BTreeMap::new()` — no keys
+/// to sort and no block to read. `serde_json`'s `MapImpl::default()` (`map.rs:53`)
+/// is the call this answers; the value is empty, not merely valid.
+impl<K, V> Default for BTreeMap<K, V> { fn default() -> BTreeMap<K, V> { BTreeMap::new() } }
 // `entry(k)`'s answer, as `Entry`'s is: the block, then the key.
 pub struct BTreeEntry<K, V> {
 map: __ptr<u8>,
