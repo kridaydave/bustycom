@@ -768,6 +768,27 @@ impl<'a> Checker<'a> {
         {
             return Ok(Some(receiver));
         }
+        // An adapter or consumer on a value whose type is a parameter that
+        // *declares* it iterates: `I: IntoIterator<Item = T>`, whose `next()` gave
+        // the receiver back one rule above. rustc answers the walk through the
+        // projection's own declared bound (`type IntoIter: Iterator<Item =
+        // Self::Item>`), and this build's model of that walk is the sequence the
+        // declaration's parameter stands for — so the chain is the chain over that
+        // sequence, with the item the bound wrote. `proc_macro2`'s
+        // `tokens.into_iter().for_each(..)` and `streams.into_iter().flatten()` are
+        // the shape, and without this the call is `E0599 no method named` about a
+        // method rustc finds. `iter`, `iter_mut` and `next` are not taken here:
+        // they are the sequence's own names and the value's, not an `Iterator`
+        // method the bound promises.
+        if name != "iter" && name != "iter_mut" && name != "next" && (is_adapter(name) || is_consumer(name)) {
+            if let Some(item) = self.declared_item_of_param(receiver.ty) {
+                if let Some(elem) = ElemTy::of(self.store, item) {
+                    let source = Source::Vec { value: receiver, elem };
+                    let chain = Chain { source, item: elem, steps: Vec::new(), prelude: Vec::new(), bound: None };
+                    return self.apply_iter(name, chain, written, args, span, expected).map(Some);
+                }
+            }
+        }
         let mut prelude = Vec::new();
         let chain = match name {
             "iter" | "into_iter" | "iter_mut" => {
