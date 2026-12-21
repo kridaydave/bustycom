@@ -80,9 +80,10 @@ fn a_call_on_a_parameter_is_its_declared_bound() {
 
 /// A method on an **associated type** comes from that type's own declared bound:
 /// `IntoIterator` writes `type IntoIter: Iterator`, so `next` is `Iterator`'s. The
-/// evidence is the call itself: the row now reports the type the call *answered*
-/// (`the associated type `IntoIter`, which this instantiation does not settle`) where
-/// it used to report that no method of the name existed.
+/// evidence is the call itself: the row reports the type the call *answered* — an
+/// associated type — where it used to report that no method of the name existed.
+/// Which gate refuses that association type next is
+/// `an_open_projection_is_left_open_for_a_carried_body`'s question.
 #[test]
 fn a_call_on_an_associated_type_is_its_declared_bound() {
     let text = side_body(
@@ -101,7 +102,7 @@ fn a_call_on_an_associated_type_is_its_declared_bound() {
         "`next` is `Iterator`'s, promised by `IntoIterator::IntoIter`'s own bound: {withheld}"
     );
     assert!(
-        withheld.contains("associated type `IntoIter`") && withheld.contains("does not settle"),
+        withheld.contains("associated type"),
         "and the call happened, so the row reports the type it answered: {withheld}"
     );
 }
@@ -189,5 +190,82 @@ fn a_second_declaring_trait_in_the_closure_abstains() {
     assert!(
         withheld.contains("no method named `v`") || withheld.contains("more than one"),
         "and the row names what the abstention left: {withheld}"
+    );
+}
+
+/// A body being **carried** leaves an open projection open, because the dependent
+/// substitutes it at the instantiation the body is compiled at. The evidence is
+/// which refusal the row carries: the writer's ("a local whose type the image cannot
+/// spell") and not this build's finaliser ("the associated type …, which this
+/// instantiation does not settle"), which has no later step to substitute it.
+#[test]
+fn an_open_projection_is_left_open_for_a_carried_body() {
+    let text = side_body(
+        "open-projection",
+        "pub fn first<I: IntoIterator<Item = u8>>(it: I) -> Option<u8> {\n\
+             let mut i = it.into_iter();\n\
+             i.next()\n\
+         }\n",
+    );
+    let withheld = row(&text, "first");
+    assert!(
+        !withheld.contains("does not settle"),
+        "a carried body is substituted at the instantiation, so the finaliser is not the gate: {withheld}"
+    );
+    assert!(
+        withheld.contains("a local whose type the image cannot spell"),
+        "and what is left is the side file's own spelling boundary: {withheld}"
+    );
+}
+
+/// The guard, and it is the reason the flag is a property of the call site rather
+/// than an inference from the type: a body that is **emitted** must still refuse an
+/// instantiation whose types cannot be resolved. `run2` carries today, and a
+/// dependent calling it at `Vec<u8>` refuses by name — if the open path were ever
+/// taken for a body that will be emitted, this would type-check and then fail in
+/// codegen or the linker, which is the class that cost two units.
+#[test]
+fn an_emitted_instantiation_still_refuses_by_name() {
+    let dir = scratch("emitted-guard");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    let lib = dir.join("guard.rs");
+    std::fs::write(
+        &lib,
+        "fn hidden<I: IntoIterator<Item = u8>>(it: I) -> Option<u8> {\n\
+             let mut i = it.into_iter();\n\
+             i.next()\n\
+         }\n\
+         pub fn run2<I: IntoIterator<Item = u8>>(it: I) -> Option<u8> { hidden(it) }\n",
+    )
+    .expect("the library");
+    let build = Command::new(bustc())
+        .args(["--crate-name", "guard", "--edition=2021", "--crate-type", "lib", "--emit=dep-info,metadata,link", "--out-dir"])
+        .arg(&out)
+        .arg(&lib)
+        .output()
+        .expect("the compiler runs");
+    assert!(build.status.success(), "the library compiles:\n{}", String::from_utf8_lossy(&build.stderr));
+    let app = dir.join("app.rs");
+    std::fs::write(&app, "fn main() { println!(\"{:?}\", guard::run2(vec![7u8])); }\n").expect("the program");
+    let dep = out.join("libguard.rlib");
+    let dependent = Command::new(bustc())
+        .args(["--crate-name", "app", "--edition=2021", "--out-dir"])
+        .arg(&out)
+        .arg("-o")
+        .arg(dir.join("app"))
+        .arg("-L")
+        .arg(format!("dependency={}", out.display()))
+        .arg("--extern")
+        .arg(format!("guard={}", dep.display()))
+        .arg(&app)
+        .output()
+        .expect("the compiler runs");
+    let stderr = String::from_utf8_lossy(&dependent.stderr).into_owned();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_ne!(dependent.status.code(), Some(0), "an unresolvable instantiation is refused, not compiled:\n{stderr}");
+    assert!(
+        stderr.contains("carries a body for `run2` whose local types this build cannot resolve here"),
+        "and refused by name rather than left to the linker:\n{stderr}"
     );
 }

@@ -5782,6 +5782,15 @@ pub fn check_body(
     refused_consts: &[DefId],
     prelude: &[busty_span::FileId],
     missing: &mut Vec<MissingBound>,
+    // Whether this check is run to produce a **carried** body rather than an
+    // object. A carried body crosses to a dependent that instantiates it, so a
+    // local whose type is an open projection is left open for that instantiation
+    // to substitute; a body finalised to be **emitted** cannot be, and still
+    // refuses. The flag is set by the call site that decides which of the two this
+    // is — never inferred from whether a type happens to be unsettled, because a
+    // body that is emitted with an open projection would type-check and then fail
+    // in codegen.
+    carrying: bool,
 ) -> Option<CheckedBody> {
     let row = store.bodies.get(body as usize)?.clone();
     let def = store.defs.get(row.owner as usize)?.clone();
@@ -6046,7 +6055,7 @@ pub fn check_body(
         }
     }
     checked.closures = pending.into_iter().map(|closure| closure.body).collect();
-    if !finalize_body(&mut checked, &vars, &generic, &deferred_none, &deferred_vec, &deferred_map, store, res, diags, lints) {
+    if !finalize_body(&mut checked, &vars, &generic, &deferred_none, &deferred_vec, &deferred_map, store, res, diags, lints, carrying) {
         return None;
     }
     Some(checked)
@@ -6076,7 +6085,7 @@ fn finalize_closure_body(
     while merged.len() < body.generic.len() {
         merged.push(body.generic[merged.len()]);
     }
-    if !finalize_body(body, vars, &merged, deferred_none, deferred_vec, deferred_map, store, res, diags, lints) {
+    if !finalize_body(body, vars, &merged, deferred_none, deferred_vec, deferred_map, store, res, diags, lints, false) {
         return false;
     }
     // The shim's signature is the one the body settled: a return type nothing
@@ -53567,6 +53576,7 @@ fn finalize_body(
     res: &mut Resolution,
     diags: &mut Diags,
     lints: busty_diag::Lints,
+    carrying: bool,
 ) -> bool {
     // What each binding is known to hold, for the two errors rustc reports at
     // compile time: `let a: i8 = 100; let b: i8 = 100; a + b` is rustc's
@@ -53592,6 +53602,7 @@ fn finalize_body(
         res,
         diags,
         ok: true,
+        carrying,
         values,
         bools,
         mutable,
@@ -53787,6 +53798,10 @@ struct Finalize<'a> {
     span: Span,
     diags: &'a mut Diags,
     ok: bool,
+    /// Whether this body is being finalised to be **carried** rather than emitted,
+    /// which is the one thing an open projection is allowed for: the dependent
+    /// substitutes it at the instantiation. See `check_body`'s parameter.
+    carrying: bool,
     /// The value of each binding the folder knows, by `LocalId`.
     values: Vec<Option<i128>>,
     /// The truth of each binding the folder knows, by `LocalId`: a guard held in
@@ -54250,6 +54265,14 @@ impl Finalize<'_> {
             None
         };
         let Some(binding) = binding else {
+            // A body being carried leaves the projection open: the dependent
+            // substitutes it at the instantiation the body is compiled at, and this
+            // build's own finaliser is not that instantiation. A body being
+            // **emitted** has no such later step, so an unsettled projection is
+            // refused exactly as before.
+            if self.carrying {
+                return fallback;
+            }
             if self.ok {
                 let what = match reference {
                     Some(_) => format!("a reference to the associated type `{name}` (a reference here is to a struct, an enum or a number)"),

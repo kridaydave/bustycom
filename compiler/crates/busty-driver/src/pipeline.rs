@@ -8149,6 +8149,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 // asked: the body is checked once, open, before its objects, and
                 // anything this check would record is already recorded there.
                 &mut Vec::new(),
+                    true,
             );
             {
                 let attempt_diags = std::mem::replace(&mut s.diags, std::mem::take(&mut saved_diags));
@@ -11176,6 +11177,7 @@ fn carry_generic_bodies(
             refused_consts,
             &preludes,
             &mut missing,
+                true,
         );
         report_missing_bounds(s, resolution, def, std::mem::take(&mut missing));
         // The abstract check's own first sentence is the reason, not a summary of
@@ -11272,6 +11274,7 @@ fn carry_generic_bodies(
             refused_consts,
             &preludes,
             &mut missing,
+                true,
         );
         report_missing_bounds(s, resolution, def, std::mem::take(&mut missing));
     }
