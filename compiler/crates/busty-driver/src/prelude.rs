@@ -3576,41 +3576,65 @@ use crate::std::ffi::OsString;
 /// A path, as `std::path::Path` is: a sequence of components over an OS
 /// string.
 ///
-/// **The divergence, the same one `std::ffi` carries.** rustc's `Path` is
-/// unsized and `&Path` borrows someone else's bytes; here `Path` is a
-/// sized value holding its own, so `Path::new` copies and `parent` answers
-/// a value instead of a borrow. Every answer below is rustc's for a UTF-8
-/// path — the corpus compares the two compilers' output on a table of edge
-/// cases — and what changes is ownership, not text.
+/// **It is unsized, as rustc's is.** A path's bytes belong to whoever made
+/// them — a literal, an `OsString`, a `PathBuf` — so the type has no body: a
+/// `&Path` is an address beside a length over UTF-8 bytes, the same two words a
+/// `&str` is, and `Path::new` **borrows** rather than copying. That is the rule
+/// `OsStr` already follows, and it is what lets `Path::new("literal")`,
+/// `Path::new(&some_os_string)` and clap_builder's
+/// `impl AsRef<Path> for OsStr { fn as_ref(&self) -> &Path { Path::new(self) } }`
+/// be the shapes rustc reads.
 ///
-/// `file_name`, `extension` and `file_stem` are rustc's *borrows*:
-/// `Option<&str>` here, a view into this path's own text, answering
-/// `Option<&OsStr>` there. A name borrowed from the receiver is what lets
-/// `path.file_name().and_then(|s| s.to_str())` hand a `&str` back to the
-/// caller; the copy this build answered with was a value the statement
-/// dropped, so the view read a released block. `&str` is this build's
-/// spelling of a borrowed OS name, the same divergence `DirEntry::file_name`
-/// already carries.
+/// Every operation on it reads those two words through `__busty_text`, which the
+/// checker answers with the `&str` view of the same bytes, so every answer below
+/// is rustc's for a UTF-8 path — the corpus compares the two compilers' output on
+/// a table of edge cases. What still differs is ownership, and only where a
+/// borrow cannot be spelled: `parent` answers rustc's `Option<&Path>` and
+/// `file_name`/`extension`/`file_stem` its `Option<&OsStr>` (spelled
+/// `Option<&str>` here, the divergence `DirEntry::file_name` already carries),
+/// while `display` answers a `PathBuf` holding the same bytes where rustc answers
+/// its `Display` adapter — an unsized type cannot be a value, so the one
+/// printable this build can spell owns a copy of them.
 pub struct Path {
-s: String,
+_opaque: (),
 }
 /// An owned [`Path`]: the same text, held by the value.
 pub struct PathBuf {
 s: String,
 }
+/// The pair of words a `&Path` is, over text the caller owns: the one shape this
+/// build reads a call to for `Path::new`. The checker answers every call with the
+/// same two words retyped, so the declaration's body is never lowered — the
+/// `__busty_` name is what says a call to it that did reach the backend is this
+/// compiler's own defect and not a program's.
+fn __busty_path_view(value: &str) -> &Path {
+loop {}
+}
 impl Path {
-/// rustc's takes `impl AsRef<OsStr>` behind a reference; this one takes
-/// the text, and the compiler reads an `OsString`, an `OsStr`, a
-/// `PathBuf` or a `&str` into it at the call site.
-pub fn new(value: &str) -> Path {
-Path { s: String::from(value) }
+/// The text this path names: the two words the borrow *is*, read as the `&str`
+/// view over the same bytes. It is the one primitive every method below is
+/// written with — the pair has no field to read an unsized body out of — and the
+/// checker answers it, as it answers `OsStr`'s.
+fn __busty_text(&self) -> &str {
+loop {}
+}
+/// rustc's `Path::new<S: AsRef<OsStr> + ?Sized>(s: &S) -> &Path`: it **borrows**
+/// the bytes it is handed, and this build's `Path` is the borrowed form rustc's
+/// is, so the answer is that text under the type the signature promises. The
+/// checker reads the call (`busty_typeck`'s `Path::new` arm), because no body
+/// here can name the two words an unsized value's reference is.
+pub fn new(value: &str) -> &Path {
+__busty_path_view(value)
 }
 pub fn join(&self, other: &str) -> PathBuf {
-PathBuf { s: joined(self.s.as_str(), other) }
+PathBuf { s: joined(self.__busty_text(), other) }
 }
-pub fn parent(&self) -> Option<Path> {
-match parent_end(self.s.as_str()) {
-Some(end) => Some(Path { s: segment(self.s.as_str(), 0, end) }),
+/// rustc's `Option<&Path>`, borrowed from this path: the text before the last
+/// component, and nothing for a root or for a path with no parent at all.
+pub fn parent(&self) -> Option<&Path> {
+let text = self.__busty_text();
+match parent_end(text) {
+Some(end) => Some(Path::new(text_between(text, 0, end))),
 None => None,
 }
 }
@@ -3618,7 +3642,7 @@ None => None,
 /// last component, or nothing for `..`, `.` and `/`, whose last
 /// component is not a file name.
 pub fn file_name(&self) -> Option<&str> {
-let text = self.s.as_str();
+let text = self.__busty_text();
 match last_component(text) {
 Some(part) => match part.kind == 0 {
 true => Some(text_between(text, part.start, part.end)),
@@ -3632,7 +3656,7 @@ None => None,
 /// name's first byte (`.hidden`), and nothing when the name is empty
 /// after the dot (`a.`) — which answers `Some("")`, as rustc does.
 pub fn extension(&self) -> Option<&str> {
-let text = self.s.as_str();
+let text = self.__busty_text();
 match last_component(text) {
 Some(part) => match part.kind == 0 {
 true => match dot_in(text, part.start, part.end) {
@@ -3648,7 +3672,7 @@ None => None,
 /// extension, and the whole name when `extension` answers nothing —
 /// `.hidden` is its own stem.
 pub fn file_stem(&self) -> Option<&str> {
-let text = self.s.as_str();
+let text = self.__busty_text();
 match last_component(text) {
 Some(part) => match part.kind == 0 {
 true => match dot_in(text, part.start, part.end) {
@@ -3661,10 +3685,11 @@ None => None,
 }
 }
 /// What `{}` prints. rustc answers a `Display` adapter that borrows the
-/// path; here it is the path itself, whose `Display` impl below writes
-/// the same bytes.
-pub fn display(&self) -> Path {
-Path { s: String::from(self.s.as_str()) }
+/// path; here it is a `PathBuf` holding the same bytes, whose `Display` impl
+/// below writes them unchanged — an unsized path cannot be a value, so the
+/// adapter has nowhere to borrow into.
+pub fn display(&self) -> PathBuf {
+PathBuf { s: String::from(self.__busty_text()) }
 }
 /// rustc's rule, which this build copies byte for byte: the file
 /// name's extension is replaced, a path with no file name (`/`, `..`,
@@ -3672,19 +3697,19 @@ Path { s: String::from(self.s.as_str()) }
 /// the last component are dropped, and an empty `extension` takes the
 /// dot with it (`foo.rs` → `foo`).
 pub fn with_extension(&self, extension: &str) -> PathBuf {
-PathBuf { s: with_extension(self.s.as_str(), extension) }
+PathBuf { s: with_extension(self.__busty_text(), extension) }
 }
 pub fn to_str(&self) -> Option<&str> {
-Some(self.s.as_str())
+Some(self.__busty_text())
 }
 pub fn exists(&self) -> bool {
-__busty_path_exists(self.s.as_str())
+__busty_path_exists(self.__busty_text())
 }
 pub fn is_dir(&self) -> bool {
-__busty_path_is_dir(self.s.as_str())
+__busty_path_is_dir(self.__busty_text())
 }
 pub fn is_file(&self) -> bool {
-__busty_path_is_file(self.s.as_str())
+__busty_path_is_file(self.__busty_text())
 }
 }
 impl PathBuf {
@@ -3745,8 +3770,8 @@ false => None,
 None => None,
 }
 }
-pub fn display(&self) -> Path {
-Path { s: String::from(self.s.as_str()) }
+pub fn display(&self) -> PathBuf {
+PathBuf { s: String::from(self.s.as_str()) }
 }
 /// See [`Path::with_extension`]: the same rule over the same text.
 pub fn with_extension(&self, extension: &str) -> PathBuf {
@@ -3767,7 +3792,7 @@ __busty_path_is_file(self.s.as_str())
 }
 impl PartialEq for Path {
 pub fn eq(&self, other: &Path) -> bool {
-crate::std::ffi::eq(self.s.as_str(), other.s.as_str())
+crate::std::ffi::eq(self.__busty_text(), other.__busty_text())
 }
 }
 impl Eq for Path {}
@@ -3779,7 +3804,7 @@ crate::std::ffi::eq(self.s.as_str(), other.s.as_str())
 impl Eq for PathBuf {}
 impl Debug for Path {
 pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-f.write_str_debug(self.s.as_bytes());
+f.write_str_debug(self.__busty_text().as_bytes());
 fmt::Result::Ok(())
 }
 }
@@ -3791,7 +3816,7 @@ fmt::Result::Ok(())
 }
 impl Display for Path {
 pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-f.write_str(self.s.as_str());
+f.write_str(self.__busty_text());
 fmt::Result::Ok(())
 }
 }
@@ -10362,6 +10387,15 @@ pub fn classify(
     // (`__busty_text` below), so the body needs no size and nothing here can be
     // built by value.
     if let Some(layout) = res.layouts.get_mut(os_str) {
+        layout.no_size = true;
+    }
+    // `Path` is the borrowed unsized form of `PathBuf`, on the same rule: a path's
+    // text belongs to whoever made it, a `&Path` is that address beside its length,
+    // and every method on it reads the pair through `__busty_text`. It is what lets
+    // `Path::new` borrow — clap_builder's `impl AsRef<Path> for OsStr` hands it a
+    // `&OsStr` and returns the answer as a `&Path` — so the body needs no size and
+    // nothing here can be built by value.
+    if let Some(layout) = res.layouts.get_mut(path) {
         layout.no_size = true;
     }
     true
