@@ -297,6 +297,8 @@ comparison. Neither is a discovery.
 | `p102_indexed_field_read` | a field read of an element indexed out of a `Vec` — `g.items[0].args.len()`: rustc projects the index in place, so the element is borrowed where the vector holds it and the field read walks that borrow instead of copying the element out of a slot the vector still owns. The row also pins the neighbours: a second read of the same field, a `Copy` field, an index of a `u8` field, the same shapes over an array, and a field read inside a formatting argument as a receiver rather than as the value formatted |
 | `p105_into_bytes` | `String::into_bytes(self) -> Vec<u8>` moves the string three words into the vector rather than copying — length, a byte, a push on the moved buffer, and a temporary receiver each print what rustc prints |
 | `p104_into_boxed_str` | `String::into_boxed_str(self) -> Box<str>` moves the buffer into the box rather than copying it — the length, the printed text, the deref to `&str`, and the receiver being a temporary bound to a slot each print what rustc prints |
+| `p106_rfind` | `str::rfind`/`String::rfind` from the end — the byte index of the last occurrence (proven by a multi-byte character before the match), the empty pattern at the length, and the absent pattern as `None`, each printing what rustc prints |
+| `p107_default_containers` | `Default` on a container is the empty value — `BTreeMap`/`HashMap`/`BTreeSet` default have no entries (`len` 0, `get` none, `contains_key` false) — and `String::default()` is empty; the call resolving is not enough, the emptiness is asserted |
 
 <!-- /corpus:programs -->
 
