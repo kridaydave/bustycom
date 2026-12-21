@@ -2,20 +2,20 @@
   "allowance_bytes": 4096,
   "basis": "release bustc, `size -A` .text + .rodata: the image a compile enters",
   "fallback_bytes": 8192,
-  "file": 6290358,
+  "file": 6294478,
   "head": "51d58891bae2a588abdcc9a5cc6c330443bc69da",
-  "image": 5420465,
+  "image": 5422649,
   "measured": "2026-12-21T02:07Z",
   "note": "portable:2k reads 60% of its peak as this image and a compile enters ~96% of it, so the budget is the floor of every small rung. 15 Dec: 4,081,836 B and 11.93x; today: this, and 9.96x. `--check` judges a branch against the base built from origin/master on the same runner, so the budget tightens by itself as a diet lands; this figure is the fallback for a run with no base and the record of where the campaign starts. The paired budget is 4 kB (both numbers from one host); the fallback is 8 kB because the same source reads 5,412,001 B here and 5,414,993 B on the graded runner, a 2,992 B cross-host delta.",
-  "reason": "The qualified-path comparison rule costs 6,032 B of text and closes a false refusal: PartialEq::eq(&a, &b) reported a satisfied bound as unsatisfied on every reference subject (u8, i32, String, bool, Vec, Option, tuple, Box, and the fully-qualified <T as PartialEq<T>>::eq spelling), and the method spelling a.eq(&b) reported the method missing on the same types. The 128 B qualified-path arm that yields rustc's E0308 on mismatched operands is retained deliberately: a false sentence costs every future reader far more than 128 bytes. Recorded as a one-time waiver against this landing's head, not as a wider allowance: the paired 4 kB budget is untouched and applies to every other landing. Debt repayable from the ItemData side-table cut, priced at ~500 kB on 20k and ~90 kB on 2k.",
+  "reason": "The qualified-path comparison rule costs 6,048 B of text and closes a false refusal: PartialEq::eq(&a, &b) reported a satisfied bound as unsatisfied on every reference subject (u8, i32, String, bool, Vec, Option, tuple, Box, and the fully-qualified <T as PartialEq<T>>::eq spelling), and the method spelling a.eq(&b) reported the method missing on the same types. The 128 B qualified-path arm that yields rustc's E0308 on mismatched operands is retained deliberately: a false sentence costs every future reader far more than 128 bytes. Recorded as a one-time waiver against this landing's branch, not as a wider allowance: the paired 4 kB budget is untouched and applies to every other landing. Debt repayable from the ItemData side-table cut, priced at ~500 kB on 20k and ~90 kB on 2k.",
   "recorded_by": "scripts/image_budget.py --record --as-writer",
-  "rodata": 892956,
+  "rodata": 892996,
   "target_image": 4912001,
-  "text": 4527509,
+  "text": 4529653,
   "waivers": [
     {
-      "bytes": 1936,
-      "reason": "the qualified-path comparison rule: 6,032 B of .text growth less the 4,096 B a landing gets. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "bytes": 2048,
+      "reason": "the qualified-path comparison rule: measured 6,048 B of .text growth against the 4,096 B a landing gets, so this tops the allowance to 6,144 and leaves 96 B for the drift a re-merge of master moves (the same rule paired 6,032 B before the merge and 6,048 B after it, one host). Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "typeck/qualified-path-reference-subject",
       "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
     }
