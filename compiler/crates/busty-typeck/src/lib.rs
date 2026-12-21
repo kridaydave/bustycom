@@ -21669,7 +21669,7 @@ self.is_place(base)
         // spelling. Asked the other way round, a provided method whose *body*
         // writes this form arrives with its receiver still open, the candidate
         // table is empty, and the bound is answered where it should have deferred.
-        let implemented = self.res.impl_method_in(self.store, subject, trait_def, item).or_else(|| {
+        let implemented = self.impl_at_subject(subject, trait_def, item).or_else(|| {
             match self.applicable_method(subject, item, callee_span, true) {
                 Lookup::Found(method, inst) if method.trait_def == Some(trait_def) => Some((method.def, inst)),
                 _ => None,
@@ -21754,6 +21754,26 @@ self.is_place(base)
         })
     }
 
+    /// The impl that answers `Trait::method` on `subject`, with the instantiation to
+    /// call it at.
+    ///
+    /// [`Resolution::impl_method_in`] answers the impl header's own binds, which is the
+    /// right list for a method the impl *wrote* and the wrong one for a **provided**
+    /// body: that body belongs to the declaration, so the arguments it is instantiated
+    /// with are `Self` and the impl's written arguments — [`Resolution::impl_method_args`],
+    /// which is what the vtable already asks for the same reason. An impl that leaves a
+    /// provided method out has no binds at all (`impl Show for Thing {}`), so the short
+    /// list is empty, the call site's `instantiate_callee` returns early, and the callee
+    /// stays the declaration's own row while no unit emits that row's body: the program
+    /// type-checks and then dies in the linker with `undefined reference to
+    /// busty_busty_out_N`. A dependency's row has no header to bind, so it keeps the
+    /// lookup it already had.
+    fn impl_at_subject(&mut self, subject: Ty, trait_def: DefId, item: &str) -> Option<(DefId, Vec<Ty>)> {
+        self.res
+            .impl_method_args(&mut self.store, subject, trait_def, item)
+            .or_else(|| self.res.impl_method_in(self.store, subject, trait_def, item))
+    }
+
     /// `<S as Trait>::f(…)` dispatched through the trait's own impl for `S`, which
     /// is what rustc reads when the type's name lookup cannot decide. `None` for an
     /// impl this build has no row for, for a member with a receiver (a method is
@@ -21768,7 +21788,7 @@ self.is_place(base)
         span: Span,
         callee_span: Span,
     ) -> Result<Option<TExpr>, ()> {
-        let Some((callee, inst)) = self.res.impl_method_in(self.store, self_ty, trait_def, item) else { return Ok(None) };
+        let Some((callee, inst)) = self.impl_at_subject(self_ty, trait_def, item) else { return Ok(None) };
         let Some(found) = self.res.methods.iter().find(|method| method.def == callee).cloned() else {
             return Ok(None);
         };
