@@ -2513,6 +2513,15 @@ pub enum BodyOp {
     /// symbol (`==`, `<<`, `&&`), so the file carries no operator table of its own
     /// and an operator a reader does not know is refused rather than guessed.
     Binary { to: u32, op: String, left: MetaOperand, right: MetaOperand },
+    /// `to = panic!(<message>)`: a call to something that does not return
+    /// normally. `at` is the place the library's own driver resolved for it —
+    /// `<file>:<line>:<col>`, which rustc prints in the frame before the message —
+    /// and `message` is the text the declaring crate wrote, byte for byte.
+    ///
+    /// Both are text and both cross in the side file: the frame a panic prints is
+    /// the one thing a dependent cannot invent, because it is a fact about the
+    /// library's source and not about this program's.
+    Panic { to: u32, at: String, message: String },
 }
 
 /// One operand of a carried operator: a local the body keeps, or an integer
@@ -2723,8 +2732,45 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&right.encode());
                     out.push('\n');
                 }
+                BodyOp::Panic { to, at, message } => {
+                    out.push_str("panic\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    // A place is `<file>:<line>:<col>` and holds no tab, so it is
+                    // written as itself; a message may hold anything at all, so it
+                    // is hex, byte for byte.
+                    out.push_str(&at.replace('\t', " ").replace('\n', " "));
+                    out.push('\t');
+                    out.push_str(&hex_encode(message.as_bytes()));
+                    out.push('\n');
+                }
         }
     }
+}
+
+/// A byte string as lowercase hex: the one spelling this format has for text that
+/// may hold a tab, a newline or a byte that is not UTF-8 at all.
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from_digit((byte >> 4) as u32, 16).expect("a nibble"));
+        out.push(char::from_digit((byte & 0xf) as u32, 16).expect("a nibble"));
+    }
+    out
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for pair in bytes.chunks(2) {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        out.push((high * 16 + low) as u8);
+    }
+    Some(out)
 }
 
 /// Where the block goes, in the one record kind it is.
@@ -2748,7 +2794,8 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::Unit { .. }
                 | BodyOp::Call { .. }
                 | BodyOp::MethodCall { .. }
-                | BodyOp::Const { .. } => "",
+                | BodyOp::Const { .. }
+                | BodyOp::Panic { .. } => "",
             });
             out.push('\t');
             out.push_str(&op_from(op).to_string());
@@ -2786,7 +2833,8 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::Unit { .. }
         | BodyOp::Call { .. }
         | BodyOp::MethodCall { .. }
-        | BodyOp::Const { .. } => u32::MAX,
+        | BodyOp::Const { .. }
+        | BodyOp::Panic { .. } => u32::MAX,
     }
 }
 
@@ -2827,7 +2875,8 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::Binary { .. }
                 | BodyOp::Unit { .. }
                 | BodyOp::Call { .. }
-                | BodyOp::MethodCall { .. } => false,
+                | BodyOp::MethodCall { .. }
+                | BodyOp::Panic { .. } => false,
             },
             BodyTerm::Goto(bb) => *bb < count,
             BodyTerm::Switch { cond, then_bb, else_bb } => *cond < locals && *then_bb < count && *else_bb < count,
@@ -3070,7 +3119,18 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::Binary { to, op, left, right });
             }
-            // The four terminators. Each closes its block, and a block closes once:
+            Some("panic") => {
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let at = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?.to_owned();
+                let message = hex_decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let message = String::from_utf8(message).map_err(|_| MetaError::Record(line.to_owned()))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::Panic { to, at, message });
+            }
+            // The four terminators. Each closes a block, and a block closes once:
             // a second terminator is a file whose control flow cannot be read.
             Some(kind @ ("return" | "goto" | "switch" | "unreachable")) => {
                 let term = match kind {

@@ -633,6 +633,7 @@ call    <to> <path> <tys> <args,...>   # tys: `-` or the type arguments; args ar
 methodcall <to> <self> <ty> <method> <tys> <autoref> <args,...>   # a method of a type
 bound   <to> <self> <trait> <method> <self_ty> <autoref> <args,...>
 binary  <to> <op> <left> <right>   # an operator; each side is l<local> or i<value>:<ty>
+panic   <to> <file>:<line>:<col> <hex message>   # a call that does not return
 goto    <bb>                      # the block control continues at
 switch  <cond> <then> <else>      # a two-way branch on a local
 return  copy <from> | const <value>:<ty> | -   # leaves the frame
@@ -672,7 +673,13 @@ drops a method taken by value, which is the shape `zmij`'s `F: Float` /
 name is rustc's `E0034` and abstains rather than choosing — `X: Pub` where
 `Pub: Base` and both declare `v` is refused by rustc, so it is not answered here.
 
-Everything else — an arithmetic step, a field or an index, a borrow that is not a
+`panic` is a statement that ends the process instead of returning: the library's
+message, byte for byte in hex, and the place its own driver resolved for the
+statement. The place cannot be reconstructed here — it is a fact about the library's
+source — so it crosses with the body, and a frame a dependent prints names the line
+the library wrote rather than a null pointer.
+
+Everything else — a unary operator, a field or an index, a borrow that is not a
 bound call's receiver, a drop, a closure, a call to an item that is not a declared
 bound's method — is **withheld**, never dropped: a body that lost a
 statement would compile a shorter function than the library wrote and a program

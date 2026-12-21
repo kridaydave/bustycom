@@ -170,6 +170,8 @@ fn folded_borrows(
 fn encode_statement<N: Fn(DefId) -> Option<String>>(
     statement: &Statement,
     ctx: &Encoding<'_, N>,
+    site: Option<&busty_mir::PanicSite>,
+    literals: &[busty_mir::Literal],
 ) -> Result<Option<busty_meta::BodyOp>, String> {
     let (to, rvalue) = match statement {
         Statement::Assign(to, rvalue) => (to, rvalue),
@@ -327,9 +329,10 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             }))
         }
         // An operator over two operands — the condition of nearly every `if` a body
-        // writes. A division is left out for now: it carries a run-time check whose
-        // place this format does not report yet, and a frame printing nothing is a
-        // divergence this format would rather refuse than print.
+        // writes. A division is left out: it carries a run-time *check*, and the
+        // place a check reports is not what this format carries (it carries the
+        // place of an explicit `panic!`). A frame printing nothing is a divergence
+        // this format would rather refuse than print.
         Rvalue::Binary(op, left, right) => {
             if matches!(op, BinOp::Div | BinOp::Rem) {
                 return Err("a division or remainder, whose zero divisor this build cannot report across a crate boundary"
@@ -341,6 +344,24 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 left: carried_operand(left, ctx)?,
                 right: carried_operand(right, ctx)?,
             }))
+        }
+        // `panic!(<message>)`: the message is the body's own literal and the place
+        // is what the declaring crate's driver resolved for this statement. A
+        // dependent cannot invent either, so both cross.
+        Rvalue::Call { callee: Callee::Panic(index), args } if args.is_empty() => {
+            let Some(literal) = literals.get(*index as usize) else {
+                return Err("a panic whose message the body does not carry".to_owned());
+            };
+            let message = String::from_utf8(literal.bytes.clone())
+                .map_err(|_| "a panic whose message is not text".to_owned())?;
+            let Some(site) = site else {
+                return Err("a body with a run-time panic site and no recorded place for it".to_owned());
+            };
+            let Some(place) = site.place.and_then(|place| literals.get(place as usize)) else {
+                return Err("a body with a run-time panic site and no recorded place for it".to_owned());
+            };
+            let at = String::from_utf8(place.bytes.clone()).map_err(|_| "a panic place that is not text".to_owned())?;
+            Ok(Some(busty_meta::BodyOp::Panic { to: ctx.at(to.0)?, at, message }))
         }
         other => Err(format!("an rvalue of shape {} (only a use of a value is carried)", rvalue_kind(other))),
     }
@@ -489,10 +510,7 @@ pub fn encode_body(
     if mir.unwind.iter().any(|entry| entry.flag.is_some() || entry.from.is_some()) {
         return Err("a body with a drop flag or a release cursor".to_owned());
     }
-    if !mir.panics.is_empty() {
-        return Err("a body with a run-time panic site".to_owned());
-    }
-    if !mir.literals.is_empty() || !mir.consts.is_empty() {
+    if !mir.consts.is_empty() {
         return Err("a body with a literal or a promoted constant".to_owned());
     }
     let folded = folded_borrows(mir, res)?;
@@ -527,11 +545,26 @@ pub fn encode_body(
         return Err("a body with no blocks".to_owned());
     }
     let ctx = Encoding { folded: &folded, remap: &remap, name, store, res };
+    // Every literal the body names has to be one a panic needs — a message or a
+    // place — because a literal table entry nothing points at is a value the
+    // dependent would have to reconstruct.
+    let mut carried_literals: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for site in &mir.panics {
+        if let Some(place) = site.place {
+            carried_literals.insert(place);
+        }
+    }
     let mut blocks = Vec::with_capacity(mir.blocks.len());
-    for block in &mir.blocks {
+    for (block_at, block) in mir.blocks.iter().enumerate() {
         let mut ops = Vec::new();
-        for statement in &block.statements {
-            if let Some(op) = encode_statement(statement, &ctx)? {
+        for (at, statement) in block.statements.iter().enumerate() {
+            let site = mir.panics.iter().find(|site| site.block == block_at as u32 && site.stmt == at as u32);
+            if let Some(op) = encode_statement(statement, &ctx, site, &mir.literals)? {
+                if let busty_meta::BodyOp::Panic { .. } = op {
+                    if let Statement::Assign(_, Rvalue::Call { callee: Callee::Panic(index), .. }) = statement {
+                        carried_literals.insert(*index);
+                    }
+                }
                 ops.push(op);
             }
         }
@@ -563,6 +596,9 @@ pub fn encode_body(
             None => return Err("a block with no terminator".to_owned()),
         };
         blocks.push(busty_meta::CarriedBlock { ops, term });
+    }
+    if carried_literals.len() != mir.literals.len() {
+        return Err("a body with a literal or a promoted constant".to_owned());
     }
     Ok(CarriedBody { path: path.to_owned(), params: mir.params, ret, locals, blocks })
 }
@@ -610,8 +646,10 @@ pub fn instantiate(
         }
     }
     let args_types = args;
+    let mut literals: Vec<busty_mir::Literal> = Vec::new();
+    let mut panics: Vec<busty_mir::PanicSite> = Vec::new();
     let mut blocks: Vec<busty_mir::BasicBlock> = Vec::with_capacity(imported.blocks.len());
-    for carried in &imported.blocks {
+    for (block_at, carried) in imported.blocks.iter().enumerate() {
     let mut block = busty_mir::BasicBlock::default();
     for op in &carried.ops {
         match op {
@@ -797,6 +835,22 @@ pub fn instantiate(
                 let (left, right) = (operand(left)?, operand(right)?);
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Binary(symbol, left, right)));
             }
+            // A call that does not return normally: its message and the place the
+            // library resolved for it are this frame's literals, and the site is
+            // the statement that is about to be pushed — so the block and the
+            // statement index are this reader's, not the library's.
+            busty_resolve::ImportedOp::Panic { to, at, message } => {
+                let message_index = literals.len() as u32;
+                literals.push(busty_mir::Literal::text(message));
+                let place = literals.len() as u32;
+                literals.push(busty_mir::Literal::text(at));
+                let stmt = block.statements.len() as u32;
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::Call { callee: busty_mir::Callee::Panic(message_index), args: Vec::new() },
+                ));
+                panics.push(busty_mir::PanicSite { block: block_at as u32, stmt, at: busty_span::Span::DUMMY, place: Some(place) });
+            }
         }
     }
     block.terminator = Some(match &carried.term {
@@ -825,10 +879,10 @@ pub fn instantiate(
         globals: Vec::new(),
         params: imported.params,
         blocks,
-        literals: Vec::new(),
+        literals,
         consts: Vec::new(),
         unwind: Vec::new(),
-        panics: Vec::new(),
+        panics,
     })
 }
 

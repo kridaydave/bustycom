@@ -159,6 +159,13 @@ pub fn early_literal<T: Copy>(flag: bool, v: T) -> u64 {
     2
 }
 
+pub fn magnitude<T: Pick>(v: T) -> u64 {
+    if v.flag() {
+        panic!(\"negative input\");
+    } else {
+        v.no()
+    }
+}
 pub struct Wall(pub u64);
 
 impl core::iter::Extend<u8> for Wall {
@@ -211,6 +218,36 @@ fn program(dir: &PathBuf, out: &PathBuf, source: &str) -> (Option<i32>, String, 
     }
     let ran = Command::new(&binary).output().expect("the program runs");
     (ran.status.code(), String::from_utf8_lossy(&ran.stdout).into_owned(), stderr)
+}
+
+/// The same program, but handing back the **run's** stderr: a panic writes its frame
+/// there, and the compile never sees it, so `program`'s third value would be empty.
+fn program_stderr(dir: &PathBuf, out: &PathBuf, source: &str) -> (Option<i32>, String, String) {
+    std::fs::write(dir.join("app.rs"), source).expect("the program");
+    let binary = dir.join("app");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "app".as_ref(),
+        "--edition=2024".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        "-o".as_ref(),
+        binary.as_os_str(),
+        "-L".as_ref(),
+        format!("dependency={}", out.display()).as_ref(),
+        "--extern".as_ref(),
+        format!("dep={}", out.join("libdep.rlib").display()).as_ref(),
+        dir.join("app.rs").as_os_str(),
+    ]);
+    if code != Some(0) {
+        return (code, String::new(), stderr);
+    }
+    let ran = Command::new(&binary).output().expect("the program runs");
+    (
+        ran.status.code(),
+        String::from_utf8_lossy(&ran.stdout).into_owned(),
+        String::from_utf8_lossy(&ran.stderr).into_owned(),
+    )
 }
 
 /// The side file is written beside the image, and it names the carried items and
@@ -468,6 +505,35 @@ fn a_program_calls_a_dependencys_generic_function_that_returns_a_constant() {
     );
     assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
     assert_eq!(stdout, "7 1 2\n", "which is what rustc prints for it");
+}
+
+/// A body with a **run-time panic site** crosses, and the frame it prints is the
+/// library's: the place is a fact about the library's source, so it crosses in the
+/// side file with the message rather than being invented here.
+///
+/// The arm that does not panic prints rustc's value, and the arm that does ends the
+/// process with rustc's status (101) — which is the whole of the comparison, because
+/// rustc's own frame carries a thread id no two builds agree on.
+#[test]
+fn a_program_calls_a_dependencys_generic_function_that_panics() {
+    let dir = scratch("panic");
+    let out = dependency(&dir);
+    let side = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
+    assert!(
+        side.lines().any(|line| line.starts_with("body\tmagnitude\t")),
+        "a body with a panic site is carried, not withheld: {side}"
+    );
+    assert!(side.contains("panic\t"), "and the site is a record of its own: {side}");
+    let (code, stdout, stderr) = program(&dir, &out, "fn main() {\n    println!(\"{}\", dep::magnitude(3u8));\n}\n");
+    assert_eq!(code, Some(0), "the arm that does not panic runs:\n{stderr}");
+    assert_eq!(stdout, "0\n", "and prints what rustc prints for it");
+    let (code, stdout, stderr) = program_stderr(&dir, &out, "fn main() {\n    println!(\"{}\", dep::magnitude(11u8));\n}\n");
+    assert_eq!(code, Some(101), "the arm that panics ends the process with rustc's status: {stderr}");
+    assert_eq!(stdout, "", "and prints nothing first: {stdout}");
+    assert!(stderr.contains("panicked at"), "the frame is rustc's shape:\n{stderr}");
+    assert!(stderr.contains("negative input"), "with the library's own message:\n{stderr}");
+    assert!(stderr.contains("dep.rs:"), "and the place the library resolved, not a null:\n{stderr}");
+    assert!(!stderr.contains("(null)"), "the place is a path and a position, not the empty pointer:\n{stderr}");
 }
 
 /// The neighbour: a body this format does not spell is refused **by name** at the
