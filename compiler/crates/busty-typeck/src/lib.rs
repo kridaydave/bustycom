@@ -314,7 +314,7 @@ const UNIMPLEMENTED_STR_METHODS: [&str; 7] = [
 /// rows, a supertrait is reached through them, and a closure written in the body
 /// shares its open scope; an `impl`'s parameter list is the one of those this
 /// check does not model, and it abstains there.)
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct MissingBound {
     /// The index of the parameter in the item's declared list.
     pub param: u32,
@@ -322,6 +322,11 @@ pub struct MissingBound {
     pub trait_def: DefId,
     /// Where the statement that needed it is written.
     pub span: Span,
+    /// The obligation as rustc writes it, when it is not `T: Trait`: a
+    /// conversion needs `S: From<T>`, which is a statement about the type the
+    /// parameter converts *to*, so naming the parameter alone would be the wrong
+    /// one. `None` keeps the parameter's own sentence.
+    pub subject: Option<String>,
 }
 
 /// What a body's check produced, and what MIR construction consumes. It is
@@ -21603,6 +21608,29 @@ self.is_place(base)
         if item == "clone" && args.len() == 1 && written.is_empty() && matches!(self.representative(self_ty), Ty::Vec { .. }) {
             return self.check_method_call(&args[0], "clone", callee_span, &[], &[], span, hint);
         }
+        // `S::from(t)` where `t` is one of this body's own open parameters, and
+        // every impl of the conversion **names** the type it converts from
+        // (`impl From<u8>`): no impl answers for every `T`, so the obligation the
+        // body would need is `S: From<T>` — rustc's `E0277` at the call. It is
+        // recorded rather than reported, for the reason `MissingBound` exists: only
+        // the open check can ask it, and at an instantiation the argument is a type
+        // and answers. Asked before the lookup, because whether one impl or two
+        // exist is the same question to rustc and a lookup that calls two candidates
+        // ambiguous refuses for the other reason, in a pass whose diagnostics the
+        // open check discards.
+        if item == "from" && args.len() == 1 {
+            if let Some(from_def) = self.res.builtin_trait_def("From") {
+                if let Some(index) = self.open_conversion_argument(self_ty, args, from_def) {
+                    self.missing.push(MissingBound {
+                        param: index,
+                        trait_def: from_def,
+                        span: callee_span,
+                        subject: Some(format!("{}: From<{}>", self.shown(self_ty), self.param_written_name(index))),
+                    });
+                    return Err(());
+                }
+            }
+        }
         // A variant belongs to a struct or an enum; a primitive has none, and its
         // associated functions are trait impls like any other type's.
         if let Some((def, inst)) = self.decompose(self_ty) {
@@ -22137,8 +22165,59 @@ self.is_place(base)
         if self.bound_reaches_trait(Ty::Param(index), trait_def) {
             return None;
         }
-        self.missing.push(MissingBound { param: index, trait_def, span });
+        self.missing.push(MissingBound { param: index, trait_def, span, subject: None });
         Some(index)
+    }
+
+    /// The parameter index a `From` conversion's argument **is**, when the
+    /// argument is one of this body's open parameters and no impl of the trait
+    /// names that parameter — the shape whose obligation is `Target: From<T>`
+    /// rather than any impl's own input type. `None` for an argument that is a
+    /// type, for a call that writes more than one, and for a blanket
+    /// `impl<T> From<T>`, which does answer a parameter and is rustc's own
+    /// conversion in that position.
+    fn open_conversion_argument(&mut self, self_ty: Ty, args: &[ExprTree], trait_def: DefId) -> Option<u32> {
+        let argument = self.argument_types(args)?.first().copied()?;
+        let index = self.open_param(argument)?;
+        // A declaration that already promises the bound answers it: `fn pick<T>(t:
+        // T) -> S where S: From<T>` is a program rustc compiles.
+        if self.bound_reaches_trait(Ty::Param(index), trait_def) {
+            return None;
+        }
+        let answers_parameter = self
+            .res
+            .implementers_of(self_ty, trait_def)
+            .any(|header| header.trait_args().iter().any(|arg| matches!(arg, Ty::Param(_) | Ty::ParamRef { .. })));
+        if answers_parameter {
+            return None;
+        }
+        // A `where` clause whose subject is the type being converted *to* promises
+        // it for every `T` — `fn pick<T>(t: T) -> S where S: From<T>` — and that is
+        // a program rustc compiles. The clauses are the declaration's own, read
+        // where they were registered.
+        let candidates: Vec<Ty> = self
+            .res
+            .closed_subjects
+            .iter()
+            .filter(|predicate| {
+                busty_resolve::Resolution::bounds_written(&predicate.bounds, &predicate.applied)
+                    .iter()
+                    .any(|(bound, args)| *bound == trait_def && args.len() == 1 && args[0] == Ty::Param(index))
+            })
+            .map(|predicate| predicate.ty)
+            .collect();
+        let mut promised = false;
+        for subject in candidates {
+            let saved_generic = self.generic.clone();
+            let saved_vars = self.vars.clone();
+            promised |= self.unify(subject, self_ty).is_some();
+            self.generic = saved_generic;
+            self.vars = saved_vars;
+        }
+        match promised {
+            true => None,
+            false => Some(index),
+        }
     }
 
     /// The name a parameter was written with, for a sentence a program's writer
@@ -22841,6 +22920,61 @@ self.is_place(base)
             Ty::Slice { elem, raw: false, .. } => Ty::SlicePointee { elem },
             Ty::Dyn { def, owned: false, markers, .. } => Ty::DynPointee { def, markers },
             other => other,
+        }
+    }
+
+    /// The value a chain of references bottoms out on, when that value's methods
+    /// are the ones this checker answers itself: `String`'s `as_str`, the text's
+    /// `trim`, a number's `count_ones` and `Option`'s `is_some` have no impl row,
+    /// so the tables need the value and not the pointer over it. Answers the type
+    /// and how many steps to read through; `None` when the chain ends on a user
+    /// type, whose impls may be written `for &&T` (clap's `_impls_*` markers) and
+    /// are asked on the receiver as written.
+    ///
+    /// A `Box` on the way is one of those steps — `(*b)` is where the box's
+    /// pointee lives — so `&&Box<i32>` reaches the number's own method the same
+    /// way `&&i32` does.
+    fn builtin_behind_references(&self, ty: Ty) -> Option<(Ty, usize)> {
+        let mut layers = 0;
+        let mut current = ty;
+        loop {
+            let inner = match self.representative(current) {
+                Ty::Ref { def, .. } => Ty::Adt(def),
+                Ty::AppRef { app, .. } => Ty::App(app),
+                Ty::PrimRef { elem, .. } => elem.ty(self.store),
+                Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee)?,
+                Ty::Box(id) => self.store.pointee_of(id)?,
+                _ => return None,
+            };
+            layers += 1;
+            match self.representative(inner) {
+                // `str`, `[T]` and `dyn Trait` are the two words a reference to
+                // them *is*, so this step is the last one there is to take.
+                Ty::Str | Ty::StrMut | Ty::Slice { .. } | Ty::Dyn { .. } => return Some((inner, layers)),
+                Ty::String
+                | Ty::Vec { .. }
+                | Ty::Array { .. }
+                | Ty::Option { .. }
+                | Ty::Int(_)
+                | Ty::Float(_)
+                | Ty::Bool
+                | Ty::Char => return Some((inner, layers)),
+                other if matches!(
+                    other,
+                    Ty::Ref { .. }
+                        | Ty::AppRef { .. }
+                        | Ty::PrimRef { .. }
+                        | Ty::RefTo { .. }
+                        | Ty::ParamRef { .. }
+                        | Ty::GenRef { .. }
+                        | Ty::AssocRef { .. }
+                        | Ty::Box(_)
+                ) =>
+                {
+                    current = inner;
+                }
+                _ => return None,
+            }
         }
     }
 
@@ -24761,12 +24895,25 @@ self.is_place(base)
             // receiver's own type. Reading through here dropped that layer before
             // the lookup ran, so a self type two or more references deep was never
             // a candidate and the walk answered with a shallower impl.
-            if let Some(pointee) = self.store.pointee_of(pointee).filter(|inside| !self.representative(*inside).is_reference()) {
+            //
+            // A chain of references over a *builtin's* own method is read through
+            // every layer: `as_str` on a `&&String`, `trim` on a `&&&str` and
+            // `count_ones` on a `&&i32` are answered by the tables below, no impl
+            // row declares them, and rustc's probe peels every layer before it
+            // finds one. Only a chain whose end is a user type keeps its layers,
+            // for the `for &&T` impls above.
+            let target = self
+                .store
+                .pointee_of(pointee)
+                .filter(|inside| !self.representative(*inside).is_reference())
+                .map(|inside| (inside, 1usize))
+                .or_else(|| self.builtin_behind_references(receiver_expr.ty));
+            if let Some((pointee, layers)) = target {
                 let place = match &receiver_expr.kind {
-                    TExprKind::Local(local) => Some(TPlace { local: *local, projections: vec![TProjection::Deref] }),
+                    TExprKind::Local(local) => Some(TPlace { local: *local, projections: vec![TProjection::Deref; layers] }),
                     TExprKind::Read { place } => {
                         let mut place = place.clone();
-                        place.projections.push(TProjection::Deref);
+                        place.projections.extend(std::iter::repeat(TProjection::Deref).take(layers));
                         Some(place)
                     }
                     _ => None,
@@ -29160,7 +29307,7 @@ self.is_place(base)
                             });
                             if !declared {
                                 if let Some(into_iter) = self.res.prelude_trait_def(self.store, "IntoIterator") {
-                                    self.missing.push(MissingBound { param: index, trait_def: into_iter, span });
+                                    self.missing.push(MissingBound { param: index, trait_def: into_iter, span, subject: None });
                                 }
                             }
                         }

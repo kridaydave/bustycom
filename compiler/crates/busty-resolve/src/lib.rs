@@ -8384,7 +8384,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// `u8` its `impl` wrote. Answers whether every carried predicate holds.
     pub fn check_closed_subjects(&mut self, store: &mut Store, diags: &mut Diags) -> bool {
         let mut ok = true;
-        for predicate in std::mem::take(&mut self.closed_subjects) {
+        // Judged once and *kept*: the checker asks the same clauses when an open
+        // body needs a bound its parameter list does not carry — `fn pick<T>(t: T)
+        // -> S where S: From<T>` promises the conversion for every `T`, and a body
+        // refused against that clause would refuse a program rustc compiles.
+        for predicate in self.closed_subjects.clone() {
             // A projection settles here or not at all: if nothing binds it, the
             // clause is about a type this build cannot name, which is refused by
             // name rather than judged as an open type.
