@@ -2571,7 +2571,8 @@ jobs:
         run: |
           python3 scripts/image_budget.py --check \
             --bustc "$PWD/compiler/target/release/bustc" \
-            --base "$RUNNER_TEMP/base-compiler/bustc" --text
+            --base "$RUNNER_TEMP/base-compiler/bustc" \
+            --head-ref "${{ github.head_ref }}" --text
 
       # The link-path row, under the pull request it measured. Kriday asked for
       # `bustc` against `rustc` at every PR with the numbers in a comment, and the

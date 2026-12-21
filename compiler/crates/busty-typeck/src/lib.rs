@@ -21491,6 +21491,21 @@ self.is_place(base)
         if let Some(call) = self.text_cmp_trait_call(&trait_name, item, subject, receiver_arg, rest, span)? {
             return Ok(call);
         }
+        // `PartialEq::eq(a, b)` over a subject no impl row names — a number, a
+        // `bool`, a `String`, a container — is that subject's `==`: the qualified
+        // spelling writes the `&Self` the method declares, so the two written
+        // references are the operator's operands and the answer is its lowering.
+        // No row carries rustc's `impl PartialEq for u8` here, so the impl lookup
+        // below reported the bound unsatisfied on a type that satisfies it.
+        if let [other] = rest {
+            let left = match &receiver_arg.kind {
+                ExprKind::Ref { inner, mutable: false } => (**inner).clone(),
+                _ => receiver_arg.clone(),
+            };
+            if let Some(call) = self.builtin_eq_call(item, &left, subject, other, span)? {
+                return Ok(call);
+            }
+        }
         // The impl first: a written `impl Trait for T` is the lowering the rest of
         // the checker already knows — a declared iterator's `next` is the chain's
         // own call and not a method row — and only a shape this build answers
@@ -24426,6 +24441,31 @@ self.is_place(base)
             // identity row there and refused the `&str` operand of a program
             // rustc compiles.
             Ty::Adt(def) if self.store.prelude.is_some_and(|prelude| def == prelude.os_str) => {
+                // The pair rustc has here is `impl PartialEq<str> for OsStr`, a row of
+                // the *equality's* trait. `Ord::cmp` and `PartialOrd::partial_cmp`
+                // declare `other: &Self` with no such pair, so `Ord::cmp(o, "ab")` is
+                // a program rustc refuses as `E0308` — and the coercion below, which
+                // is right for the equality, would compare it happily.
+                if !matches!(name, "eq" | "ne") {
+                    let other = self.probe_rolled_back(|c| {
+                        c.check_expr(&through(&rest[0]), None)
+                            .ok()
+                            .map(|e| c.representative(e.ty))
+                            .and_then(|ty| c.receiver_reference(ty).map(|(_, pointee)| c.representative(pointee)))
+                    });
+                    if other != Some(Ty::Adt(def)) {
+                        let found = self
+                            .probe_rolled_back(|c| c.check_expr(&through(&rest[0]), None).ok().map(|e| c.shown(e.ty)))
+                            .unwrap_or_else(|| "<inferred>".to_owned());
+                        self.diags.rewind(unobserved);
+                        self.diags.error(
+                            Code::TYPE_MISMATCH,
+                            span,
+                            format!("mismatched types: expected `&{}`, found `{found}`", self.shown(Ty::Adt(def))),
+                        );
+                        return Err(());
+                    }
+                }
                 let left = match self.text_argument(&through(receiver), span) {
                     Ok(left) => left,
                     Err(()) => {
@@ -24503,6 +24543,97 @@ self.is_place(base)
         let message = format!("can't compare `str` with `{}`", self.shown(Ty::Str));
         self.diags.error(Code::BAD_OPERATOR_OPERAND, span, message);
         Err(())
+    }
+
+    /// `a.eq(b)`, `a.ne(b)`, `PartialEq::eq(a, b)` and `<T as PartialEq<T>>::eq(a, b)`
+    /// over the shapes this build compares without an impl row.
+    ///
+    /// rustc answers all four from `impl PartialEq for u8` and its kin: a macro writes
+    /// one over every scalar, and the container impls stand beside them. No row here
+    /// names any of them, because `==` lowers those comparisons itself — so a subject
+    /// this build compares perfectly well reported ``no method named `eq` `` in the
+    /// method spelling and ``the trait bound `u8: PartialEq` is not satisfied`` in the
+    /// qualified one. Two sentences that are false, and the second false twice: a
+    /// reference subject never reached the impl table at all, and the bound it named
+    /// is satisfied.
+    ///
+    /// `eq` and `ne` declare `other: &Self`, so what the call means is `a == b` and
+    /// the answer is that operator's own lowering rather than a second walk beside it.
+    /// `receiver_ty` is `Self` — the qualified spellings write the argument's `&Self`
+    /// out, so their subject is the pointee the operator's left operand must be read
+    /// as, and the caller hands that view in. `None` for a subject an impl row answers:
+    /// a crate's own type keeps the impl table, and a type with no impl keeps rustc's
+    /// `E0277` naming the bound that really is missing.
+    fn builtin_eq_call(
+        &mut self,
+        name: &str,
+        receiver: &ExprTree,
+        receiver_ty: Ty,
+        argument: &ExprTree,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let op = match name {
+            "eq" => BinOp::Eq,
+            "ne" => BinOp::Ne,
+            _ => return Ok(None),
+        };
+        let receiver_ty = self.representative(receiver_ty);
+        // Text is compared by the byte walk, and a text view's own `PartialEq` mixes
+        // its pairs (`OsStr` against `str`) — which the operator's pair table already
+        // settles, so text is answered here rather than by a second table. The rest
+        // are the shapes `==` and `!=` lower themselves; `()` and the two unsized
+        // sequence views keep whatever sentence the lookup already had, because the
+        // operator does not answer those pairs either.
+        let text = self.text_kind_of(receiver_ty).is_some();
+        if !text
+            && !matches!(
+                receiver_ty,
+                Ty::Int(_)
+                    | Ty::Float(_)
+                    | Ty::Bool
+                    | Ty::Char
+                    | Ty::String
+                    | Ty::Vec { .. }
+                    | Ty::Option { .. }
+                    | Ty::Tuple(_)
+                    | Ty::Box(_)
+            )
+        {
+            return Ok(None);
+        }
+        // The argument has to be the reference the method declares. A bare value
+        // where `&Self` belongs is rustc's `E0308`, and the operator's autoref is
+        // not the method's — accepting it would compile `1u8.eq(2u8)`.
+        let pointee = self.probe_rolled_back(|c| {
+            c.check_borrowed(argument, None)
+                .ok()
+                .map(|e| c.representative(e.ty))
+                .and_then(|ty| c.receiver_reference(ty).map(|(_, pointee)| c.representative(pointee)))
+        });
+        // The written `&` is that reference, so what is compared are the values
+        // behind them: `a.eq(&b)` is `a == b`, not `a == &b`. A text subject's view
+        // is `str`'s rather than its own (`impl PartialEq<str> for String`), and the
+        // operator's pair table reads it as written — `s == "a"` is `s.eq("a")`. A
+        // local that already holds a reference to any other shape is one deref from
+        // the value, which is what the operator compares.
+        let value = match (&argument.kind, pointee) {
+            (ExprKind::Ref { inner, mutable: false }, _) => (**inner).clone(),
+            (_, Some(_)) if text => argument.clone(),
+            (_, Some(_)) => ExprTree { span, kind: ExprKind::Unary(UnOp::Deref, Box::new(argument.clone())) },
+            (_, None) => {
+                let found = self
+                    .probe_rolled_back(|c| c.check_borrowed(argument, None).ok().map(|e| c.shown(e.ty)))
+                    .unwrap_or_else(|| "<inferred>".to_owned());
+                self.diags.error(
+                    Code::TYPE_MISMATCH,
+                    span,
+                    format!("mismatched types: expected `&{}`, found `{found}`", self.shown(receiver_ty)),
+                );
+                return Err(());
+            }
+        };
+        let (ty, kind) = self.check_binary(op, receiver, &value, span, Some(Ty::Bool))?;
+        Ok(Some(TExpr { ty, span, kind }))
     }
 
     fn check_method_call(
@@ -24592,6 +24723,17 @@ self.is_place(base)
                     if let Some(call) = self.text_cmp_answer(name, left, right, span)? {
                         return Ok(call);
                     }
+                }
+            }
+        }
+        // `a.eq(b)` and `a.ne(b)` over the shapes `==` and `!=` lower themselves:
+        // rustc's `impl PartialEq for u8` and its kin have no row here, so the
+        // ordinary lookup below reports the method missing on a type that has it.
+        if matches!(name, "eq" | "ne") && args.len() == 1 && type_args.is_empty() {
+            let receiver_ty = self.probe_rolled_back(|c| c.check_borrowed(receiver, None).ok().map(|e| c.representative(e.ty)));
+            if let Some(receiver_ty) = receiver_ty {
+                if let Some(call) = self.builtin_eq_call(name, receiver, receiver_ty, &args[0], span)? {
+                    return Ok(call);
                 }
             }
         }

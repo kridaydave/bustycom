@@ -96,6 +96,41 @@ class FloorTest(unittest.TestCase):
         self.assertFalse(far["ok"])
         self.assertIn("2,992 B measured", far["error"])
 
+    def test_a_waiver_excuses_the_head_it_names_and_no_other(self):
+        # A landing that cannot pay for itself records what it spent against its own head branch.
+        # The paired budget is unchanged, so every other landing is still judged at 4 kB, and the
+        # waiver is spent the moment the branch is squashed away.
+        with open(self.floor, "w") as f:
+            json.dump({"allowance_bytes": 4096, "fallback_bytes": 8192, "image": 4_800_000,
+                       "target_image": 4_300_000,
+                       "waivers": [{"ref": "typeck/a-wall", "bytes": 1_936, "reason": "a wall closed"}]}, f)
+        base = parts(4_000_000, 800_000)
+        head = parts(4_005_000, 801_032)
+        self.assertFalse(budget.check(head, base)["ok"])
+        waived = budget.check(head, base, "typeck/a-wall")
+        self.assertTrue(waived["ok"], waived)
+        self.assertEqual(waived["waived_bytes"], 1_936)
+        self.assertEqual(waived["allowed_bytes"], 4096 + 1_936)
+        self.assertEqual(waived["allowance_bytes"], 4096)
+        self.assertEqual(waived["waiver_reason"], "a wall closed")
+        # The runner sets `GITHUB_HEAD_REF` for every `pull_request` event, so the waiver must
+        # reach a run whose workflow was taken from the base branch and carries no flag.
+        saved = os.environ.pop("IMAGE_BUDGET_HEAD_REF", None)
+        os.environ["GITHUB_HEAD_REF"] = "typeck/a-wall"
+        try:
+            from_env = budget.check(head, base)
+        finally:
+            os.environ.pop("GITHUB_HEAD_REF", None)
+            if saved is not None:
+                os.environ["IMAGE_BUDGET_HEAD_REF"] = saved
+        self.assertTrue(from_env["ok"], from_env)
+        self.assertEqual(from_env["waived_bytes"], 1_936)
+        # Over a waiver as well is still a red, and the sentence says which two numbers it was
+        # judged against rather than pretending the allowance moved.
+        over = budget.check(parts(4_009_000, 800_000), base, "typeck/a-wall")
+        self.assertFalse(over["ok"])
+        self.assertIn("waiver of 1936 B", over["error"])
+
     def test_the_record_refuses_without_the_writer_flag(self):
         with self.assertRaises(SystemExit) as raised, contextlib.redirect_stdout(io.StringIO()):
             budget.record(parts(), False, None)
