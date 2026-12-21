@@ -50709,6 +50709,18 @@ self.function_item_of(segments)
                         // field where it lies; this build's formatter has no path that
                         // reads the field of an indexed element without copying it, so
                         // that one spelling is still refused by name. rustc prints it.
+                        //
+                        // **This refusal is load-bearing, not caution**: it was measured
+                        // on an accepting build of the tree that added it (this guard
+                        // disabled and nothing else changed). `println!("{} {}",
+                        // v[0].name, v[0].n)` over a one-element `Vec<S>` printed
+                        // `elem 5`, then exited **134** with `free(): double free
+                        // detected in tcache 2`, and valgrind named the invalid free in
+                        // the element's glue of a 4-byte block `main` had already freed —
+                        // the formatter's copy released the text and the vector's glue
+                        // released it again. Lifting it needs a formatter path that
+                        // reads the field where it lies (a place walk from the element's
+                        // address), never a wider guard here.
                         if self.format_arg_span == Some(span) {
                             if let Some(sequence) = indexed_sequence {
                                 refusal(
