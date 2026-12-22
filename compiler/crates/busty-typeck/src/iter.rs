@@ -111,7 +111,7 @@ enum Source {
     /// the adapters above it are the same ones a sequence's are, and the walk is a
     /// cursor — but the cursor's `next` is the trait's **declared** method, not an
     /// impl's, because nothing here has a concrete type to resolve one from.
-    Projection { value: TExpr, elem: ElemTy },
+    Projection { value: TExpr, elem: ElemTy, trait_def: DefId, slot: u32, method: Box<busty_resolve::TraitMethod> },
 }
 
 impl Source {
@@ -984,7 +984,18 @@ impl<'a> Checker<'a> {
                     }
                     let Some(item) = self.declared_item_of(self_ty) else { return Ok(None) };
                     let Some(elem) = ElemTy::of(self.store, item) else { return Ok(None) };
-                    let source = Source::Projection { value: receiver.clone(), elem };
+                    // The method the call reached on this projection — `next` for a
+                    // consumer, `for_each`/`fold` for one that takes a closure — is a
+                    // row of `Iterator`'s **declaration**, and that is what the walk
+                    // steps because nothing here has a concrete type to resolve an
+                    // impl from.
+                    let Some(iterator) = self.res.prelude_trait_def(&mut *self.store, "Iterator") else { return Ok(None) };
+                    let busty_resolve::NearestDeclared::One(trait_def, slot, method) =
+                        self.res.nearest_declared_method(&[iterator], name)
+                    else {
+                        return Ok(None);
+                    };
+                    let source = Source::Projection { value: receiver.clone(), elem, trait_def, slot, method: Box::new(method) };
                     let item = self.item_of(&source, span)?;
                     Chain { source, item, steps: Vec::new(), prelude: Vec::new(), bound: None }
                 }
@@ -4246,13 +4257,36 @@ match name.as_str() {
             // resolve one from — which is a carried call this format does not write
             // yet. Refused by name rather than lowered to a call this build would
             // have to guess the target of.
-            Input::Source(Source::Projection { .. }) => {
-                refusal(
-                    self.diags,
-                    span,
-                    "a chain over an associated type, whose `next` is only a trait's declared method and not one this build can call",
-                );
-                return Err(());
+            // A projection's walk steps the **trait's declared** `next`: there is no
+            // `def` to resolve one from, so the step is a `BoundCall` and the
+            // instantiation the body is finally compiled at is what names the impl.
+            // Which `next` this is depends on the adapter above — `for_each` takes
+            // one, `count` none — so the step is the method the call reached.
+            Input::Source(Source::Projection { value, elem, trait_def, slot, method }) => {
+                let it = self.mint(value.ty, true, span);
+                out.push(TStmt::Let { local: it, init: Some(value.clone()) });
+                let option = self.option_of_element(*elem);
+                let declared = FnSig { unsafety: false, params: method.params.clone(), ret: method.ret };
+                let sig = self.store.intern_fn_ptr(declared);
+                let recv = read(it, value.ty, span);
+                let step = TStmt::LetPat {
+                    pattern: TPat::OptionSome { local: var, by_ref: false, binds: true },
+                    init: TExpr {
+                        ty: option,
+                        span,
+                        kind: TExprKind::BoundCall {
+                            receiver: Box::new(recv),
+                            trait_def: *trait_def,
+                            slot: *slot,
+                            sig,
+                            args: Vec::new(),
+                        },
+                    },
+                    otherwise: Some(diverging(TExprKind::Break { label: None }, span)),
+                };
+                let mut stmts = vec![step];
+                stmts.extend(block.stmts);
+                TExprKind::Loop { label: None, body: TBlock { stmts, tail: block.tail, ty: Ty::Unit, diverges: false } }
             }
             Input::Source(Source::Cursor { value, def, .. }) => {
                 let it = self.mint(value.ty, true, span);
