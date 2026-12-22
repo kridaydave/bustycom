@@ -61,21 +61,25 @@ fn local_at(body: &CarriedBody, at: u32) -> Option<u32> {
 }
 
 /// The type as the image spells it, from the store's own type table.
-fn spell(ty: Ty, name: &impl Fn(DefId) -> Option<String>, store: &Store) -> Option<busty_meta::MetaTy> {
+fn spell(ty: Ty, name: &dyn Fn(DefId) -> Option<String>, store: &Store) -> Option<busty_meta::MetaTy> {
     crate::pipeline::ty_to_meta_public(ty, name, store)
 }
 
-/// The same, for a local whose pointee the image cannot name: a reference to a
-/// private type is a **pointer**, and a pointer's representation is its own, so the
-/// body can carry it by the layout of what it points at.
+/// The last answer, for a local whose pointee has **no name at all** to give it: a
+/// reference to such a type is a **pointer**, and a pointer's representation is its
+/// own, so the body can carry it by the layout of what it points at.
 ///
-/// `TokenStream::extend` is the shape: its second local is `&mut <private struct>`
-/// inside `fallback`, and `ty_to_meta` answers `None` for a private ADT, so the whole
-/// body was withheld before a single op was encoded. Spelling it as `*mut
-/// opaque:<size>/<align>` keeps the rule that nothing unnameable reaches a
-/// dependent — it never learns the type, only that eight bytes point at a value of
-/// that layout — and it is *not* a whole local of opaque type, so the frame does not
-/// own the pointee and `may_own` is untouched.
+/// This was the only spelling a private pointee had, and it is kept as the fallback
+/// rather than the first answer for the reason a name beats a layout: a dependent
+/// that reads `*mut opaque:<size>/<align>` learns eight bytes and nothing else, so
+/// there is no type to key a method table by and nothing to call on the value. A
+/// type behind a private *module* has a name the image can publish and no source can
+/// write (`{imp}::TokenStream`), and that is what [`Encoding::spell`] answers before
+/// this. What is left here is a def with no module chain at all.
+///
+/// It also keeps the rule that nothing unnameable reaches a dependent, and it is
+/// *not* a whole local of opaque type, so the frame does not own the pointee and
+/// `may_own` is untouched.
 fn spell_reference(ty: Ty, store: &Store, res: &busty_resolve::Resolution) -> Option<busty_meta::MetaTy> {
     let (mutable, pointee) = match ty {
         Ty::Ref { def, mutable } => (mutable, Ty::Adt(def)),
@@ -101,11 +105,34 @@ struct Encoding<'a, N: Fn(DefId) -> Option<String>> {
     /// Old local index to the index it keeps, `None` for one that is folded away.
     remap: &'a [Option<u32>],
     name: &'a N,
+    /// The same question for a *type*, which may also answer with a path whose
+    /// private segments are `{name}`: a struct behind a private module still has
+    /// to be dispatched on, and braces make the identity publishable and
+    /// unnameable at once.
+    type_name: &'a dyn Fn(DefId) -> Option<String>,
     store: &'a Store,
     res: &'a busty_resolve::Resolution,
 }
 
 impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
+    /// One type as the body spells it. Three answers, in this order and never in
+    /// place of one another: the path this crate publishes (`Outer`, `dep::Tag`);
+    /// a path whose private segments are `{name}`, which is how a type behind a
+    /// private module crosses; and, only when there is no name to give it at all,
+    /// the *layout* of a pointee as `*mut opaque:<size>/<align>`.
+    ///
+    /// The two named arms come first because identity is what a body needs — a
+    /// method table is keyed by it, and `opaque` folds two distinct types of one
+    /// layout into one key — and because a reference to a *named* pointee resolves
+    /// to a type, where the layout spelling resolves to a placeholder whose fields
+    /// nothing can see. Every body that carried before the braced arm existed
+    /// spelled its types by the first, so its bytes are unchanged.
+    fn spell(&self, ty: Ty) -> Option<busty_meta::MetaTy> {
+        spell(ty, self.name, self.store)
+            .or_else(|| spell(ty, self.type_name, self.store))
+            .or_else(|| spell_reference(ty, self.store, self.res))
+    }
+
     /// The index a statement's operand names after the folded locals are removed.
     fn at(&self, local: u32) -> Result<u32, String> {
         self.remap
@@ -275,7 +302,7 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             // resolves the same kind and never re-runs the precedence rule that put
             // an inherent method ahead of a trait's.
             if let Some(row) = ctx.res.method_by_def(template) {
-                let Some(self_ty) = spell(row.self_ty, ctx.name, ctx.store) else {
+                let Some(self_ty) = ctx.spell(row.self_ty) else {
                     return Err(format!("a call to a method of `{}`, a type this image cannot spell", row.self_ty.name()));
                 };
                 let Some(Operand::Copy(receiver)) = args.first() else {
@@ -287,7 +314,7 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 };
                 let mut type_args = Vec::with_capacity(typed.len());
                 for ty in typed {
-                    let Some(spelled) = spell(*ty, ctx.name, ctx.store) else {
+                    let Some(spelled) = ctx.spell(*ty) else {
                         return Err(format!("a method's type argument `{}` that the image cannot spell", ty.name()));
                     };
                     type_args.push(spelled);
@@ -326,7 +353,7 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             };
             let mut type_args = Vec::with_capacity(typed.len());
             for ty in typed {
-                let Some(spelled) = spell(*ty, ctx.name, ctx.store) else {
+                let Some(spelled) = ctx.spell(*ty) else {
                     return Err(format!("a call's type argument `{}` that the image cannot spell", ty.name()));
                 };
                 type_args.push(spelled);
@@ -340,7 +367,7 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
         // `dest = <constant>`: a literal the body binds, spelled with its type so a
         // reader cannot default it.
         Rvalue::Use(Operand::Int(value, ty)) => {
-            let Some(spelled) = spell(*ty, ctx.name, ctx.store) else {
+            let Some(spelled) = ctx.spell(*ty) else {
                 return Err(format!("a constant of type `{}` that the image cannot spell", ty.name()));
             };
             Ok(Some(busty_meta::BodyOp::Const { to: ctx.at(to.0)?, value: *value, ty: spelled }))
@@ -397,7 +424,7 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             else {
                 return Err("a bound call through a trait this image has no path for".to_owned());
             };
-            let Some(spelled) = spell(*self_ty, ctx.name, ctx.store) else {
+            let Some(spelled) = ctx.spell(*self_ty) else {
                 return Err(format!(
                     "a bound call dispatched at a type this image cannot spell (`{}`)",
                     self_ty.name()
@@ -473,7 +500,7 @@ fn carried_operand<N: Fn(DefId) -> Option<String>>(
     match operand {
         Operand::Copy(local) => Ok(busty_meta::MetaOperand::Local(ctx.at(local.0)?)),
         Operand::Int(value, ty) => {
-            let Some(spelled) = spell(*ty, ctx.name, ctx.store) else {
+            let Some(spelled) = ctx.spell(*ty) else {
                 return Err(format!("an operand of type `{}` that the image cannot spell", ty.name()));
             };
             Ok(busty_meta::MetaOperand::Int { value: *value, ty: spelled })
@@ -595,6 +622,7 @@ pub fn encode_body(
     mir: &busty_mir::MirBody,
     path: &str,
     name: &impl Fn(DefId) -> Option<String>,
+    type_name: &dyn Fn(DefId) -> Option<String>,
     store: &Store,
     res: &busty_resolve::Resolution,
 ) -> Result<CarriedBody, String> {
@@ -619,12 +647,13 @@ pub fn encode_body(
             }
         }
     }
+    let ctx = Encoding { folded: &folded, remap: &remap, name, type_name, store, res };
     let mut locals = Vec::with_capacity(kept as usize);
     for (at, ty) in mir.locals.iter().enumerate() {
         if remap[at].is_none() {
             continue;
         }
-        let Some(spelled) = spell(*ty, name, store).or_else(|| spell_reference(*ty, store, res)) else {
+        let Some(spelled) = ctx.spell(*ty) else {
             return Err(format!(
                 "a local whose type the image cannot spell (`{}`: a tuple, a `Box`, an associated type, a reference to a parameter or a type only the library can name)",
                 ty.name()
@@ -632,13 +661,12 @@ pub fn encode_body(
         };
         locals.push(spelled);
     }
-    let Some(ret) = spell(mir.ret, name, store) else {
+    let Some(ret) = ctx.spell(mir.ret) else {
         return Err("a return type the image cannot spell".to_owned());
     };
     if mir.blocks.is_empty() {
         return Err("a body with no blocks".to_owned());
     }
-    let ctx = Encoding { folded: &folded, remap: &remap, name, store, res };
     // Every literal the body names has to be one a panic needs — a message or a
     // place — because a literal table entry nothing points at is a value the
     // dependent would have to reconstruct.
@@ -669,7 +697,7 @@ pub fn encode_body(
                 // `return 7`: the value is a constant, and it keeps its type for the
                 // reason a call's argument does — the reader must not default it.
                 Operand::Int(value, ty) => {
-                    let Some(spelled) = spell(*ty, ctx.name, ctx.store) else {
+                    let Some(spelled) = ctx.spell(*ty) else {
                         return Err(format!("a return of a constant of type `{}` that the image cannot spell", ty.name()));
                     };
                     busty_meta::BodyTerm::Return(Some(busty_meta::BodyOp::Const { to: 0, value: *value, ty: spelled }))
