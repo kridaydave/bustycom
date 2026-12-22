@@ -97,14 +97,12 @@ pub fn emit(
             let (slot, bytes) = match sized_llvm(item, value_ty) {
                 Some((text, align)) => {
                     let slot = temps.slot(&item.llvm(value_ty));
-                    ir.push_str(&format!("  store {text} {value}, ptr %{slot}, align {align}\n"));
+                    { crate::text::w(format_args!("  store {} {}, ptr %{}, align {}\n", text, value, slot, align), ir); };
                     (format!("%{slot}"), size_of(item, value_ty))
                 }
                 None => ("null".to_owned(), 0),
             };
-            ir.push_str(&format!(
-                "  call void @busty_list_{op}(ptr noundef {this}, ptr noundef {slot}, i64 noundef {bytes})\n"
-            ));
+            { crate::text::w(format_args!("  call void @busty_list_{}(ptr noundef {}, ptr noundef {}, i64 noundef {})\n", op, this, slot, bytes), ir); };
             Ok(())
         }
         // Each method that is declared and not lowered names itself, so a program
@@ -128,9 +126,9 @@ pub fn emit(
             // walk, and a `LinkedList` is three words because rustc's is.
             let at = temps.next();
             let len = temps.next();
-            ir.push_str(&format!("  %{at} = getelementptr i8, ptr {this}, i64 16\n"));
-            ir.push_str(&format!("  %{len} = load i64, ptr %{at}, align 8\n"));
-            ir.push_str(&format!("  store i64 %{len}, ptr %l{}\n", dest.0));
+            { crate::text::w(format_args!("  %{} = getelementptr i8, ptr {}, i64 16\n", at, this), ir); };
+            { crate::text::w(format_args!("  %{} = load i64, ptr %{}, align 8\n", len, at), ir); };
+            { crate::text::w(format_args!("  store i64 %{}, ptr %l{}\n", len, dest.0), ir); };
             Ok(())
         }
         other => Err(format!(
@@ -167,26 +165,24 @@ pub fn emit_drain(
     // `busty_list_clear` call is the whole drain. Every other admitted element is a
     // struct or an enum, and its destructor is its glue.
     if matches!(elem, Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_)) {
-        ir.push_str(&format!("  call void @busty_list_clear(ptr noundef {list}, i64 noundef {size})\n"));
+        { crate::text::w(format_args!("  call void @busty_list_clear(ptr noundef {}, i64 noundef {})\n", list, size), ir); };
         return Ok(());
     }
     let slot = temps.slot(&item.llvm(elem));
     let again = temps.label();
     let take = temps.label();
     let done = temps.label();
-    ir.push_str(&format!("  br label %{again}\n"));
-    ir.push_str(&format!("{again}:\n"));
+    { crate::text::w(format_args!("  br label %{}\n", again), ir); };
+    { crate::text::w(format_args!("{}:\n", again), ir); };
     let had = temps.next();
-    ir.push_str(&format!(
-        "  %{had} = call i32 @busty_list_pop_front(ptr noundef {list}, ptr noundef %{slot}, i64 noundef {size})\n"
-    ));
+    { crate::text::w(format_args!("  %{} = call i32 @busty_list_pop_front(ptr noundef {}, ptr noundef %{}, i64 noundef {})\n", had, list, slot, size), ir); };
     let more = temps.next();
-    ir.push_str(&format!("  %{more} = icmp ne i32 %{had}, 0\n"));
-    ir.push_str(&format!("  br i1 %{more}, label %{take}, label %{done}\n"));
-    ir.push_str(&format!("{take}:\n"));
+    { crate::text::w(format_args!("  %{} = icmp ne i32 %{}, 0\n", more, had), ir); };
+    { crate::text::w(format_args!("  br i1 %{}, label %{}, label %{}\n", more, take, done), ir); };
+    { crate::text::w(format_args!("{}:\n", take), ir); };
     emit_release_value(item, elem, &format!("%{slot}"), temps, ir, glues)?;
-    ir.push_str(&format!("  br label %{again}\n"));
-    ir.push_str(&format!("{done}:\n"));
+    { crate::text::w(format_args!("  br label %{}\n", again), ir); };
+    { crate::text::w(format_args!("{}:\n", done), ir); };
     Ok(())
 }
 
@@ -215,8 +211,8 @@ fn emit_release_value(
         // nothing, which is true of its glue and not of its buffer.
         Ty::String => {
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = load ptr, ptr {address}\n"));
-            ir.push_str(&format!("  call void @free(ptr noundef %{data})\n"));
+            { crate::text::w(format_args!("  %{} = load ptr, ptr {}\n", data, address), ir); };
+            { crate::text::w(format_args!("  call void @free(ptr noundef %{})\n", data), ir); };
             Ok(())
         }
         Ty::Vec { elem } => crate::emit_vec_release(item, elem, address, None, temps, ir, glues),
@@ -249,18 +245,15 @@ pub fn emit_pop(
     // is what says whether the value is there, and no branch reads a payload beside
     // a false tag.
     let payload = temps.slot(&item.llvm(elem));
-    ir.push_str(&format!("  store {} zeroinitializer, ptr %{payload}\n", item.llvm(elem)));
+    { crate::text::w(format_args!("  store {} zeroinitializer, ptr %{}\n", item.llvm(elem), payload), ir); };
     let op = match from_front {
         true => "pop_front",
         false => "pop_back",
     };
     let status = temps.next();
-    ir.push_str(&format!(
-        "  %{status} = call i32 @busty_list_{op}(ptr noundef {this}, ptr noundef %{payload}, i64 noundef {})\n",
-        size_of(item, elem)
-    ));
+    { crate::text::w(format_args!("  %{} = call i32 @busty_list_{}(ptr noundef {}, ptr noundef %{}, i64 noundef {})\n", status, op, this, payload, size_of(item, elem)), ir); };
     let loaded = temps.next();
-    ir.push_str(&format!("  %{loaded} = load {}, ptr %{payload}\n", item.llvm(elem)));
+    { crate::text::w(format_args!("  %{} = load {}, ptr %{}\n", loaded, item.llvm(elem), payload), ir); };
     store_option_value(item, dest, dest_ty, elem, &format!("%{status}"), &format!("%{loaded}"), temps, ir);
     Ok(())
 }
@@ -279,18 +272,15 @@ pub fn emit_step(
 ) -> Result<(), String> {
     let elem = pointee_ty(item, dest_ty)?;
     let held = temps.next();
-    ir.push_str(&format!("  %{held} = load i64, ptr %l{}\n", cursor.0));
+    { crate::text::w(format_args!("  %{} = load i64, ptr %l{}\n", held, cursor.0), ir); };
     let node = temps.next();
-    ir.push_str(&format!("  %{node} = inttoptr i64 %{held} to ptr\n"));
-    ir.push_str(&format!("  store ptr %{node}, ptr %l{}\n", dest.0));
+    { crate::text::w(format_args!("  %{} = inttoptr i64 %{} to ptr\n", node, held), ir); };
+    { crate::text::w(format_args!("  store ptr %{}, ptr %l{}\n", node, dest.0), ir); };
     let next = temps.next();
-    ir.push_str(&format!(
-        "  %{next} = call ptr @busty_list_next(ptr noundef %{node}, i64 noundef {})\n",
-        size_of(item, elem)
-    ));
+    { crate::text::w(format_args!("  %{} = call ptr @busty_list_next(ptr noundef %{}, i64 noundef {})\n", next, node, size_of(item, elem)), ir); };
     let moved = temps.next();
-    ir.push_str(&format!("  %{moved} = ptrtoint ptr %{next} to i64\n"));
-    ir.push_str(&format!("  store i64 %{moved}, ptr %l{}\n", cursor.0));
+    { crate::text::w(format_args!("  %{} = ptrtoint ptr %{} to i64\n", moved, next), ir); };
+    { crate::text::w(format_args!("  store i64 %{}, ptr %l{}\n", moved, cursor.0), ir); };
     Ok(())
 }
 

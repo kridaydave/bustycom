@@ -134,7 +134,7 @@ fn block_of(
 ) -> Result<String, String> {
     let adt_ty = item.llvm(ty);
     let block = temps.next();
-    ir.push_str(&format!("  %{block} = extractvalue {adt_ty} {value}, 0\n"));
+    { crate::text::w(format_args!("  %{} = extractvalue {} {}, 0\n", block, adt_ty, value), ir); };
     Ok(block)
 }
 
@@ -148,7 +148,7 @@ fn address_of(
 ) -> Result<(String, Ty), String> {
     let (value, ty) = value_of(item, operand, temps, ir)?;
     let slot = temps.slot(&item.llvm(ty));
-    ir.push_str(&format!("  store {} {value}, ptr %{slot}, align {}\n", item.llvm(ty), align_of(item, ty)));
+    { crate::text::w(format_args!("  store {} {}, ptr %{}, align {}\n", item.llvm(ty), value, slot, align_of(item, ty)), ir); };
     Ok((format!("%{slot}"), ty))
 }
 
@@ -166,7 +166,7 @@ fn key_address(
         Ty::PrimRef { .. } | Ty::Ref { .. } => Ok(value),
         _ => {
             let slot = temps.slot(&item.llvm(ty));
-            ir.push_str(&format!("  store {} {value}, ptr %{slot}, align {}\n", item.llvm(ty), align_of(item, ty)));
+            { crate::text::w(format_args!("  store {} {}, ptr %{}, align {}\n", item.llvm(ty), value, slot, align_of(item, ty)), ir); };
             Ok(format!("%{slot}"))
         }
     }
@@ -185,9 +185,9 @@ pub(crate) fn block_of_place(
 ) -> Result<(String, Ty), String> {
     let (pointer, ty) = crate::place_address(item, place, temps, ir)?;
     let value = temps.next();
-    ir.push_str(&format!("  %{value} = load {}, ptr {pointer}\n", item.llvm(ty)));
+    { crate::text::w(format_args!("  %{} = load {}, ptr {}\n", value, item.llvm(ty), pointer), ir); };
     let block = temps.next();
-    ir.push_str(&format!("  %{block} = extractvalue {} %{value}, 0\n", item.llvm(ty)));
+    { crate::text::w(format_args!("  %{} = extractvalue {} %{}, 0\n", block, item.llvm(ty), value), ir); };
     Ok((block, ty))
 }
 
@@ -246,7 +246,7 @@ pub fn emit(
     let (ksize, kind) = key_shape(item, key_ty)?;
     let vsize = size_of(item, value_ty) as u64;
     let store_result = |ir: &mut String, ty: &str, value: &str| {
-        ir.push_str(&format!("  store {ty} {value}, ptr %l{}\n", dest.0));
+        { crate::text::w(format_args!("  store {} {}, ptr %l{}\n", ty, value, dest.0), ir); };
     };
     match intrinsic {
         Intrinsic::BTreeNew => {
@@ -265,16 +265,12 @@ pub fn emit(
                 _ => None,
             };
             match comparator {
-                Some(name) => ir.push_str(&format!(
-                    "  %{block} = call ptr @busty_btree_new_with_cmp(i64 {ksize}, i64 {vsize}, i64 {kind}, i64 {owned}, {name})\n"
-                )),
-                None => ir.push_str(&format!(
-                    "  %{block} = call ptr @busty_btree_new(i64 {ksize}, i64 {vsize}, i64 {kind}, i64 {owned})\n"
-                )),
+                Some(name) => { crate::text::w(format_args!("  %{} = call ptr @busty_btree_new_with_cmp(i64 {}, i64 {}, i64 {}, i64 {}, {})\n", block, ksize, vsize, kind, owned, name), ir); },
+                None => { crate::text::w(format_args!("  %{} = call ptr @busty_btree_new(i64 {}, i64 {}, i64 {}, i64 {})\n", block, ksize, vsize, kind, owned), ir); },
             }
             let adt_ty = item.llvm(dest_ty);
             let value = temps.next();
-            ir.push_str(&format!("  %{value} = insertvalue {adt_ty} undef, ptr %{block}, 0\n"));
+            { crate::text::w(format_args!("  %{} = insertvalue {} undef, ptr %{}, 0\n", value, adt_ty, block), ir); };
             store_result(ir, &adt_ty, &format!("%{value}"));
         }
         Intrinsic::BTreeInsert => {
@@ -282,13 +278,11 @@ pub fn emit(
             let (value_addr, _) = address_of(item, &args[1], temps, ir)?;
             let old = temps.slot(&item.llvm(value_ty));
             let replaced = temps.next();
-            ir.push_str(&format!(
-                "  %{replaced} = call i32 @busty_btree_insert(ptr noundef %{block}, ptr noundef {key_addr}, ptr noundef {value_addr}, ptr noundef %{old})\n"
-            ));
+            { crate::text::w(format_args!("  %{} = call i32 @busty_btree_insert(ptr noundef %{}, ptr noundef {}, ptr noundef {}, ptr noundef %{})\n", replaced, block, key_addr, value_addr, old), ir); };
             // The answer is `Option<V>`: the tag is the runtime's 1, the
             // payload the replaced value the runtime wrote out.
             let old_value = temps.next();
-            ir.push_str(&format!("  %{old_value} = load {}, ptr %{old}\n", item.llvm(value_ty)));
+            { crate::text::w(format_args!("  %{} = load {}, ptr %{}\n", old_value, item.llvm(value_ty), old), ir); };
             store_option_value(
                 item,
                 dest,
@@ -303,7 +297,7 @@ pub fn emit(
         Intrinsic::BTreeGet => {
             let key_addr = key_address(item, &args[0], temps, ir)?;
             let at = temps.next();
-            ir.push_str(&format!("  %{at} = call ptr @busty_btree_get(ptr noundef %{block}, ptr noundef {key_addr})\n"));
+            { crate::text::w(format_args!("  %{} = call ptr @busty_btree_get(ptr noundef %{}, ptr noundef {})\n", at, block, key_addr), ir); };
             // `Option<&V>` is the reference: the runtime's null answer *is* `None`,
             // and a hit is the address it wrote.
             let dest_ty_text = item.llvm(dest_ty);
@@ -312,20 +306,18 @@ pub fn emit(
         Intrinsic::BTreeContains => {
             let key_addr = key_address(item, &args[0], temps, ir)?;
             let hit = temps.next();
-            ir.push_str(&format!("  %{hit} = call i32 @busty_btree_contains(ptr noundef %{block}, ptr noundef {key_addr})\n"));
+            { crate::text::w(format_args!("  %{} = call i32 @busty_btree_contains(ptr noundef %{}, ptr noundef {})\n", hit, block, key_addr), ir); };
             let present = temps.next();
-            ir.push_str(&format!("  %{present} = icmp ne i32 %{hit}, 0\n"));
+            { crate::text::w(format_args!("  %{} = icmp ne i32 %{}, 0\n", present, hit), ir); };
             store_result(ir, "i1", &format!("%{present}"));
         }
         Intrinsic::BTreeRemove => {
             let key_addr = key_address(item, &args[0], temps, ir)?;
             let old = temps.slot(&item.llvm(value_ty));
             let taken = temps.next();
-            ir.push_str(&format!(
-                "  %{taken} = call i32 @busty_btree_remove(ptr noundef %{block}, ptr noundef {key_addr}, ptr noundef %{old})\n"
-            ));
+            { crate::text::w(format_args!("  %{} = call i32 @busty_btree_remove(ptr noundef %{}, ptr noundef {}, ptr noundef %{})\n", taken, block, key_addr, old), ir); };
             let old_value = temps.next();
-            ir.push_str(&format!("  %{old_value} = load {}, ptr %{old}\n", item.llvm(value_ty)));
+            { crate::text::w(format_args!("  %{} = load {}, ptr %{}\n", old_value, item.llvm(value_ty), old), ir); };
             store_option_value(
                 item,
                 dest,
@@ -339,7 +331,7 @@ pub fn emit(
         }
         Intrinsic::BTreeLen => {
             let len = temps.next();
-            ir.push_str(&format!("  %{len} = call i64 @busty_btree_len(ptr noundef %{block})\n"));
+            { crate::text::w(format_args!("  %{} = call i64 @busty_btree_len(ptr noundef %{})\n", len, block), ir); };
             store_result(ir, "i64", &format!("%{len}"));
         }
         // A set's three operations are the map's with no value: `insert`
@@ -349,47 +341,43 @@ pub fn emit(
         Intrinsic::BTreeSetInsert => {
             let key_addr = key_address(item, &args[0], temps, ir)?;
             let present = temps.next();
-            ir.push_str(&format!(
-                "  %{present} = call i32 @busty_btree_insert(ptr noundef %{block}, ptr noundef {key_addr}, ptr noundef {key_addr}, ptr null)\n"
-            ));
+            { crate::text::w(format_args!("  %{} = call i32 @busty_btree_insert(ptr noundef %{}, ptr noundef {}, ptr noundef {}, ptr null)\n", present, block, key_addr, key_addr), ir); };
             let fresh = temps.next();
-            ir.push_str(&format!("  %{fresh} = icmp eq i32 %{present}, 0\n"));
+            { crate::text::w(format_args!("  %{} = icmp eq i32 %{}, 0\n", fresh, present), ir); };
             store_result(ir, "i1", &format!("%{fresh}"));
         }
         Intrinsic::BTreeSetContains => {
             let key_addr = key_address(item, &args[0], temps, ir)?;
             let hit = temps.next();
-            ir.push_str(&format!("  %{hit} = call i32 @busty_btree_contains(ptr noundef %{block}, ptr noundef {key_addr})\n"));
+            { crate::text::w(format_args!("  %{} = call i32 @busty_btree_contains(ptr noundef %{}, ptr noundef {})\n", hit, block, key_addr), ir); };
             let present = temps.next();
-            ir.push_str(&format!("  %{present} = icmp ne i32 %{hit}, 0\n"));
+            { crate::text::w(format_args!("  %{} = icmp ne i32 %{}, 0\n", present, hit), ir); };
             store_result(ir, "i1", &format!("%{present}"));
         }
         Intrinsic::BTreeSetRemove => {
             let key_addr = key_address(item, &args[0], temps, ir)?;
             let taken = temps.next();
-            ir.push_str(&format!(
-                "  %{taken} = call i32 @busty_btree_remove(ptr noundef %{block}, ptr noundef {key_addr}, ptr null)\n"
-            ));
+            { crate::text::w(format_args!("  %{} = call i32 @busty_btree_remove(ptr noundef %{}, ptr noundef {}, ptr null)\n", taken, block, key_addr), ir); };
             let present = temps.next();
-            ir.push_str(&format!("  %{present} = icmp ne i32 %{taken}, 0\n"));
+            { crate::text::w(format_args!("  %{} = icmp ne i32 %{}, 0\n", present, taken), ir); };
             store_result(ir, "i1", &format!("%{present}"));
         }
         Intrinsic::BTreeClear => {
             // `clear` is a drop, and the table gives back the keys it owned.
-            ir.push_str(&format!("  call void @busty_btree_clear(ptr noundef %{block})\n"));
+            { crate::text::w(format_args!("  call void @busty_btree_clear(ptr noundef %{})\n", block), ir); };
         }
         // `key` is the bound's key by value, and `after` is 1 for the exclusive
         // end (`a..b`) and 0 for the inclusive one (`a..=b`) of an upper bound;
         // a lower bound always passes 0.
         Intrinsic::BTreeReleaseBound => {
             let key_addr = key_address(item, &args[1], temps, ir)?;
-            ir.push_str(&format!("  call void @busty_btree_release_bound(ptr noundef %{block}, ptr noundef {key_addr})\n"));
+            { crate::text::w(format_args!("  call void @busty_btree_release_bound(ptr noundef %{}, ptr noundef {})\n", block, key_addr), ir); };
         }
         Intrinsic::BTreeBound => {
             let key_addr = key_address(item, &args[1], temps, ir)?;
             let (after, _) = value_of(item, &args[2], temps, ir)?;
             let at = temps.next();
-            ir.push_str(&format!("  %{at} = call i64 @busty_btree_bound(ptr noundef %{block}, ptr noundef {key_addr}, i64 {after})\n"));
+            { crate::text::w(format_args!("  %{} = call i64 @busty_btree_bound(ptr noundef %{}, ptr noundef {}, i64 {})\n", at, block, key_addr, after), ir); };
             store_result(ir, "i64", &format!("%{at}"));
         }
         Intrinsic::BTreeKeyAt | Intrinsic::BTreeValAt => {
@@ -400,7 +388,7 @@ pub fn emit(
                 "busty_btree_val_at"
             };
             let at = temps.next();
-            ir.push_str(&format!("  %{at} = call ptr @{symbol}(ptr noundef %{block}, i64 {index})\n"));
+            { crate::text::w(format_args!("  %{} = call ptr @{}(ptr noundef %{}, i64 {})\n", at, symbol, block, index), ir); };
             // The loop binds a reference: the address the runtime answers is
             // the borrow itself for a scalar key or value, and a loaded
             // value for a text key — the loop's binding type says which. A
@@ -413,7 +401,7 @@ pub fn emit(
                 Ty::Str => {
                     let base = if through_pointer {
                         let pointed = temps.next();
-                        ir.push_str(&format!("  %{pointed} = load ptr, ptr %{at}\n"));
+                        { crate::text::w(format_args!("  %{} = load ptr, ptr %{}\n", pointed, at), ir); };
                         pointed
                     } else {
                         at
@@ -453,9 +441,7 @@ pub fn emit(
                 other => item.llvm(other),
             };
             let slot = temps.slot(&slot_ty);
-            ir.push_str(&format!(
-                "  call void @busty_btree_take_key(ptr noundef %{block}, i64 {index}, ptr noundef %{slot})\n"
-            ));
+            { crate::text::w(format_args!("  call void @busty_btree_take_key(ptr noundef %{}, i64 {}, ptr noundef %{})\n", block, index, slot), ir); };
             match dest_ty {
                 Ty::String => {
                     let raw = temps.next();
@@ -475,7 +461,7 @@ pub fn emit(
                 }
                 other => {
                     let loaded = temps.next();
-                    ir.push_str(&format!("  %{loaded} = load {}, ptr %{slot}\n", item.llvm(other)));
+                    { crate::text::w(format_args!("  %{} = load {}, ptr %{}\n", loaded, item.llvm(other), slot), ir); };
                     store_result(ir, &item.llvm(other), &format!("%{loaded}"));
                 }
             }
@@ -490,11 +476,9 @@ pub fn emit(
                 return Err(format!("a value taken out of a table at a width that is not the binding's"));
             }
             let slot = temps.slot(&item.llvm(dest_ty));
-            ir.push_str(&format!(
-                "  call void @busty_btree_take_val(ptr noundef %{block}, i64 {index}, ptr noundef %{slot})\n"
-            ));
+            { crate::text::w(format_args!("  call void @busty_btree_take_val(ptr noundef %{}, i64 {}, ptr noundef %{})\n", block, index, slot), ir); };
             let loaded = temps.next();
-            ir.push_str(&format!("  %{loaded} = load {}, ptr %{slot}\n", item.llvm(dest_ty)));
+            { crate::text::w(format_args!("  %{} = load {}, ptr %{}\n", loaded, item.llvm(dest_ty), slot), ir); };
             store_result(ir, &item.llvm(dest_ty), &format!("%{loaded}"));
         }
         _ => return Err(format!("{intrinsic:?}, which is not a `BTreeMap` operation")),
