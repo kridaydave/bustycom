@@ -7136,14 +7136,23 @@ impl<'a> Checker<'a> {
     fn representative(&self, ty: Ty) -> Ty {
         match ty {
             Ty::IntVar(i) | Ty::FloatVar(i) => match self.vars.get(i as usize).and_then(|cell| cell.bound) {
-                Some(bound) => self.representative(bound),
+                Some(bound) => match self.variable_chain(ty) {
+                    Some(_) => self.representative(bound),
+                    // The chain leads back into itself: the variable as it stands
+                    // is the answer, unsettled, and every reader here refuses an
+                    // unsettled variable by name rather than reading it as a layout.
+                    None => ty,
+                },
                 None => ty,
             },
             // A closure body shares the enclosing body's variable space, so a
             // variable created inside it can outlive the frame that reads it: an
             // index past this frame's list is one this frame did not create.
             Ty::GenVar(i) => match self.generic.get(i as usize).and_then(|(bound, _)| *bound) {
-                Some(bound) => self.representative(bound),
+                Some(bound) => match self.variable_chain(ty) {
+                    Some(_) => self.representative(bound),
+                    None => ty,
+                },
                 None => ty,
             },
             // A sequence an adaptor type named *is* the vector a chain
@@ -7202,6 +7211,40 @@ impl<'a> Checker<'a> {
             },
             other => other,
         }
+    }
+
+    /// The end of the chain a variable stands for, or `None` when the chain leads
+    /// back to a type it has already passed. Two frames can bind each other's
+    /// variable — an `impl<T> Trait for &T` whose method answers `&T` keeps an open
+    /// `&{type parameter}` alive for a second frame to bind — and following that is
+    /// an infinite walk that ends at the compiler's own stack. Brent's rule keeps
+    /// the earlier position without a list to hold it, so the check is constant in
+    /// space and never longer than twice the chain; a chain with no cycle answers
+    /// `Some` at the type it ends on, which is the walk `representative` already
+    /// makes.
+    fn variable_chain(&self, ty: Ty) -> Option<Ty> {
+        let step = |ty: Ty| -> Option<Ty> {
+            match ty {
+                Ty::IntVar(i) | Ty::FloatVar(i) => self.vars.get(i as usize).and_then(|cell| cell.bound),
+                Ty::GenVar(i) => self.generic.get(i as usize).and_then(|(bound, _)| *bound),
+                _ => None,
+            }
+        };
+        let mut tortoise = ty;
+        let mut power = 1usize;
+        let mut lam = 1usize;
+        let Some(mut cursor) = step(ty) else { return Some(ty) };
+        while cursor != tortoise {
+            if power == lam {
+                tortoise = cursor;
+                power *= 2;
+                lam = 0;
+            }
+            let Some(next) = step(cursor) else { return Some(cursor) };
+            cursor = next;
+            lam += 1;
+        }
+        None
     }
 
     /// The element a variable slot settled on, when the type alone can name it.
@@ -30908,6 +30951,17 @@ self.is_place(base)
                             return Ok(call);
                         }
                     }
+                    // The same run of the rule for text: a `Deref<Target = str>`
+                    // hands the walk the pair `&str` already is, so the methods a
+                    // `&str` answers directly are answered on the value the
+                    // dereference produced. Without it `rr.as_bytes()` on a `&&S`
+                    // stopped at "more than one wrapper deep" about a program with
+                    // one wrapper and two references.
+                    if args.is_empty() && type_args.is_empty() {
+                        if let Some(answered) = self.text_view_call(receiver_expr.clone(), name, span) {
+                            return Ok(answered);
+                        }
+                    }
                     // A smart pointer's word holds its value, so `len` and
                     // `is_empty` asked of the pointer are asked of that value: the
                     // read is the one `(*p).len()` already builds, and the pair is
@@ -31279,7 +31333,26 @@ self.is_place(base)
         // the shapes that already worked (`&T`, `&&T` off a place) keep the
         // path they had.
         let mut receiver_expr = receiver_expr;
-        if matches!(self.representative(receiver_expr.ty), Ty::RefTo { .. }) {
+        // Only a `&self` method, and only through a *second* reference: `&S` is a
+        // `Ty::Ref`, and the reference to it is a `Ty::RefTo` over the row that
+        // holds it (or a `Ty::PrimRef` over one, when the value inside is a number
+        // or a tuple). A single reference keeps the path it had, where the arm
+        // below hands the method the reference it was written as. A by-value
+        // method is not one of these either: reading the value out of the
+        // reference to hand it over is the move rustc refuses (`E0507`), and the
+        // arm below refuses it too while the receiver is still the reference it
+        // was written as — peeling first would make `r.take()` on an `r: &P` a copy
+        // of the referent instead. A `&mut self` one keeps the reference it was
+        // written as for the same reason: the dereference this would put in front
+        // of it is a read, and the place it names is no longer the mutable borrow
+        // the method asks for.
+        let shared = matches!(kind, busty_syntax::ReceiverKind::Ref);
+        if shared
+            && matches!(
+                self.representative(receiver_expr.ty),
+                Ty::RefTo { .. } | Ty::PrimRef { elem: ElemTy::RefTo(_), .. }
+            )
+        {
             let want = shape.params.first().copied().map(|self_ty| match self.representative(self_ty) {
                 Ty::Ref { def, .. } => Ty::Adt(def),
                 Ty::AppRef { app, .. } => Ty::App(app),
@@ -32386,15 +32459,38 @@ self.is_place(base)
         // instead of `2`, and the same shape over `Cow`'s inlined `deref` reaches
         // an unreachable block. `&*r` is the place rustc passes, and it is what the
         // loop below builds for every other receiver.
-        let receiver = match self.representative(receiver.ty) {
-            Ty::Ref { def, .. } if Ty::Adt(def) == base_ty => {
-                TExpr { ty: base_ty, span, kind: TExprKind::DerefRead { base: Box::new(receiver) } }
+        // The receiver the `deref` call is handed is the value the impl is written
+        // for, at the end of the reference chain the receiver was written with: a
+        // `&&S` reaches `S` through two dereferences, because rustc's autoderef
+        // does not stop at the first and neither does the walk that asked for this
+        // level. Every step is a read of a place, so the borrow the call forms still
+        // names the value rather than a copy of it. Handing the call the reference
+        // as written instead made `rr.get()` on a `&&W<String>` print an address's
+        // low word, and the same shape over a `Deref<Target = str>` had no MIR at
+        // all. The walk is only taken when it lands on `base_ty`: a chain that
+        // heads somewhere else is the receiver as written, which is what the one
+        // step this replaced did.
+        let want = self.representative(base_ty);
+        let mut steps = Vec::new();
+        let mut cursor = self.representative(receiver.ty);
+        while cursor != want && steps.len() < 16 {
+            let pointee = match cursor {
+                Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+                Ty::AppRef { app, .. } => Some(Ty::App(app)),
+                Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
+                Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
+                _ => None,
+            };
+            let Some(pointee) = pointee else { break };
+            steps.push(pointee);
+            cursor = self.representative(pointee);
+        }
+        let mut receiver = receiver;
+        if cursor == want {
+            for ty in steps {
+                receiver = TExpr { ty, span, kind: TExprKind::DerefRead { base: Box::new(receiver) } };
             }
-            Ty::AppRef { app, .. } if Ty::App(app) == base_ty => {
-                TExpr { ty: base_ty, span, kind: TExprKind::DerefRead { base: Box::new(receiver) } }
-            }
-            _ => receiver,
-        };
+        }
         let Lookup::Found(method, inst) = self.applicable_method(base_ty, name, span, true) else {
             return None;
         };
@@ -37122,6 +37218,30 @@ self.is_place(base)
         // `is_empty` is `len() == 0` on every sequence this build has.
         let zero = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
         Some(TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)) })
+    }
+
+    /// The methods a text value answers without a lookup: `as_bytes`,
+    /// `as_str`, `to_string` and `to_owned`. A receiver that reached `&str`
+    /// through a user `Deref` is the text's own pair, so these are the answers a
+    /// written `&str` receiver gets — the lookup below has no impl rows for them,
+    /// because `str`'s method surface is this build's table rather than a crate's.
+    fn text_view_call(&mut self, view: TExpr, name: &str, span: Span) -> Option<TExpr> {
+        match self.representative(view.ty) {
+            Ty::Str | Ty::StrMut => {}
+            _ => return None,
+        }
+        match name {
+            "as_bytes" => Some(TExpr {
+                ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false },
+                span,
+                kind: TExprKind::StrAsBytes(Box::new(view)),
+            }),
+            "as_str" => Some(view),
+            "to_string" | "to_owned" => {
+                Some(TExpr { ty: Ty::String, span, kind: TExprKind::StrToString(Box::new(view)) })
+            }
+            _ => None,
+        }
     }
 
     /// `first`, `last`, `as_slice` and `to_vec` on a **slice or an array**.
@@ -47714,7 +47834,11 @@ self.is_place(base)
     /// `96 direct, 1 indirect` for a `Vec<String>` value. A projection is asked of
     /// its representative, so `<S as T>::A = String` is the same value as the
     /// written `String`.
-    fn table_value_refusal(&mut self, table: &str, value: Ty) -> Option<String> {
+    fn table_value_refusal(&mut self, kind: busty_store::BuiltinKind, value: Ty) -> Option<String> {
+        let table = match kind {
+            busty_store::BuiltinKind::HashMap => "`HashMap`",
+            _ => "`BTreeMap`",
+        };
         if ElemTy::of(self.store, self.representative(value)).is_none() {
             return Some(format!(
                 "a {table} of `{}` values (a value here is {}, and `{}` is not)",
@@ -47722,6 +47846,14 @@ self.is_place(base)
                 busty_resolve::ELEMENT_ROWS,
                 self.shown(value)
             ));
+        }
+        // A `BTreeMap`'s value column releases each value where the table does —
+        // its glue runs the value's own, exactly as a vector's releases its
+        // elements — so a value that owns a buffer is a value like any other.
+        // serde_json 1.0.157's `Map<String, Value>` is the first program to need
+        // it, and `Value` owns a `String` and a `Vec` in two of its variants.
+        if matches!(kind, busty_store::BuiltinKind::BTreeMap) {
+            return None;
         }
         let held = self.representative(value);
         if self.owns_a_read_value(held) {
@@ -47772,16 +47904,12 @@ self.is_place(base)
                 }
                 _ => continue,
             };
-            let table = match kind {
-                busty_store::BuiltinKind::HashMap => "`HashMap`",
-                _ => "`BTreeMap`",
-            };
             if let Some(sentence) = key_refusal {
                 refusal(self.diags, span, &sentence);
                 ok = false;
                 continue;
             }
-            if let Some(sentence) = self.table_value_refusal(table, value) {
+            if let Some(sentence) = self.table_value_refusal(kind, value) {
                 refusal(self.diags, span, &sentence);
                 ok = false;
             }
@@ -47965,10 +48093,7 @@ self.is_place(base)
         let Some(ty) = expected.map(|expected| self.representative(expected)) else {
             return Some(self.open_map_ctor(def, "HashMap", span, |key, value| TExprKind::MapNew { key, value }));
         };
-        let Some((busty_store::BuiltinKind::HashMap, params)) = self.res.builtin_kind(match ty {
-            Ty::Adt(def) => def,
-            _ => 0,
-        }) else {
+        let Some((busty_store::BuiltinKind::HashMap, params)) = self.builtin_at(ty) else {
             self.diags.error(
                 Code::TYPE_MISMATCH,
                 span,
@@ -47991,7 +48116,7 @@ self.is_place(base)
             refusal(self.diags, span, &self.hash_key_refusal(key));
             return Some(Err(()));
         }
-        if let Some(sentence) = self.table_value_refusal("`HashMap`", value) {
+        if let Some(sentence) = self.table_value_refusal(busty_store::BuiltinKind::HashMap, value) {
             refusal(self.diags, span, &sentence);
             return Some(Err(()));
         }
@@ -48108,6 +48233,21 @@ self.is_place(base)
 
     /// `BTreeMap::new()`, beside `check_map_ctor`: the key and value come from
     /// the annotation, and a key this build does not order is refused here.
+    /// The built-in collection a type names, with the arguments it is applied to.
+    ///
+    /// Two shapes answer: an instantiation of the template (`BTreeMap<String,
+    /// Value>`, which is what a written annotation and an alias expansion both
+    /// build) and an application the annotation left open (`BTreeMap<K, V>` read at
+    /// the impl's `Map<String, Value>`, which is `Ty::App`). A constructor reads its
+    /// key and its value here — from what the position expects — instead of from
+    /// the spelling at the call, which leaves them as the `_` an open application
+    /// prints.
+    fn builtin_at(&self, ty: Ty) -> Option<(busty_store::BuiltinKind, Vec<Ty>)> {
+        let (def, args) = self.decompose(ty)?;
+        let (kind, params) = self.res.builtin_kind(def)?;
+        Some((kind, if args.is_empty() { params } else { args }))
+    }
+
     fn check_btree_ctor(
         &mut self,
         callee: &[String],
@@ -48149,10 +48289,7 @@ self.is_place(base)
         let Some(ty) = expected.map(|expected| self.representative(expected)) else {
             return Some(self.open_map_ctor(def, "BTreeMap", span, |key, value| TExprKind::BTreeNew { key, value, cmp: None }));
         };
-        let Some((busty_store::BuiltinKind::BTreeMap, params)) = self.res.builtin_kind(match ty {
-            Ty::Adt(def) => def,
-            _ => 0,
-        }) else {
+        let Some((busty_store::BuiltinKind::BTreeMap, params)) = self.builtin_at(ty) else {
             self.diags.error(Code::TYPE_MISMATCH, span, format!("mismatched types: expected `{}`, found `BTreeMap<_, _>`", self.shown(ty)));
             return Some(Err(()));
         };
@@ -48167,7 +48304,7 @@ self.is_place(base)
             refusal(self.diags, span, &self.btree_key_refusal("a `BTreeMap` keyed by ", key));
             return Some(Err(()));
         }
-        if let Some(sentence) = self.table_value_refusal("`BTreeMap`", value) {
+        if let Some(sentence) = self.table_value_refusal(busty_store::BuiltinKind::BTreeMap, value) {
             refusal(self.diags, span, &sentence);
             return Some(Err(()));
         }
@@ -48219,10 +48356,7 @@ self.is_place(base)
             self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
             return Some(Err(()));
         };
-        let Some((busty_store::BuiltinKind::BTreeSet, params)) = self.res.builtin_kind(match ty {
-            Ty::Adt(def) => def,
-            _ => 0,
-        }) else {
+        let Some((busty_store::BuiltinKind::BTreeSet, params)) = self.builtin_at(ty) else {
             self.diags.error(Code::TYPE_MISMATCH, span, format!("mismatched types: expected `{}`, found `BTreeSet<_>`", self.shown(ty)));
             return Some(Err(()));
         };
@@ -48295,10 +48429,7 @@ self.is_place(base)
             self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
             return Some(Err(()));
         };
-        let Some((busty_store::BuiltinKind::HashSet, params)) = self.res.builtin_kind(match ty {
-            Ty::Adt(def) => def,
-            _ => 0,
-        }) else {
+        let Some((busty_store::BuiltinKind::HashSet, params)) = self.builtin_at(ty) else {
             self.diags.error(Code::TYPE_MISMATCH, span, format!("mismatched types: expected `{}`, found `HashSet<_>`", self.shown(ty)));
             return Some(Err(()));
         };
@@ -49591,10 +49722,7 @@ self.is_place(base)
             self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
             return Some(Err(()));
         };
-        let Some((busty_store::BuiltinKind::VecDeque, params)) = self.res.builtin_kind(match ty {
-            Ty::Adt(def) => def,
-            _ => 0,
-        }) else {
+        let Some((busty_store::BuiltinKind::VecDeque, params)) = self.builtin_at(ty) else {
             self.diags.error(Code::TYPE_MISMATCH, span, format!("mismatched types: expected `{}`, found `VecDeque<_>`", self.shown(ty)));
             return Some(Err(()));
         };

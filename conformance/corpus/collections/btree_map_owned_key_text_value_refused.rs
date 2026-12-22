@@ -1,8 +1,12 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// phrase = "a `BTreeMap` of `String` values"
+// kind = "pass"
 // stdout = "1\n"
 // exit = 0
+// ---
+// An owned key beside an owned value. The `String` key was never the refusal — the
+// table copies a text key's bytes into its own block and frees them with it — and
+// the value now goes back through its own glue at the table's drop. The pair is one
+// public API (`Map<String, Value>` in serde_json 1.0.157 is exactly this shape), so
+// the row is here rather than beside the borrowed-key cases.
 // ---
 // An owned key beside an owned value. The `String` key is not the refusal: the
 // table copies a text key's bytes into its own block and frees them with it, which

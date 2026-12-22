@@ -1,8 +1,14 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// phrase = "a `BTreeMap` of `String` values"
+// kind = "pass"
 // stdout = "1\n"
 // exit = 0
+// ---
+// A `String` value: the table's release runs the value's own glue over its column,
+// as a vector's release runs its elements', so the buffer goes back where the table
+// does. Refused by name before that glue existed — this program printed `1` with
+// `definitely lost: 1 bytes in 1 blocks` — and the sentence it carried was the
+// reason the row was worth keeping: `a value that owns a buffer needs element glue
+// this build does not have`. The glue is here now, and this row is the leak
+// measurement promoted in place.
 // ---
 // A `String` value owns a buffer, and the map's free walks its table's blocks and
 // nothing inside them, so accepting this shape leaks one buffer per entry alive at

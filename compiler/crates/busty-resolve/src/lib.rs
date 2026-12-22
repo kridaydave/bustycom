@@ -1702,6 +1702,18 @@ fn extern_method_params(
         .collect()
 }
 
+/// The key one carried body is filed under: its path and the item's own symbol.
+///
+/// A path is not unique — `TokenStream::extend` names six impls of `Extend` on one
+/// type — so a body file keyed by path alone answers a dependent with whichever
+/// impl the writer walked first. The symbol is unique per def by construction and
+/// is already in every `fn`, `method` and `trait-method` record, so both sides build
+/// this key from what they already hold; neither derives a spelling the other has to
+/// match.
+pub fn carried_key(path: &str, symbol: &str) -> String {
+    format!("{path}#{symbol}")
+}
+
 /// What a withheld item *is*, for the refusal sentence that names it.
 ///
 /// The shape says which mechanism withheld the item; the writer's own reason, when
@@ -1859,11 +1871,21 @@ pub struct Resolution {
     /// reason the declaring crate gives, so the refusal can quote it instead of
     /// saying the body is missing when the declaring crate knew why.
     pub withheld_bodies: HashMap<String, String>,
-    /// Where a carried body is: the crate that wrote it and the item's path in that
-    /// crate's image, by the def this crate made for the item. The side file is not
-    /// read at registration — a dependency whose generic items nobody instantiates
-    /// costs a path and nothing else — so the body is installed on first use.
-    pub carried_sources: HashMap<DefId, (String, String)>,
+    /// Where a carried body is, by the def this crate made for the item: the crate
+    /// that wrote it, the **key** it filed the body under, and the path a sentence
+    /// names it by.
+    ///
+    /// The key is the path *and the item's own symbol* (`TokenStream::extend#busty_…`),
+    /// because a path is not unique: one type may have six `fn extend`, one per
+    /// `impl Extend<_> for` it, and all six were filed under `TokenStream::extend`.
+    /// A dependent that looked its body up by path then read whichever impl was
+    /// walked first — the wrong *reason* today, and the wrong **body** the day two
+    /// of them carry. The symbol is the one field the image carries that is unique
+    /// per def by construction, so both writer and reader build the key from the
+    /// record and neither has to agree on a spelling. The side file is not read at
+    /// registration — a dependency whose generic items nobody instantiates costs a
+    /// key and nothing else — so the body is installed on first use.
+    pub carried_sources: HashMap<DefId, (String, String, String)>,
     /// The side body files already read, by the crate's own name: one read per
     /// dependency per compilation, however many of its items are instantiated.
     pub body_files: HashMap<String, std::path::PathBuf>,
@@ -11381,7 +11403,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 if function.unsafety {
                     store.defs[def as usize].sig |= busty_store::def_sig::UNSAFE;
                 }
-                res.carried_sources.insert(def, (krate.name.clone(), function.path.clone()));
+                res.carried_sources.insert(def, (krate.name.clone(), function.path.clone(), function.path.clone()));
                 continue;
             }
             let resolved = match deferred {
@@ -11500,7 +11522,8 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             if own.is_empty() {
                 res.extern_symbols.push((def, method.symbol.clone()));
             } else {
-                res.carried_sources.insert(def, (krate.name.clone(), format!("{}::{}", method.ty, method.name)));
+                let display = format!("{}::{}", method.ty, method.name);
+                res.carried_sources.insert(def, (krate.name.clone(), carried_key(&display, &method.symbol), display));
             }
             res.push_params(def, own.clone());
             res.push_method(Method {
@@ -12061,7 +12084,8 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             if own.is_empty() {
                 res.extern_symbols.push((def, method.symbol.clone()));
             } else {
-                res.carried_sources.insert(def, (krate.name.clone(), format!("{}::{}", method.self_ty, method.name)));
+                let display = format!("{}::{}", method.self_ty, method.name);
+                res.carried_sources.insert(def, (krate.name.clone(), carried_key(&display, &method.symbol), display));
             }
             res.push_params(def, own.clone());
             if method.unsafety {

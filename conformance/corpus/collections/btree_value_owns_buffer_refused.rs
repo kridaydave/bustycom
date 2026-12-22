@@ -1,8 +1,15 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// phrase = "a `BTreeMap` of `S` values"
+// kind = "pass"
 // stdout = "1\n"
 // exit = 0
+// ---
+// A map whose value holds a `String`: the release runs the struct's glue over the
+// table's value column, so the text goes back where the table does. Measured as a
+// leak before that glue existed — `7 allocs, 5 frees`, `definitely lost: 7 bytes in
+// 2 blocks` — and now clean under valgrind on both backends.
+//
+// `HashMap` still carries the refusal this row used to pin, so the pair is no longer
+// one sentence for both tables: `hash_map_text_value_refused` holds the `HashMap`
+// half and this row holds the `BTreeMap` half.
 // ---
 // A map whose value holds a `String`: the map's release walks its table's blocks
 // and nothing inside them, so the value's text would never go back — one lost
