@@ -8874,6 +8874,17 @@ fn adt_frees(item: &CodegenItem<'_>, def: DefId, seen: &mut Vec<DefId>) -> bool 
     {
         return true;
     }
+    // A table whose values own buffers: the release runs each value's glue from
+    // this module, and a value that is a `String` frees its buffer there — the one
+    // free the C runtime does not make, because it knows the column's width and not
+    // the value's shape.
+    if item.builtin_kind(def).map(builtin_release) == Some(BuiltinRelease::BTree) {
+        if let Some(value) = item.builtin_row(def).and_then(|row| row.args.get(1).copied()) {
+            if sequence_element_glue(item, value) {
+                return true;
+            }
+        }
+    }
     let Some(layout) = item.layout(def) else { return false };
     for variant in &layout.variants {
         for field in &variant.fields {
@@ -9138,11 +9149,36 @@ the counted handle that holds the block releases it through the table"
             ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr {pointer}\n"));
         }
         // A struct or an enum: its glue is a function of its own, so a type that
-        // contains a box of itself is a call and not a loop.
+        // contains a box of itself is a call and not a loop. The shape is
+        // *requested* and not merely named, because the worklist is seeded with the
+        // types the module names and a value can reach this line without being one
+        // of them: serde_json writes `MapImpl<String, Value>` as a table's
+        // argument, and `Value` is named nowhere else in that module — a call to a
+        // glue the module never defines is the one defect this build refuses by
+        // name (`names a symbol it never declares`).
         Ty::Adt(def) => {
+            let at = glues.request(GlueShape::Adt(def));
             ir.push_str(&format!(
                 "  call void @{}(ptr noundef {pointer})\n",
-                glue_symbol(item.prefix, def)
+                glues.shapes[at].symbol(item.prefix, at)
+            ));
+        }
+        // A tuple and an array held by something else: each has a glue of its own
+        // (its elements, in order) and the release is a call to it. Neither could
+        // be reached from here before, because no owner handed a map one; a table's
+        // value column is an owner that does.
+        Ty::Tuple(row) => {
+            let at = glues.request(GlueShape::Tuple(row));
+            ir.push_str(&format!(
+                "  call void @{}(ptr noundef {pointer})\n",
+                glues.shapes[at].symbol(item.prefix, at)
+            ));
+        }
+        Ty::Array { elem, len } => {
+            let at = glues.request(GlueShape::Array { elem, len });
+            ir.push_str(&format!(
+                "  call void @{}(ptr noundef {pointer})\n",
+                glues.shapes[at].symbol(item.prefix, at)
             ));
         }
         _ => {}
