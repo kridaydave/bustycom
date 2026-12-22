@@ -223,6 +223,15 @@ pub struct Builtins {
     /// `char::is_whitespace` is a value a program can hand to `str::contains`
     /// as well as call. Empty for a crate that names none of them.
     pub char_preds: Vec<(&'static str, DefId)>,
+    /// The associated functions of the modelled containers and the four prelude
+    /// text types that a program can carry as a value, keyed by the type's name
+    /// and the method's: `("String", "into_boxed_str", def)`. Each is a function in
+    /// the spliced floor whose body is the call, so the value is a function item
+    /// with a real signature and a real address — the shape `map(String::into_boxed_str)`
+    /// and `let mk = Vec::new` both need, and the one no `impl` can declare here
+    /// because `String` and `Vec` are shapes with no def. Empty for a crate whose
+    /// floor did not splice the functions.
+    pub assoc_value_fns: Vec<(&'static str, &'static str, DefId)>,
 }
 
 impl Builtins {

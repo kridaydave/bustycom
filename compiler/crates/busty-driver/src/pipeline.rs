@@ -7837,8 +7837,25 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         }
         return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
+    // The two reads the driver still needs from the item tree are taken here, before
+    // `register` consumes it: the accounting rows (whole-tree body/token bytes, only
+    // in accounting mode) and the variadic `fn` spans. Both used to be read after
+    // registration, which pinned the tree until the phase ended; it is now dropped
+    // inside `register` before the pass peak, so these are captured now and reported
+    // at their original places below.
+    let accounting_rows = s
+        .accounting
+        .then(|| (busty_syntax::body_bytes(&parsed.items), busty_syntax::token_bytes(&parsed.items)));
+    let mut variadic: Vec<Span> = Vec::new();
+    walk_items(&parsed.items, &mut |item| {
+        if let ItemData::Fn(f) = &item.data {
+            if f.variadic {
+                variadic.push(item.span);
+            }
+        }
+    });
     let mut resolution =
-        busty_resolve::register(&mut s.store, std::slice::from_ref(&parsed), const_fns, &externs, &s.hoisted, &s.block_uses, &mut s.diags);
+        busty_resolve::register(&mut s.store, parsed, const_fns, &externs, &s.hoisted, &s.block_uses, &mut s.diags);
     // The modules the splice left out, recorded against the resolver before any
     // phase asks about one: a demand-only module the crate does not need has a node
     // in the surface table and no text in the crate, and a path through it must not
@@ -7898,12 +7915,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     if !s.diags.has_errors() && !resolution.settle_extern_results(&mut s.store, &mut s.diags) {
         return stop_at(s, inv, Phase::Resolve, input_path.as_deref());
     }
-    if s.accounting {
-        crate::accounting::set_rows(
-            busty_syntax::body_bytes(&parsed.items),
-            busty_syntax::token_bytes(&parsed.items),
-            resolution.resident_bytes(),
-        );
+    if let Some((body, tokens)) = accounting_rows {
+        crate::accounting::set_rows(body, tokens, resolution.resident_bytes());
     }
     s.stamps.stamp(Phase::Resolve, &s.store, &s.preludes());
 
@@ -7930,16 +7943,9 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
 
     // A variadic signature is a fact the def row has no bit for, so it is refused
     // here rather than dropped: `fn main(...)` built and printed before this. The
-    // scan reads the list lowering just consumed, the items a derive produced
-    // included: one a derive made is as variadic as one written in the file.
-    let mut variadic: Vec<Span> = Vec::new();
-    walk_items(&parsed.items, &mut |item| {
-        if let ItemData::Fn(f) = &item.data {
-            if f.variadic {
-                variadic.push(item.span);
-            }
-        }
-    });
+    // spans were read off the item tree before `register` consumed it, the items a
+    // derive produced included: one a derive made is as variadic as one written in
+    // the file.
     if !variadic.is_empty() {
         for span in variadic {
             s.diags.error(
@@ -7995,14 +8001,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         }
     }
 
-    // Nothing below this line reads the parsed item list. Registration has taken
-    // every signature and impl header into the resolver, lowering has taken every
-    // body into the body table, and the two walks above were the last readers of
-    // the item shapes themselves — so the list, with every name, attribute, type
-    // source and module it holds, goes back here rather than at the end of the
-    // compile. It is dead weight through the whole item pass otherwise, and the
-    // item pass is where the peak is.
-    drop(parsed);
+    // The item tree is already released: `register` takes it by value and drops it
+    // once its last reader inside the pass has run, before the phase peak, rather
+    // than leaving it live through the whole item pass. Both driver reads of it —
+    // the variadic spans and the accounting rows — were taken above, before the call.
     if s.accounting {
         crate::accounting::set_tree_rows(0, 0);
     }
@@ -14771,7 +14773,7 @@ mod tests {
         let mut diags = Diags::new();
         let res = busty_resolve::register(
             &mut store,
-            &[],
+            busty_syntax::ParsedFile { file: FileId(0), items: Vec::new(), attrs: Vec::new() },
             busty_resolve::ConstFns::default(),
             &busty_resolve::Externs::default(),
             &[],
@@ -16501,7 +16503,7 @@ mod tests {
         lower(s, &mut parsed.items);
         let mut res = busty_resolve::register(
             &mut s.store,
-            std::slice::from_ref(&parsed),
+            parsed,
             Default::default(),
             &Default::default(),
             &[],
