@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "0\n1\ntrue\n1\n"
+// stdout = "0\ntrue\nfalse\n1\n"
 // exit = 0
 // ---
 // A table reached through a field of an instantiated impl, which is how serde_json
