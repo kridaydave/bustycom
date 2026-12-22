@@ -15322,7 +15322,7 @@ impl Resolution {
 
 pub fn register(
     store: &mut Store,
-    files: &[ParsedFile],
+    root: ParsedFile,
     const_fns: ConstFns,
     externs: &Externs,
     hoisted: &[(Span, (FileId, u32), Option<(FileId, u32)>)],
@@ -15457,19 +15457,14 @@ pub fn register(
     // its own item produced; a length mismatch is this compiler's own bug and says
     // so rather than silently pairing the wrong rows.
     // The driver splices a `mod name;` file's items into the module it declares,
-    // so the whole crate is one parsed tree. A second parsed file here would be
-    // items with no module to belong to.
-    let [root] = files else {
-        diags.error(
-            Code::NOT_BUILT,
-            Span::DUMMY,
-            format!("registration was handed {} parsed files, and the crate is one tree", files.len()),
-        );
-        sort_places(&mut res);
-        return res;
-    };
-    let items = count_items(&root.items);
-    let methods = count_methods(&root.items);
+    // so the whole crate is one parsed tree and `register` takes it by value. It
+    // is dropped inside this pass — before `settle_projections`, once its last
+    // reader has run — rather than when the driver's binding goes out of scope,
+    // because the peak of the compile sits in the tail of this pass and the tree
+    // is 25% of the heap there. See the release below.
+    let ParsedFile { items: tree, .. } = root;
+    let items = count_items(&tree);
+    let methods = count_methods(&tree);
     if items + methods != store.defs.len() {
         diags.error(
             Code::NOT_BUILT,
@@ -15491,7 +15486,7 @@ pub fn register(
     let mut impls: Vec<(DefId, &ImplTree, Span, bool)> = Vec::new();
     let mut extern_crates: Vec<(ModuleId, String, String, Vis, Span)> = Vec::new();
     let mut index = DefIndex::of(store);
-    register_items(store, &mut res, &root.items, CRATE_ROOT, &mut index, &mut pending, &mut impls, &mut extern_crates, &owners, diags);
+    register_items(store, &mut res, &tree, CRATE_ROOT, &mut index, &mut pending, &mut impls, &mut extern_crates, &owners, diags);
     // After the items, because a `core` module the crate (or the driver's prelude)
     // declared is the one a path means: the floor adds the modules it lacks rather
     // than standing beside it. Before the imports, because a `use core::…` is what
@@ -16294,6 +16289,20 @@ pub fn register(
     // a cycle or a second report of a refusal already given.
     alias_waiting = resolve_alias_rows(store, &mut res, alias_waiting, diags);
     report_alias_cycle(store, &alias_waiting, diags);
+
+    // The item tree's last reader has run. Every name, signature, field type,
+    // impl header and generic parameter that registration needs from the tree has
+    // been taken into `res`/`store`, and everything below — `settle_projections`,
+    // `compute_layouts`, the layout/coherence tails — reads only those. So the
+    // tree, and the `pending`/`impls`/`alias`/`deferred` tables that borrow it, go
+    // back here rather than when the driver's binding drops at the end of the
+    // phase. The compile's peak sits in the tail of this pass (BUST-995: the heap
+    // peaks at `settle_projections`), and `Vec<ItemTree>` is 25% of that heap at
+    // 50k, so releasing it one reader late would put the whole tree inside the
+    // peak. `DefIndex` keys every def by `(file, span)` precisely so the tree can
+    // be released before the last phase reads the store rather than the tree.
+    drop(alias_waiting);
+    drop(tree);
 
     // Every type's layout, now that every field has one. Nothing before this point
     // needs it: an impl's self type and its methods' signatures name types, and only
