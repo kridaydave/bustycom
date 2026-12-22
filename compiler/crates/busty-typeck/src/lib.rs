@@ -142,6 +142,22 @@ fn box_raw_fn(callee: &[String]) -> Option<BoxRawFn> {
     }
 }
 
+/// The name a shipped collection's constructor table carries, for a type path
+/// that resolved to it: `std::collections::BTreeMap::new()` is `BTreeMap::new`.
+/// The two declared smart pointers are left out — their constructors are rows
+/// with their own paths, not entries in a container table.
+fn container_name(kind: busty_store::BuiltinKind) -> Option<&'static str> {
+    match kind {
+        busty_store::BuiltinKind::BTreeMap => Some("BTreeMap"),
+        busty_store::BuiltinKind::BTreeSet => Some("BTreeSet"),
+        busty_store::BuiltinKind::HashMap => Some("HashMap"),
+        busty_store::BuiltinKind::HashSet => Some("HashSet"),
+        busty_store::BuiltinKind::VecDeque => Some("VecDeque"),
+        busty_store::BuiltinKind::LinkedList => Some("LinkedList"),
+        _ => None,
+    }
+}
+
 /// The `Vec` methods `std` has and this build does not. Each is refused by name
 /// under `BUSTY002` — a surface not implemented yet — rather than answered with
 /// `E0599`, "no method named … for `Vec<T>`", which would be a false statement
@@ -47385,6 +47401,22 @@ self.is_place(base)
         ok
     }
 
+    /// The `n` of a `with_capacity(n)` constructor: one argument, read as the
+    /// `usize` rustc's parameter is. The figure is a hint a runtime may reserve
+    /// from, so a table built with one and a table built without are the same
+    /// empty table — `len`, `is_empty` and iteration answer alike — and this build
+    /// reads the argument rather than dropping it. `capacity()` itself is a method
+    /// this build refuses by name, so no program observes the reserve.
+    fn capacity_argument(&mut self, args: &[ExprTree], span: Span) -> Result<(), ()> {
+        if args.len() != 1 {
+            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this function takes 1 argument but {} were supplied", args.len()));
+            return Err(());
+        }
+        let cap = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+        self.coerce(span, Ty::Int(IntTy::Usize), cap)?;
+        Ok(())
+    }
+
     /// A table built with no annotation: its key and its value are two open
     /// arguments, exactly as `Vec::new()`'s element is, and the first use that
     /// names them settles them (BUST-779). `let mut versions = BTreeMap::new();
@@ -47499,25 +47531,38 @@ self.is_place(base)
         expected: Option<Ty>,
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
-        let [_head, item] = callee else { return None };
+        // The qualifier is every segment before the constructor's name, not just
+        // one: `BTreeMap` and the full path `std::collections::BTreeMap` a crate
+        // writes are one resolution of one type, so the table reads the path a
+        // type is written with rather than the spelling this build happens to use.
+        let (item, qualifier) = callee.split_last()?;
+        if qualifier.is_empty() {
+            return None;
+        }
         // The path names the template; the annotation names the instantiation, and
         // it is the instantiation that carries the key and the value. A `type`
         // alias is a name for the template too — `type Table = HashMap<String, u8>;
         // Table::new()` — so the def decides which type the name names.
-        let def = self.alias_head(self.try_type_path(&callee[..1], span)?);
+        let def = self.alias_head(self.try_type_path(qualifier, span)?);
         if !matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::HashMap, _))) {
             return None;
         }
         match item.as_str() {
             // `HashSet::default()`/`BTreeSet::default()` reach here as `default`
             // once the type has no other alias in front of it; it is `new`.
-            "new" | "default" => {}
+            // `with_capacity(n)` is `new` with a reserve hint this build reads and
+            // does not act on: rustc's table grows on its first insert either way.
+            "new" | "default" | "with_capacity" => {}
             other => {
                 refusal(self.diags, span, &format!("a `HashMap` constructor this build does not implement (`{other}`)"));
                 return Some(Err(()));
             }
         }
-        if !args.is_empty() {
+        if item == "with_capacity" {
+            if self.capacity_argument(args, span).is_err() {
+                return Some(Err(()));
+            }
+        } else if !args.is_empty() {
             self.diags.error(
                 Code::WRONG_ARG_COUNT,
                 span,
@@ -47682,12 +47727,19 @@ self.is_place(base)
         expected: Option<Ty>,
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
-        let [_head, item] = callee else { return None };
+        // The qualifier is every segment before the constructor's name, not just
+        // one: `BTreeMap` and the full path `std::collections::BTreeMap` a crate
+        // writes are one resolution of one type, so the table reads the path a
+        // type is written with rather than the spelling this build happens to use.
+        let (item, qualifier) = callee.split_last()?;
+        if qualifier.is_empty() {
+            return None;
+        }
         // The qualifier is a name for a type and a `type` alias is one of its
         // names: `type Map = BTreeMap<String, u8>; Map::new()` is a `BTreeMap`
         // constructor. The def decides which type the name names, never the
         // spelling that reached it.
-        let def = self.alias_head(self.try_type_path(&callee[..1], span)?);
+        let def = self.alias_head(self.try_type_path(qualifier, span)?);
         if !matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::BTreeMap, _))) {
             return None;
         }
@@ -47748,12 +47800,19 @@ self.is_place(base)
         expected: Option<Ty>,
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
-        let [_head, item] = callee else { return None };
+        // The qualifier is every segment before the constructor's name, not just
+        // one: `BTreeMap` and the full path `std::collections::BTreeMap` a crate
+        // writes are one resolution of one type, so the table reads the path a
+        // type is written with rather than the spelling this build happens to use.
+        let (item, qualifier) = callee.split_last()?;
+        if qualifier.is_empty() {
+            return None;
+        }
         // The qualifier is a name for a type and a `type` alias is one of its
         // names: `type Map = BTreeSet<String, u8>; Map::new()` is a `BTreeSet`
         // constructor. The def decides which type the name names, never the
         // spelling that reached it.
-        let def = self.alias_head(self.try_type_path(&callee[..1], span)?);
+        let def = self.alias_head(self.try_type_path(qualifier, span)?);
         if !matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::BTreeSet, _))) {
             return None;
         }
@@ -47810,23 +47869,37 @@ self.is_place(base)
         expected: Option<Ty>,
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
-        let [_head, item] = callee else { return None };
+        // The qualifier is every segment before the constructor's name, not just
+        // one: `BTreeMap` and the full path `std::collections::BTreeMap` a crate
+        // writes are one resolution of one type, so the table reads the path a
+        // type is written with rather than the spelling this build happens to use.
+        let (item, qualifier) = callee.split_last()?;
+        if qualifier.is_empty() {
+            return None;
+        }
         // The qualifier is a name for a type and a `type` alias is one of its
         // names: `type Map = HashSet<String, u8>; Map::new()` is a `HashSet`
         // constructor. The def decides which type the name names, never the
         // spelling that reached it.
-        let def = self.alias_head(self.try_type_path(&callee[..1], span)?);
+        let def = self.alias_head(self.try_type_path(qualifier, span)?);
         if !matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::HashSet, _))) {
             return None;
         }
         match item.as_str() {
-            "new" | "default" => {}
+            // `with_capacity(n)` is `new` with a reserve hint, read at the `usize`
+            // rustc's parameter is and not acted on: nothing a program can observe
+            // differs, because `capacity()` is a method this build refuses by name.
+            "new" | "default" | "with_capacity" => {}
             other => {
                 refusal(self.diags, span, &format!("a `HashSet` constructor this build does not implement (`{other}`)"));
                 return Some(Err(()));
             }
         }
-        if !args.is_empty() {
+        if item == "with_capacity" {
+            if self.capacity_argument(args, span).is_err() {
+                return Some(Err(()));
+            }
+        } else if !args.is_empty() {
             self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this function takes 0 arguments but {} were supplied", args.len()));
             return Some(Err(()));
         }
@@ -49019,41 +49092,44 @@ self.is_place(base)
         expected: Option<Ty>,
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
-        let [_head, item] = callee else { return None };
+        // The qualifier is every segment before the constructor's name, not just
+        // one: `BTreeMap` and the full path `std::collections::BTreeMap` a crate
+        // writes are one resolution of one type, so the table reads the path a
+        // type is written with rather than the spelling this build happens to use.
+        let (item, qualifier) = callee.split_last()?;
+        if qualifier.is_empty() {
+            return None;
+        }
         // The qualifier is a name for a type and a `type` alias is one of its
         // names: `type Map = VecDeque<String, u8>; Map::new()` is a `VecDeque`
         // constructor. The def decides which type the name names, never the
         // spelling that reached it.
-        let def = self.alias_head(self.try_type_path(&callee[..1], span)?);
+        let def = self.alias_head(self.try_type_path(qualifier, span)?);
         if !matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::VecDeque, _))) {
             return None;
         }
         match item.as_str() {
-            "new" | "with_capacity" => {}
+            // `VecDeque::default()` is `VecDeque::new()`: rustc's `Default` for a
+            // ring is the empty ring. Without the row this table refused `default`
+            // by name under `BUSTY002` while `BTreeMap::default()` compiled — the
+            // same constructor spelled two ways in two containers' tables.
+            "new" | "default" | "with_capacity" => {}
             other => {
                 refusal(self.diags, span, &format!("a `VecDeque` constructor this build does not implement (`{other}`)"));
                 return Some(Err(()));
             }
         }
-        let capacity = if item == "new" {
+        let capacity = if item == "with_capacity" {
+            if self.capacity_argument(args, span).is_err() {
+                return Some(Err(()));
+            }
+            None
+        } else {
             if !args.is_empty() {
                 self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this function takes 0 arguments but {} were supplied", args.len()));
                 return Some(Err(()));
             }
             None
-        } else {
-            if args.len() != 1 {
-                self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this function takes 1 argument but {} were supplied", args.len()));
-                return Some(Err(()));
-            }
-            let cap = match self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize))) {
-                Ok(cap) => cap,
-                Err(()) => return Some(Err(())),
-            };
-            match self.coerce(span, Ty::Int(IntTy::Usize), cap) {
-                Ok(cap) => Some(Box::new(cap)),
-                Err(()) => return Some(Err(())),
-            }
         };
         let Some(ty) = expected.map(|expected| self.representative(expected)) else {
             self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
