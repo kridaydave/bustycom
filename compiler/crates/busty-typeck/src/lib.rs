@@ -25797,8 +25797,18 @@ self.is_place(base)
         if matches!(name, "len" | "is_empty") && args.is_empty() {
             let receiver_expr = match self.is_place(receiver) {
                 true => {
-                    let (place, ty) = self.read_through_reference(receiver)?;
-                    TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } }
+                    let mark = self.diags.checkpoint();
+                    match self.read_through_reference(receiver) {
+                        Ok((place, ty)) => TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } },
+                        // A `*` whose place this build cannot name — a user `Deref`'s
+                        // target — read as the reference the impl's `deref` returns:
+                        // `(**self).len()` is one wrapper deep and one value.
+                        Err(()) if matches!(receiver.kind, ExprKind::Unary(UnOp::Deref, _)) => {
+                            self.diags.rewind(mark);
+                            self.check_borrowed(receiver, None)?
+                        }
+                        Err(()) => return Err(()),
+                    }
                 }
                 false if self.is_bare_slice_range(receiver) => self.bare_slice_range(receiver, span)?,
                 false => self.check_borrowed(receiver, None)?,
@@ -26120,10 +26130,7 @@ self.is_place(base)
             // place is read as the subslice it names, never as a sized value.
             _ if self.is_bare_slice_range(receiver) => (self.bare_slice_range(receiver, span)?, None),
             _ => match self.is_place(receiver) {
-                true => {
-                    let (place, ty) = self.check_place(receiver)?;
-                    (TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } }, None)
-                }
+                true => self.receiver_place_or_deref_value(receiver, receiver_expected)?,
                 false => {
                     // `receiver_expected` is the collection `collect` will build, not a
                     // demand on the receiver's own type: see `collect_receiver`.
@@ -32227,6 +32234,36 @@ self.is_place(base)
             }
             _ => Some(row.target),
         }
+    }
+
+    /// A receiver read as the place it names, or — for a `*` whose place this
+    /// build cannot name — as the value the impl's `deref` returns.
+    ///
+    /// `*w` through a user `Deref` is a place no projection chain can hold: the
+    /// impl's `deref` hands back a reference and a chain starts at a local. Every
+    /// *reader* of that place reads the reference the call returns, which is the
+    /// whole of an unsized target (`str` is its two words), so a reader takes the
+    /// value — `(**self).as_ref()` inside an `AsRef` impl is that shape
+    /// (clap_builder's `builder/str.rs:154`). A target with an owner behind it is
+    /// a move this build refuses, and then the place walk's own refusal is the
+    /// sentence, exactly as it was before.
+    fn receiver_place_or_deref_value(&mut self, receiver: &ExprTree, expected: Option<Ty>) -> Result<(TExpr, Option<LocalId>), ()> {
+        let mark = self.diags.checkpoint();
+        match self.check_place(receiver) {
+            Ok((place, ty)) => return Ok((TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } }, None)),
+            Err(()) => self.diags.rewind(mark),
+        }
+        if matches!(receiver.kind, ExprKind::Unary(UnOp::Deref, _)) {
+            let outer = std::mem::replace(&mut self.collect_receiver, expected.is_some());
+            let checked = self.check_expr(receiver, expected);
+            self.collect_receiver = outer;
+            match checked {
+                Ok(value) => return Ok((value, None)),
+                Err(()) => self.diags.rewind(mark),
+            }
+        }
+        let (place, ty) = self.check_place(receiver)?;
+        Ok((TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } }, None))
     }
 
     /// Every target reachable through user `Deref` impls, nearest first.
@@ -53830,9 +53867,22 @@ self.function_item_of(segments)
                                 refusal(self.diags, span, "a read through a user `Deref`");
                                 return Err(());
                             };
+                            // An unsized target has no value of its own, but the
+                            // reference the impl's `deref` returns is the whole of
+                            // it: `str` and `[T]` are the two words, so a reader
+                            // that asks for the value gets that reference.
                             let Some(target) = target else {
-                                refusal(self.diags, span, "a read through a user `Deref` whose target is unsized");
-                                return Err(());
+                                let target_ty = self.res.deref_impl(inner_ty, false).map(|row| row.target).unwrap_or(Ty::Unit);
+                                let ty = match self.representative(target_ty) {
+                                    Ty::Str => Ty::Str,
+                                    Ty::Slice { elem, .. } => Ty::Slice { elem, mutable: false, raw: false },
+                                    other => {
+                                        self.diags.error(Code::UNSUPPORTED, span, format!("a read through a user `Deref` whose target is {}", self.res.type_kind_name(other)));
+                                        return Err(());
+                                    }
+                                };
+                                let ty = self.expect(span, ty, expected)?;
+                                return Ok(TExpr { ty, ..call });
                             };
                             if !self.res.is_copy(self.store, self.representative(target)) {
                                 // rustc's E0507: the `deref` call lends the pointee, so a
