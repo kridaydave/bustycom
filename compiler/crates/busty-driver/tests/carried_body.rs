@@ -20,6 +20,12 @@ fn bustc() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_bustc"))
 }
 
+/// The reference: the toolchain rustc, which a program using a carried body has to
+/// agree with byte for byte.
+fn rustc() -> PathBuf {
+    std::env::var_os("RUSTC_REAL").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("rustc"))
+}
+
 fn scratch(name: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -298,7 +304,7 @@ fn the_side_body_file_carries_what_the_image_withholds() {
     let side = out.join("libdep.bmeta");
     assert!(side.exists(), "the side body file is written beside the image: {}", side.display());
     let text = std::fs::read_to_string(&side).expect("readable");
-    assert!(text.starts_with("BUSTYBODY5\n"), "the file names its own format and version: {text}");
+    assert!(text.starts_with("BUSTYBODY6\n"), "the file names its own format and version: {text}");
     assert!(text.contains("body\tident\t1\tparam:0"), "a carried body, with its parameter list: {text}");
     assert!(text.contains("body\ttake\t2\tparam:0"), "and one with two value parameters: {text}");
     assert!(text.contains("block\t0\n"), "every body is blocks, in index order: {text}");
@@ -846,7 +852,7 @@ fn a_borrow_of_a_field_passed_to_a_call_crosses() {
     let dir = scratch("field-borrow");
     let out = dependency(&dir);
     let bodies = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side body file");
-    assert!(bodies.starts_with("BUSTYBODY5\n"), "the file names the format that spells a place: {bodies}");
+    assert!(bodies.starts_with("BUSTYBODY6\n"), "the file names the format that spells a place: {bodies}");
     assert!(bodies.contains("borrow\t"), "the borrow is a carried statement: {bodies}");
     assert!(bodies.contains("\td.f0\n"), "and its place is one dereference and one field: {bodies}");
     assert!(!bodies.contains("withheld\tMachine::keep_and_bump"), "the body is carried, not withheld: {bodies}");
@@ -875,4 +881,246 @@ fn a_field_read_is_a_value_the_body_carries() {
     assert_eq!(code, Some(0), "a program using the read crosses:\n{stderr}");
     assert_eq!(stdout, "41\n");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The dependency every release case below calls: one shape per generic item, so a
+/// refusal on one cannot hide another.
+const RELEASES: &str = "\
+pub fn take_string(s: String) -> u64 { s.len() as u64 }
+
+pub fn drop_end<T>(v: T, s: String) -> u64 {
+    let _ = v;
+    take_string(s)
+}
+
+pub fn drop_one_arm<T>(flag: bool, v: T, s: String) {
+    let _ = v;
+    if flag {
+        drop(s);
+    }
+}
+
+pub fn drop_both_arms<T>(flag: bool, v: T, s: String) {
+    let _ = v;
+    if flag {
+        drop(s);
+    } else {
+        drop(s);
+    }
+}
+
+pub fn moved_on_one_path<T>(flag: bool, v: T, s: String) -> u64 {
+    let _ = v;
+    if flag {
+        return take_string(s);
+    }
+    drop(s);
+    7
+}
+
+pub fn returned<T>(v: T, s: String) -> String {
+    let _ = v;
+    s
+}
+
+pub fn vec_beside<T>(v: T, items: Vec<u64>) -> u64 {
+    let _ = v;
+    let _ = items;
+    9
+}
+
+pub struct Noisy(pub u64);
+
+impl Drop for Noisy {
+    fn drop(&mut self) {
+        println!(\"noisy {}\", self.0);
+    }
+}
+
+pub fn glue_beside<T>(v: T, n: Noisy) -> u64 {
+    let _ = v;
+    n.0 + 100
+}
+";
+
+/// One shape, under **both** compilers: the dependency and the program are built by
+/// each in turn, and the programs' bytes and exit code must agree. The reference is
+/// rustc, so a program this build accepts and answers differently is a red rather
+/// than a green.
+fn agrees_with_rustc(dep: &str, user: &str, name: &str) {
+    let build = |compiler: &std::path::Path, backend: Option<&str>, dir: &PathBuf| {
+        let mut command = |args: &[&std::ffi::OsStr]| {
+            let mut run = Command::new(compiler);
+            if let Some(backend) = backend {
+                run.env("BUSTY_BACKEND", backend);
+            }
+            run.args(args).output().expect("the compiler runs")
+        };
+        std::fs::create_dir_all(dir).expect("a scratch directory");
+        std::fs::write(dir.join("dep.rs"), dep).expect("the dependency");
+        let out = command(&[
+            "--crate-name".as_ref(),
+            "dep".as_ref(),
+            "--edition=2024".as_ref(),
+            "--crate-type".as_ref(),
+            "lib".as_ref(),
+            "--emit=metadata,link".as_ref(),
+            "--out-dir".as_ref(),
+            dir.as_os_str(),
+            dir.join("dep.rs").as_os_str(),
+        ]);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{name}: the dependency did not build under {}:\n{stderr}", compiler.display());
+        std::fs::write(dir.join("app.rs"), user).expect("the program");
+        let built = command(&[
+            "--crate-name".as_ref(),
+            "app".as_ref(),
+            "--edition=2024".as_ref(),
+            "--out-dir".as_ref(),
+            dir.as_os_str(),
+            "-o".as_ref(),
+            dir.join("app").as_os_str(),
+            "-L".as_ref(),
+            format!("dependency={}", dir.display()).as_ref(),
+            "--extern".as_ref(),
+            format!("dep={}", dir.join("libdep.rlib").display()).as_ref(),
+            dir.join("app.rs").as_os_str(),
+        ]);
+        let stderr = String::from_utf8_lossy(&built.stderr).into_owned();
+        assert!(built.status.success(), "{name}: `{}` refused the program:\n{stderr}", compiler.display());
+        let ran = Command::new(dir.join("app")).output().expect("the program runs");
+        let first = String::from_utf8_lossy(&ran.stderr).lines().next().unwrap_or_default().to_owned();
+        (String::from_utf8_lossy(&ran.stdout).into_owned(), ran.status.code(), first)
+    };
+    let theirs = build(&rustc(), None, &scratch(&format!("{name}-rustc")));
+    assert_eq!(theirs.1, Some(0), "{name}: rustc's own program does not run: {:?}", theirs.2);
+    let ours = build(&bustc(), None, &scratch(&format!("{name}-native")));
+    assert_eq!(ours, theirs, "{name}: this build's bytes differ from rustc's");
+    // The second encoder, when this build carries it: the in-process assembler is
+    // where a drop flag is a place and a codegen fact, and a body whose release is
+    // wrong reads differently there rather than merely leaking.
+    if in_process_available() {
+        let arm = build(&bustc(), Some("llvm"), &scratch(&format!("{name}-in-process")));
+        assert_eq!(arm, theirs, "{name}: the in-process backend's bytes differ from rustc's");
+    }
+}
+
+/// Whether this `bustc` carries the in-process assembler, which is a feature build
+/// against LLVM 23. A build without it answers `assembler=child`, and asking the
+/// child to assemble is not the same arm — so the case says so and runs the one it
+/// has rather than pretending.
+fn in_process_available() -> bool {
+    let out = Command::new(bustc())
+        .args(["--print", "busty-backend"])
+        .env("BUSTY_BACKEND", "llvm")
+        .output()
+        .expect("bustc runs");
+    String::from_utf8_lossy(&out.stdout).contains("assembler=in-process")
+}
+
+/// The file a case's dependency wrote, for the assertions about the records a body
+/// crosses as.
+fn side_file(name: &str) -> String {
+    let dir = scratch(&format!("{name}-side"));
+    let out = dependency_of(&dir, RELEASES);
+    std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side body file")
+}
+
+/// A body that **ends owning** a `String` is carried: the release is a statement the
+/// body wrote, the flag that guards it is a local, and the frame's unwind row names
+/// both. This is the wall `quote` stood behind — a body with a drop flag was refused
+/// with "a body with a drop flag or a release cursor".
+#[test]
+fn a_body_that_drops_a_string_at_the_end_crosses() {
+    let bodies = side_file("release-end");
+    assert!(bodies.contains("body\tdrop_end\t2\tu64"), "the body is carried, not withheld: {bodies}");
+    assert!(bodies.contains("\nrelease\t1\t2\t-\n"), "the local, its flag and no cursor: {bodies}");
+    assert!(bodies.contains("\ndrop\t1\t-\t"), "and the release itself, from a cursor: {bodies}");
+    assert!(!bodies.contains("withheld\tdrop_end"), "nothing is withheld: {bodies}");
+    agrees_with_rustc(RELEASES, "fn main() {\n    println!(\"{}\", dep::drop_end(1u8, String::from(\"hello\")));\n}\n", "release-end");
+}
+
+/// A value dropped inside **one arm** and not the other: the flag is what makes the
+/// two paths' releases meet, and the arm that never built the temporary is why the
+/// question is "could this frame still hold it" rather than "did every path give it
+/// away".
+#[test]
+fn a_value_dropped_inside_one_arm_crosses() {
+    let bodies = side_file("release-one-arm");
+    assert!(bodies.contains("body\tdrop_one_arm\t3\t()"), "the body is carried, not withheld: {bodies}");
+    assert!(bodies.contains("switch\t3\t4\t5"), "and the exit is guarded by the flag: {bodies}");
+    agrees_with_rustc(
+        RELEASES,
+        "fn main() {\n    dep::drop_one_arm(true, 1u8, String::from(\"taken\"));\n    dep::drop_one_arm(false, 1u8, String::from(\"untaken\"));\n    println!(\"one-arm\");\n}\n",
+        "release-one-arm",
+    );
+}
+
+/// The same value dropped on **both** arms. The two cases are separate files because
+/// a body that released on one path and a body that released on both are different
+/// answers to the same question, and a fix that closed one and not the other would be
+/// two mechanisms wearing one sentence.
+#[test]
+fn a_value_dropped_on_both_arms_crosses() {
+    let bodies = side_file("release-both-arms");
+    assert!(bodies.contains("body\tdrop_both_arms\t3\t()"), "the body is carried, not withheld: {bodies}");
+    assert!(!bodies.contains("withheld\tdrop_both_arms"), "nothing is withheld: {bodies}");
+    agrees_with_rustc(
+        RELEASES,
+        "fn main() {\n    dep::drop_both_arms(true, 1u8, String::from(\"left\"));\n    dep::drop_both_arms(false, 1u8, String::from(\"right\"));\n    println!(\"both-arms\");\n}\n",
+        "release-both-arms",
+    );
+}
+
+/// **Moved out on one path and dropped on the other**: the third case, and the one
+/// the release has to be able to tell from the other two. The flag is set where the
+/// value is built and cleared where it is given away, so the frame that returns the
+/// call's answer does not free what the callee already owns.
+#[test]
+fn a_value_moved_on_one_path_and_dropped_on_the_other_crosses() {
+    let bodies = side_file("release-moved");
+    assert!(bodies.contains("body\tmoved_on_one_path\t3\tu64"), "the body is carried: {bodies}");
+    assert!(bodies.contains("\nmove\t"), "the move that gives the value away is a record: {bodies}");
+    agrees_with_rustc(
+        RELEASES,
+        "fn main() {\n    println!(\"{}\", dep::moved_on_one_path(true, 1u8, String::from(\"given\")));\n    println!(\"{}\", dep::moved_on_one_path(false, 1u8, String::from(\"dropped\")));\n}\n",
+        "release-moved",
+    );
+}
+
+/// The control beside the four above: a local **returned** is the exemption that was
+/// already there, and it must still be the value that leaves rather than one the
+/// frame frees on the way out.
+#[test]
+fn a_local_that_is_returned_still_leaves() {
+    agrees_with_rustc(
+        RELEASES,
+        "fn main() {\n    println!(\"{}\", dep::returned(1u8, String::from(\"back\")));\n}\n",
+        "release-returned",
+    );
+}
+
+/// A `Vec` beside the `String`: the same release with a **cursor**, which is the
+/// local an interrupted release resumes at.
+#[test]
+fn a_buffer_release_carries_its_cursor() {
+    let bodies = side_file("release-vec");
+    assert!(bodies.contains("body\tvec_beside\t2\tu64"), "the body is carried: {bodies}");
+    assert!(bodies.contains("\nrelease\t1\t2\t3\n"), "the local, its flag and its cursor: {bodies}");
+    agrees_with_rustc(RELEASES, "fn main() {\n    println!(\"{}\", dep::vec_beside(1u8, vec![1u64, 2, 3]));\n}\n", "release-vec");
+}
+
+/// A type with its own **destructor** beside the `String`: `drop` is the other
+/// statement a release is made of, and the bytes the program prints are what prove the
+/// glue ran — a release that freed the storage without running it prints nothing.
+#[test]
+fn a_value_with_glue_is_released_through_it() {
+    let bodies = side_file("release-glue");
+    assert!(bodies.contains("body\tglue_beside\t2\tu64"), "the body is carried: {bodies}");
+    assert!(bodies.contains("\ndrop\t1\t-\t-\n"), "the release is one place's glue: {bodies}");
+    agrees_with_rustc(
+        RELEASES,
+        "fn main() {\n    println!(\"{}\", dep::glue_beside(1u8, dep::Noisy(7)));\n    println!(\"end\");\n}\n",
+        "release-glue",
+    );
 }
