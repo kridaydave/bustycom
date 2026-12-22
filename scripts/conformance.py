@@ -2411,25 +2411,34 @@ def stale_records(artifact, committed):
                         % ((artifact["compilers"] or {}).get("bustc"),
                            (committed.get("compilers") or {}).get("bustc")))
     live_gate, recorded_gate = artifact.get("gate") or {}, committed.get("gate") or {}
-    if live_gate != recorded_gate:
-        floor_moved = ((live_gate.get("min_cases"), live_gate.get("min_passed"),
-                        sorted(map(str, live_gate.get("failed_exempt") or [])),
-                        sorted(map(str, live_gate.get("refused_exempt") or [])))
-                       != (recorded_gate.get("min_cases"), recorded_gate.get("min_passed"),
-                           sorted(map(str, recorded_gate.get("failed_exempt") or [])),
-                           sorted(map(str, recorded_gate.get("refused_exempt") or []))))
-        if floor_moved:
+    # `tight` is which mode produced the block, not what the run did: `gate_of` sets it
+    # from `--write --as-writer`, so a written record carries True and a gating run
+    # carries False by construction. Comparing it made every writer pass read as a
+    # stale row and sent the reader to the floor, when the two blocks agreed on
+    # everything a run can observe. Every other key is compared.
+    rungs = ("min_cases", "min_passed", "failed_exempt", "refused_exempt")
+    differing = sorted(key for key in set(live_gate) | set(recorded_gate) if key != "tight"
+                       and live_gate.get(key) != recorded_gate.get(key))
+    if differing:
+        if any(key in rungs for key in differing):
             problems.append("this run's floor is %r/%r with %d exemption(s) and the committed scoreboard's is "
                             "%r/%r with %d: re-run `--write` after the floor moved"
                             % (live_gate.get("min_passed"), live_gate.get("min_cases"),
                                len(live_gate.get("failed_exempt") or []),
                                recorded_gate.get("min_passed"), recorded_gate.get("min_cases"),
                                len(recorded_gate.get("failed_exempt") or [])))
-        else:
+        elif "ok" in differing and live_gate.get("ok") is False and recorded_gate.get("ok") is True:
             problems.append("this run's `gate` block says ok=%r and the committed scoreboard's says ok=%r for "
                             "the same rungs, so the run stopped meeting `floor.json` rather than the floor "
                             "moving: `--write` records that and does not fix it"
                             % (live_gate.get("ok"), recorded_gate.get("ok")))
+        else:
+            # Naming the fields, because a reader cannot act on "the gate block differs":
+            # `slack` follows the totals, `reasons` follows `ok`, and anything else is a
+            # field this run wrote differently from the record.
+            problems.append("this run's `gate` block differs from the committed scoreboard's on %s, with the "
+                            "rungs and exemptions agreeing: re-run `--write`"
+                            % ", ".join("`%s`" % key for key in differing))
     for verdict in ("cases", "passed", "refused", "failed", "passed_behaviour", "passed_diagnostic",
                     "passed_promoted"):
         if artifact["totals"].get(verdict) != (committed.get("totals") or {}).get(verdict):

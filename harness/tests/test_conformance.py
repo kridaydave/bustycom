@@ -1108,6 +1108,36 @@ class GateTest(unittest.TestCase):
         self.assertTrue(any("stopped meeting `floor.json`" in problem for problem in problems), problems)
         self.assertFalse(any("after the floor moved" in problem for problem in problems), problems)
 
+    def test_the_writer_mode_flag_is_not_a_stale_row(self):
+        """`tight` says which mode wrote the block, not what the run observed.
+
+        A written record carries `tight: true` and a gating run carries `false` by
+        construction, so comparing it reported a stale row on a tree whose record
+        matched it exactly — and the sentence it printed sent the reader to
+        `floor.json`, which had not moved.
+        """
+        live = self.artifact([self.row("a"), self.row("b")])
+        committed = self.artifact([self.row("a"), self.row("b")])
+        floor = self.floor(committed)
+        live["gate"] = conformance.gate_of(floor, live["totals"], live["cases"])
+        committed["gate"] = conformance.gate_of(floor, committed["totals"], committed["cases"], tight=True)
+        self.assertFalse(live["gate"]["tight"])
+        self.assertTrue(committed["gate"]["tight"])
+        self.assertEqual(conformance.stale_records(live, committed), [])
+
+    def test_a_gate_block_that_really_differs_still_names_the_field(self):
+        """Silencing `tight` must not silence the rest of the block."""
+        live = self.artifact([self.row("a"), self.row("b")])
+        committed = self.artifact([self.row("a"), self.row("b")])
+        floor = self.floor(committed)
+        live["gate"] = conformance.gate_of(floor, live["totals"], live["cases"])
+        committed["gate"] = conformance.gate_of(floor, committed["totals"], committed["cases"], tight=True)
+        committed["gate"]["slack"] = {"cases": 1, "passed": 1}
+        problems = conformance.stale_records(live, committed)
+        self.assertTrue(problems, "a differing `gate` field was not reported")
+        self.assertIn("`slack`", "\n".join(problems))
+        self.assertFalse(any("floor" in problem for problem in problems), problems)
+
     def test_a_tampered_rustc_exit_fails_the_gate(self):
         """`_row_fingerprint` covers the rustc half too, and the sha alone would not see this."""
         live = self.artifact([self.row("a")])
