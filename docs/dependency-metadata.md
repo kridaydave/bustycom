@@ -594,7 +594,7 @@ invisible to a source scan.
 ## What a generic item's body is: the side `.bmeta`
 
 A generic item's body crosses in a **file of its own**, `lib<stem>.bmeta`, written
-beside `lib<stem>.rmeta` by the crate that declares the item (`BUSTYBODY5`,
+beside `lib<stem>.rmeta` by the crate that declares the item (`BUSTYBODY6`,
 `busty_meta::BODY_MAGIC`). It is not in the image, and the reason is the 10x
 peak-memory block: an image is read by **every** dependent that links the crate,
 while a body is read only by one that instantiates the template it belongs to.
@@ -618,7 +618,7 @@ nobody instantiated had no checked form to send. Running it here, on the public
 generic surface only, is what makes the file exist; a body that fails it stays a
 refusal at the dependent's call, with the same sentence the withheld path gives.
 
-**What the format spells.** `BUSTYBODY5` is a symbolic body: types are the image's
+**What the format spells.** `BUSTYBODY6` is a symbolic body: types are the image's
 own spellings (`param:<pos>` for one the declaration's parameters fill), places are
 local indices, and the statements are one vocabulary:
 
@@ -627,8 +627,12 @@ body    <path> <value-parameter count> <return ty>
 local   <ty>                      # one per local, parameters first
 block   <index>                   # opens a block; blocks are in index order
 copy    <to> <from>               # a whole-local assignment
+movevec <to> <from>               # a buffer's three words changed hands; the source is left empty
 borrow  <to> <from> <place>       # `to = &(*from).field`, the address of a projected place
 read    <to> <from> <place>       # `to = (*from).field`, a value read out of one
+drop    <from> <place>            # run the place's glue: a `Drop::drop`, its fields', a `Box`'s free
+dropvec <from> <place> <cursor>   # a buffer's live elements and its allocation, resumed at <cursor>
+release <local> <flag|-|> <from|->  # one local a panic unwinding through this frame releases
 const   <to> <value> <ty>         # `to = <constant>`, and the value a `return` carries
 unit    <to>                      # `to = ()`: the arm an `if` without an `else` falls through with
 call    <to> <path> <tys> <args,...>   # tys: `-` or the type arguments; args are l<local> or i<value>:<ty>
@@ -644,8 +648,21 @@ withheld <path> <reason>
 ```
 
 A `<place>` is `-` for a local alone, `d` for one dereference, `f<index>` for one
-field, and the two joined by a dot for `(*self).field`. `BUSTYBODY5` adds the two
-records a body that hands a **field** to a call is made of. A whole-local borrow
+field, and the two joined by a dot for `(*self).field`. `BUSTYBODY6` adds the
+records a body that **ends owning a value** is made of: the three statements a
+release is (`drop`, `dropvec`, and the `movevec` that leaves one owner of a
+buffer), and one `release` row per local the frame's unwind walk frees. The row
+carries the local, the **drop flag** that says the value is still there — a local a
+`movevec` emptied on one path is not — and the **cursor** a buffer's release resumes
+at when a panicking destructor interrupted it. Both are locals of the body, written
+by the body's own `const` records, so a dependent's frame skips a value this crate's
+frame already gave away, and resumes a release where this crate's frame stopped.
+Before this version a body holding a `String` was withheld with "a body with a drop
+flag or a release cursor": the format could say a local was a parameter's and
+nothing about a local the frame ends owning.
+
+`BUSTYBODY5` adds the two records a body that hands a **field** to a call is made
+of. A whole-local borrow
 that only serves a call is already folded into that call — the record names the
 local and the reader forms the borrow — but a borrow of a projected place is not,
 because the field is not the receiver itself, and `MetaTy` has no spelling for a

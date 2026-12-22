@@ -2404,7 +2404,22 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// body of `proc_macro2`'s `TokenStream::extend` — was withheld with "an rvalue of
 /// shape borrow". `MetaTy::Ref` cannot spell a reference to a field, which is why
 /// the place is carried as the record rather than a reference local.
-pub const BODY_MAGIC: &str = "BUSTYBODY5";
+///
+/// `BUSTYBODY6` adds **a local that needs a destructor**: the three statements a
+/// release is made of — `drop`, one place's glue; `dropvec`, a buffer's elements
+/// and its allocation from a cursor; `movevec`, three words handed to another
+/// local — and, on the body record, one `release` row per local the frame frees.
+/// A row carries the local, the **flag** that says the value is still there (a
+/// value moved out on the path that reached the exit is not) and the **cursor** a
+/// buffer's release advances. Without them a body holding a `String` was withheld
+/// with "a body with a drop flag or a release cursor": the record could say a local
+/// was a parameter's, and nothing about a local this frame ends owning.
+///
+/// A `5` file still reads, and for the same reason `4` does: `6` **adds** records
+/// and spells no existing one differently. A body written before `6` has no
+/// `release` row and no drop statement, which is exactly a body that releases
+/// nothing.
+pub const BODY_MAGIC: &str = "BUSTYBODY6";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -2412,8 +2427,9 @@ enum BodyVersion {
     /// The version this build writes.
     Current,
     /// A version whose records this reader spells exactly as it writes them, so the
-    /// file still reads: `BUSTYBODY5` **adds** `borrow` and `read`, and a file written
-    /// before them simply lacks those statements rather than spelling any record
+    /// file still reads: `BUSTYBODY5` **adds** `borrow` and `read` and `BUSTYBODY6`
+    /// adds `drop`, `dropvec`, `movevec` and the `release` row, and a file written
+    /// before them simply lacks those records rather than spelling any record
     /// differently. Reading it is the correct answer — refusing a file this reader can
     /// read would withhold bodies a dependent used to have.
     Reads,
@@ -2431,8 +2447,9 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 4] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 5] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY5", BodyVersion::Reads),
     ("BUSTYBODY4", BodyVersion::Reads),
     ("BUSTYBODY3", BodyVersion::Stale("before a call's type arguments crossed, so its `call` record's argument list sits where this version reads a type-argument list")),
     ("BUSTYBODY2", BodyVersion::OneBlock),
@@ -2453,6 +2470,27 @@ pub struct CarriedBody {
     /// [`BodyTerm`], so which blocks exist and how control reaches each is the
     /// whole of the body's shape.
     pub blocks: Vec<CarriedBlock>,
+    /// Every local a **panic unwinding through this frame** releases, newest first —
+    /// the rows this body's own drop statements cannot cover, because the statement
+    /// is on one path and the unwind may happen on another. A `BUSTYBODY5` file has
+    /// none, which is a body whose frame owns nothing.
+    pub releases: Vec<CarriedRelease>,
+}
+
+/// One local a panic releases, and the two locals that say how much of it is left.
+///
+/// `flag` is the local that says the value is still there: a body that moves a
+/// value out on one path and leaves it live on the other writes it, and the release
+/// reads it. `from` is the cursor a buffer's release advances, so an interrupted
+/// release resumes rather than freeing elements that already left. `None` for a
+/// local whose type has no flag or cursor — nothing here is one a library had to
+/// invent; both are locals the declaring crate's own lowering made, and they cross
+/// as locals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CarriedRelease {
+    pub local: u32,
+    pub flag: Option<u32>,
+    pub from: Option<u32>,
 }
 
 /// One block of a carried body: its statements, and where control goes after
@@ -2490,6 +2528,10 @@ pub enum BodyTerm {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BodyOp {
     Copy { to: u32, from: u32 },
+    /// `to = move from`: a **buffer's** three words changed hands, leaving the source
+    /// empty, so only one slot can free the allocation. It is the record of
+    /// `let moved = owned;` and of the value a call takes by value; a reader that
+    /// copied instead would leave two owners of one buffer.
     Move { to: u32, from: u32 },
     /// `to = &(*from).field` — the address of a **projected** place. A whole-local
     /// borrow that only serves a call is folded into that call instead; this is the
@@ -2497,6 +2539,17 @@ pub enum BodyOp {
     Borrow { to: u32, from: u32, deref: bool, field: Option<u32> },
     /// `to = (*from).field` — a value read out of a projected place.
     Read { to: u32, from: u32, deref: bool, field: Option<u32> },
+    /// `drop (*from).field [from <cursor>]`: release the place. With no cursor it is
+    /// the place's glue — a struct's `Drop::drop` and its fields', a `Box`'s `free` —
+    /// which is the statement a body that ends owning a value is made of. With one it
+    /// is a **buffer's** release: the live elements and the allocation, resuming at
+    /// the index a release a panicking destructor interrupted left off at, written
+    /// with the release's start. A `String` is a buffer here, so a dropped `String`
+    /// carries a cursor.
+    ///
+    /// The place crosses in the same spelling [`BodyOp::Borrow`] uses, so a field a
+    /// body drops is carried as the field it is.
+    Drop { from: u32, deref: bool, field: Option<u32>, cursor: Option<u32> },
     /// `to = <self_local>: <trait_path>::<method>(args…)`, where the method is a
     /// row in `trait_path`'s **declaration** and no `impl` in the declaring crate
     /// named a body for it: a parameter's declared bound is the only thing that
@@ -2538,6 +2591,11 @@ pub enum BodyOp {
     /// `to = <constant>`: a value a statement spells without a local — `let x = 5;`
     /// — or the value a **return** carries, which is what `return 7` is. It is the
     /// same operand an operator's constant side uses, so it keeps its type.
+    ///
+    /// A `bool` here is a **drop flag** being written: `true` where a binding takes
+    /// a value and `false` where it gives one away. It is the same record as an
+    /// integer's because it is the same statement, and its type is what tells a
+    /// reader to write `true`/`false` rather than a number.
     Const { to: u32, value: i128, ty: MetaTy },
     /// `to = ()`: the value an `if` without an `else` assigns on the arm that
     /// falls through. It is the row a **bare `return` inside an arm** leaves
@@ -2649,6 +2707,15 @@ pub fn write_bodies(file: &BodyFile) -> Vec<u8> {
             out.push_str(&local.encode());
             out.push('\n');
         }
+        for release in &body.releases {
+            out.push_str("release\t");
+            out.push_str(&release.local.to_string());
+            out.push('\t');
+            out.push_str(&option_local(release.flag));
+            out.push('\t');
+            out.push_str(&option_local(release.from));
+            out.push('\n');
+        }
         for (at, block) in body.blocks.iter().enumerate() {
             out.push_str("block\t");
             out.push_str(&at.to_string());
@@ -2675,6 +2742,14 @@ fn place_text(deref: bool, field: Option<u32>) -> String {
     match parts.is_empty() {
         true => "-".to_owned(),
         false => parts.join("."),
+    }
+}
+
+/// A local a release row names, or `-` for the one it does not have.
+fn option_local(local: Option<u32>) -> String {
+    match local {
+        Some(at) => at.to_string(),
+        None => "-".to_owned(),
     }
 }
 
@@ -2722,6 +2797,15 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&from.to_string());
                     out.push('\t');
                     out.push_str(&place_text(*deref, *field));
+                    out.push('\n');
+                }
+                BodyOp::Drop { from, deref, field, cursor } => {
+                    out.push_str("drop\t");
+                    out.push_str(&from.to_string());
+                    out.push('\t');
+                    out.push_str(&place_text(*deref, *field));
+                    out.push('\t');
+                    out.push_str(&option_local(*cursor));
                     out.push('\n');
                 }
                 BodyOp::BoundCall { to, self_local, trait_path, method, self_ty, autoref, args } => {
@@ -2882,6 +2966,7 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::Call { .. }
                 | BodyOp::MethodCall { .. }
                 | BodyOp::Const { .. }
+                | BodyOp::Drop { .. }
                 | BodyOp::Panic { .. } => "",
             });
             out.push('\t');
@@ -2921,6 +3006,7 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::Call { .. }
         | BodyOp::MethodCall { .. }
         | BodyOp::Const { .. }
+        | BodyOp::Drop { .. }
         | BodyOp::Panic { .. } => u32::MAX,
     }
 }
@@ -2933,6 +3019,7 @@ struct BodyBuilder {
     params: u32,
     ret: MetaTy,
     locals: Vec<MetaTy>,
+    releases: Vec<CarriedRelease>,
     blocks: Vec<(Vec<BodyOp>, Option<BodyTerm>)>,
 }
 
@@ -2963,6 +3050,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::Unit { .. }
                 | BodyOp::Call { .. }
                 | BodyOp::MethodCall { .. }
+                | BodyOp::Drop { .. }
                 | BodyOp::Panic { .. } => false,
             },
             BodyTerm::Goto(bb) => *bb < count,
@@ -2973,7 +3061,23 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
         }
         blocks.push(CarriedBlock { ops, term });
     }
-    file.bodies.push(CarriedBody { path: builder.path, params: builder.params, ret: builder.ret, locals: builder.locals, blocks });
+    // A release row names a local this body has, and the two locals it reads are
+    // locals of the body as well: a row pointing outside the table is a file this
+    // reader can only refuse.
+    for release in &builder.releases {
+        let inside = |at: Option<u32>| at.is_none_or(|at| at < locals);
+        if release.local >= locals || !inside(release.flag) || !inside(release.from) {
+            return Err(broken("a release that names a local this body does not have"));
+        }
+    }
+    file.bodies.push(CarriedBody {
+        path: builder.path,
+        params: builder.params,
+        ret: builder.ret,
+        locals: builder.locals,
+        blocks,
+        releases: builder.releases,
+    });
     Ok(())
 }
 
@@ -3037,7 +3141,14 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     .and_then(|text| text.parse::<u32>().ok())
                     .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let ret = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
-                open = Some(BodyBuilder { path: path.to_owned(), params, ret, locals: Vec::new(), blocks: Vec::new() });
+                open = Some(BodyBuilder {
+                    path: path.to_owned(),
+                    params,
+                    ret,
+                    locals: Vec::new(),
+                    releases: Vec::new(),
+                    blocks: Vec::new(),
+                });
             }
             Some("local") => {
                 let body = open.as_mut().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
@@ -3057,6 +3168,34 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     return Err(MetaError::Record(format!("line {line_no}: {line}")));
                 }
                 body.blocks.push((Vec::new(), None));
+            }
+            Some("release") => {
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|text| text.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let local = number(&mut parts)?;
+                let optional = |parts: &mut std::str::Split<'_, char>| match parts.next() {
+                    Some("-") | None => Some(None),
+                    Some(text) => text.parse::<u32>().ok().map(Some),
+                };
+                let flag = optional(&mut parts).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let from = optional(&mut parts).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let body = open.as_mut().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                body.releases.push(CarriedRelease { local, flag, from });
+            }
+            Some("drop") => {
+                let from = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (deref, field) =
+                    read_place(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let cursor = match parts.next().unwrap_or("-") {
+                    "-" => None,
+                    text => Some(text.parse::<u32>().map_err(|_| MetaError::Record(format!("line {line_no}: {line}")))?),
+                };
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::Drop { from, deref, field, cursor });
             }
             Some("bound") => {
                 let field = |parts: &mut std::str::Split<'_, char>| parts.next().map(str::to_owned);
@@ -3313,6 +3452,7 @@ mod tests {
             ret: MetaTy::Param(0),
             locals: vec![MetaTy::Param(0)],
             blocks: vec![CarriedBlock { ops: Vec::new(), term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 0 })) }],
+            releases: Vec::new(),
         };
         let file = BodyFile {
             bodies: vec![body.clone()],
@@ -3352,6 +3492,7 @@ mod tests {
                 }],
                 term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 1 })),
             }],
+            releases: Vec::new(),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -3367,7 +3508,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let mut bytes = write_bodies(&BodyFile::default());
-        assert_eq!(&bytes[..11], b"BUSTYBODY5\n");
+        assert_eq!(&bytes[..11], b"BUSTYBODY6\n");
         bytes[9] = b'1';
         assert!(read_bodies(&bytes).is_err());
     }
@@ -3401,6 +3542,7 @@ mod tests {
                 CarriedBlock { ops: Vec::new(), term: BodyTerm::Goto(3) },
                 CarriedBlock { ops: Vec::new(), term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 3 })) },
             ],
+            releases: Vec::new(),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -3439,6 +3581,7 @@ mod tests {
                 ],
                 term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 2 })),
             }],
+            releases: Vec::new(),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -3473,6 +3616,7 @@ mod tests {
                 }],
                 term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 1 })),
             }],
+            releases: Vec::new(),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -3501,6 +3645,7 @@ mod tests {
                 CarriedBlock { ops: vec![BodyOp::Unit { to: 3 }], term: BodyTerm::Goto(3) },
                 CarriedBlock { ops: Vec::new(), term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 2 })) },
             ],
+            releases: Vec::new(),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -3529,6 +3674,7 @@ mod tests {
                 }],
                 term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 2 })),
             }],
+            releases: Vec::new(),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -3555,6 +3701,83 @@ mod tests {
         assert_eq!(block.term, BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 1 })));
     }
 
+    /// `BUSTYBODY6` **adds** the three statements a release is made of and the body's
+    /// `release` rows, and spells no existing record differently — so a `BUSTYBODY5`
+    /// file still reads, as a body that releases nothing, which is what a body written
+    /// before the release existed is.
+    #[test]
+    fn a_five_file_still_reads_as_a_body_that_releases_nothing() {
+        let text = "BUSTYBODY5\nbody\tf\t2\tu64\nlocal\tparam:0\nlocal\tu64\nblock\t0\ncopy\t1\t0\nreturn\tcopy\t1\n";
+        let file = read_bodies(text.as_bytes()).expect("the previous version's records are this version's");
+        let body = file.body("f").expect("the body reads");
+        assert!(body.releases.is_empty(), "a file written before the release existed releases nothing");
+        assert_eq!(body.blocks.len(), 1);
+    }
+
+    /// A body that ends owning a value round-trips with everything a release needs:
+    /// the statements, the flag it writes, the cursor a buffer resumes at, and the
+    /// rows the frame's unwind walk reads.
+    #[test]
+    fn a_release_round_trips_with_its_flag_and_its_cursor() {
+        let body = CarriedBody {
+            path: "vec_beside".to_owned(),
+            params: 2,
+            ret: MetaTy::Primitive("u64".to_owned()),
+            locals: vec![
+                MetaTy::Param(0),
+                MetaTy::Vec { elem: Box::new(MetaTy::Primitive("u64".to_owned())) },
+                MetaTy::Bool,
+                MetaTy::Primitive("usize".to_owned()),
+                MetaTy::Primitive("u64".to_owned()),
+            ],
+            blocks: vec![
+                CarriedBlock {
+                    ops: vec![
+                        BodyOp::Const { to: 3, value: 0, ty: MetaTy::Primitive("usize".to_owned()) },
+                        BodyOp::Const { to: 2, value: 1, ty: MetaTy::Bool },
+                    ],
+                    term: BodyTerm::Switch { cond: 2, then_bb: 1, else_bb: 2 },
+                },
+                CarriedBlock {
+                    ops: vec![
+                        BodyOp::Const { to: 3, value: 0, ty: MetaTy::Primitive("usize".to_owned()) },
+                        BodyOp::Drop { from: 1, deref: false, field: None, cursor: Some(3) },
+                        BodyOp::Const { to: 2, value: 0, ty: MetaTy::Bool },
+                    ],
+                    term: BodyTerm::Goto(2),
+                },
+                CarriedBlock {
+                    ops: vec![BodyOp::Move { to: 4, from: 1 }, BodyOp::Drop { from: 4, deref: false, field: None, cursor: None }],
+                    term: BodyTerm::Return(Some(BodyOp::Const { to: 0, value: 9, ty: MetaTy::Primitive("u64".to_owned()) })),
+                },
+            ],
+            releases: vec![CarriedRelease { local: 1, flag: Some(2), from: Some(3) }],
+        };
+        let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
+        let written = write_bodies(&file);
+        let text = String::from_utf8(written.clone()).expect("text");
+        assert!(text.contains("\nrelease\t1\t2\t3\n"), "the row names the local, its flag and its cursor: {text}");
+        assert!(text.contains("\ndrop\t1\t-\t3\n"), "the release spells its place and its cursor: {text}");
+        assert!(text.contains("\nmove\t4\t1\n"), "and a move of a buffer is a record: {text}");
+        assert!(text.contains("\ndrop\t4\t-\t-\n"), "as is one place's glue: {text}");
+        assert!(text.contains("\nconst\t2\t1\tbool\n"), "a drop flag is a constant with its own type: {text}");
+        let read = read_bodies(&written).expect("round trip");
+        assert_eq!(read.bodies, vec![body]);
+    }
+
+    /// A release that names a local the body does not have is refused where the file
+    /// is read, not where it is used: a reader that indexed past its own tables would
+    /// crash the compiler over a corrupt file.
+    #[test]
+    fn a_release_outside_the_local_table_is_refused() {
+        let text = "BUSTYBODY6\nbody\tf\t1\tparam:0\nlocal\tparam:0\nrelease\t7\t-\t-\nblock\t0\nreturn\t-\n";
+        let why = read_bodies(text.as_bytes()).expect_err("a release past the table is refused");
+        match why {
+            MetaError::Record(said) => assert!(said.contains("a release that names a local this body does not have"), "{said}"),
+            other => panic!("the refusal names the record: {other:?}"),
+        }
+    }
+
     /// A magic with no row at all is the one answer left: `Corrupt`, because this
     /// reader has nothing to say about it.
     #[test]
@@ -3572,7 +3795,7 @@ mod tests {
         let text = "BUSTYBODY3\nbody\tf\t2\tu64\nlocal\tparam:0\nlocal\tu64\nblock\t0\ncall\t1\tadd_one\ti1:u8\nreturn\tcopy\t1\n";
         let why = read_bodies(text.as_bytes()).expect_err("a stale file is refused");
         let said = why.to_string();
-        assert!(said.contains("BUSTYBODY3") && said.contains("BUSTYBODY5"), "both versions are named: {said}");
+        assert!(said.contains("BUSTYBODY3") && said.contains(BODY_MAGIC), "both versions are named: {said}");
         assert!(said.contains("stale"), "and that it is stale rather than broken: {said}");
     }
 

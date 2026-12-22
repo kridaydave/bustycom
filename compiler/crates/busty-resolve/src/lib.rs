@@ -954,6 +954,20 @@ pub struct ImportedBody {
     pub ret: Ty,
     pub locals: Vec<Ty>,
     pub blocks: Vec<ImportedBlock>,
+    /// Every local a panic unwinding through the instantiated frame releases, in
+    /// the order the declaring crate releases them. It crosses as itself: the
+    /// dependent runs the same unwind walk for its own frame, and a body holding a
+    /// value with a destructor leaks it unless those rows are the frame's.
+    pub releases: Vec<ImportedRelease>,
+}
+
+/// One local an instantiated frame's unwind releases, with the flag that says the
+/// value is still there and the cursor a buffer's release resumes at.
+#[derive(Clone, Copy, Debug)]
+pub struct ImportedRelease {
+    pub local: u32,
+    pub flag: Option<u32>,
+    pub from: Option<u32>,
 }
 
 /// One block of an imported body: its statements, and where control goes after
@@ -986,12 +1000,18 @@ pub enum ImportedTerm {
 #[derive(Clone, Debug)]
 pub enum ImportedOp {
     Copy { to: u32, from: u32 },
+    /// `to = move from`: a buffer's three words changed hands, leaving the source
+    /// empty so only one slot can free the allocation.
     Move { to: u32, from: u32 },
     /// `to = &(*from).field`: a borrow of a projected place, which a body cannot
     /// fold into the call it serves because the field is not the receiver itself.
     Borrow { to: u32, from: u32, deref: bool, field: Option<u32> },
     /// `to = (*from).field`: a value read out of a projected place.
     Read { to: u32, from: u32, deref: bool, field: Option<u32> },
+    /// `drop (*from).field [from <cursor>]`: the place's glue — a struct's
+    /// destructor and its fields', a `Box`'s `free` — or, with a cursor, a buffer's
+    /// release resumed at the index an interrupted one left off at.
+    Drop { from: u32, deref: bool, field: Option<u32>, cursor: Option<u32> },
     /// `to = <self_local>: <trait_def>::<method>(args…)`: a call a declared bound
     /// promised. `self_ty` is the type the dispatch is made at, in the declaring
     /// crate's parameter positions, and `autoref` the borrow the declaration's
@@ -2272,6 +2292,10 @@ impl Resolution {
                 busty_meta::BodyOp::Read { to, from, deref, field } => {
                     ops.push(ImportedOp::Read { to: *to, from: *from, deref: *deref, field: *field })
                 }
+                busty_meta::BodyOp::Drop { from, deref, field, cursor } => {
+                    ops.push(ImportedOp::Drop { from: *from, deref: *deref, field: *field, cursor: *cursor })
+                }
+
                 busty_meta::BodyOp::Call { to, path, type_args, args } => {
                     // The callee is resolved from the *declaring* crate's root, the
                     // same walk a local type takes: a path the dependency publishes
@@ -2390,6 +2414,7 @@ impl Resolution {
                 | busty_meta::BodyOp::Unit { .. }
                 | busty_meta::BodyOp::Call { .. }
                 | busty_meta::BodyOp::MethodCall { .. }
+                | busty_meta::BodyOp::Drop { .. }
                 | busty_meta::BodyOp::Panic { .. },
             )) => return false,
             busty_meta::BodyTerm::Goto(bb) => ImportedTerm::Goto(*bb),
@@ -2400,7 +2425,12 @@ impl Resolution {
         };
         blocks.push(ImportedBlock { ops, term });
         }
-        self.foreign_bodies.insert(def, ImportedBody { params: body.params, ret, locals, blocks });
+        let releases = body
+            .releases
+            .iter()
+            .map(|release| ImportedRelease { local: release.local, flag: release.flag, from: release.from })
+            .collect();
+        self.foreign_bodies.insert(def, ImportedBody { params: body.params, ret, locals, blocks, releases });
         true
     }
 
