@@ -4895,6 +4895,32 @@ fn is_container_name(name: &str) -> bool {
     matches!(name, "Vec" | "String" | "Option")
 }
 
+/// How a path-form call's first argument is written: the reference a `&self` or
+/// `&mut self` method declares has to be in the source, because rustc does no
+/// autoref on a path-form receiver. `None` is a value written outright, which is
+/// the shape a `self` receiver takes and every other receiver refuses.
+fn written_receiver(expr: &ExprTree) -> Option<busty_syntax::ReceiverKind> {
+    match &expr.kind {
+        ExprKind::Ref { mutable: false, .. } => Some(busty_syntax::ReceiverKind::Ref),
+        ExprKind::Ref { mutable: true, .. } => Some(busty_syntax::ReceiverKind::MutRef),
+        _ => None,
+    }
+}
+
+/// Whether a path-form first argument already has the shape the receiver declares.
+/// A `&mut` written where `&self` is declared is the one coercion rustc makes at
+/// an argument — `S::get(&mut s)` compiles — and every other shape has to match
+/// the declaration exactly.
+fn receiver_shape_fits(written: Option<busty_syntax::ReceiverKind>, declared: busty_syntax::ReceiverKind) -> bool {
+    use busty_syntax::ReceiverKind::{MutRef, Ref, Value};
+    match (declared, written) {
+        (Ref, Some(Ref | MutRef)) => true,
+        (MutRef, Some(MutRef)) => true,
+        (Value, None) => true,
+        _ => false,
+    }
+}
+
 /// The shapes this build answers a trait's method for from its own dispatch rather
 /// than from an impl row: the containers it models as shapes, text, the scalars,
 /// and the aggregates it clones element by element. A declared type is not one —
@@ -17355,27 +17381,9 @@ self.is_place(base)
             // borrow. Peeling the `&` and letting the autoref rebuild it compiled all
             // three — a refusal turned into a silent accept, which is the direction no
             // corpus row can see and the one that ships wrong programs.
-            let written = match &args[0].kind {
-                ExprKind::Ref { mutable: false, .. } => Some(busty_syntax::ReceiverKind::Ref),
-                ExprKind::Ref { mutable: true, .. } => Some(busty_syntax::ReceiverKind::MutRef),
-                _ => None,
-            };
-            if written != Some(receiver) && !(written.is_none() && receiver == busty_syntax::ReceiverKind::Value) {
-                let wanted = match receiver {
-                    busty_syntax::ReceiverKind::Ref => "a `&` reference",
-                    busty_syntax::ReceiverKind::MutRef => "a `&mut` reference",
-                    busty_syntax::ReceiverKind::Value => "a value",
-                };
-                let found = match written {
-                    Some(busty_syntax::ReceiverKind::Ref) => "a `&` reference",
-                    Some(busty_syntax::ReceiverKind::MutRef) => "a `&mut` reference",
-                    _ => "a value",
-                };
-                self.diags.error(
-                    Code::TYPE_MISMATCH,
-                    args[0].span,
-                    format!("mismatched types: `{name}` takes its receiver as {wanted}, and the argument is {found}"),
-                );
+            let written = written_receiver(&args[0]);
+            if !receiver_shape_fits(written, receiver) {
+                self.refuse_written_receiver(name, receiver, written, args[0].span);
                 return Err(());
             }
             return match self.check_method_call(target, name, callee_span, type_args, &args[1..], span, hint) {
@@ -17401,6 +17409,67 @@ self.is_place(base)
         }
         let bare = busty_resolve::builtin_type_path(self.res, self.store, self.module, qualifier)?;
         Some(vec![bare.to_owned(), item.clone()])
+    }
+
+    /// rustc's `E0308` at the argument of a path-form call whose first argument is
+    /// not written as the receiver the method declares. One sentence for both
+    /// paths that read a receiver out of a first argument — the type's own method
+    /// and the associated-item lookup's fallback — so they cannot disagree about
+    /// what a path call requires.
+    fn refuse_written_receiver(
+        &mut self,
+        name: &str,
+        declared: busty_syntax::ReceiverKind,
+        written: Option<busty_syntax::ReceiverKind>,
+        span: Span,
+    ) {
+        let words = |kind: busty_syntax::ReceiverKind| match kind {
+            busty_syntax::ReceiverKind::Ref => "a `&` reference",
+            busty_syntax::ReceiverKind::MutRef => "a `&mut` reference",
+            busty_syntax::ReceiverKind::Value => "a value",
+        };
+        let wanted = words(declared);
+        let found = written.map(words).unwrap_or("a value");
+        self.diags.error(
+            Code::TYPE_MISMATCH,
+            span,
+            format!("mismatched types: `{name}` takes its receiver as {wanted}, and the argument is {found}"),
+        );
+    }
+
+    /// The receiver the method a type's path names declares, when every candidate
+    /// by that name which has one agrees. `None` when no candidate has a receiver
+    /// (an associated function, which its own lookup answers) or two disagree,
+    /// where the arguments are left to pick the one the program meant.
+    fn declared_receiver(&self, self_ty: Ty, item: &str) -> Option<busty_syntax::ReceiverKind> {
+        let mut declared = None;
+        for method in self.res.candidates(self_ty, item) {
+            let Some(receiver) = method.receiver else { continue };
+            match declared {
+                Some(seen) if seen != receiver => return None,
+                _ => declared = Some(receiver),
+            }
+        }
+        if declared.is_some() {
+            return declared;
+        }
+        // A modelled type's method has no row in the method index — `OsString::as_os_str`
+        // is answered by hand in the method dispatch — but the value path carries the
+        // same item as a floor function whose first parameter *is* the receiver, so the
+        // shape is read from that signature. Only when that parameter is the type the
+        // path names (a reference to it, or the value): a floor function's own first
+        // argument — `Path::new(&str)` — is not a receiver and says nothing about the
+        // shape a path call has to write.
+        let first = *self.res.sig(self.assoc_value_fn(self_ty, item)?)?.params.first()?;
+        let pointee = self.reference_pointee(first).unwrap_or(first);
+        if self.representative(pointee) != self.representative(self_ty) {
+            return None;
+        }
+        Some(match self.reference_mutability(first) {
+            Some(true) => busty_syntax::ReceiverKind::MutRef,
+            Some(false) => busty_syntax::ReceiverKind::Ref,
+            None => busty_syntax::ReceiverKind::Value,
+        })
     }
 
     /// Whether a path's qualifier names the type a value has: the last segment is
@@ -22639,12 +22708,28 @@ self.is_place(base)
             }
             // `Type::method(receiver, …)`: a receiver method written with its
             // receiver as the first argument, which is rustc's other spelling of
-            // the same call (`OsString::as_os_str(value)`). The method lookup the
+            // the same call (`OsString::as_os_str(&value)`). The method lookup the
             // receiver-less path made finds none, so the call is read as the method
             // it names — the first argument being the receiver, the rest its
             // arguments. A probe, so a name that is not a method either leaves the
             // sentences below to say what is missing.
+            //
+            // **The written argument must have the shape the receiver declares**,
+            // for the reason the associated-item path keeps the same rule: rustc
+            // does no autoref here, so `OsString::as_os_str(value)` for
+            // `fn as_os_str(&self)` is its `E0308` at the argument, and
+            // `Path::exists(buf)` must not silently become `buf.exists()`. Reading
+            // the argument as a method receiver compressed the value into the
+            // reference the path did not write, which is a refusal turned into a
+            // silent accept — the direction no corpus row can see.
             if let Some((receiver, rest)) = args.split_first() {
+                let written = written_receiver(receiver);
+                if let Some(declared) = self.declared_receiver(self_ty, item) {
+                    if !receiver_shape_fits(written, declared) {
+                        self.refuse_written_receiver(item, declared, written, receiver.span);
+                        return Err(());
+                    }
+                }
                 let call = self.probe_without_moving(|checker| {
                     checker.check_method_call(receiver, item, callee_span, &[], rest, span, hint).map(Some)
                 })?;
@@ -30098,6 +30183,26 @@ self.is_place(base)
                                         return Err(());
                                     }
                                 }
+                                // The bound is the **pointee's** `Clone`, and the
+                                // probe below asks `item.clone()` where `item` is
+                                // the reference the option holds: a reference
+                                // answers that by copying itself whatever `T` is,
+                                // so the blanket row would satisfy a probe whose
+                                // bound rustc asks of `T` — `Option::<&NotClone>`'s
+                                // `cloned` is rustc's `E0277`, and answering it
+                                // would hand back an `Option<&T>` the caller never
+                                // asked for. Asked of the pointee, once, and only
+                                // when it is closed: a bare parameter's bound is the
+                                // declaration's question, answered above.
+                                if self.res.is_closed(pointee)
+                                    && matches!(
+                                        self.probe_rolled_back(|c| c.applicable_method(pointee, "clone", span, true)),
+                                        Lookup::Missing
+                                    )
+                                {
+                                    refusal(self.diags, span, &format!("a `cloned` on an `Option<&{}>` whose `Clone` is not reachable from here", self.shown(pointee)));
+                                    return Err(());
+                                }
                                 // The item's own `Clone`, resolved where
                                 // `x.clone()` resolves it. The probe decides
                                 // whether the adapter can answer at all, so a
@@ -30709,6 +30814,21 @@ self.is_place(base)
                             }
                             continue 'lookup;
                         }
+                    }
+                    // `clone` on a shared reference is the reference's own copy:
+                    // rustc's blanket `impl<T: ?Sized> Clone for &T` answers the
+                    // reference itself, and it is the **second** of the three
+                    // candidates a reference receiver has — the pointee's own
+                    // `Clone` is asked first (its `self` type *is* the reference as
+                    // written, which is what the first pass above finds), then this
+                    // row, and a `Deref` step only after both. Without the row the
+                    // walk below took the `Deref` step and cloned the *target*: a
+                    // `&S` whose `S: Deref<Target = str>` answered `&str`, and an
+                    // `Rc<String>` answered `String` — the wrong type, printed by a
+                    // program whose output looks right (`&str::len` and `S::len`
+                    // both answer 1), which is why no lane saw it.
+                    if let Some(cloned) = self.clone_of_a_reference(receiver_expr.clone(), name, args, span) {
+                        return Ok(cloned);
                     }
                     // A chain of shared references peels one layer per pass. rustc's
                     // probe walks every reference the receiver is written with, and
@@ -48183,7 +48303,75 @@ self.is_place(base)
     /// are answered here by name.
     fn answers_before_deref(&mut self, ty: Ty, name: &str, span: Span) -> bool {
         (self.cow_text(ty) && matches!(name, "as_ref" | "into_owned" | "to_mut"))
+            // A shared reference answers `clone` by copying the word, whichever
+            // type it points at: rustc's blanket `impl<T: ?Sized> Clone for &T`
+            // is a row no impl table here carries, and the probe below cannot see
+            // it. Asked here so the `Deref` step's guard knows the receiver as
+            // written answers — the same question, asked before the walk.
+            || (name == "clone" && self.clones_as_a_reference(ty))
             || self.probe_rolled_back(|c| !matches!(c.applicable_method(ty, name, span, true), Lookup::Missing))
+    }
+
+    /// Whether `ty` is a *shared* reference — the receiver shape rustc's blanket
+    /// `impl<T: ?Sized> Clone for &T` answers, and the one a `clone` call on it
+    /// must be read as. `&mut T` is not `Clone` in rustc, so a mutable reference
+    /// is not one and keeps the walk's `E0599`.
+    fn clones_as_a_reference(&self, ty: Ty) -> bool {
+        matches!(
+            self.representative(ty),
+            Ty::Ref { mutable: false, .. }
+                | Ty::AppRef { mutable: false, .. }
+                | Ty::PrimRef { mutable: false, .. }
+                | Ty::RefTo { mutable: false, .. }
+        )
+    }
+
+    /// `r.clone()` where `r` is a shared reference: rustc's blanket
+    /// `impl<T: ?Sized> Clone for &T`, which copies the *reference*. The answer is
+    /// the receiver's own type — never the type the reference's `Deref` target
+    /// clones itself into.
+    ///
+    /// The probe order is what makes this the second candidate rather than the
+    /// first: a reference whose pointee has its own `Clone` answers with the
+    /// pointee (`s.clone()` on `s: &String` is a `String`), because that impl's
+    /// `self` type *is* the reference as written and the passes before this one
+    /// find it. This is what is left when none of them did.
+    ///
+    /// One layer in, a pointee that is itself a shared reference *is* `Clone`, by
+    /// this same blanket row: rustc's probe at `&&T` picks `<&T as Clone>`, so the
+    /// answer is `&T` — the pointee — read through the outer word.
+    fn clone_of_a_reference(&mut self, receiver: TExpr, name: &str, args: &[ExprTree], span: Span) -> Option<TExpr> {
+        if name != "clone" || !args.is_empty() || !self.clones_as_a_reference(receiver.ty) {
+            return None;
+        }
+        let written = self.representative(receiver.ty);
+        let pointee = match written {
+            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+            Ty::AppRef { app, .. } => Some(Ty::App(app)),
+            Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
+            _ => None,
+        };
+        let pointee = pointee?;
+        let inner_is_a_reference = self.clones_as_a_reference(pointee);
+        let answer_ty = match inner_is_a_reference {
+            true => self.representative(pointee),
+            false => written,
+        };
+        if answer_ty == written {
+            return Some(TExpr { ty: answer_ty, span, kind: receiver.kind });
+        }
+        let place = match &receiver.kind {
+            TExprKind::Local(local) => Some(TPlace { local: *local, projections: vec![TProjection::Deref] }),
+            TExprKind::Read { place } => {
+                let mut place = place.clone();
+                place.projections.push(TProjection::Deref);
+                Some(place)
+            }
+            _ => None,
+        };
+        let place = place?;
+        Some(TExpr { ty: answer_ty, span, kind: TExprKind::Read { place } })
     }
 
     /// Whether `ty` is a `Cow` of text (`crate::__busty_alloc_crate`'s
