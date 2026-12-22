@@ -30,6 +30,12 @@
       "reason": "the scalar `Display` rows and the `then_some` arm: measured 4,288 B against the 4,096 B a landing gets, paired against the base built from origin/master 426eebc6c on one host. The spend is two mechanisms that cannot be split without refusing a shape the other fixes: the demand-spliced `Display` rows, +896 B of .rodata parsed only by a crate that names `Display`, and the `then_some` arm, its lowering and the niche'd `Option<&T>` answer, +3,392 B of .text. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "b971-then-some-scalar-display",
       "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
+    },
+    {
+      "bytes": 1920,
+      "reason": "the associated-function-as-value rows: measured 5,840 B of paired image growth (4,960 .text, 960 .rodata) against the base built from origin/master 0eedbde on one host, against the 4,096 B a landing gets. One mechanism with three faces, none removable without refusing a shape clap_builder writes: the value path that resolves a builtin or prelude text type's associated function (and the floor function each one is), the two `into_boxed_*` handovers under an unsized box, and `Type::method(receiver)` read as the method it names. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "resolve/assoc-fn-values",
+      "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
     }
   ]
 }

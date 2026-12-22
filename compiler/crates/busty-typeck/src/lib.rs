@@ -6429,6 +6429,50 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The type a bare qualifier names when it is one of the containers this
+    /// build models as a shape rather than a def: `String`, `Vec`, `Option`. A
+    /// crate's own `use` of the name, and its own type or local of that name,
+    /// shadow the builtin exactly as they shadow a call's qualifier.
+    ///
+    /// The payload of a `Vec`/`Option` here is a placeholder, because the answer
+    /// is only ever used as the head of a lookup — the element is settled from the
+    /// position's own signature by the associated function's instantiation.
+    fn builtin_qualifier_ty(&self, name: &str) -> Option<Ty> {
+        if !is_container_name(name) || self.lookup_type(name).is_some() || self.lookup_local(name).is_some() {
+            return None;
+        }
+        Some(match name {
+            "Vec" => Ty::Vec { elem: ElemTy::Int(IntTy::I32) },
+            "Option" => Ty::Option { elem: ElemTy::Int(IntTy::I32) },
+            _ => Ty::String,
+        })
+    }
+
+    /// The floor function that stands for an associated function of a modelled
+    /// type, when the crate carries one: the containers' own (`String`,
+    /// `Vec`) and the four prelude text types'. Empty for every other name, so a
+    /// path this build does not implement falls through to the sentence that says
+    /// what is missing.
+    fn assoc_value_fn(&self, ty: Ty, name: &str) -> Option<DefId> {
+        let key = match ty {
+            Ty::String => "String",
+            Ty::Vec { .. } => "Vec",
+            Ty::Option { .. } => "Option",
+            Ty::Adt(def) => {
+                let prelude = self.store.prelude?;
+                match def {
+                    _ if def == prelude.os_string => "OsString",
+                    _ if def == prelude.os_str => "OsStr",
+                    _ if def == prelude.path_buf => "PathBuf",
+                    _ if def == prelude.path => "Path",
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        self.res.builtins.assoc_value_fns.iter().find(|(kind, item, _)| *kind == key && *item == name).map(|(_, _, def)| *def)
+    }
+
     /// What the innermost open block's `use` declarations say `name` is, in the
     /// value namespace: `Some(None)` when one of them shadows the module's name
     /// without naming an item — an ambiguous glob — and `None` when no open block
@@ -22395,6 +22439,21 @@ self.is_place(base)
             if refuses_foreign_impl_method(self.diags, &self.res, self_ty, item, callee_span) {
                 return Err(());
             }
+            // `Type::method(receiver, …)`: a receiver method written with its
+            // receiver as the first argument, which is rustc's other spelling of
+            // the same call (`OsString::as_os_str(value)`). The method lookup the
+            // receiver-less path made finds none, so the call is read as the method
+            // it names — the first argument being the receiver, the rest its
+            // arguments. A probe, so a name that is not a method either leaves the
+            // sentences below to say what is missing.
+            if let Some((receiver, rest)) = args.split_first() {
+                let call = self.probe_without_moving(|checker| {
+                    checker.check_method_call(receiver, item, callee_span, &[], rest, span, hint).map(Some)
+                })?;
+                if let Some(call) = call {
+                    return Ok(call);
+                }
+            }
             if let Some(reason) = self.res.extern_associated_reason(self.store, self_ty, item) {
                 self.diags.error(Code::UNSUPPORTED, callee_span, reason);
                 return Err(());
@@ -26047,6 +26106,57 @@ self.is_place(base)
                         let text = self.text_pair_of(place, span);
                         return Ok(TExpr { ty, span, kind: TExprKind::TextView(Box::new(text)) });
                     }
+                }
+            }
+        }
+        // `OsString::into_boxed_os_str(self) -> Box<OsStr>` and
+        // `PathBuf::into_boxed_path(self) -> Box<Path>`: the handover
+        // `String::into_boxed_str` makes — the buffer's address beside its live
+        // length, taken out of the value's own `String` and emptied out of the
+        // header so one block has one owner — under an unsized text type's box.
+        // The receiver is consumed, so a temporary is bound to a slot first and a
+        // receiver that is neither is refused by name rather than copied.
+        if matches!(name, "into_boxed_os_str" | "into_boxed_path") && args.is_empty() {
+            if let Some(prelude) = self.store.prelude {
+                let pointee = match (name, base_ty) {
+                    ("into_boxed_os_str", Ty::Adt(def)) if def == prelude.os_string => Some(prelude.os_str),
+                    ("into_boxed_path", Ty::Adt(def)) if def == prelude.path_buf => Some(prelude.path),
+                    _ => None,
+                };
+                if let Some(pointee) = pointee {
+                    let boxed = self.store.intern_box_unsized(Ty::Adt(pointee));
+                    let place_of = |receiver: &TExpr| -> Option<TPlace> {
+                        let mut place = match &receiver.kind {
+                            TExprKind::Local(local) => TPlace { local: *local, projections: Vec::new() },
+                            TExprKind::Read { place } => place.clone(),
+                            _ => return None,
+                        };
+                        // The `String` the value holds is its one field.
+                        place.projections.push(TProjection::Field(0));
+                        Some(place)
+                    };
+                    let kind = match place_of(&receiver_expr) {
+                        Some(place) => TExprKind::StrBox { place },
+                        None => {
+                            let mut stmts = Vec::new();
+                            let bound = self.bound_to_a_slot(receiver_expr, span, &mut stmts);
+                            let place = match place_of(&bound) {
+                                Some(place) => place,
+                                None => {
+                                    refusal(
+                                        self.diags,
+                                        span,
+                                        &format!("`{name}` on a value whose buffer has no place to move from"),
+                                    );
+                                    return Err(());
+                                }
+                            };
+                            let tail = TExpr { ty: boxed, span, kind: TExprKind::StrBox { place } };
+                            TExprKind::Block(TBlock { stmts, tail: Some(Box::new(tail)), ty: boxed, diverges: false })
+                        }
+                    };
+                    let ty = self.expect(span, boxed, expected)?;
+                    return Ok(TExpr { ty, span, kind });
                 }
             }
         }
@@ -41224,7 +41334,15 @@ self.is_place(base)
                 // the type the qualifier settles is where its candidates answer
                 // from: `.map(PossibleValue::new)` needs the step's signature as
                 // much as `.map(new_possible_value)` does.
-                let named = self.try_type_path(qualifier, *span).map(|def| self.alias_denoted(def));
+                let named = self
+                    .try_type_path(qualifier, *span)
+                    .map(|def| self.alias_denoted(def))
+                    // `Vec::as_slice` and `String::into_boxed_str` are shapes with
+                    // no def, so the qualifier resolves as a builtin or not at all.
+                    .or_else(|| match qualifier {
+                        [one] => self.builtin_qualifier_ty(one),
+                        _ => None,
+                    });
                 // A prelude trait's name resolves the way a call's qualifier does:
                 // `.map(Into::into)` names the step's argument signature because
                 // `Into` is in every module's scope without a `use`.
@@ -41243,6 +41361,13 @@ self.is_place(base)
                 if let Ty::Adt(def) = ty {
                     if let Some(declared) = self.res.trait_of(def) {
                         return declared.methods.iter().any(|method| method.name == *name && method.receiver.is_some());
+                    }
+                }
+                // A builtin shape's associated function is a floor function the
+                // table names, with the parameters the position has to settle.
+                if let Some(found) = self.assoc_value_fn(ty, name) {
+                    if !self.res.params(found).is_empty() {
+                        return true;
                     }
                 }
                 return self.res.candidates(ty, name).into_iter().any(|method| {
@@ -50624,7 +50749,16 @@ self.function_item_of(segments)
                             // (`Clone::clone(&s)`) already takes. The prelude flag
                             // is the whole gate, so a bare `Borrow::borrow` refuses
                             // exactly as rustc does.
-                            None => self.res.prelude_trait_def(self.store, &qualifier[0]).map(Ty::Adt),
+                            None => match self.res.prelude_trait_def(self.store, &qualifier[0]).map(Ty::Adt) {
+                                Some(ty) => Some(ty),
+                                // `String`, `Vec` and `Option` are modelled as
+                                // shapes with no def, so no type path answers one
+                                // and the miss below was reported against the type
+                                // itself — `cannot find type `String``, about a
+                                // prelude type. Their own associated functions are
+                                // named here instead.
+                                None => self.builtin_qualifier_ty(&qualifier[0]),
+                            },
                         }
                     } else if let Some(head) = self.assoc_path_head(&qualifier[0]) {
                         match self.assoc_type_below(head, &qualifier[1..], span) {
@@ -50645,6 +50779,35 @@ self.function_item_of(segments)
                         let written = segments.join("::");
                         if let Some(found) = self.trait_qualified_value(ty, &name, &written, span, expected)? {
                             return Ok(found);
+                        }
+                        // An associated function of a type this build models
+                        // without an `impl` — the containers, and the four prelude
+                        // text types — carried as a value: `map(String::into_boxed_str)`,
+                        // `let mk = Vec::new`. The floor declares one function per
+                        // shape and its body is the call, so the value is a function
+                        // item like any other rather than a name with no address.
+                        if let Some(value) = self.assoc_value_fn(ty, &name) {
+                            let written = segments.join("::");
+                            if !self.res.params(value).is_empty() {
+                                if !type_args.is_empty() {
+                                    let Some(clone) = self.instantiate_value_item(value, type_args, &written, span) else {
+                                        return Err(());
+                                    };
+                                    return Ok(TExpr { ty: Ty::FnItem(clone), span, kind: TExprKind::FnItem(clone) });
+                                }
+                                let item = match self.instantiated_fn_item(value, expected, span) {
+                                    Ok(Some(clone)) => TExpr { ty: Ty::FnItem(clone), span, kind: TExprKind::FnItem(clone) },
+                                    Ok(None) => {
+                                        let params = self.params_named(value);
+                                        refusal_unpinned(self.diags, span, &written, &params);
+                                        return Err(());
+                                    }
+                                    Err(()) => return Err(()),
+                                };
+                                return self.item_value_at(item, span, expected);
+                            }
+                            let item = TExpr { ty: Ty::FnItem(value), span, kind: TExprKind::FnItem(value) };
+                            return self.item_value_at(item, span, expected);
                         }
                     }
                     if path_ty.is_none() {
@@ -50875,18 +51038,51 @@ self.function_item_of(segments)
                                 self.diags.error(Code::UNSUPPORTED, span, reason);
                                 return Err(());
                             }
-                            self.diags.error(
-                                Code::NO_METHOD,
-                                span,
-                                format!("cannot find variant `{name}` in {}", self.res.type_kind_name(path_ty)),
-                            );
-                        } else {
+                            // A struct has no variants, so a name under one is
+                            // rustc's "no associated function or constant" and not
+                            // a missing variant: `OsString::into_boxed_os_str` was
+                            // told it named a variant of a type that has none, which
+                            // sends the reader looking for a typo in a method that
+                            // exists.
+                            let what = match adt_def.and_then(|def| self.res.adt(def).map(|adt| adt.kind)) {
+                                Some(AdtKind::Enum) => "variant or associated item",
+                                _ => "associated function or constant",
+                            };
                             self.diags.error(
                                 Code::NO_METHOD,
                                 span,
                                 format!(
-                                    "no associated function or constant named `{name}` found for type `{}` in the current scope",
-                                    self.shown(path_ty)
+                                    "no {what} named `{name}` found for {} in the current scope",
+                                    self.res.type_kind_name(path_ty)
+                                ),
+                            );
+                        } else {
+                            // A method the container declares is a name rustc has:
+                            // its address is a function item this build has no
+                            // lowering for, which "no associated function named"
+                            // would deny. Refusing by name says what is missing.
+                            let method_known = match path_ty {
+                                Ty::String => container_method("String", &name),
+                                Ty::Vec { .. } => container_method("Vec", &name),
+                                Ty::Option { .. } => container_method("Option", &name),
+                                _ => None,
+                            };
+                            if method_known.is_some() {
+                                refusal(self.diags, span, &format!("using `{def}::{name}` as a value (a function pointer)"));
+                                return Err(());
+                            }
+                            // The type the program wrote, not the shape a builtin
+                            // was read at: `Vec::nope` names `Vec`, never the
+                            // `Vec<i32>` an element placeholder would spell.
+                            let named = match path_ty {
+                                Ty::Vec { .. } | Ty::Option { .. } => def.clone(),
+                                _ => self.shown(path_ty),
+                            };
+                            self.diags.error(
+                                Code::NO_METHOD,
+                                span,
+                                format!(
+                                    "no associated function or constant named `{name}` found for type `{named}` in the current scope"
                                 ),
                             );
                         }
