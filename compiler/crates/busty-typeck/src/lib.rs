@@ -48732,6 +48732,22 @@ self.is_place(base)
     }
 
     /// A `BTreeMap`'s and its entry's methods, beside `check_map_method`.
+    /// The instantiated def an open application names.
+    ///
+    /// `BTreeMap<K, V>` read at an impl's `Map<String, Value>` is `Ty::App`: the
+    /// template beside the arguments, which is not an instantiation row and so not
+    /// something `builtin_kind` answers a key and a value for. Instantiating it is
+    /// what the written `BTreeMap<String, Value>` gets from `ty_of`, and every
+    /// question after that point — the key's width, the value's element, the table
+    /// the operation lands on — reads one concrete table.
+    fn applied_def(&mut self, ty: Ty) -> Option<DefId> {
+        let (def, args) = self.decompose(ty)?;
+        if args.is_empty() {
+            return Some(def);
+        }
+        self.res.instantiate(&mut *self.store, def, &args)
+    }
+
     fn check_btree_method(
         &mut self,
         receiver_expr: TExpr,
@@ -48748,6 +48764,14 @@ self.is_place(base)
                     Ty::Adt(def) => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
                     _ => return None,
                 },
+                // A table read through a field of an instantiated impl is an open
+                // application: `self.map` in serde_json's `impl Map<String, Value>`
+                // is `BTreeMap<K, V>` at that impl's arguments, which is `Ty::App`
+                // and neither an `Adt` nor a reference.
+                Ty::App(_) => match self.applied_def(receiver_expr.ty) {
+                    Some(def) => (TPlace { local: *local, projections: Vec::new() }, def),
+                    None => return None,
+                },
                 _ => return None,
             },
             TExprKind::Read { place } => match receiver_expr.ty {
@@ -48757,6 +48781,11 @@ self.is_place(base)
                     place.projections.push(TProjection::Deref);
                     (place, def)
                 }
+                // The same open application, reached through a field read.
+                Ty::App(_) => match self.applied_def(receiver_expr.ty) {
+                    Some(def) => (place.clone(), def),
+                    None => return None,
+                },
                 _ => return None,
             },
             _ => return None,
@@ -48906,6 +48935,32 @@ self.is_place(base)
                     kind: TExprKind::BTreeIter { map: place, map_ty: Ty::Adt(def), index: 0 },
                 };
                 Some(Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::BTreeLen(Box::new(borrow)) }))
+            }
+            // `map.is_empty()` is the length against zero, as a set's is: nothing
+            // new is emitted and the comparison is the one `Vec::is_empty` builds.
+            "is_empty" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                let borrow = TExpr {
+                    ty: Ty::Adt(def),
+                    span: receiver_expr.span,
+                    kind: TExprKind::BTreeIter { map: place, map_ty: Ty::Adt(def), index: 0 },
+                };
+                let len = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::BTreeLen(Box::new(borrow)) };
+                let zero = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
+                Some(Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)) }))
+            }
+            // `map.clear()` gives every entry back and keeps the columns: the values
+            // go through their own glue and the keys through the table's.
+            "clear" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = self.check_place_can_write(&place, span, false) {
+                    return Some(Err(()));
+                }
+                Some(Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::BTreeClear(place) }))
             }
             "iter" => {
                 if !arity(0, self) {
@@ -49237,6 +49292,14 @@ self.is_place(base)
                     Ty::Adt(def) => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
                     _ => return None,
                 },
+                // A table read through a field of an instantiated impl is an open
+                // application: `self.map` in serde_json's `impl Map<String, Value>`
+                // is `BTreeMap<K, V>` at that impl's arguments, which is `Ty::App`
+                // and neither an `Adt` nor a reference.
+                Ty::App(_) => match self.applied_def(receiver_expr.ty) {
+                    Some(def) => (TPlace { local: *local, projections: Vec::new() }, def),
+                    None => return None,
+                },
                 _ => return None,
             },
             TExprKind::Read { place } => match receiver_expr.ty {
@@ -49246,6 +49309,11 @@ self.is_place(base)
                     place.projections.push(TProjection::Deref);
                     (place, def)
                 }
+                // The same open application, reached through a field read.
+                Ty::App(_) => match self.applied_def(receiver_expr.ty) {
+                    Some(def) => (place.clone(), def),
+                    None => return None,
+                },
                 _ => return None,
             },
             _ => return None,
@@ -49446,6 +49514,14 @@ self.is_place(base)
                     Ty::Adt(def) => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
                     _ => return None,
                 },
+                // A table read through a field of an instantiated impl is an open
+                // application: `self.map` in serde_json's `impl Map<String, Value>`
+                // is `BTreeMap<K, V>` at that impl's arguments, which is `Ty::App`
+                // and neither an `Adt` nor a reference.
+                Ty::App(_) => match self.applied_def(receiver_expr.ty) {
+                    Some(def) => (TPlace { local: *local, projections: Vec::new() }, def),
+                    None => return None,
+                },
                 _ => return None,
             },
             TExprKind::Read { place } => match receiver_expr.ty {
@@ -49455,6 +49531,11 @@ self.is_place(base)
                     place.projections.push(TProjection::Deref);
                     (place, def)
                 }
+                // The same open application, reached through a field read.
+                Ty::App(_) => match self.applied_def(receiver_expr.ty) {
+                    Some(def) => (place.clone(), def),
+                    None => return None,
+                },
                 _ => return None,
             },
             _ => return None,
@@ -49715,6 +49796,14 @@ self.is_place(base)
                     Ty::Adt(def) => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
                     _ => return None,
                 },
+                // A table read through a field of an instantiated impl is an open
+                // application: `self.map` in serde_json's `impl Map<String, Value>`
+                // is `BTreeMap<K, V>` at that impl's arguments, which is `Ty::App`
+                // and neither an `Adt` nor a reference.
+                Ty::App(_) => match self.applied_def(receiver_expr.ty) {
+                    Some(def) => (TPlace { local: *local, projections: Vec::new() }, def),
+                    None => return None,
+                },
                 _ => return None,
             },
             TExprKind::Read { place } => match receiver_expr.ty {
@@ -49724,6 +49813,11 @@ self.is_place(base)
                     place.projections.push(TProjection::Deref);
                     (place, def)
                 }
+                // The same open application, reached through a field read.
+                Ty::App(_) => match self.applied_def(receiver_expr.ty) {
+                    Some(def) => (place.clone(), def),
+                    None => return None,
+                },
                 _ => return None,
             },
             _ => return None,
