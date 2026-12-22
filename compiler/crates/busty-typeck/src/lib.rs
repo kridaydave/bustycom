@@ -7110,14 +7110,23 @@ impl<'a> Checker<'a> {
     fn representative(&self, ty: Ty) -> Ty {
         match ty {
             Ty::IntVar(i) | Ty::FloatVar(i) => match self.vars.get(i as usize).and_then(|cell| cell.bound) {
-                Some(bound) => self.representative(bound),
+                Some(bound) => match self.variable_chain(ty) {
+                    Some(_) => self.representative(bound),
+                    // The chain leads back into itself: the variable as it stands
+                    // is the answer, unsettled, and every reader here refuses an
+                    // unsettled variable by name rather than reading it as a layout.
+                    None => ty,
+                },
                 None => ty,
             },
             // A closure body shares the enclosing body's variable space, so a
             // variable created inside it can outlive the frame that reads it: an
             // index past this frame's list is one this frame did not create.
             Ty::GenVar(i) => match self.generic.get(i as usize).and_then(|(bound, _)| *bound) {
-                Some(bound) => self.representative(bound),
+                Some(bound) => match self.variable_chain(ty) {
+                    Some(_) => self.representative(bound),
+                    None => ty,
+                },
                 None => ty,
             },
             // A sequence an adaptor type named *is* the vector a chain
@@ -7176,6 +7185,40 @@ impl<'a> Checker<'a> {
             },
             other => other,
         }
+    }
+
+    /// The end of the chain a variable stands for, or `None` when the chain leads
+    /// back to a type it has already passed. Two frames can bind each other's
+    /// variable — an `impl<T> Trait for &T` whose method answers `&T` keeps an open
+    /// `&{type parameter}` alive for a second frame to bind — and following that is
+    /// an infinite walk that ends at the compiler's own stack. Brent's rule keeps
+    /// the earlier position without a list to hold it, so the check is constant in
+    /// space and never longer than twice the chain; a chain with no cycle answers
+    /// `Some` at the type it ends on, which is the walk `representative` already
+    /// makes.
+    fn variable_chain(&self, ty: Ty) -> Option<Ty> {
+        let step = |ty: Ty| -> Option<Ty> {
+            match ty {
+                Ty::IntVar(i) | Ty::FloatVar(i) => self.vars.get(i as usize).and_then(|cell| cell.bound),
+                Ty::GenVar(i) => self.generic.get(i as usize).and_then(|(bound, _)| *bound),
+                _ => None,
+            }
+        };
+        let mut tortoise = ty;
+        let mut power = 1usize;
+        let mut lam = 1usize;
+        let Some(mut cursor) = step(ty) else { return Some(ty) };
+        while cursor != tortoise {
+            if power == lam {
+                tortoise = cursor;
+                power *= 2;
+                lam = 0;
+            }
+            let Some(next) = step(cursor) else { return Some(cursor) };
+            cursor = next;
+            lam += 1;
+        }
+        None
     }
 
     /// The element a variable slot settled on, when the type alone can name it.
@@ -31075,7 +31118,26 @@ self.is_place(base)
         // the shapes that already worked (`&T`, `&&T` off a place) keep the
         // path they had.
         let mut receiver_expr = receiver_expr;
-        if matches!(self.representative(receiver_expr.ty), Ty::RefTo { .. }) {
+        // Only a `&self` method, and only through a *second* reference: `&S` is a
+        // `Ty::Ref`, and the reference to it is a `Ty::RefTo` over the row that
+        // holds it (or a `Ty::PrimRef` over one, when the value inside is a number
+        // or a tuple). A single reference keeps the path it had, where the arm
+        // below hands the method the reference it was written as. A by-value
+        // method is not one of these either: reading the value out of the
+        // reference to hand it over is the move rustc refuses (`E0507`), and the
+        // arm below refuses it too while the receiver is still the reference it
+        // was written as — peeling first would make `r.take()` on an `r: &P` a copy
+        // of the referent instead. A `&mut self` one keeps the reference it was
+        // written as for the same reason: the dereference this would put in front
+        // of it is a read, and the place it names is no longer the mutable borrow
+        // the method asks for.
+        let shared = matches!(kind, busty_syntax::ReceiverKind::Ref);
+        if shared
+            && matches!(
+                self.representative(receiver_expr.ty),
+                Ty::RefTo { .. } | Ty::PrimRef { elem: ElemTy::RefTo(_), .. }
+            )
+        {
             let want = shape.params.first().copied().map(|self_ty| match self.representative(self_ty) {
                 Ty::Ref { def, .. } => Ty::Adt(def),
                 Ty::AppRef { app, .. } => Ty::App(app),
