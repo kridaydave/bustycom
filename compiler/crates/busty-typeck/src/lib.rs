@@ -25827,7 +25827,21 @@ self.is_place(base)
         // clap's `Str` declares `as_str` beside `Deref<Target = str>`, and taking
         // the step first reported `as_str` missing on `&str` for a method the
         // program declares itself.
-        if let Ty::Adt(def) = self.representative(receiver_expr.ty) {
+        // The wrapper is the receiver itself or the type it is a reference to:
+        // `self.as_bytes()` where `self: &Str` and `s.as_bytes()` where `s: Str`
+        // are the *same* one `Deref<Target = str>` step, and the text's own methods
+        // are answered by the dispatch below rather than by any impl row. Only the
+        // by-value spelling reached this step, so a reference receiver whose method
+        // the walk below does not answer fell through to its depth refusal for a
+        // method one wrapper deep (`clap_builder`'s `Str::as_ref` is that shape).
+        let written = self.representative(receiver_expr.ty);
+        let wrapper = match written {
+            Ty::Adt(def) => Some(Ty::Adt(def)),
+            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+            Ty::AppRef { app, .. } => Some(Ty::App(app)),
+            _ => None,
+        };
+        if let Some(wrapper) = wrapper {
             let derefs_to_text = name != "deref"
                 && name != "deref_mut"
                 // A `&mut self` method of `str` is not a view of the text: the
@@ -25836,10 +25850,14 @@ self.is_place(base)
                 && !mutating_target_method(name)
                 // Asked before the impl table is, so a program whose types have no
                 // `Deref<Target = str>` pays one row lookup and no more.
-                && self.res.deref_impl(Ty::Adt(def), false).is_some_and(|row| row.target == Ty::Str)
-                && !self.answers_before_deref(Ty::Adt(def), name, span);
+                && self.res.deref_impl(wrapper, false).is_some_and(|row| row.target == Ty::Str)
+                && !self.answers_before_deref(wrapper, name, span)
+                // A method the *reference* declares is rustc's first probe step,
+                // above the wrapper's own: `impl Trait for &Str` answers before
+                // the deref does, and this step must not shadow it.
+                && (written == wrapper || !self.answers_before_deref(written, name, span));
             if derefs_to_text {
-                if let Some((call, target)) = self.deref_call(receiver_expr.clone(), Ty::Adt(def), span, false) {
+                if let Some((call, target)) = self.deref_call(receiver_expr.clone(), wrapper, span, false) {
                     if target == Ty::Str || self.representative(call.ty) == Ty::Str {
                         receiver_expr = call;
                         receiver_local = None;
