@@ -1,8 +1,10 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// phrase = "a `BTreeMap` of `String` values"
+// kind = "pass"
 // stdout = "1\n"
 // exit = 0
+// ---
+// The value written as a projection over the same type: `<S as Held>::Value` is
+// `String` once the projection resolves, and the glue the release runs is the one
+// the representative's own, not the path the program wrote.
 // ---
 // The value written as a projection over the same type. `<S as Held>::Value` is
 // `String` once the projection is resolved, and the gate asks its question of the

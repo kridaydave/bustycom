@@ -47557,7 +47557,11 @@ self.is_place(base)
     /// `96 direct, 1 indirect` for a `Vec<String>` value. A projection is asked of
     /// its representative, so `<S as T>::A = String` is the same value as the
     /// written `String`.
-    fn table_value_refusal(&mut self, table: &str, value: Ty) -> Option<String> {
+    fn table_value_refusal(&mut self, kind: busty_store::BuiltinKind, value: Ty) -> Option<String> {
+        let table = match kind {
+            busty_store::BuiltinKind::HashMap => "`HashMap`",
+            _ => "`BTreeMap`",
+        };
         if ElemTy::of(self.store, self.representative(value)).is_none() {
             return Some(format!(
                 "a {table} of `{}` values (a value here is {}, and `{}` is not)",
@@ -47565,6 +47569,14 @@ self.is_place(base)
                 busty_resolve::ELEMENT_ROWS,
                 self.shown(value)
             ));
+        }
+        // A `BTreeMap`'s value column releases each value where the table does —
+        // its glue runs the value's own, exactly as a vector's releases its
+        // elements — so a value that owns a buffer is a value like any other.
+        // serde_json 1.0.157's `Map<String, Value>` is the first program to need
+        // it, and `Value` owns a `String` and a `Vec` in two of its variants.
+        if matches!(kind, busty_store::BuiltinKind::BTreeMap) {
+            return None;
         }
         let held = self.representative(value);
         if self.owns_a_read_value(held) {
@@ -47615,16 +47627,12 @@ self.is_place(base)
                 }
                 _ => continue,
             };
-            let table = match kind {
-                busty_store::BuiltinKind::HashMap => "`HashMap`",
-                _ => "`BTreeMap`",
-            };
             if let Some(sentence) = key_refusal {
                 refusal(self.diags, span, &sentence);
                 ok = false;
                 continue;
             }
-            if let Some(sentence) = self.table_value_refusal(table, value) {
+            if let Some(sentence) = self.table_value_refusal(kind, value) {
                 refusal(self.diags, span, &sentence);
                 ok = false;
             }
@@ -47808,10 +47816,7 @@ self.is_place(base)
         let Some(ty) = expected.map(|expected| self.representative(expected)) else {
             return Some(self.open_map_ctor(def, "HashMap", span, |key, value| TExprKind::MapNew { key, value }));
         };
-        let Some((busty_store::BuiltinKind::HashMap, params)) = self.res.builtin_kind(match ty {
-            Ty::Adt(def) => def,
-            _ => 0,
-        }) else {
+        let Some((busty_store::BuiltinKind::HashMap, params)) = self.builtin_at(ty) else {
             self.diags.error(
                 Code::TYPE_MISMATCH,
                 span,
@@ -47834,7 +47839,7 @@ self.is_place(base)
             refusal(self.diags, span, &self.hash_key_refusal(key));
             return Some(Err(()));
         }
-        if let Some(sentence) = self.table_value_refusal("`HashMap`", value) {
+        if let Some(sentence) = self.table_value_refusal(busty_store::BuiltinKind::HashMap, value) {
             refusal(self.diags, span, &sentence);
             return Some(Err(()));
         }
@@ -47951,6 +47956,21 @@ self.is_place(base)
 
     /// `BTreeMap::new()`, beside `check_map_ctor`: the key and value come from
     /// the annotation, and a key this build does not order is refused here.
+    /// The built-in collection a type names, with the arguments it is applied to.
+    ///
+    /// Two shapes answer: an instantiation of the template (`BTreeMap<String,
+    /// Value>`, which is what a written annotation and an alias expansion both
+    /// build) and an application the annotation left open (`BTreeMap<K, V>` read at
+    /// the impl's `Map<String, Value>`, which is `Ty::App`). A constructor reads its
+    /// key and its value here — from what the position expects — instead of from
+    /// the spelling at the call, which leaves them as the `_` an open application
+    /// prints.
+    fn builtin_at(&self, ty: Ty) -> Option<(busty_store::BuiltinKind, Vec<Ty>)> {
+        let (def, args) = self.decompose(ty)?;
+        let (kind, params) = self.res.builtin_kind(def)?;
+        Some((kind, if args.is_empty() { params } else { args }))
+    }
+
     fn check_btree_ctor(
         &mut self,
         callee: &[String],
@@ -47992,10 +48012,7 @@ self.is_place(base)
         let Some(ty) = expected.map(|expected| self.representative(expected)) else {
             return Some(self.open_map_ctor(def, "BTreeMap", span, |key, value| TExprKind::BTreeNew { key, value, cmp: None }));
         };
-        let Some((busty_store::BuiltinKind::BTreeMap, params)) = self.res.builtin_kind(match ty {
-            Ty::Adt(def) => def,
-            _ => 0,
-        }) else {
+        let Some((busty_store::BuiltinKind::BTreeMap, params)) = self.builtin_at(ty) else {
             self.diags.error(Code::TYPE_MISMATCH, span, format!("mismatched types: expected `{}`, found `BTreeMap<_, _>`", self.shown(ty)));
             return Some(Err(()));
         };
@@ -48010,7 +48027,7 @@ self.is_place(base)
             refusal(self.diags, span, &self.btree_key_refusal("a `BTreeMap` keyed by ", key));
             return Some(Err(()));
         }
-        if let Some(sentence) = self.table_value_refusal("`BTreeMap`", value) {
+        if let Some(sentence) = self.table_value_refusal(busty_store::BuiltinKind::BTreeMap, value) {
             refusal(self.diags, span, &sentence);
             return Some(Err(()));
         }
@@ -48062,10 +48079,7 @@ self.is_place(base)
             self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
             return Some(Err(()));
         };
-        let Some((busty_store::BuiltinKind::BTreeSet, params)) = self.res.builtin_kind(match ty {
-            Ty::Adt(def) => def,
-            _ => 0,
-        }) else {
+        let Some((busty_store::BuiltinKind::BTreeSet, params)) = self.builtin_at(ty) else {
             self.diags.error(Code::TYPE_MISMATCH, span, format!("mismatched types: expected `{}`, found `BTreeSet<_>`", self.shown(ty)));
             return Some(Err(()));
         };
@@ -48138,10 +48152,7 @@ self.is_place(base)
             self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
             return Some(Err(()));
         };
-        let Some((busty_store::BuiltinKind::HashSet, params)) = self.res.builtin_kind(match ty {
-            Ty::Adt(def) => def,
-            _ => 0,
-        }) else {
+        let Some((busty_store::BuiltinKind::HashSet, params)) = self.builtin_at(ty) else {
             self.diags.error(Code::TYPE_MISMATCH, span, format!("mismatched types: expected `{}`, found `HashSet<_>`", self.shown(ty)));
             return Some(Err(()));
         };
@@ -49366,10 +49377,7 @@ self.is_place(base)
             self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
             return Some(Err(()));
         };
-        let Some((busty_store::BuiltinKind::VecDeque, params)) = self.res.builtin_kind(match ty {
-            Ty::Adt(def) => def,
-            _ => 0,
-        }) else {
+        let Some((busty_store::BuiltinKind::VecDeque, params)) = self.builtin_at(ty) else {
             self.diags.error(Code::TYPE_MISMATCH, span, format!("mismatched types: expected `{}`, found `VecDeque<_>`", self.shown(ty)));
             return Some(Err(()));
         };

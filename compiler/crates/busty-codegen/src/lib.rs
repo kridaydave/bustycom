@@ -3812,7 +3812,7 @@ impl LlvmBackend {
                     }
                     Rvalue::BTreeLen(map) => {
                         let block = Operand::Copy(map.local);
-                        btree::emit(item, Intrinsic::BTreeLen, None, &[block], *dest, dest_ty, &mut temps, &mut ir)?;
+                        btree::emit(item, Intrinsic::BTreeLen, None, &[block], *dest, dest_ty, &mut temps, &mut ir, &mut glues)?;
                     }
                     Rvalue::StrToString(source) => {
                         emit_string_from(item, &Place { local: *dest, projections: Vec::new() }, source, &mut temps, &mut ir)?;
@@ -3877,20 +3877,20 @@ impl LlvmBackend {
                     }
                     Rvalue::BTreeNew { cmp, .. } => {
                         let args: Vec<Operand> = cmp.iter().map(|cmp| Operand::FnAddr(*cmp)).collect();
-                        btree::emit(item, Intrinsic::BTreeNew, None, &args, *dest, dest_ty, &mut temps, &mut ir)?;
+                        btree::emit(item, Intrinsic::BTreeNew, None, &args, *dest, dest_ty, &mut temps, &mut ir, &mut glues)?;
                     }
                     Rvalue::BTreeInsert { map, key, value } => {
-                        btree::emit(item, Intrinsic::BTreeInsert, Some(map), &[key.clone(), value.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
+                        btree::emit(item, Intrinsic::BTreeInsert, Some(map), &[key.clone(), value.clone()], *dest, dest_ty, &mut temps, &mut ir, &mut glues)?;
                     }
                     Rvalue::BTreeGet { map, key, mutable } => {
                         let _ = mutable;
-                        btree::emit(item, Intrinsic::BTreeGet, Some(map), &[key.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
+                        btree::emit(item, Intrinsic::BTreeGet, Some(map), &[key.clone()], *dest, dest_ty, &mut temps, &mut ir, &mut glues)?;
                     }
                     Rvalue::BTreeContains { map, key } => {
-                        btree::emit(item, Intrinsic::BTreeContains, Some(map), &[key.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
+                        btree::emit(item, Intrinsic::BTreeContains, Some(map), &[key.clone()], *dest, dest_ty, &mut temps, &mut ir, &mut glues)?;
                     }
                     Rvalue::BTreeRemove { map, key } => {
-                        btree::emit(item, Intrinsic::BTreeRemove, Some(map), &[key.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
+                        btree::emit(item, Intrinsic::BTreeRemove, Some(map), &[key.clone()], *dest, dest_ty, &mut temps, &mut ir, &mut glues)?;
                     }
                     Rvalue::BTreeEntryNew { map, key } => {
                         emit_btree_entry(item, *dest, map, key, &mut temps, &mut ir)?;
@@ -3899,7 +3899,7 @@ impl LlvmBackend {
                         emit_btree_walk(item, *dest, map, &mut temps, &mut ir)?;
                     }
                     Rvalue::BTreeOrInsert { entry, value } => {
-                        emit_btree_or_insert(item, *dest, entry, value, &mut temps, &mut ir)?;
+                        emit_btree_or_insert(item, *dest, entry, value, &mut temps, &mut ir, &mut glues)?;
                     }
                     Rvalue::BTreeNext { map, index } => {
                         let _ = (map, index);
@@ -3920,16 +3920,16 @@ impl LlvmBackend {
                         list::emit_drain(item, &address, *elem, &mut temps, &mut ir, &mut glues)?;
                     }
                     Rvalue::BTreeSetInsert { set, elem } => {
-                        btree::emit(item, Intrinsic::BTreeSetInsert, Some(set), &[elem.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
+                        btree::emit(item, Intrinsic::BTreeSetInsert, Some(set), &[elem.clone()], *dest, dest_ty, &mut temps, &mut ir, &mut glues)?;
                     }
                     Rvalue::BTreeSetContains { set, elem } => {
-                        btree::emit(item, Intrinsic::BTreeSetContains, Some(set), &[elem.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
+                        btree::emit(item, Intrinsic::BTreeSetContains, Some(set), &[elem.clone()], *dest, dest_ty, &mut temps, &mut ir, &mut glues)?;
                     }
                     Rvalue::BTreeSetRemove { set, elem } => {
-                        btree::emit(item, Intrinsic::BTreeSetRemove, Some(set), &[elem.clone()], *dest, dest_ty, &mut temps, &mut ir)?;
+                        btree::emit(item, Intrinsic::BTreeSetRemove, Some(set), &[elem.clone()], *dest, dest_ty, &mut temps, &mut ir, &mut glues)?;
                     }
                     Rvalue::BTreeClear(set) => {
-                        btree::emit(item, Intrinsic::BTreeClear, Some(set), &[], *dest, dest_ty, &mut temps, &mut ir)?;
+                        btree::emit(item, Intrinsic::BTreeClear, Some(set), &[], *dest, dest_ty, &mut temps, &mut ir, &mut glues)?;
                     }
                     Rvalue::CowView(value) => {
                         emit_cow_view(item, *dest, value, &mut temps, &mut ir)?;
@@ -5093,7 +5093,7 @@ impl LlvmBackend {
                                 hashmap::emit(item, *intrinsic, args, *dest, dest_ty, &mut temps, &mut ir)?;
                             }
                             Callee::Intrinsic(intrinsic) if btree::is_btree(*intrinsic) => {
-                                btree::emit(item, *intrinsic, None, args, *dest, dest_ty, &mut temps, &mut ir)?;
+                                btree::emit(item, *intrinsic, None, args, *dest, dest_ty, &mut temps, &mut ir, &mut glues)?;
                             }
                             // The `VecDeque` ring's calls: the runtime owns the
                             // slots, and what the backend decides is the
@@ -9724,9 +9724,12 @@ fn emit_adt_glue(
             irwrite::load_ty(ir, &block, "ptr", &pointer);
             // The table gives back the key buffers it owns before its own blocks go:
             // ownership was decided where the table was created, so the glue needs
-            // no per-key loop and no knowledge of the key's shape.
-            let key_ty = item.builtin_row(def).and_then(|row| row.args.first().copied());
-            let _ = key_ty;
+            // no per-key loop and no knowledge of the key's shape. A *value* that
+            // owns something is released here, through its own type's glue — the one
+            // thing the runtime cannot walk.
+            if let Some(value) = item.builtin_row(def).and_then(|row| row.args.get(1).copied()) {
+                emit_btree_value_drops(item, value, &format!("%{block}"), temps, ir, glues)?;
+            }
             ir.push_str(&format!("  call void @busty_btree_free(ptr noundef %{block})\n"));
         }
         // A `RefCell` guard gives its borrow back: the first word is a reference to
@@ -10340,6 +10343,55 @@ fn vec_words_at(pointer: &str, temps: &mut TempCounter, ir: &mut String) -> (Str
 /// before it are a by-value `for`'s bindings, which released them where they were
 /// dropped, and a destructor that panicked left it past itself. `None` starts a
 /// release of its own at the first element.
+/// The entries' values, released through their own glue before the table's blocks
+/// go back.
+///
+/// A `BTreeMap`'s value column holds whatever the value is, and a value that owns
+/// a buffer — a `String`, a `Vec`, an enum of them, which is serde_json's `Value` —
+/// is released by its own glue and not by the runtime: the runtime knows a value's
+/// width, never its shape. So the release is one loop over the entries the table
+/// holds, each value dropped where it lies, and then the runtime takes the key
+/// buffers and the two columns.
+///
+/// The cursor is a frame slot advanced **before** a value's glue runs, the same
+/// rule the vector's loop keeps: a destructor that panics counts as having
+/// released its value, so a release resumed at the panic does not drop it twice.
+pub(crate) fn emit_btree_value_drops(
+    item: &CodegenItem<'_>,
+    value: Ty,
+    block: &str,
+    temps: &mut TempCounter,
+    ir: &mut String,
+    glues: &mut Glues,
+) -> Result<(), String> {
+    if !sequence_element_glue(item, value) {
+        return Ok(());
+    }
+    let len = temps.next();
+    ir.push_str(&format!("  %{len} = call i64 @busty_btree_len(ptr noundef {block})\n"));
+    let slot = temps.slot("i64");
+    ir.push_str(&format!("  store i64 0, ptr %{slot}\n"));
+    let cursor = irwrite::ssa(&slot);
+    let head = temps.next();
+    let body = temps.next();
+    let done = temps.next();
+    ir.push_str(&format!("  br label %{head}\n{head}:\n"));
+    let at = temps.next();
+    irwrite::load_ty(ir, &at, "i64", &cursor);
+    let has = temps.next();
+    ir.push_str(&format!("  %{has} = icmp ult i64 %{at}, %{len}\n"));
+    ir.push_str(&format!("  br i1 %{has}, label %{body}, label %{done}\n{body}:\n"));
+    let address = temps.next();
+    ir.push_str(&format!("  %{address} = call ptr @busty_btree_val_at(ptr noundef {block}, i64 %{at})\n"));
+    let next = temps.next();
+    ir.push_str(&format!("  %{next} = add i64 %{at}, 1\n"));
+    ir.push_str(&format!("  store i64 %{next}, ptr %{slot}\n"));
+    emit_drop(item, value, irwrite::ssa(&address), temps, ir, glues)?;
+    ir.push_str(&format!("  br label %{head}\n"));
+    ir.push_str(&format!("{done}:\n"));
+    Ok(())
+}
+
 fn emit_vec_release(
     item: &CodegenItem<'_>,
     elem: ElemTy,
@@ -12070,6 +12122,7 @@ fn emit_btree_or_insert(
     value: &Operand,
     temps: &mut TempCounter,
     ir: &mut String,
+    glues: &mut Glues,
 ) -> Result<(), String> {
     let (entry_value, entry_ty) = value_of(item, entry, temps, ir)?;
     let Ty::Adt(def) = entry_ty else {
@@ -12108,10 +12161,26 @@ fn emit_btree_or_insert(
     ir.push_str(&format!(
         "  %{inserted} = call i32 @busty_btree_insert_absent(ptr noundef {block}, ptr noundef %{key_address}, ptr noundef %{value_address})\n"
     ));
-    let _ = inserted;
     let at = temps.next();
     ir.push_str(&format!("  %{at} = call ptr @busty_btree_get(ptr noundef {block}, ptr noundef %{key_address})\n"));
     ir.push_str(&format!("  store ptr %{at}, ptr %l{}\n", dest.0));
+    // An entry that was already there keeps the value it had, so neither argument
+    // this call carried in was stored: the key's buffer and, if the value owns
+    // anything, the value's are the line's to release. The key is released here
+    // and not in `busty_btree_insert_absent` because the probe above re-reads it —
+    // which is why that entry point leaves one buffer behind for every
+    // `or_insert` that found its key.
+    let stored = temps.next();
+    ir.push_str(&format!("  %{stored} = icmp ne i32 %{inserted}, 0\n"));
+    let (release, done) = (temps.next(), temps.next());
+    ir.push_str(&format!("  br i1 %{stored}, label %{done}, label %{release}\n{release}:\n"));
+    if sequence_element_glue(item, value_ty) {
+        emit_drop(item, value_ty, format!("%{value_address}"), temps, ir, glues)?;
+    }
+    ir.push_str(&format!(
+        "  call void @busty_btree_release_unstored_key(ptr noundef {block}, ptr noundef %{key_address})\n"
+    ));
+    ir.push_str(&format!("  br label %{done}\n{done}:\n"));
     Ok(())
 }
 

@@ -1,8 +1,11 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// phrase = "a `BTreeMap` of `String` values"
+// kind = "pass"
 // stdout = "1\n"
 // exit = 0
+// ---
+// The open path: `BTreeMap::new()` with nothing to expect, settled by the first
+// insert. A fresh map's arguments are open variables the constructor never sees, so
+// the bounds are asked where the body ends (`check_open_maps`) — and a value that
+// owns a buffer needs no refusal there any more, only the glue the release runs.
 // ---
 // The open path: `BTreeMap::new()` with nothing to expect, settled by the first
 // insert. Since a fresh map's arguments became open variables the constructor never

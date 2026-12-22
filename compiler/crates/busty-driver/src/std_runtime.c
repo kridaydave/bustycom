@@ -2107,6 +2107,14 @@ int busty_btree_insert_absent(void *mp, const void *key, const void *value) {
     return 1;
 }
 
+/* The key an `or_insert` offered and did not store: the entry point above leaves
+ * it to the caller, because the caller re-probes with it immediately and a release
+ * there would hand the probe a freed buffer. This is the release, once the probe has
+ * answered. */
+void busty_btree_release_unstored_key(void *mp, const void *key) {
+    busty_btree_release_key((busty_btree *)mp, key);
+}
+
 /* The value's address for `key`, or NULL. */
 void *busty_btree_get(void *mp, const void *key) {
     busty_btree *m = (busty_btree *)mp;
