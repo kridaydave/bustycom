@@ -58088,8 +58088,9 @@ fn bound_failure(
     }
 }
 
-/// The leaf a bound fails on inside an aggregate, with the aggregate that holds it, or
-/// `None` when the argument's own name is the whole sentence.
+/// The leaf a bound fails on inside an aggregate, named as rustc names it, with the
+/// aggregate that holds it, or `None` when the argument's own name is the whole
+/// sentence.
 ///
 /// rustc's rule, read off its own output rather than guessed:
 ///
@@ -58098,7 +58099,10 @@ fn bound_failure(
 ///   descends to the leaf, because the inner tuple is not what the bound failed on;
 /// - an array of a *tuple* descends the same way (`String: Copy ... in (u8, String)` for
 ///   `[(u8, String); 2]`), and an array of a leaf is named whole (`[String; 2]: Copy`),
-///   which is the `None` arm.
+///   which is the `None` arm;
+/// - a closure's marker is its captures' own, and rustc names the capture as the
+///   environment holds it — `&mut i64: Clone is not satisfied in {closure@..}` — so an
+///   exclusive borrow is the leaf there while a shared one answers both markers.
 fn failing_member(
     res: &busty_resolve::Resolution,
     store: &busty_store::Store,
@@ -58106,19 +58110,38 @@ fn failing_member(
     bound: DefId,
     bound_args: &[Ty],
     subst: &[Ty],
-) -> Option<(Ty, Ty)> {
+) -> Option<(String, Ty)> {
     let holds = |member: Ty| res.bound_holds_in(store, member, bound, bound_args, subst);
+    let named = |member: Ty| res.ty_name_with(store, member);
     match ty {
         Ty::Tuple(index) => store.tuple_of(index)?.iter().copied().find_map(|member| {
             if holds(member) {
                 return None;
             }
-            Some(failing_member(res, store, member, bound, bound_args, subst).unwrap_or((member, ty)))
+            Some(failing_member(res, store, member, bound, bound_args, subst).unwrap_or((named(member), ty)))
         }),
         Ty::Array { elem, .. } => match elem.ty(store) {
             tuple @ Ty::Tuple(_) if !holds(tuple) => failing_member(res, store, tuple, bound, bound_args, subst),
             _ => None,
         },
+        Ty::Closure(id) if res.trait_of(bound).is_some_and(|decl| matches!(decl.name.as_str(), "Copy" | "Clone")) => {
+            store.closures.get(id as usize)?.captures.iter().find_map(|capture| {
+                // An exclusive borrow is the leaf itself; a shared one takes both
+                // markers, so only a `move` capture's own type can fail.
+                let exclusive = capture.by_ref && capture.mutable;
+                if !exclusive && (capture.by_ref || holds(capture.ty)) {
+                    return None;
+                }
+                let leaf = match exclusive {
+                    true => format!("&mut {}", named(capture.ty)),
+                    false => match failing_member(res, store, capture.ty, bound, bound_args, subst) {
+                        Some((leaf, _)) => leaf,
+                        None => named(capture.ty),
+                    },
+                };
+                Some((leaf, ty))
+            })
+        }
         _ => None,
     }
 }
@@ -58162,8 +58185,7 @@ fn report_unmet_bound(
     let leaf = failing_member(res, store, arg, bound, bound_args, subst);
     let generic = || match leaf {
         Some((leaf, holder)) => format!(
-            "the trait bound `{}: {}` is not satisfied in `{}`",
-            res.ty_name_with(store, leaf),
+            "the trait bound `{leaf}: {}` is not satisfied in `{}`",
             res.bound_name(bound, &settled_bound_args(res, bound_args, subst), params),
             res.ty_name_with(store, holder)
         ),
