@@ -12437,8 +12437,7 @@ self.is_place(base)
     /// A reference, a raw pointer and a `Box` are an *address* whatever they point
     /// at — `&str`, `&[u8]`, `&dyn Tr` and `Box<str>` are the pointers' own widths
     /// and never this case — so only the bare spellings answer.
-    fn unsized_type_argument(&self, callee: Option<DefId>, args: &[TySrc], span: Span) -> Option<String> {
-        let params = callee.map(|def| self.res.params(def).to_vec()).unwrap_or_default();
+    fn unsized_type_argument(&self, params: &[busty_resolve::GenericParam], args: &[TySrc], span: Span) -> Option<String> {
         for (index, arg) in args.iter().enumerate() {
             // A parameter that wrote `?Sized` takes an unsized argument: that is
             // what `Cow<'a, str>` and every `Wrapper<B: ?Sized>` field is.
@@ -18089,10 +18088,23 @@ self.is_place(base)
             // `Borrow::borrow` still refuses exactly as rustc does.
             if qualifier.len() == 1 {
                 if let Some(trait_def) = self.res.prelude_trait_def(self.store, &qualifier[0]) {
-                    if !type_args_ok(self, callee_span) {
-                        return Err(());
+                    // `Trait::<Arg>::item(…)` writes the **trait's** arguments and
+                    // settles which impl answers: rustc reads
+                    // `AsRef::<[u8]>::as_ref(&s)` as `<S as AsRef<[u8]>>::as_ref`,
+                    // so the list is applied to the trait rather than refused by
+                    // name as a function item's turbofish it never was. Only the
+                    // method spelling settles `Self` from a written receiver — an
+                    // associated function is read at its expected type, and a list
+                    // there keeps the refusal it already had.
+                    let method = self.res.trait_member_receiver(self.store, trait_def, item).flatten().is_some();
+                    if !method {
+                        if !type_args_ok(self, callee_span) {
+                            return Err(());
+                        }
+                        return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span, true, &[]);
                     }
-                    return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span, true);
+                    let written = self.trait_written_args(trait_def, &qualifier[0], type_args, callee_span)?;
+                    return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span, true, &written);
                 }
             }
             // Not a qualifier over a type: the whole path may name a tuple struct's
@@ -21749,6 +21761,7 @@ self.is_place(base)
         hint: Option<Ty>,
         span: Span,
         operand_selects: bool,
+        written: &[Ty],
     ) -> Result<TExpr, ()> {
         let trait_name = self.res.trait_name(self.store, trait_def).to_owned();
         // A member of a dependency's trait that no carried `impl` gives a body is
@@ -22005,12 +22018,49 @@ self.is_place(base)
         // spelling. Asked the other way round, a provided method whose *body*
         // writes this form arrives with its receiver still open, the candidate
         // table is empty, and the bound is answered where it should have deferred.
-        let implemented = by_operand.or_else(|| {
-            self.impl_at_subject(subject, trait_def, item).or_else(|| {
-                match self.applicable_method(subject, item, callee_span, true) {
-                    Lookup::Found(method, inst) if method.trait_def == Some(trait_def) => Some((method.def, inst)),
-                    _ => None,
-                }
+        // `Trait::<Arg>::item(…)` names one instantiation outright: rustc selects
+        // the impl by the whole written list, and `AsRef::<[u8]>::as_ref(&s)` must
+        // reach `impl AsRef<[u8]>` however many `AsRef<…>` impls the subject has.
+        // Asked first, because the receiver alone cannot choose between them.
+        let by_written = match written.is_empty() {
+            true => None,
+            false => self
+                .res
+                .method_at_trait_args(self.store, subject, trait_def, item, written)
+                .map(|(method, inst)| (method.def, inst)),
+        };
+        // A written list no impl row answers is **not** the first impl's: rustc
+        // refuses the instantiation the call named (`S: AsRef<[u8]>` where only
+        // `AsRef<str>` is implemented), and running another argument's row would
+        // answer a question the program did not ask.
+        if by_written.is_none() && !written.is_empty() && self.res.impl_count(self.representative(subject), trait_def) > 0 {
+            // The argument is spelled as a generic argument and not as the value
+            // this build spells a slice with: `AsRef<[u8]>`, never `AsRef<&[u8]>`,
+            // which names an instantiation the program did not write.
+            let args = written
+                .iter()
+                .map(|ty| match self.representative(*ty) {
+                    Ty::Slice { elem, mutable: false, raw: false } => format!("[{}]", self.shown(elem.ty(self.store))),
+                    Ty::Str | Ty::StrMut | Ty::StrPointee => "str".to_owned(),
+                    other => self.shown(other),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                callee_span,
+                format!("the trait bound `{}: {trait_name}<{args}>` is not satisfied", self.shown(subject)),
+            );
+            return Err(());
+        }
+        let implemented = by_written.or_else(|| {
+            by_operand.or_else(|| {
+                self.impl_at_subject(subject, trait_def, item).or_else(|| {
+                    match self.applicable_method(subject, item, callee_span, true) {
+                        Lookup::Found(method, inst) if method.trait_def == Some(trait_def) => Some((method.def, inst)),
+                        _ => None,
+                    }
+                })
             })
         });
         let (callee, inst) = match implemented {
@@ -22157,6 +22207,44 @@ self.is_place(base)
         Some(segments)
     }
 
+    /// The trait a **call's** qualifier names, when the callee is written
+    /// `Trait::<Arg>::item(…)`: the list such a call wrote is the trait's own
+    /// arguments, not the method's, so it is measured against the declaration.
+    fn trait_qualifier(&mut self, callee: &[String]) -> Option<DefId> {
+        let qualifier = callee.get(..callee.len().checked_sub(1)?)?;
+        if qualifier.is_empty() {
+            return None;
+        }
+        self.qualified_trait(qualifier)
+    }
+
+    /// The trait arguments a `Trait::<Arg>::item(…)` call wrote, as types. The
+    /// declaration's own parameters — `Self` first — are the list's arity, and a
+    /// count that does not match is rustc's `E0107` rather than a silently dropped
+    /// list.
+    fn trait_written_args(&mut self, trait_def: DefId, name: &str, written: &[TySrc], span: Span) -> Result<Vec<Ty>, ()> {
+        if written.is_empty() {
+            return Ok(Vec::new());
+        }
+        let expected = self.res.params(trait_def).len().saturating_sub(1);
+        if written.len() != expected {
+            self.diags.error(
+                Code::GENERIC_ARGS,
+                span,
+                format!("wrong number of type arguments for `{name}`: expected {expected}, found {}", written.len()),
+            );
+            return Err(());
+        }
+        let mut out = Vec::with_capacity(written.len());
+        for arg in written {
+            match self.ty_of(arg, span) {
+                Some(ty) => out.push(ty),
+                None => return Err(()),
+            }
+        }
+        Ok(out)
+    }
+
     /// The trait a qualified path names, by the rules a type position reads one:
     /// a declared or `use`d trait first, then rustc's prelude, whose rows this
     /// build materialises on first mention. `<i32 as TryFrom<i64>>::try_from(v)` is
@@ -22220,7 +22308,7 @@ self.is_place(base)
         // as its first argument, and one without is the associated function.
         if self.res.foreign_member_carried(trait_def, item) {
             if self.res.trait_member_receiver(self.store, trait_def, item).flatten().is_some() {
-                return self.check_trait_qualified_call(trait_def, item, callee_span, args, None, span, false).map(Some);
+                return self.check_trait_qualified_call(trait_def, item, callee_span, args, None, span, false, &[]).map(Some);
             }
             if let Some(self_ty) = self.ty_of(&payload.self_ty, callee_span) {
                 if let Some(call) = self.trait_item_call(self_ty, trait_def, item, args, span, callee_span)? {
@@ -22256,7 +22344,7 @@ self.is_place(base)
         // (`impl<I: Iterator> IntoIterator for I`) there is no associated-function
         // row to find at all.
         if let Some(Some(_)) = self.res.trait_member_receiver(self.store, trait_def, item) {
-            return self.check_trait_qualified_call(trait_def, item, callee_span, args, None, span, false).map(Some);
+            return self.check_trait_qualified_call(trait_def, item, callee_span, args, None, span, false, &[]).map(Some);
         }
         let Some(callee) = self.spell_type_path(&payload.self_ty, item) else { return Ok(None) };
         let call = self.check_call(&callee, callee_span, &[], args, None, span)?;
@@ -22344,7 +22432,7 @@ self.is_place(base)
         // built from (`Unsigned::fmt(self, buf)` in `itoa`).
         if let Some((def, _)) = self.decompose(self_ty) {
             if self.res.trait_of(def).is_some() {
-                return self.check_trait_qualified_call(def, item, callee_span, args, hint, span, true);
+                return self.check_trait_qualified_call(def, item, callee_span, args, hint, span, true, &[]);
             }
         }
         // `f32::from_bits(x)` / `f64::from_bits(x)`: the inverse of `to_bits`,
@@ -50197,8 +50285,27 @@ self.is_place(base)
             // rustc itself makes. `size_of::<[u8]>()`, `size_of::<dyn Trait>()` and
             // `size_of::<CStr>()` are refused where rustc refuses them instead of
             // being answered with the width this build spells the type with.
+            //
+            // A `Trait::<Arg>::item(…)` call writes the **trait's** arguments, so the
+            // list is measured against the declaration's parameters and not the
+            // method's own: `AsRef<T: ?Sized>` relaxes its one argument while the
+            // method row that answers the call declares none. Measured against that
+            // empty list, `AsRef::<[u8]>::as_ref(&s)` — a program rustc builds — was
+            // refused with a sentence claiming a call's type argument is `Sized`.
+            //
+            // A list of the wrong length is rustc's `E0107` on the count, which the
+            // call reports where it is read; measuring it here would blame a
+            // `Sized` argument for a number.
             if !type_args.is_empty() {
-                if let Some(sizeless) = self.unsized_type_argument(callee_def, type_args, span) {
+                let params: Option<Vec<busty_resolve::GenericParam>> = match self.trait_qualifier(callee) {
+                    Some(trait_def) => {
+                        let declared: Vec<busty_resolve::GenericParam> =
+                            self.res.params(trait_def).iter().skip(1).cloned().collect();
+                        (declared.len() == type_args.len()).then_some(declared)
+                    }
+                    None => Some(callee_def.map(|def| self.res.params(def).to_vec()).unwrap_or_default()),
+                };
+                if let Some(sizeless) = params.and_then(|params| self.unsized_type_argument(&params, type_args, span)) {
                     self.diags.error(
                         Code::TRAIT_NOT_IMPLEMENTED,
                         span,
