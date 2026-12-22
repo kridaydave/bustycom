@@ -8689,7 +8689,16 @@ fn open_projection_in(res: &busty_resolve::Resolution, store: &busty_store::Stor
     // bodies end so it does not read those as a body that silently skipped codegen.
     let crate_bodies = s.store.counts().bodies;
     if !s.diags.has_errors() {
-        let carried = carry_generic_bodies(s, &mut resolution, &body_of, &mut body_cache, inv.lints, &refused_consts, crate_bodies);
+        let carried = carry_generic_bodies(
+            s,
+            &mut resolution,
+            &body_of,
+            &mut body_cache,
+            inv.lints,
+            &refused_consts,
+            crate_bodies,
+            &symbol_prefix(inv),
+        );
         s.carried = carried;
     }
     // The item pass is the last reader of the crate's source text (deferred
@@ -9200,9 +9209,13 @@ fn withhold_generic_method(
     index: &mut busty_meta::MetaIndex,
     carried: &busty_meta::BodyFile,
     path: &str,
+    key: &str,
     diags: &mut Diags,
 ) {
-    let why = carried.withheld(path).map(|item| item.why.clone());
+    // The row is *named* by the path a dependent writes and a sentence quotes; the
+    // reason is read from the **key**, because six `fn extend` share one path and a
+    // lookup by path would quote whichever impl was walked first.
+    let why = carried.withheld(key).map(|item| item.why.clone());
     if !index.opaque.iter().any(|item| item.path == path) {
         diags.push(busty_diag::Diagnostic::warning(
             None,
@@ -10207,8 +10220,10 @@ fn metadata_image(
             // The body is the half a generic method cannot cross without: see
             // `publish_methods`. Withheld by name with the writer's reason, never
             // published to fail at the dependent's instantiation.
-            if !own_params.is_empty() && carried.body(&format!("{self_name}::{}", method.name)).is_none() {
-                withhold_generic_method(&mut index, carried, &format!("{self_name}::{}", method.name), diags);
+            let item_path = format!("{self_name}::{}", method.name);
+            let key = busty_resolve::carried_key(&item_path, &busty_codegen::item_symbol(&prefix, method.def));
+            if !own_params.is_empty() && carried.body(&key).is_none() {
+                withhold_generic_method(&mut index, carried, &item_path, &key, diags);
                 continue;
             }
             // The receiver's own type is not written: `&self` on `u32` is a
@@ -10772,8 +10787,9 @@ fn publish_methods(
             // instantiation, which is a refusal about the wrong layer. Withheld by
             // name instead, with the writer's own reason — `a body that ends in a
             // branch` is the statement that stopped it, and `generic` is not.
-            if !own_params.is_empty() && carried.body(&item_path).is_none() {
-                withhold_generic_method(index, carried, &item_path, diags);
+            let key = busty_resolve::carried_key(&item_path, &busty_codegen::item_symbol(&prefix, method.def));
+            if !own_params.is_empty() && carried.body(&key).is_none() {
+                withhold_generic_method(index, carried, &item_path, &key, diags);
                 continue;
             }
             let written = method.sig.params.iter().map(|ty| signature_ty(res, store, *ty, &published_name)).collect::<Option<Vec<_>>>();
@@ -11286,6 +11302,7 @@ fn carry_generic_bodies(
     lints: busty_diag::Lints,
     refused_consts: &[DefId],
     crate_bodies: u32,
+    prefix: &str,
 ) -> busty_meta::BodyFile {
     // The caller read this store's body count **before** calling, and hands it to the
     // emission check as the end of the crate's own bodies. Checking a generic body
@@ -11354,6 +11371,22 @@ fn carry_generic_bodies(
         }
         let withhold = |file: &mut busty_meta::BodyFile, why: &str, path: &str| {
             file.withheld.push(busty_meta::WithheldBody { path: path.to_owned(), why: why.to_owned() });
+        };
+        // The key this body is filed under, and the path a sentence names it by. A
+        // path alone is not unique: one type may have six `fn extend`, one per
+        // `impl Extend<_> for` it, and a file keyed by path answers a dependent with
+        // whichever impl was walked first — the wrong reason today, and the wrong
+        // **body** the day two of them carry. The symbol is the one field the image
+        // carries that is unique per def, so the reader builds the same key from the
+        // record and neither side has to agree on a spelling.
+        //
+        // A free function is keyed by its path alone: its path is already unique, and
+        // the image writes a *carried* function's symbol empty — the dependent emits
+        // that object itself, so there is no symbol to link and none to key by.
+        let display = path.clone();
+        let path = match self_ty {
+            Some(_) => busty_resolve::carried_key(&display, &busty_codegen::item_symbol(prefix, def)),
+            None => display.clone(),
         };
         if resolution.params(def).iter().any(|param| param.is_const) {
             withhold(&mut file, "it declares a `const` parameter", &path);
@@ -11623,7 +11656,7 @@ fn queue_instances(
         // is opened here and nowhere else, so a crate that never calls a generic item
         // of a dependency never reads that dependency's body file.
         if !resolution.foreign_bodies.contains_key(&template) {
-            if let Some((krate, path)) = resolution.carried_sources.get(&template).cloned() {
+            if let Some((krate, path, display)) = resolution.carried_sources.get(&template).cloned() {
                 if !resolution.loaded_bodies.contains_key(&krate) {
                     if let Some(file) = resolution.body_files.get(&krate).cloned() {
                         if let Ok(bytes) = std::fs::read(&file) {
@@ -11654,6 +11687,11 @@ fn queue_instances(
                     }
                 }
                 let carried = resolution.loaded_bodies.get(&krate).and_then(|file| file.body(&path)).cloned();
+                if carried.is_none() {
+                    if let Some(file) = resolution.loaded_bodies.get(&krate) {
+                        eprintln!("DBG want={path} have={:?}", file.bodies.iter().map(|b| b.path.clone()).collect::<Vec<_>>());
+                    }
+                }
                 match carried {
                     Some(body) => {
                         if !resolution.install_carried(&mut s.store, template, &body, &krate) {
@@ -11661,7 +11699,7 @@ fn queue_instances(
                                 Code::UNSUPPORTED,
                                 Span::DUMMY,
                                 format!(
-                                    "`{}` carries a body for `{path}` whose local types this build cannot resolve here, so this instantiation is not implemented",
+                                    "`{}` carries a body for `{display}` whose local types this build cannot resolve here, so this instantiation is not implemented",
                                     s.store.def_name(template).unwrap_or("?"),
                                 ),
                             );
@@ -11673,7 +11711,7 @@ fn queue_instances(
                             Code::UNSUPPORTED,
                             Span::DUMMY,
                             format!(
-                                "`{krate}::{path}` is a generic item whose side body file carries no body for it, so this instantiation is not implemented",
+                                "`{krate}::{display}` is a generic item whose side body file carries no body for it, so this instantiation is not implemented",
                             ),
                         );
                         return false;
