@@ -30677,6 +30677,17 @@ self.is_place(base)
                             return Ok(call);
                         }
                     }
+                    // The same run of the rule for text: a `Deref<Target = str>`
+                    // hands the walk the pair `&str` already is, so the methods a
+                    // `&str` answers directly are answered on the value the
+                    // dereference produced. Without it `rr.as_bytes()` on a `&&S`
+                    // stopped at "more than one wrapper deep" about a program with
+                    // one wrapper and two references.
+                    if args.is_empty() && type_args.is_empty() {
+                        if let Some(answered) = self.text_view_call(receiver_expr.clone(), name, span) {
+                            return Ok(answered);
+                        }
+                    }
                     // A smart pointer's word holds its value, so `len` and
                     // `is_empty` asked of the pointer are asked of that value: the
                     // read is the one `(*p).len()` already builds, and the pair is
@@ -32125,15 +32136,38 @@ self.is_place(base)
         // instead of `2`, and the same shape over `Cow`'s inlined `deref` reaches
         // an unreachable block. `&*r` is the place rustc passes, and it is what the
         // loop below builds for every other receiver.
-        let receiver = match self.representative(receiver.ty) {
-            Ty::Ref { def, .. } if Ty::Adt(def) == base_ty => {
-                TExpr { ty: base_ty, span, kind: TExprKind::DerefRead { base: Box::new(receiver) } }
+        // The receiver the `deref` call is handed is the value the impl is written
+        // for, at the end of the reference chain the receiver was written with: a
+        // `&&S` reaches `S` through two dereferences, because rustc's autoderef
+        // does not stop at the first and neither does the walk that asked for this
+        // level. Every step is a read of a place, so the borrow the call forms still
+        // names the value rather than a copy of it. Handing the call the reference
+        // as written instead made `rr.get()` on a `&&W<String>` print an address's
+        // low word, and the same shape over a `Deref<Target = str>` had no MIR at
+        // all. The walk is only taken when it lands on `base_ty`: a chain that
+        // heads somewhere else is the receiver as written, which is what the one
+        // step this replaced did.
+        let want = self.representative(base_ty);
+        let mut steps = Vec::new();
+        let mut cursor = self.representative(receiver.ty);
+        while cursor != want && steps.len() < 16 {
+            let pointee = match cursor {
+                Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+                Ty::AppRef { app, .. } => Some(Ty::App(app)),
+                Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
+                Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
+                _ => None,
+            };
+            let Some(pointee) = pointee else { break };
+            steps.push(pointee);
+            cursor = self.representative(pointee);
+        }
+        let mut receiver = receiver;
+        if cursor == want {
+            for ty in steps {
+                receiver = TExpr { ty, span, kind: TExprKind::DerefRead { base: Box::new(receiver) } };
             }
-            Ty::AppRef { app, .. } if Ty::App(app) == base_ty => {
-                TExpr { ty: base_ty, span, kind: TExprKind::DerefRead { base: Box::new(receiver) } }
-            }
-            _ => receiver,
-        };
+        }
         let Lookup::Found(method, inst) = self.applicable_method(base_ty, name, span, true) else {
             return None;
         };
@@ -36861,6 +36895,30 @@ self.is_place(base)
         // `is_empty` is `len() == 0` on every sequence this build has.
         let zero = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
         Some(TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)) })
+    }
+
+    /// The methods a text value answers without a lookup: `as_bytes`,
+    /// `as_str`, `to_string` and `to_owned`. A receiver that reached `&str`
+    /// through a user `Deref` is the text's own pair, so these are the answers a
+    /// written `&str` receiver gets — the lookup below has no impl rows for them,
+    /// because `str`'s method surface is this build's table rather than a crate's.
+    fn text_view_call(&mut self, view: TExpr, name: &str, span: Span) -> Option<TExpr> {
+        match self.representative(view.ty) {
+            Ty::Str | Ty::StrMut => {}
+            _ => return None,
+        }
+        match name {
+            "as_bytes" => Some(TExpr {
+                ty: Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false },
+                span,
+                kind: TExprKind::StrAsBytes(Box::new(view)),
+            }),
+            "as_str" => Some(view),
+            "to_string" | "to_owned" => {
+                Some(TExpr { ty: Ty::String, span, kind: TExprKind::StrToString(Box::new(view)) })
+            }
+            _ => None,
+        }
     }
 
     /// `first`, `last`, `as_slice` and `to_vec` on a **slice or an array**.
