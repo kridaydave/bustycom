@@ -64,7 +64,7 @@ fn block_of(
 ) -> Result<String, String> {
     let adt_ty = item.llvm(ty);
     let block = temps.next();
-    ir.push_str(&format!("  %{block} = extractvalue {adt_ty} {value}, 0\n"));
+    { crate::text::w(format_args!("  %{} = extractvalue {} {}, 0\n", block, adt_ty, value), ir); };
     Ok(block)
 }
 
@@ -78,7 +78,7 @@ fn address_of(
 ) -> Result<String, String> {
     let (value, ty) = value_of(item, operand, temps, ir)?;
     let slot = temps.slot(&item.llvm(ty));
-    ir.push_str(&format!("  store {} {value}, ptr %{slot}, align {}\n", item.llvm(ty), align_of(item, ty)));
+    { crate::text::w(format_args!("  store {} {}, ptr %{}, align {}\n", item.llvm(ty), value, slot, align_of(item, ty)), ir); };
     Ok(format!("%{slot}"))
 }
 
@@ -105,19 +105,17 @@ pub fn emit(
     };
     let elem = elem_of(item, deque_ty)?;
     let store_result = |ir: &mut String, ty: &str, value: &str| {
-        ir.push_str(&format!("  store {ty} {value}, ptr %l{}\n", dest.0));
+        { crate::text::w(format_args!("  store {} {}, ptr %l{}\n", ty, value, dest.0), ir); };
     };
     match intrinsic {
         Intrinsic::DequeNew => {
             let esize = size_of(item, elem) as u64;
             let (capacity, _) = value_of(item, &args[0], temps, ir)?;
             let block = temps.next();
-            ir.push_str(&format!(
-                "  %{block} = call ptr @busty_deque_new(i64 {esize}, i64 {capacity})\n"
-            ));
+            { crate::text::w(format_args!("  %{} = call ptr @busty_deque_new(i64 {}, i64 {})\n", block, esize, capacity), ir); };
             let adt_ty = item.llvm(dest_ty);
             let value = temps.next();
-            ir.push_str(&format!("  %{value} = insertvalue {adt_ty} undef, ptr %{block}, 0\n"));
+            { crate::text::w(format_args!("  %{} = insertvalue {} undef, ptr %{}, 0\n", value, adt_ty, block), ir); };
             store_result(ir, &adt_ty, &format!("%{value}"));
         }
         Intrinsic::DequePushBack | Intrinsic::DequePushFront => {
@@ -129,7 +127,7 @@ pub fn emit(
             } else {
                 "busty_deque_push_front"
             };
-            ir.push_str(&format!("  call void @{symbol}(ptr noundef %{block}, ptr noundef {element})\n"));
+            { crate::text::w(format_args!("  call void @{}(ptr noundef %{}, ptr noundef {})\n", symbol, block, element), ir); };
         }
         Intrinsic::DequePopBack | Intrinsic::DequePopFront => {
             let (deque_value, _) = value_of(item, &args[0], temps, ir)?;
@@ -142,68 +140,64 @@ pub fn emit(
             let elem_ty = item.llvm(elem);
             let out = temps.slot(&elem_ty);
             let answer = temps.next();
-            ir.push_str(&format!(
-                "  %{answer} = call i32 @{symbol}(ptr noundef %{block}, ptr noundef %{out})\n"
-            ));
+            { crate::text::w(format_args!("  %{} = call i32 @{}(ptr noundef %{}, ptr noundef %{})\n", answer, symbol, block, out), ir); };
             // The answer is `Option<T>`: rustc's pop is `None` only when the
             // deque was empty, and the runtime says which it was.
             let option_ty = item.llvm(dest_ty);
             let present = temps.next();
-            ir.push_str(&format!("  %{present} = icmp ne i32 %{answer}, 0\n"));
+            { crate::text::w(format_args!("  %{} = icmp ne i32 %{}, 0\n", present, answer), ir); };
             // An option whose payload leaves a bit pattern unused *is* that payload:
             // `None` is the pattern, and the empty answer is the only place it is
             // written. The slot starts zeroed so no path reads a value the runtime
             // did not write.
             if let Some(niche) = busty_store::option_niche(dest_ty, item.layouts) {
                 if elem_ty != "void" {
-                    ir.push_str(&format!("  store {elem_ty} zeroinitializer, ptr %{out}\n"));
+                    { crate::text::w(format_args!("  store {} zeroinitializer, ptr %{}\n", elem_ty, out), ir); };
                 }
                 let value = temps.next();
-                ir.push_str(&format!("  %{value} = load {elem_ty}, ptr %{out}\n"));
+                { crate::text::w(format_args!("  %{} = load {}, ptr %{}\n", value, elem_ty, out), ir); };
                 let none = crate::niche_none_text(item, option_ty.as_str(), niche);
                 let chosen = temps.next();
-                ir.push_str(&format!(
-                    "  %{chosen} = select i1 %{present}, {elem_ty} %{value}, {elem_ty} {none}\n"
-                ));
+                { crate::text::w(format_args!("  %{} = select i1 %{}, {} %{}, {} {}\n", chosen, present, elem_ty, value, elem_ty, none), ir); };
                 store_result(ir, &option_ty, &irwrite::ssa(&chosen));
                 return Ok(());
             }
             let (some_bb, none_bb, join_bb) = (temps.next(), temps.next(), temps.next());
-            ir.push_str(&format!("  br i1 %{present}, label %{some_bb}, label %{none_bb}\n"));
-            ir.push_str(&format!("{none_bb}:\n"));
-            ir.push_str(&format!("  store {option_ty} zeroinitializer, ptr %l{}\n", dest.0));
-            ir.push_str(&format!("  br label %{join_bb}\n"));
-            ir.push_str(&format!("{some_bb}:\n"));
+            { crate::text::w(format_args!("  br i1 %{}, label %{}, label %{}\n", present, some_bb, none_bb), ir); };
+            { crate::text::w(format_args!("{}:\n", none_bb), ir); };
+            { crate::text::w(format_args!("  store {} zeroinitializer, ptr %l{}\n", option_ty, dest.0), ir); };
+            { crate::text::w(format_args!("  br label %{}\n", join_bb), ir); };
+            { crate::text::w(format_args!("{}:\n", some_bb), ir); };
             let tagged = temps.next();
-            ir.push_str(&format!("  %{tagged} = insertvalue {option_ty} undef, i1 true, 0\n"));
+            { crate::text::w(format_args!("  %{} = insertvalue {} undef, i1 true, 0\n", tagged, option_ty), ir); };
             if elem_ty == "void" {
                 store_result(ir, &option_ty, &format!("%{tagged}"));
             } else {
                 let value = temps.next();
-                ir.push_str(&format!("  %{value} = load {elem_ty}, ptr %{out}\n"));
+                { crate::text::w(format_args!("  %{} = load {}, ptr %{}\n", value, elem_ty, out), ir); };
                 let full = temps.next();
-                ir.push_str(&format!("  %{full} = insertvalue {option_ty} %{tagged}, {elem_ty} %{value}, 1\n"));
+                { crate::text::w(format_args!("  %{} = insertvalue {} %{}, {} %{}, 1\n", full, option_ty, tagged, elem_ty, value), ir); };
                 store_result(ir, &option_ty, &format!("%{full}"));
             }
-            ir.push_str(&format!("  br label %{join_bb}\n"));
-            ir.push_str(&format!("{join_bb}:\n"));
+            { crate::text::w(format_args!("  br label %{}\n", join_bb), ir); };
+            { crate::text::w(format_args!("{}:\n", join_bb), ir); };
         }
         Intrinsic::DequeClear => {
             let (deque_value, _) = value_of(item, &args[0], temps, ir)?;
             let block = block_of(item, deque_ty, &deque_value, temps, ir)?;
-            ir.push_str(&format!("  call void @busty_deque_clear(ptr noundef %{block})\n"));
+            { crate::text::w(format_args!("  call void @busty_deque_clear(ptr noundef %{})\n", block), ir); };
         }
         Intrinsic::DequeReserve => {
             let (deque_value, _) = value_of(item, &args[0], temps, ir)?;
             let block = block_of(item, deque_ty, &deque_value, temps, ir)?;
             let (additional, _) = value_of(item, &args[1], temps, ir)?;
-            ir.push_str(&format!("  call void @busty_deque_reserve(ptr noundef %{block}, i64 {additional})\n"));
+            { crate::text::w(format_args!("  call void @busty_deque_reserve(ptr noundef %{}, i64 {})\n", block, additional), ir); };
         }
         Intrinsic::DequeLen => {
             let (deque_value, _) = value_of(item, &args[0], temps, ir)?;
             let block = block_of(item, deque_ty, &deque_value, temps, ir)?;
             let len = temps.next();
-            ir.push_str(&format!("  %{len} = call i64 @busty_deque_len(ptr noundef %{block})\n"));
+            { crate::text::w(format_args!("  %{} = call i64 @busty_deque_len(ptr noundef %{})\n", len, block), ir); };
             store_result(ir, "i64", &format!("%{len}"));
         }
         Intrinsic::DequeAt => {
@@ -211,7 +205,7 @@ pub fn emit(
             let block = block_of(item, deque_ty, &deque_value, temps, ir)?;
             let (index, _) = value_of(item, &args[1], temps, ir)?;
             let at = temps.next();
-            ir.push_str(&format!("  %{at} = call ptr @busty_deque_at(ptr noundef %{block}, i64 {index})\n"));
+            { crate::text::w(format_args!("  %{} = call ptr @busty_deque_at(ptr noundef %{}, i64 {})\n", at, block, index), ir); };
             // The loop binds a reference: the address the runtime answers is the
             // borrow itself for a scalar element, and a loaded value for a text
             // one — the loop's binding type says which.
@@ -235,9 +229,9 @@ pub fn emit(
             let block = block_of(item, deque_ty, &deque_value, temps, ir)?;
             let (index, _) = value_of(item, &args[1], temps, ir)?;
             let at = temps.next();
-            ir.push_str(&format!("  %{at} = call ptr @busty_deque_at(ptr noundef %{block}, i64 {index})\n"));
+            { crate::text::w(format_args!("  %{} = call ptr @busty_deque_at(ptr noundef %{}, i64 {})\n", at, block, index), ir); };
             let loaded = temps.next();
-            ir.push_str(&format!("  %{loaded} = load {}, ptr %{at}\n", item.llvm(dest_ty)));
+            { crate::text::w(format_args!("  %{} = load {}, ptr %{}\n", loaded, item.llvm(dest_ty), at), ir); };
             store_result(ir, &item.llvm(dest_ty), &format!("%{loaded}"));
         }
         _ => return Err(format!("{intrinsic:?}, which is not a `VecDeque` operation")),
