@@ -327,7 +327,7 @@ impl Outer {
     let body = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
     let withheld = body
         .lines()
-        .find(|line| line.starts_with("withheld\tOuter::fill\t"))
+        .find(|line| line.starts_with("withheld\tOuter::fill#"))
         .unwrap_or_else(|| panic!("the body that named it is withheld by name: {body}"));
     assert!(withheld.contains("fields this image cannot spell"), "and by the reason that stopped it: {withheld}");
     assert!(!body.contains("methodcall\t"), "no record naming an unpublished path reaches the file: {body}");

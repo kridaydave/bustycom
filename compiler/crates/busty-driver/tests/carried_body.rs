@@ -665,8 +665,12 @@ fn the_image_carries_a_methods_own_type_parameters() {
         "and so does the trait method: {image}"
     );
     let side = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
-    assert!(side.contains("body\tTag::keep_it\t2\tparam:0"), "the body is filed under `<Self>::<name>`: {side}");
-    assert!(side.contains("body\tTag::tagged\t2\tparam:0"), "and the trait method's: {side}");
+    // `<Self>::<name>` **and the item's own symbol**: a path alone is not unique —
+    // one type may have six `fn extend`, one per `impl Extend<_> for` it — and a
+    // file keyed by path alone answers a dependent with whichever impl was walked
+    // first. The symbol is what makes the key name this method and no other.
+    assert!(side.contains("body\tTag::keep_it#busty_dep_"), "the body is filed under `<Self>::<name>#<symbol>`: {side}");
+    assert!(side.contains("body\tTag::tagged#busty_dep_"), "and the trait method's: {side}");
 }
 
 /// The risk this mechanism is worth a careful unit for: a generic method whose body
@@ -1123,4 +1127,49 @@ fn a_value_with_glue_is_released_through_it() {
         "fn main() {\n    println!(\"{}\", dep::glue_beside(1u8, dep::Noisy(7)));\n    println!(\"end\");\n}\n",
         "release-glue",
     );
+}
+
+/// One type may implement one trait at **several arguments**, and each `impl` writes
+/// its own `fn extend`. Filed under `<Self>::<name>` alone they are one key, and a
+/// dependent that asks for one impl got whichever the writer walked first — the
+/// wrong *reason* while neither carries, and the wrong **body** the moment two do.
+/// The key is the path **and the item's own symbol**, which is unique per def by
+/// construction and already in every `fn`/`method`/`trait-method` record, so the
+/// writer and the reader build it from what they each already hold.
+///
+/// The instrument here is the side file itself: a dependent cannot reach these two
+/// bodies yet — the call site cannot tell `Extend<&u64>` from `Extend<&u8>` for a
+/// slice argument, which is its own wall — so what is asserted is the *table*, and
+/// that each row still carries the statement its own impl wrote.
+#[test]
+fn two_impls_of_one_trait_file_two_body_rows() {
+    let dir = scratch("two-impls");
+    let out = dependency_of(
+        &dir,
+        "\
+pub struct Held { pub n: u64 }
+
+impl Held {
+    pub fn bump(&mut self, k: u64) { self.n = self.n + k; }
+}
+
+impl core::iter::Extend<&u64> for Held {
+    fn extend<'a, I: IntoIterator<Item = &'a u64>>(&mut self, it: I) { let _ = it; self.bump(1); }
+}
+
+impl core::iter::Extend<&u8> for Held {
+    fn extend<'a, I: IntoIterator<Item = &'a u8>>(&mut self, it: I) { let _ = it; self.bump(10); }
+}
+",
+    );
+    let text = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
+    let rows: Vec<&str> = text.lines().filter(|line| line.starts_with("body\tHeld::extend#")).collect();
+    assert_eq!(rows.len(), 2, "each impl's body is a row of its own, not one shared key: {text}");
+    let keys: Vec<&str> = rows.iter().map(|row| row.split('\t').nth(1).expect("a key")).collect();
+    assert_ne!(keys[0], keys[1], "and the two keys differ: {keys:?}");
+    assert!(keys.iter().all(|key| key.starts_with("Held::extend#busty_dep_")), "the key is the path plus the item's symbol: {keys:?}");
+    // Each row still carries what its own impl wrote, so a key that resolved to the
+    // other impl's body would be visible in the bytes.
+    assert!(text.contains("i1:u64"), "the `Extend<&u64>` impl's own statement: {text}");
+    assert!(text.contains("i10:u64"), "and the `Extend<&u8>` impl's: {text}");
 }
