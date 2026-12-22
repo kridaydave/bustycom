@@ -21764,6 +21764,14 @@ self.is_place(base)
         written: &[Ty],
     ) -> Result<TExpr, ()> {
         let trait_name = self.res.trait_name(self.store, trait_def).to_owned();
+        // The obligation the call wrote, as rustc spells it: a `Trait::<Arg>::item`
+        // call's list is part of the bound (`S: AsRef<[u8]>`), and a sentence that
+        // drops it names an impl set the program never asked about — the same fault
+        // as blaming a call for a promise its declaration relaxed.
+        let written_bound = match written.is_empty() {
+            true => trait_name.clone(),
+            false => format!("{trait_name}<{}>", self.written_args_spelling(written)),
+        };
         // A member of a dependency's trait that no carried `impl` gives a body is
         // refused as that limit — the declaration provides the body, and the image
         // carries a declaration's member list and no symbol for a default — rather
@@ -22034,22 +22042,10 @@ self.is_place(base)
         // `AsRef<str>` is implemented), and running another argument's row would
         // answer a question the program did not ask.
         if by_written.is_none() && !written.is_empty() && self.res.impl_count(self.representative(subject), trait_def) > 0 {
-            // The argument is spelled as a generic argument and not as the value
-            // this build spells a slice with: `AsRef<[u8]>`, never `AsRef<&[u8]>`,
-            // which names an instantiation the program did not write.
-            let args = written
-                .iter()
-                .map(|ty| match self.representative(*ty) {
-                    Ty::Slice { elem, mutable: false, raw: false } => format!("[{}]", self.shown(elem.ty(self.store))),
-                    Ty::Str | Ty::StrMut | Ty::StrPointee => "str".to_owned(),
-                    other => self.shown(other),
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
             self.diags.error(
                 Code::TRAIT_NOT_IMPLEMENTED,
                 callee_span,
-                format!("the trait bound `{}: {trait_name}<{args}>` is not satisfied", self.shown(subject)),
+                format!("the trait bound `{}: {written_bound}` is not satisfied", self.shown(subject)),
             );
             return Err(());
         }
@@ -22088,7 +22084,7 @@ self.is_place(base)
                         Code::TRAIT_NOT_IMPLEMENTED,
                         callee_span,
                         format!(
-                            "the trait bound `{}: {trait_name}` is not satisfied: `{trait_name}::{item}` has no impl for it",
+                            "the trait bound `{}: {written_bound}` is not satisfied: `{trait_name}::{item}` has no impl for it",
                             self.shown(subject)
                         ),
                     );
@@ -22106,7 +22102,7 @@ self.is_place(base)
                     Code::TRAIT_NOT_IMPLEMENTED,
                     callee_span,
                     format!(
-                        "the trait bound `{}: {trait_name}` is not satisfied: `{trait_name}::{item}` has no impl for it",
+                        "the trait bound `{}: {written_bound}` is not satisfied: `{trait_name}::{item}` has no impl for it",
                         self.shown(subject)
                     ),
                 );
@@ -22216,6 +22212,22 @@ self.is_place(base)
             return None;
         }
         self.qualified_trait(qualifier)
+    }
+
+    /// The written trait arguments as a bound spells them: `[u8]` and `str`, never
+    /// the `&[u8]` / `&str` this build spells those values with, because a bound
+    /// names an instantiation and `AsRef<&[u8]>` names one the program did not
+    /// write.
+    fn written_args_spelling(&self, written: &[Ty]) -> String {
+        written
+            .iter()
+            .map(|ty| match self.representative(*ty) {
+                Ty::Slice { elem, mutable: false, raw: false } => format!("[{}]", self.shown(elem.ty(self.store))),
+                Ty::Str | Ty::StrMut | Ty::StrPointee => "str".to_owned(),
+                other => self.shown(other),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// The trait arguments a `Trait::<Arg>::item(…)` call wrote, as types. The
