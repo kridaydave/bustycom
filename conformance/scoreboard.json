@@ -3,31 +3,31 @@
   "interface": "cargo build with RUSTC naming bustc, then run both binaries",
   "subject": {
     "corpus": "conformance/corpus",
-    "cases": 2823,
-    "sha256": "f1e3b301dd0b4d6dc1209103b36666f6a4fccb1efcda1434a4384e018120a586"
+    "cases": 2838,
+    "sha256": "479499d786a877a5ae7e47d92dc24a11e846a21719c3158053530ad11efdd127"
   },
   "compilers": {
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
     "bustc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustc_sha256": "ec99f397868ac27e"
+    "bustc_sha256": "c27649bb44772082"
   },
-  "host": "runnervmdxvd2",
+  "host": "ip-10-0-142-36",
   "binary": {
     "path": "compiler/target/debug/bustc",
-    "md5": "c31bbf0d578c7d1402ff819f59a593ff",
-    "written": "2026-12-21T23:14:52Z",
-    "newest_source": "2026-12-21T23:14:38Z",
+    "md5": "3e680e16f45bce42996e617274c4cccc",
+    "written": "2026-12-22T14:31:28Z",
+    "newest_source": "2026-12-22T14:31:12Z",
     "stale": false
   },
-  "measured_at": "2026-12-21T23:33:31Z",
-  "run_s": 1103.8,
+  "measured_at": "2026-12-22T14:47:38Z",
+  "run_s": 964.5,
   "totals": {
-    "cases": 2823,
-    "passed": 2727,
+    "cases": 2838,
+    "passed": 2742,
     "refused": 96,
     "failed": 0,
-    "passed_behaviour": 2102,
+    "passed_behaviour": 2117,
     "passed_diagnostic": 625,
     "passed_promoted": 0
   },
@@ -83,8 +83,8 @@
     },
     {
       "category": "expr",
-      "cases": 627,
-      "passed": 617,
+      "cases": 636,
+      "passed": 626,
       "refused": 10,
       "failed": 0
     },
@@ -104,8 +104,8 @@
     },
     {
       "category": "items",
-      "cases": 722,
-      "passed": 698,
+      "cases": 728,
+      "passed": 704,
       "refused": 24,
       "failed": 0
     },
@@ -22117,6 +22117,204 @@
       }
     },
     {
+      "case": "conformance/corpus/expr/closure_move_capture_array_keeps_outer.rs",
+      "category": "expr",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "outer 1 2 3 inner 20\n",
+        "stdout_sha256": "706f2082f3ba60e844bbd7da0cbb029e4601b93d35798ccd20fae6ccd28a165d",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "outer 1 2 3 inner 20\n",
+        "stdout_sha256": "706f2082f3ba60e844bbd7da0cbb029e4601b93d35798ccd20fae6ccd28a165d",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/expr/closure_move_capture_before_and_after.rs",
+      "category": "expr",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "before 5\nafter 5\ninner 15\n",
+        "stdout_sha256": "192ae1d5100efded158a74b55e8fb29dd711065a1f8eec3c84641006234cb2f4",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "before 5\nafter 5\ninner 15\n",
+        "stdout_sha256": "192ae1d5100efded158a74b55e8fb29dd711065a1f8eec3c84641006234cb2f4",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/expr/closure_move_capture_bool_keeps_outer.rs",
+      "category": "expr",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "outer true\ninner true\n",
+        "stdout_sha256": "ad5da7899798ab72d8e6bc57f0147ded335f3f622891503ca37a574de8b67cde",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "outer true\ninner true\n",
+        "stdout_sha256": "ad5da7899798ab72d8e6bc57f0147ded335f3f622891503ca37a574de8b67cde",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/expr/closure_move_capture_char_keeps_outer.rs",
+      "category": "expr",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "outer x\ninner x\n",
+        "stdout_sha256": "ad39f441a98be580b3bb14b800b3c0ee98aef9a73ab4e67dafd32c0c1c404152",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "outer x\ninner x\n",
+        "stdout_sha256": "ad39f441a98be580b3bb14b800b3c0ee98aef9a73ab4e67dafd32c0c1c404152",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/expr/closure_move_capture_reference_keeps_outer.rs",
+      "category": "expr",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "outer 42\ninner 41\n",
+        "stdout_sha256": "01a34da744e4c32bf1d9f49e63dd5b05aca20a3246fc8208af125f84785de8c9",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "outer 42\ninner 41\n",
+        "stdout_sha256": "01a34da744e4c32bf1d9f49e63dd5b05aca20a3246fc8208af125f84785de8c9",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/expr/closure_move_capture_struct_keeps_outer.rs",
+      "category": "expr",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "outer 7 9 inner 16\n",
+        "stdout_sha256": "56321f65f976ddc9d68aa884b17e20c1bfb27e201dd85114af2fc4216cbbbcb8",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "outer 7 9 inner 16\n",
+        "stdout_sha256": "56321f65f976ddc9d68aa884b17e20c1bfb27e201dd85114af2fc4216cbbbcb8",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/expr/closure_move_capture_two_closures.rs",
+      "category": "expr",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "outer 5\ninner 6 7\n",
+        "stdout_sha256": "1bd26b62e5a98039f7fe52583bf23b6329274589252ee6e00fb5eb7750b97cec",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "outer 5\ninner 6 7\n",
+        "stdout_sha256": "1bd26b62e5a98039f7fe52583bf23b6329274589252ee6e00fb5eb7750b97cec",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/expr/closure_move_capture_u64_keeps_outer.rs",
+      "category": "expr",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "outer 18446744073709551615\ninner 18446744073709551615\n",
+        "stdout_sha256": "04e2a07a8443f065690a38813eb80dccb0cba36e4b9bc869f026e0fcbd934ba1",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "outer 18446744073709551615\ninner 18446744073709551615\n",
+        "stdout_sha256": "04e2a07a8443f065690a38813eb80dccb0cba36e4b9bc869f026e0fcbd934ba1",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/expr/closure_move_capture_u8_keeps_outer.rs",
+      "category": "expr",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "outer 3\ninner 3\n",
+        "stdout_sha256": "c5cd5dba7318ef0b7962379c110ce51bc20a3695d75d4a1b3c6eba51badf53f2",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "outer 3\ninner 3\n",
+        "stdout_sha256": "c5cd5dba7318ef0b7962379c110ce51bc20a3695d75d4a1b3c6eba51badf53f2",
+        "exit": 0
+      }
+    },
+    {
       "case": "conformance/corpus/expr/closure_move_reads.rs",
       "category": "expr",
       "kind": "pass",
@@ -37950,6 +38148,72 @@
       }
     },
     {
+      "case": "conformance/corpus/items/alias_across_modules.rs",
+      "category": "items",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "1\n",
+        "stdout_sha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "1\n",
+        "stdout_sha256": "4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/items/alias_as_match_scrutinee.rs",
+      "category": "items",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "7\n0\n",
+        "stdout_sha256": "56ca6d52749e18cad62c6959c6e3c30cd7f0747b0389c234176f87343441c93a",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "7\n0\n",
+        "stdout_sha256": "56ca6d52749e18cad62c6959c6e3c30cd7f0747b0389c234176f87343441c93a",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/items/alias_behind_a_reference.rs",
+      "category": "items",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "5\n0\n",
+        "stdout_sha256": "875641fc1f530ff6dea523cadd3daada5895734d16bb449e11cae6d8a08f5f24",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "5\n0\n",
+        "stdout_sha256": "875641fc1f530ff6dea523cadd3daada5895734d16bb449e11cae6d8a08f5f24",
+        "exit": 0
+      }
+    },
+    {
       "case": "conformance/corpus/items/alias_field_before_the_impl.rs",
       "category": "items",
       "kind": "pass",
@@ -37968,6 +38232,72 @@
         "codes": [],
         "stdout": "2 10\n",
         "stdout_sha256": "154258d7d7a0383ff7204f3ce608189f35633e8a1780ad5bd9f3fc8707fde385",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/items/alias_generic_in_signature_positions.rs",
+      "category": "items",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "3\nerr\n",
+        "stdout_sha256": "cbfa4095a888e4dc81ca62d4d88c5f575fa461c9b7b69f5166cf24b7c816af1e",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "3\nerr\n",
+        "stdout_sha256": "cbfa4095a888e4dc81ca62d4d88c5f575fa461c9b7b69f5166cf24b7c816af1e",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/items/alias_names_a_builtin_qualifier.rs",
+      "category": "items",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "1\ntrue\n1\n0\n",
+        "stdout_sha256": "b3b13208c24b285f270c1dcb8dfa29d9a22bf5810332a2534171c430d6c6433e",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "1\ntrue\n1\n0\n",
+        "stdout_sha256": "b3b13208c24b285f270c1dcb8dfa29d9a22bf5810332a2534171c430d6c6433e",
+        "exit": 0
+      }
+    },
+    {
+      "case": "conformance/corpus/items/alias_of_an_alias.rs",
+      "category": "items",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "1\n1\n",
+        "stdout_sha256": "ad0fadf63cc7cd779ce475e345bf4063565b63a3c2efef1eebc89790aaa6acba",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "1\n1\n",
+        "stdout_sha256": "ad0fadf63cc7cd779ce475e345bf4063565b63a3c2efef1eebc89790aaa6acba",
         "exit": 0
       }
     },
@@ -65341,8 +65671,8 @@
   ],
   "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the status the program's binary reports \u2014 an exit code, or the negative number a run reports for a signal, `-6` for `SIGABRT`. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
-    "min_cases": 2823,
-    "min_passed": 2727,
+    "min_cases": 2838,
+    "min_passed": 2742,
     "slack": {
       "cases": 0,
       "passed": 0

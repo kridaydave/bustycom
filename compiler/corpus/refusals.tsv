@@ -280,6 +280,8 @@ exclusive_borrow_under_a_second_reference.rs	E0499	cannot borrow `m` as mutable 
 from_impl_with_an_open_parameter.rs	E0277	`S: From<T>` is not satisfied
 exclusive_borrow_live_across_a_later_call.rs	E0499	cannot borrow `m` as mutable more than once at a time
 closure_move_of_a_string_then_read.rs	E0382	use of moved value: `s`
+closure_captures_as_a_fn_pointer.rs	E0308	mismatched types
+fn_item_inside_a_declared_value.rs	E0308	mismatched types
 assoc_value_unknown.rs	E0599	no associated function or constant named `nope` found for type `String`
 assoc_value_unknown_os_string.rs	E0599	no associated function or constant named `nope` found for struct `OsString`
 path_call_receiver_not_a_reference.rs	E0308	mismatched types
