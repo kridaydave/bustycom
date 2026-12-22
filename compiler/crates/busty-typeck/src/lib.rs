@@ -23137,6 +23137,7 @@ self.is_place(base)
         self.locals = saved_locals;
         let adapted = self.adapted_item(arg);
         let arg_ty = checked.map(|checked| self.representative(checked));
+
         let mut matching: Vec<Vec<Ty>> = Vec::new();
         for list in self.res.trait_arg_lists(ty, trait_def) {
             let [item] = list.as_slice() else { continue };
@@ -30267,6 +30268,41 @@ self.is_place(base)
                             self.vars = saved_vars;
                             if matches == 1 {
                                 let method = picked.expect("one matching return");
+                                let inst = self.instance_of(&method, base_ty, span);
+                                break (method, inst, base_ty);
+                            }
+                        }
+                    }
+                    // rustc settles two impls of one trait against the written
+                    // **argument's own type**, once the receiver has bound the
+                    // impl's parameters: `pair.contains(&3)` on a
+                    // `(Bound<&i64>, Bound<&i64>)`, which implements
+                    // `RangeBounds<i64>` and `RangeBounds<&i64>`, is the first,
+                    // because its `item: &T` is `&i64` there and `&&i64` in the
+                    // other. The receiver's binds are what tell the two apart, so
+                    // each shape is built from `instance_of` and not from fresh
+                    // variables, which would fit both.
+                    if let Some(arg_types) = self.argument_types(args) {
+                        if !arg_types.is_empty() && arg_types.iter().all(|arg| self.argument_type_is_settled(*arg)) {
+                            let saved_generic = self.generic.clone();
+                            let saved_vars = self.vars.clone();
+                            let mut picked: Vec<busty_resolve::Method> = Vec::new();
+                            for method in &fitting {
+                                self.generic = saved_generic.clone();
+                                self.vars = saved_vars.clone();
+                                let inst = self.instance_of(method, base_ty, span);
+                                let shape = self.shape_of_sig(&method.sig, &inst);
+                                let params = shape.params.get(1..).unwrap_or(&[]);
+                                let fits = params.len() == arg_types.len()
+                                    && params.iter().zip(arg_types.iter()).all(|(param, arg)| self.unify(*param, *arg).is_some());
+                                if fits {
+                                    picked.push(method.clone());
+                                }
+                            }
+                            self.generic = saved_generic;
+                            self.vars = saved_vars;
+                            if picked.len() == 1 {
+                                let method = picked.pop().expect("one candidate names the call");
                                 let inst = self.instance_of(&method, base_ty, span);
                                 break (method, inst, base_ty);
                             }

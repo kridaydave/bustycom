@@ -5185,9 +5185,38 @@ Included(T),
 Excluded(T),
 Unbounded,
 }
+// rustc's `Bound::<&T>::cloned`, what `clap_builder` builds on every `range(..)`
+// call (`value_parser.rs:1339`). `Clone`, not `Copy`: a `String` end.
+impl<T: Clone> Bound<&T> {
+pub fn cloned(self) -> Bound<T> {
+match self {
+Bound::Included(value) => Bound::Included((*value).clone()),
+Bound::Excluded(value) => Bound::Excluded((*value).clone()),
+Bound::Unbounded => Bound::Unbounded,
+}
+}
+}
 pub trait RangeBounds<T> {
 fn start_bound(&self) -> Bound<&T>;
 fn end_bound(&self) -> Bound<&T>;
+// rustc's `RangeBounds::contains`: `Unbounded` true on the side it leaves open,
+// `Included` `<=`, `Excluded` `<`. The item is the range's own `T` where rustc
+// takes a separate `U`, this build having no comparison across two types. The
+// ends are called by name: `self.start_bound()` in a default body is a call on
+// `Self`, and the pair below has two impls to answer it.
+fn contains(&self, item: &T) -> bool where T: PartialOrd + Copy {
+let after_start = match RangeBounds::start_bound(self) {
+Bound::Included(value) => *value <= *item,
+Bound::Excluded(value) => *value < *item,
+Bound::Unbounded => true,
+};
+let before_end = match RangeBounds::end_bound(self) {
+Bound::Included(value) => *item <= *value,
+Bound::Excluded(value) => *item < *value,
+Bound::Unbounded => true,
+};
+after_start && before_end
+}
 }
 pub struct Range<T> {
 pub start: T,
@@ -5314,6 +5343,57 @@ Bound::Unbounded
 }
 fn end_bound(&self) -> Bound<&T> {
 Bound::Unbounded
+}
+}
+// The pair of bounds itself — what `clap_builder`'s `RangedI64ValueParser` holds
+// (`value_parser.rs:1333`). Each end answers the variant it already is, borrowed.
+// The same pair over endpoints that are *already* references, rustc's
+// `RangeBounds<T> for (Bound<&T>, Bound<&T>)` — the twin of the
+// `RangeInclusive<&T>` impl below, which states why they do not overlap.
+impl<T> RangeBounds<T> for (Bound<&T>, Bound<&T>) {
+fn start_bound(&self) -> Bound<&T> {
+match self.0 {
+Bound::Included(value) => Bound::Included(value),
+Bound::Excluded(value) => Bound::Excluded(value),
+Bound::Unbounded => Bound::Unbounded,
+}
+}
+fn end_bound(&self) -> Bound<&T> {
+match self.1 {
+Bound::Included(value) => Bound::Included(value),
+Bound::Excluded(value) => Bound::Excluded(value),
+Bound::Unbounded => Bound::Unbounded,
+}
+}
+// The body over this impl's payload, which is the reference itself.
+fn contains(&self, item: &T) -> bool where T: PartialOrd + Copy {
+let after_start = match self.0 {
+Bound::Included(value) => *value <= *item,
+Bound::Excluded(value) => *value < *item,
+Bound::Unbounded => true,
+};
+let before_end = match self.1 {
+Bound::Included(value) => *item <= *value,
+Bound::Excluded(value) => *item < *value,
+Bound::Unbounded => true,
+};
+after_start && before_end
+}
+}
+impl<T> RangeBounds<T> for (Bound<T>, Bound<T>) {
+fn start_bound(&self) -> Bound<&T> {
+match &self.0 {
+Bound::Included(value) => Bound::Included(value),
+Bound::Excluded(value) => Bound::Excluded(value),
+Bound::Unbounded => Bound::Unbounded,
+}
+}
+fn end_bound(&self) -> Bound<&T> {
+match &self.1 {
+Bound::Included(value) => Bound::Included(value),
+Bound::Excluded(value) => Bound::Excluded(value),
+Bound::Unbounded => Bound::Unbounded,
+}
 }
 }
 // `core::ops::Index`: the trait `x[i]` is lowered through. It is declared
