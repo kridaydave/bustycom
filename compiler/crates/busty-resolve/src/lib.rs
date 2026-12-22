@@ -12345,7 +12345,56 @@ fn body_own_paths(body: &busty_meta::CarriedBody) -> Vec<String> {
         walk(ty);
     }
     walk(&body.ret);
+    // And the types its **statements** name, which are not always a local's: a
+    // body that dispatches on a type it never holds spells that type in its
+    // `methodcall` row and nowhere else — the receiver is a pointer to a value of
+    // an unnameable layout — and a path missing from this list is one `extern_adt`
+    // then looks for in the *dependent's* own root, where it is not.
+    for block in &body.blocks {
+        for op in &block.ops {
+            walk_op_paths(op, &mut walk);
+        }
+        if let busty_meta::BodyTerm::Return(Some(op)) = &block.term {
+            walk_op_paths(op, &mut walk);
+        }
+    }
     out
+}
+
+/// The types one statement spells, walked with the same spelling [`body_own_paths`]
+/// reads a local's with.
+fn walk_op_paths(op: &busty_meta::BodyOp, walk: &mut impl FnMut(&busty_meta::MetaTy)) {
+    let operand = |operand: &busty_meta::MetaOperand, walk: &mut dyn FnMut(&busty_meta::MetaTy)| {
+        if let busty_meta::MetaOperand::Int { ty, .. } = operand {
+            walk(ty);
+        }
+    };
+    match op {
+        busty_meta::BodyOp::Const { ty, .. } => walk(ty),
+        busty_meta::BodyOp::Call { type_args, args, .. } => {
+            for ty in type_args {
+                walk(ty);
+            }
+            for arg in args {
+                operand(arg, walk);
+            }
+        }
+        busty_meta::BodyOp::MethodCall { self_ty, type_args, args, .. } => {
+            walk(self_ty);
+            for ty in type_args {
+                walk(ty);
+            }
+            for arg in args {
+                operand(arg, walk);
+            }
+        }
+        busty_meta::BodyOp::BoundCall { self_ty, .. } => walk(self_ty),
+        busty_meta::BodyOp::Binary { left, right, .. } => {
+            operand(left, walk);
+            operand(right, walk);
+        }
+        _ => {}
+    }
 }
 
 /// [`body_own_paths`]'s one walk, shared with anything else that needs a record's

@@ -6669,6 +6669,12 @@ pub struct Session {
     /// functions, and for one whose generic bodies did not fit this format's
     /// vocabulary: those are named in the file's `withheld` rows.
     pub carried: busty_meta::BodyFile,
+    /// The private types the carried bodies dispatch on, by def and by the braced
+    /// path the image publishes them under. Collected during the carry walk, where
+    /// the body that named each one is the evidence it is needed, and published
+    /// with the image: a record naming a path the image does not carry fails the
+    /// whole side file at the dependent.
+    pub carried_private_types: Vec<(DefId, String)>,
     /// Objects the backend produced.
     pub objects: u32,
     /// Every object file this run wrote, so a failed build can take them back:
@@ -6898,6 +6904,7 @@ impl Session {
             core_file: None,
             ablate_prelude: std::env::var_os("BUSTY_ABLATE_PRELUDE").is_some(),
             carried: busty_meta::BodyFile::default(),
+            carried_private_types: Vec::new(),
             crate_files: Vec::new(),
             items_checked: 0,
             objects: 0,
@@ -8742,7 +8749,16 @@ fn open_projection_in(res: &busty_resolve::Resolution, store: &busty_store::Stor
     // 8. Artifacts: metadata, dep-info, and the link.
     if inv.emit.metadata {
         let preludes = s.preludes();
-        let index = metadata_image(inv, &mut s.store, &mut resolution, &preludes, &*s.expansion, &s.carried, &mut s.diags);
+        let index = metadata_image(
+            inv,
+            &mut s.store,
+            &mut resolution,
+            &preludes,
+            &*s.expansion,
+            &s.carried,
+            &s.carried_private_types,
+            &mut s.diags,
+        );
         let bytes = busty_meta::write_meta(&index);
         // `lib{stem}.rmeta`, for a binary as much as for a library — that is the
         // name rustc actually writes, and `--print=file-names` does not print it for
@@ -9410,6 +9426,7 @@ fn metadata_image(
     preludes: &[FileId],
     expansion: &dyn busty_syntax::Expand,
     carried: &busty_meta::BodyFile,
+    carried_private: &[(DefId, String)],
     diags: &mut Diags,
 ) -> busty_meta::MetaIndex {
     let prefix = symbol_prefix(inv);
@@ -9629,7 +9646,15 @@ fn metadata_image(
     // Only a represented ADT, or a type the compiler ships, may appear in a
     // published signature: a `pub fn` returning a type the image does not carry is
     // left out, and a dependent sees "cannot find".
-    let published_name = |def: DefId| adt_name(def).or_else(|| shipped_name(def));
+    //
+    // A **private** type the side body file's bodies name is represented too, under
+    // the braced path they spell, so a record that *holds* one spells it rather
+    // than its layout: a field written `opaque:<size>/<align>` is a field whose
+    // type a dependent cannot see, and a body that borrows it then carries a
+    // reference to one type and a field of another. Publishing the field under the
+    // type's own unnameable path keeps the two the same type on both sides.
+    let private_path = |def: DefId| carried_private.iter().find(|(seen, _)| *seen == def).map(|(_, path)| path.clone());
+    let published_name = |def: DefId| private_path(def).or_else(|| adt_name(def).or_else(|| shipped_name(def)));
     // Structs first: a function's signature is encoded against this list.
     for (def, path) in &kept {
         if let Some(mut structure) = meta_struct_of(res, *def, path, &published_name, &*store) {
@@ -9637,6 +9662,18 @@ fn metadata_image(
             // derive: `TypeId::of::<T>()` folds a type's identity from it in both
             // crates, so a `TypeId` made here and one made where the type is
             // declared answer one number.
+            structure.symbol = busty_codegen::item_symbol(&prefix, *def);
+            index.structs.push(structure);
+        }
+    }
+    // The private types the side body file's bodies dispatch on. They are not a
+    // catalogue of the crate's private surface: each one is here because a carried
+    // body named it, and the path is the braced one that body spells so the reader
+    // resolves the same record the writer meant. Nothing about the type becomes
+    // writable in a dependent — braces cannot appear in an identifier — and a
+    // dependent that never instantiates such a body never reads the record.
+    for (def, path) in carried_private {
+        if let Some(mut structure) = meta_struct_of(res, *def, path, &published_name, &*store) {
             structure.symbol = busty_codegen::item_symbol(&prefix, *def);
             index.structs.push(structure);
         }
@@ -10229,6 +10266,7 @@ fn metadata_image(
     // the types, so it runs once both lists are known.
     let mut method_types: Vec<(DefId, String)> = kept.clone();
     method_types.extend(published.into_iter().filter(|(def, _)| res.adt(*def).is_some()));
+    method_types.extend(carried_private.iter().cloned());
     publish_methods(&mut index, store, res, &prefix, &shipped_paths, &method_types, carried, diags);
     index.touched_items = index.fns.len() + index.consts.len() + index.structs.len();
     // Flushed last: the closures above hold an immutable borrow of the resolver, and a
@@ -10983,7 +11021,7 @@ fn result_operands(res: &busty_resolve::Resolution, store: &Store, ty: Ty) -> Op
 
 pub(crate) fn ty_to_meta_public(
     ty: Ty,
-    adt_name: &impl Fn(DefId) -> Option<String>,
+    adt_name: &dyn Fn(DefId) -> Option<String>,
     store: &Store,
 ) -> Option<busty_meta::MetaTy> {
     ty_to_meta(ty, adt_name, store)
@@ -10991,7 +11029,7 @@ pub(crate) fn ty_to_meta_public(
 
 fn ty_to_meta(
     ty: Ty,
-    adt_name: &impl Fn(DefId) -> Option<String>,
+    adt_name: &dyn Fn(DefId) -> Option<String>,
     store: &Store,
 ) -> Option<busty_meta::MetaTy> {
     use busty_meta::MetaTy;
@@ -11262,6 +11300,12 @@ fn carry_generic_bodies(
         "the crate's own body count must be read before the carry walk, not after it"
     );
     let mut file = busty_meta::BodyFile::default();
+    // The private types a carried body names — a struct behind a private module,
+    // which a body has to dispatch on and no source can write. Published with the
+    // body that named it, under a path whose private segments are `{name}`, so the
+    // identity crosses and the name does not. Demand-driven on purpose: a crate
+    // whose bodies need none of them pays no byte for the table.
+    let mut private_types: Vec<(DefId, String)> = Vec::new();
     // What the open checks below found a declaration does not promise. One
     // vector, drained per body, because a record is about a *parameter* and the
     // def it belongs to is the body being checked.
@@ -11385,11 +11429,68 @@ fn carry_generic_bodies(
         // can spell: the library's own line map is here and gone everywhere else.
         s.resolve_panic_sites(&mut mir);
         let spell = |def: DefId| resolution.declared_path(&s.store, def);
-        match crate::carry::encode_body(&mir, &path, &spell, &s.store, resolution) {
-            Ok(body) => match crate::carry::fits_cap(&body) {
-                Ok(_) => file.bodies.push(body),
-                Err(why) => withhold(&mut file, &why, &path),
-            },
+        // A **type** may also be named by a path whose private segments are
+        // `{name}`, which is how a struct behind a private module crosses: the body
+        // has to dispatch on the type itself, and braces make the identity
+        // publishable and unnameable at once — the same spelling a sealed trait
+        // already crosses by. Whatever is spelled that way is collected here,
+        // because the image only publishes a private type a carried body names.
+        let named_types = std::cell::RefCell::new(Vec::new());
+        let spell_type = |def: DefId| -> Option<String> {
+            if let Some(path) = resolution.declared_path(&s.store, def) {
+                return Some(path);
+            }
+            let file = s.store.defs.get(def as usize).map(|row| row.file)?;
+            if preludes.contains(&file) {
+                return None;
+            }
+            let path = resolution.publishable_path(&s.store, def)?;
+            if !path.contains('{') {
+                return None;
+            }
+            named_types.borrow_mut().push(def);
+            Some(path)
+        };
+        let encoded = crate::carry::encode_body(&mir, &path, &spell, &spell_type, &s.store, resolution);
+        let body = match encoded {
+            Ok(body) => body,
+            Err(why) => {
+                withhold(&mut file, &why, &path);
+                continue;
+            }
+        };
+        // A private type a body names is published with the body or not at all: a
+        // record naming a path the image does not carry fails the *whole* side
+        // file at the dependent, which would cost every other body in it.
+        let mut published_here: Vec<(DefId, String)> = Vec::new();
+        let mut unrepresentable = None;
+        for def in named_types.borrow_mut().drain(..) {
+            if private_types.iter().any(|(seen, _)| *seen == def)
+                || published_here.iter().any(|(seen, _): &(DefId, String)| *seen == def)
+            {
+                continue;
+            }
+            let Some(private_path) = resolution.publishable_path(&s.store, def) else {
+                unrepresentable = Some("a type it names as the path this image publishes it under".to_owned());
+                break;
+            };
+            if meta_struct_of(resolution, def, &private_path, &spell, &s.store).is_none() {
+                unrepresentable = Some(format!(
+                    "a type it dispatches on (`{private_path}`) whose fields this image cannot spell"
+                ));
+                break;
+            }
+            published_here.push((def, private_path));
+        }
+        if let Some(why) = unrepresentable {
+            withhold(&mut file, &why, &path);
+            continue;
+        }
+        match crate::carry::fits_cap(&body) {
+            Ok(_) => {
+                private_types.extend(published_here);
+                file.bodies.push(body);
+            }
             Err(why) => withhold(&mut file, &why, &path),
         }
     }
@@ -11457,6 +11558,7 @@ fn carry_generic_bodies(
     // crate and no dependent to ask for one: a template's clone is the *dependent's*
     // to build.
     resolution.pending.clear();
+    s.carried_private_types = private_types;
     file
 }
 

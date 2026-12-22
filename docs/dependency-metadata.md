@@ -594,7 +594,7 @@ invisible to a source scan.
 ## What a generic item's body is: the side `.bmeta`
 
 A generic item's body crosses in a **file of its own**, `lib<stem>.bmeta`, written
-beside `lib<stem>.rmeta` by the crate that declares the item (`BUSTYBODY6`,
+beside `lib<stem>.rmeta` by the crate that declares the item (`BUSTYBODY7`,
 `busty_meta::BODY_MAGIC`). It is not in the image, and the reason is the 10x
 peak-memory block: an image is read by **every** dependent that links the crate,
 while a body is read only by one that instantiates the template it belongs to.
@@ -618,7 +618,7 @@ nobody instantiated had no checked form to send. Running it here, on the public
 generic surface only, is what makes the file exist; a body that fails it stays a
 refusal at the dependent's call, with the same sentence the withheld path gives.
 
-**What the format spells.** `BUSTYBODY6` is a symbolic body: types are the image's
+**What the format spells.** `BUSTYBODY7` is a symbolic body: types are the image's
 own spellings (`param:<pos>` for one the declaration's parameters fill), places are
 local indices, and the statements are one vocabulary:
 
@@ -669,6 +669,25 @@ because the field is not the receiver itself, and `MetaTy` has no spelling for a
 reference to a field. `proc_macro2`'s `TokenStream::extend`, whose body is
 `tts.stream.extend(...)` over `&mut (*self).0`, is the shape: it was withheld with
 "an rvalue of shape borrow" until this version.
+
+`BUSTYBODY7` widens one **token** and adds no record: an ADT path may carry
+`{name}` for a segment the crate does not publish — `{private}::Held`. A body that
+dispatches on a struct behind a private module has to name the type it dispatches
+on, and a method table is keyed by **identity**, so the layout spelling the
+reference already used (`*mut opaque:<size>/<align>`) cannot say it: two distinct
+types of one layout would key one table, and a call would silently reach the wrong
+method. The braces are the spelling a sealed trait already crosses by — they cannot
+appear in an identifier, so the type is publishable and unnameable at once — and the
+declaring crate publishes the record the body names (its fields, its methods) or
+**withholds the body**, because a record naming a path no image carries fails the
+whole side file at every dependent rather than the one body that needed it.
+`proc_macro2`'s `TokenStream::extend` is the shape: `self.inner.extend(…)` over
+`imp::TokenStream`, a struct in a private module, was withheld with "a call to a
+method of `{struct}`, a type this image cannot spell" until this version.
+
+The regex on the token is the format's: a path is alphanumerics, `_`, `:` and
+`{}`, and nothing else — so this is a widening of one token and not a new record
+kind, and a `BUSTYBODY6` file still reads as one that spells no such path.
 
 A body is **blocks**, each ending in exactly one terminator — `return`, `goto`,
 `switch` or `unreachable` — so the `if`/`else` a body contains is carried as the
