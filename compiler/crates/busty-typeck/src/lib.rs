@@ -4879,6 +4879,32 @@ fn is_container_name(name: &str) -> bool {
     matches!(name, "Vec" | "String" | "Option")
 }
 
+/// How a path-form call's first argument is written: the reference a `&self` or
+/// `&mut self` method declares has to be in the source, because rustc does no
+/// autoref on a path-form receiver. `None` is a value written outright, which is
+/// the shape a `self` receiver takes and every other receiver refuses.
+fn written_receiver(expr: &ExprTree) -> Option<busty_syntax::ReceiverKind> {
+    match &expr.kind {
+        ExprKind::Ref { mutable: false, .. } => Some(busty_syntax::ReceiverKind::Ref),
+        ExprKind::Ref { mutable: true, .. } => Some(busty_syntax::ReceiverKind::MutRef),
+        _ => None,
+    }
+}
+
+/// Whether a path-form first argument already has the shape the receiver declares.
+/// A `&mut` written where `&self` is declared is the one coercion rustc makes at
+/// an argument — `S::get(&mut s)` compiles — and every other shape has to match
+/// the declaration exactly.
+fn receiver_shape_fits(written: Option<busty_syntax::ReceiverKind>, declared: busty_syntax::ReceiverKind) -> bool {
+    use busty_syntax::ReceiverKind::{MutRef, Ref, Value};
+    match (declared, written) {
+        (Ref, Some(Ref | MutRef)) => true,
+        (MutRef, Some(MutRef)) => true,
+        (Value, None) => true,
+        _ => false,
+    }
+}
+
 /// The shapes this build answers a trait's method for from its own dispatch rather
 /// than from an impl row: the containers it models as shapes, text, the scalars,
 /// and the aggregates it clones element by element. A declared type is not one —
@@ -17340,27 +17366,9 @@ self.is_place(base)
             // borrow. Peeling the `&` and letting the autoref rebuild it compiled all
             // three — a refusal turned into a silent accept, which is the direction no
             // corpus row can see and the one that ships wrong programs.
-            let written = match &args[0].kind {
-                ExprKind::Ref { mutable: false, .. } => Some(busty_syntax::ReceiverKind::Ref),
-                ExprKind::Ref { mutable: true, .. } => Some(busty_syntax::ReceiverKind::MutRef),
-                _ => None,
-            };
-            if written != Some(receiver) && !(written.is_none() && receiver == busty_syntax::ReceiverKind::Value) {
-                let wanted = match receiver {
-                    busty_syntax::ReceiverKind::Ref => "a `&` reference",
-                    busty_syntax::ReceiverKind::MutRef => "a `&mut` reference",
-                    busty_syntax::ReceiverKind::Value => "a value",
-                };
-                let found = match written {
-                    Some(busty_syntax::ReceiverKind::Ref) => "a `&` reference",
-                    Some(busty_syntax::ReceiverKind::MutRef) => "a `&mut` reference",
-                    _ => "a value",
-                };
-                self.diags.error(
-                    Code::TYPE_MISMATCH,
-                    args[0].span,
-                    format!("mismatched types: `{name}` takes its receiver as {wanted}, and the argument is {found}"),
-                );
+            let written = written_receiver(&args[0]);
+            if !receiver_shape_fits(written, receiver) {
+                self.refuse_written_receiver(name, receiver, written, args[0].span);
                 return Err(());
             }
             return match self.check_method_call(target, name, callee_span, type_args, &args[1..], span, hint) {
@@ -17386,6 +17394,67 @@ self.is_place(base)
         }
         let bare = busty_resolve::builtin_type_path(self.res, self.store, self.module, qualifier)?;
         Some(vec![bare.to_owned(), item.clone()])
+    }
+
+    /// rustc's `E0308` at the argument of a path-form call whose first argument is
+    /// not written as the receiver the method declares. One sentence for both
+    /// paths that read a receiver out of a first argument — the type's own method
+    /// and the associated-item lookup's fallback — so they cannot disagree about
+    /// what a path call requires.
+    fn refuse_written_receiver(
+        &mut self,
+        name: &str,
+        declared: busty_syntax::ReceiverKind,
+        written: Option<busty_syntax::ReceiverKind>,
+        span: Span,
+    ) {
+        let words = |kind: busty_syntax::ReceiverKind| match kind {
+            busty_syntax::ReceiverKind::Ref => "a `&` reference",
+            busty_syntax::ReceiverKind::MutRef => "a `&mut` reference",
+            busty_syntax::ReceiverKind::Value => "a value",
+        };
+        let wanted = words(declared);
+        let found = written.map(words).unwrap_or("a value");
+        self.diags.error(
+            Code::TYPE_MISMATCH,
+            span,
+            format!("mismatched types: `{name}` takes its receiver as {wanted}, and the argument is {found}"),
+        );
+    }
+
+    /// The receiver the method a type's path names declares, when every candidate
+    /// by that name which has one agrees. `None` when no candidate has a receiver
+    /// (an associated function, which its own lookup answers) or two disagree,
+    /// where the arguments are left to pick the one the program meant.
+    fn declared_receiver(&self, self_ty: Ty, item: &str) -> Option<busty_syntax::ReceiverKind> {
+        let mut declared = None;
+        for method in self.res.candidates(self_ty, item) {
+            let Some(receiver) = method.receiver else { continue };
+            match declared {
+                Some(seen) if seen != receiver => return None,
+                _ => declared = Some(receiver),
+            }
+        }
+        if declared.is_some() {
+            return declared;
+        }
+        // A modelled type's method has no row in the method index — `OsString::as_os_str`
+        // is answered by hand in the method dispatch — but the value path carries the
+        // same item as a floor function whose first parameter *is* the receiver, so the
+        // shape is read from that signature. Only when that parameter is the type the
+        // path names (a reference to it, or the value): a floor function's own first
+        // argument — `Path::new(&str)` — is not a receiver and says nothing about the
+        // shape a path call has to write.
+        let first = *self.res.sig(self.assoc_value_fn(self_ty, item)?)?.params.first()?;
+        let pointee = self.reference_pointee(first).unwrap_or(first);
+        if self.representative(pointee) != self.representative(self_ty) {
+            return None;
+        }
+        Some(match self.reference_mutability(first) {
+            Some(true) => busty_syntax::ReceiverKind::MutRef,
+            Some(false) => busty_syntax::ReceiverKind::Ref,
+            None => busty_syntax::ReceiverKind::Value,
+        })
     }
 
     /// Whether a path's qualifier names the type a value has: the last segment is
@@ -22535,12 +22604,28 @@ self.is_place(base)
             }
             // `Type::method(receiver, …)`: a receiver method written with its
             // receiver as the first argument, which is rustc's other spelling of
-            // the same call (`OsString::as_os_str(value)`). The method lookup the
+            // the same call (`OsString::as_os_str(&value)`). The method lookup the
             // receiver-less path made finds none, so the call is read as the method
             // it names — the first argument being the receiver, the rest its
             // arguments. A probe, so a name that is not a method either leaves the
             // sentences below to say what is missing.
+            //
+            // **The written argument must have the shape the receiver declares**,
+            // for the reason the associated-item path keeps the same rule: rustc
+            // does no autoref here, so `OsString::as_os_str(value)` for
+            // `fn as_os_str(&self)` is its `E0308` at the argument, and
+            // `Path::exists(buf)` must not silently become `buf.exists()`. Reading
+            // the argument as a method receiver compressed the value into the
+            // reference the path did not write, which is a refusal turned into a
+            // silent accept — the direction no corpus row can see.
             if let Some((receiver, rest)) = args.split_first() {
+                let written = written_receiver(receiver);
+                if let Some(declared) = self.declared_receiver(self_ty, item) {
+                    if !receiver_shape_fits(written, declared) {
+                        self.refuse_written_receiver(item, declared, written, receiver.span);
+                        return Err(());
+                    }
+                }
                 let call = self.probe_without_moving(|checker| {
                     checker.check_method_call(receiver, item, callee_span, &[], rest, span, hint).map(Some)
                 })?;
