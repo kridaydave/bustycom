@@ -30710,6 +30710,21 @@ self.is_place(base)
                             continue 'lookup;
                         }
                     }
+                    // `clone` on a shared reference is the reference's own copy:
+                    // rustc's blanket `impl<T: ?Sized> Clone for &T` answers the
+                    // reference itself, and it is the **second** of the three
+                    // candidates a reference receiver has — the pointee's own
+                    // `Clone` is asked first (its `self` type *is* the reference as
+                    // written, which is what the first pass above finds), then this
+                    // row, and a `Deref` step only after both. Without the row the
+                    // walk below took the `Deref` step and cloned the *target*: a
+                    // `&S` whose `S: Deref<Target = str>` answered `&str`, and an
+                    // `Rc<String>` answered `String` — the wrong type, printed by a
+                    // program whose output looks right (`&str::len` and `S::len`
+                    // both answer 1), which is why no lane saw it.
+                    if let Some(cloned) = self.clone_of_a_reference(receiver_expr.clone(), name, args, span) {
+                        return Ok(cloned);
+                    }
                     // A chain of shared references peels one layer per pass. rustc's
                     // probe walks every reference the receiver is written with, and
                     // clap's `value_parser!` writes six of them on purpose —
@@ -48172,7 +48187,75 @@ self.is_place(base)
     /// are answered here by name.
     fn answers_before_deref(&mut self, ty: Ty, name: &str, span: Span) -> bool {
         (self.cow_text(ty) && matches!(name, "as_ref" | "into_owned" | "to_mut"))
+            // A shared reference answers `clone` by copying the word, whichever
+            // type it points at: rustc's blanket `impl<T: ?Sized> Clone for &T`
+            // is a row no impl table here carries, and the probe below cannot see
+            // it. Asked here so the `Deref` step's guard knows the receiver as
+            // written answers — the same question, asked before the walk.
+            || (name == "clone" && self.clones_as_a_reference(ty))
             || self.probe_rolled_back(|c| !matches!(c.applicable_method(ty, name, span, true), Lookup::Missing))
+    }
+
+    /// Whether `ty` is a *shared* reference — the receiver shape rustc's blanket
+    /// `impl<T: ?Sized> Clone for &T` answers, and the one a `clone` call on it
+    /// must be read as. `&mut T` is not `Clone` in rustc, so a mutable reference
+    /// is not one and keeps the walk's `E0599`.
+    fn clones_as_a_reference(&self, ty: Ty) -> bool {
+        matches!(
+            self.representative(ty),
+            Ty::Ref { mutable: false, .. }
+                | Ty::AppRef { mutable: false, .. }
+                | Ty::PrimRef { mutable: false, .. }
+                | Ty::RefTo { mutable: false, .. }
+        )
+    }
+
+    /// `r.clone()` where `r` is a shared reference: rustc's blanket
+    /// `impl<T: ?Sized> Clone for &T`, which copies the *reference*. The answer is
+    /// the receiver's own type — never the type the reference's `Deref` target
+    /// clones itself into.
+    ///
+    /// The probe order is what makes this the second candidate rather than the
+    /// first: a reference whose pointee has its own `Clone` answers with the
+    /// pointee (`s.clone()` on `s: &String` is a `String`), because that impl's
+    /// `self` type *is* the reference as written and the passes before this one
+    /// find it. This is what is left when none of them did.
+    ///
+    /// One layer in, a pointee that is itself a shared reference *is* `Clone`, by
+    /// this same blanket row: rustc's probe at `&&T` picks `<&T as Clone>`, so the
+    /// answer is `&T` — the pointee — read through the outer word.
+    fn clone_of_a_reference(&mut self, receiver: TExpr, name: &str, args: &[ExprTree], span: Span) -> Option<TExpr> {
+        if name != "clone" || !args.is_empty() || !self.clones_as_a_reference(receiver.ty) {
+            return None;
+        }
+        let written = self.representative(receiver.ty);
+        let pointee = match written {
+            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+            Ty::AppRef { app, .. } => Some(Ty::App(app)),
+            Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
+            _ => None,
+        };
+        let pointee = pointee?;
+        let inner_is_a_reference = self.clones_as_a_reference(pointee);
+        let answer_ty = match inner_is_a_reference {
+            true => self.representative(pointee),
+            false => written,
+        };
+        if answer_ty == written {
+            return Some(TExpr { ty: answer_ty, span, kind: receiver.kind });
+        }
+        let place = match &receiver.kind {
+            TExprKind::Local(local) => Some(TPlace { local: *local, projections: vec![TProjection::Deref] }),
+            TExprKind::Read { place } => {
+                let mut place = place.clone();
+                place.projections.push(TProjection::Deref);
+                Some(place)
+            }
+            _ => None,
+        };
+        let place = place?;
+        Some(TExpr { ty: answer_ty, span, kind: TExprKind::Read { place } })
     }
 
     /// Whether `ty` is a `Cow` of text (`crate::__busty_alloc_crate`'s

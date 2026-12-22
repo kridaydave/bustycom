@@ -1007,6 +1007,16 @@ fn deref(&self) -> &T {
 &*self.p
 }
 }
+/// `Arc<T>`'s own `Clone`, rustc's impl: the handle a method call answers with.
+/// The associated `Arc::clone(&a)` form answers the same value; the receiver of
+/// `a.clone()` has to find this row, because the deref walk would otherwise hand
+/// the lookup `T` and clone the *value* the handle shares (`String` for an
+/// `Arc<String>`), which prints the same and counts wrong.
+impl<T> Clone for Arc<T> {
+fn clone(&self) -> Arc<T> {
+__busty_arc_clone(self)
+}
+}
 impl<T> Arc<T> {
 pub fn new(value: T) -> Self {
 __busty_arc_new(value)
@@ -2163,6 +2173,15 @@ impl<T: ?Sized> core::ops::Deref for Rc<T> {
 type Target = T;
 fn deref(&self) -> &T {
 &*self.p
+}
+}
+/// `Rc<T>`'s own `Clone`, rustc's impl — the row `r.clone()` needs. Without it
+/// the call fell through the deref walk to `T`'s own `Clone` and answered the
+/// pointee (`String` for an `Rc<String>`): the same text, one strong count
+/// instead of two, and no error anywhere.
+impl<T> Clone for Rc<T> {
+fn clone(&self) -> Rc<T> {
+__busty_rc_clone(self)
 }
 }
 impl<T> Rc<T> {
