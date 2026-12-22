@@ -21539,7 +21539,29 @@ pub const PAYLOAD_ROWS: &str =
 /// word: the `core::ffi::CStr` this compiler ships, or any type the driver has
 /// marked as having no size.
 pub fn is_box_of_unsized(store: &Store, res: &Resolution, def: DefId) -> bool {
-    res.layouts.get(def).is_some_and(|layout| layout.no_size) || shipped_cstr(store, res).is_some_and(|cstr| cstr == def)
+    if res.layouts.get(def).is_some_and(|layout| layout.no_size) || shipped_cstr(store, res).is_some_and(|cstr| cstr == def) {
+        return true;
+    }
+    // `OsStr` and `Path` are rustc's unsized text types — a box of one is the
+    // address beside the length, which is the pair a `&OsStr` already is here.
+    // Neither carries the `no_size` mark: their declarations hold a placeholder
+    // field so a reference to one has a def to name, and the box is the one place
+    // the size question is asked (`OsString::into_boxed_os_str`, `PathBuf::into_boxed_path`).
+    // Looked up by path rather than read from the prelude for the reason
+    // [`shipped_cstr`] is: this question is asked while a declaration's signature
+    // is lowered, before `classify` writes `store.prelude`.
+    shipped_text_unsized(store, res).is_some_and(|(os_str, path)| def == os_str || def == path)
+}
+
+/// `std::ffi::OsStr` and `std::path::Path`: the two shipped types whose bodies
+/// rustc declares unsized, in this build's model a pair of words rather than a
+/// sized body. Looked up by path so the answer exists before `classify` has run,
+/// the way [`shipped_cstr`] is.
+pub fn shipped_text_unsized(store: &Store, res: &Resolution) -> Option<(DefId, DefId)> {
+    let (_, root) = res.floor_roots.iter().find(|(name, _)| *name == "std")?;
+    let ffi = res.child_module(store, *root, "ffi")?;
+    let path = res.child_module(store, *root, "path")?;
+    Some((res.lookup_type(store, ffi, "OsStr")?, res.lookup_type(store, path, "Path")?))
 }
 
 /// The `Item` a written `dyn Iterator<…>` fixes, when the object is this build's
