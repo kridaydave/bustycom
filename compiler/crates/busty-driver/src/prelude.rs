@@ -259,6 +259,32 @@ const ALWAYS_3: &str = r#"}
 pub use crate::core::hint;
 "#;
 
+/// The containers' associated functions, carried as values: the address a value
+/// path like `map(String::into_boxed_str)` or `let mk = Vec::new` names.
+///
+/// `String` and `Vec` are builtins of every crate with no `impl` to hold a
+/// function, so each is a function here whose body *is* the call. Spliced into
+/// every crate rather than on demand: the names a demand scan would read are the
+/// method's own (`new`, `as_str`), which every crate writes for its own types.
+pub(crate) const ASSOC_VALUES: &str = r#"pub mod assoc_values {
+pub fn __assoc_string_new() -> String {
+String::new()
+}
+pub fn __assoc_string_as_str(s: &String) -> &str {
+s.as_str()
+}
+pub fn __assoc_string_into_boxed_str(s: String) -> Box<str> {
+s.into_boxed_str()
+}
+pub fn __assoc_vec_new<T>() -> Vec<T> {
+Vec::new()
+}
+pub fn __assoc_vec_as_slice<T>(v: &Vec<T>) -> &[T] {
+v.as_slice()
+}
+}
+"#;
+
 pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
     ("", ALWAYS_0),
     ("cmp", CMP_REEXPORT),
@@ -267,6 +293,7 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
     ("", ALWAYS_2),
     ("mem", MEM_REEXPORT),
     ("", ALWAYS_3),
+    ("", ASSOC_VALUES),
     // sync
     ("sync", r#"pub mod sync {
 /// The shipped `Option`, under a name that is not the word `Option`, for
@@ -3565,6 +3592,14 @@ f.write_str("])");
 crate::core::fmt::Result::Ok(())
 }
 }
+/// `OsString::as_os_str` as a value.
+pub fn __assoc_osstring_as_os_str(s: &OsString) -> &OsStr {
+s.as_os_str()
+}
+/// `OsString::into_boxed_os_str` as a value.
+pub fn __assoc_osstring_into_boxed_os_str(s: OsString) -> Box<OsStr> {
+s.into_boxed_os_str()
+}
 }
 "#),
     // path
@@ -4036,6 +4071,10 @@ loop {}
 }
 fn __busty_path_is_file(path: &str) -> bool {
 loop {}
+}
+/// `PathBuf::into_boxed_path` as a value.
+pub fn __assoc_pathbuf_into_boxed_path(p: PathBuf) -> Box<Path> {
+p.into_boxed_path()
 }
 }
 "#),
@@ -10049,6 +10088,47 @@ pub fn classify(
     let cstr = item(ffi_mod, "CStr", true);
     let path = item(path_mod, "Path", true);
     let path_buf = item(path_mod, "PathBuf", true);
+    // The associated functions of the modelled containers and the four text types
+    // that a value path can name — `map(String::into_boxed_str)`, `let mk =
+    // Vec::new`. `String` and `Vec` are shapes with no def and the four text types'
+    // methods are answered by the checker, so neither can have an `impl` whose
+    // function is the value's address: each is a floor function whose body is the
+    // call, named here by the pair it stands for. A fragment this crate never
+    // spliced answers 0, and the value path is refused by the sentence that says
+    // what is missing rather than by a name that quietly resolves to nothing.
+    // The module `assoc_values` lives in, whichever parent the surface gave it:
+    // the always-spliced fragment is appended inside `std`, and a re-exported
+    // `core` path is tried after it.
+    let assoc_home = |name: &str| {
+        [&["std", "assoc_values"][..], &["core", "assoc_values"], &["assoc_values"]].iter().find_map(|parent| {
+            let path: Vec<String> = parent.iter().map(|segment| (*segment).to_owned()).collect();
+            let module = res.module_path(store, busty_resolve::CRATE_ROOT, &path, false, span).ok()?;
+            res.lookup_value(store, module, name).map(|_| module)
+        })
+    };
+    let assoc_paths: [(&'static str, &'static str); 8] = [
+        ("String", "new"),
+        ("String", "as_str"),
+        ("String", "into_boxed_str"),
+        ("Vec", "new"),
+        ("Vec", "as_slice"),
+        ("OsString", "as_os_str"),
+        ("OsString", "into_boxed_os_str"),
+        ("PathBuf", "into_boxed_path"),
+    ];
+    let mut assoc_value_fns: Vec<(&'static str, &'static str, u32)> = Vec::new();
+    for (kind, name) in assoc_paths {
+        let spelled = format!("__assoc_{}_{}", kind.to_ascii_lowercase(), name);
+        let owner = match kind {
+            "OsString" => ffi_mod,
+            "PathBuf" => path_mod,
+            _ => assoc_home(&spelled),
+        };
+        let def = item(owner, &spelled, false);
+        if def != 0 {
+            assoc_value_fns.push((kind, name, def));
+        }
+    }
     // `core::mem` is spliced only when the crate reaches it (see
     // [`SmallModules`]), so its node can exist and hold nothing: a name looked up
     // in it then answers like a module the splice never stood up.
@@ -10328,6 +10408,7 @@ pub fn classify(
         return false;
     }
 
+    res.builtins.assoc_value_fns.extend(assoc_value_fns);
     store.prelude = Some(busty_store::Prelude {
         result,
         option,
