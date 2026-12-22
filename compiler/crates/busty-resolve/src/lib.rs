@@ -7370,8 +7370,12 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // rustc gives them: each is one code address (a closure beside the
         // environment it captured), so `Copy`, `Clone`, `Send`, `Sync` and
         // `Sized` all hold for the two that capture nothing — and for a closure
-        // each capture is asked the same question, which is rustc's own rule:
-        // a closure over a `&mut` is neither `Copy` nor `Clone`. What is *not*
+        // each capture is asked as the environment holds it, which is rustc's own
+        // rule: an exclusive borrow takes neither `Copy` nor `Clone`
+        // (`&mut i64: Clone` is its E0277), a shared borrow takes both whatever it
+        // points at, and a `move` capture is the value it took. Asking the
+        // capture's *own* type instead answered `i64: Clone` for a `&mut i64`
+        // capture and accepted what rustc refuses. What is *not*
         // answered here is the coercion into a pointer: a fn item meets a
         // declared `fn(..)` at the position that declares it, and a bound is not
         // a position. clap_builder's `MapValueParser<P, F>` derives `Clone` over
@@ -7382,10 +7386,16 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 Ty::FnItem(_) | Ty::FnPtr(_) => return true,
                 Ty::Closure(id) => {
                     let Some(row) = store.closures.get(id as usize) else { return true };
-                    return row
-                        .captures
-                        .iter()
-                        .all(|capture| self.bound_holds_in(store, capture.ty, bound, bound_args, subst));
+                    // Only the two value markers follow the borrow: `&mut i64` is
+                    // `Sized`, `Send`, `Sync` and `Unpin`, and it is neither `Copy`
+                    // nor `Clone`, which is the one question a capture's own type
+                    // cannot answer.
+                    let borrow_marker =
+                        self.trait_of(bound).is_some_and(|decl| matches!(decl.name.as_str(), "Copy" | "Clone"));
+                    return row.captures.iter().all(|capture| match capture.by_ref {
+                        true => !(borrow_marker && capture.mutable),
+                        false => self.bound_holds_in(store, capture.ty, bound, bound_args, subst),
+                    });
                 }
                 _ => {}
             }
