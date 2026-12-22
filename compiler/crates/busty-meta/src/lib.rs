@@ -513,8 +513,13 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
             }
             // An ADT path: `a::B` or a bare `B` for a crate-root type. A token
             // with no `::` and no shape above is still a path — the writer only
-            // spells ADTs this way.
-            if !text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || c == ':' || c == '_') {
+            // spells ADTs this way. `{` and `}` are in the set because a segment
+            // the crate does not publish is written `{name}`: braces cannot appear
+            // in an identifier, so no source can spell that path, which is the
+            // whole reason a private type can be dispatched on and not named.
+            if !text.is_empty()
+                && text.chars().all(|c| c.is_alphanumeric() || c == ':' || c == '_' || c == '{' || c == '}')
+            {
                 return Some(MetaTy::Adt(text.to_owned()));
             }
             None
@@ -2419,7 +2424,18 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// and spells no existing one differently. A body written before `6` has no
 /// `release` row and no drop statement, which is exactly a body that releases
 /// nothing.
-pub const BODY_MAGIC: &str = "BUSTYBODY6";
+///
+/// `BUSTYBODY7` widens one **token**: an ADT path may now carry `{name}` for a
+/// segment the crate does not publish — `{private}::Priv`. A body that dispatches
+/// on a struct behind a private module has to name the type it dispatches on, and
+/// the identity is what a method table is keyed by, so `opaque:<size>/<align>`
+/// cannot say it: two distinct types of one layout would key one table. The braces
+/// are the spelling a sealed trait already crosses by — they cannot appear in an
+/// identifier, so the type is publishable and unnameable at once, and the declaring
+/// crate publishes the record the body names or withholds the body. No record is
+/// added and none is spelled differently, so a `BUSTYBODY6` file still reads; the
+/// only new thing a `7` file may contain is that token.
+pub const BODY_MAGIC: &str = "BUSTYBODY7";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -2447,8 +2463,9 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 5] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 6] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY6", BodyVersion::Reads),
     ("BUSTYBODY5", BodyVersion::Reads),
     ("BUSTYBODY4", BodyVersion::Reads),
     ("BUSTYBODY3", BodyVersion::Stale("before a call's type arguments crossed, so its `call` record's argument list sits where this version reads a type-argument list")),
@@ -3508,7 +3525,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let mut bytes = write_bodies(&BodyFile::default());
-        assert_eq!(&bytes[..11], b"BUSTYBODY6\n");
+        assert_eq!(&bytes[..11], b"BUSTYBODY7\n");
         bytes[9] = b'1';
         assert!(read_bodies(&bytes).is_err());
     }
@@ -3776,6 +3793,34 @@ mod tests {
             MetaError::Record(said) => assert!(said.contains("a release that names a local this body does not have"), "{said}"),
             other => panic!("the refusal names the record: {other:?}"),
         }
+    }
+
+    /// `BUSTYBODY7` **widens one token** — an ADT path may carry `{name}` for a
+    /// segment the crate does not publish — and adds no record, so a `BUSTYBODY6`
+    /// file still reads. This is the rule the table exists for: a bump that only
+    /// adds is read by the version after it, and refusing the older file would
+    /// withhold bodies a dependent already had.
+    #[test]
+    fn a_six_file_still_reads() {
+        let text = "BUSTYBODY6\nbody\tf\t2\tu64\nlocal\tparam:0\nlocal\tu64\nblock\t0\ncopy\t1\t0\nreturn\tcopy\t1\n";
+        let file = read_bodies(text.as_bytes()).expect("the previous version's records are this version's");
+        let body = file.body("f").expect("the body reads");
+        assert_eq!(body.locals, vec![MetaTy::Param(0), MetaTy::Primitive("u64".to_owned())]);
+    }
+
+    /// A path whose private segments are `{name}` is a token this reader spells:
+    /// it is the one way a body dispatches on a type no source can write, and a
+    /// token refused here fails the whole side file at every dependent.
+    #[test]
+    fn a_path_with_a_braced_segment_round_trips() {
+        let ty = MetaTy::Adt("{private}::Held".to_owned());
+        assert_eq!(ty.encode(), "{private}::Held");
+        assert_eq!(MetaTy::decode(&ty.encode()), Some(ty));
+        // The braces are the *only* widening: a token that is not a path at all —
+        // a space, a comma, an operator — is still refused, so a record this reader
+        // cannot place cannot be mistaken for one it can.
+        assert_eq!(MetaTy::decode("a b"), None);
+        assert_eq!(MetaTy::decode("Vec<"), None);
     }
 
     /// A magic with no row at all is the one answer left: `Corrupt`, because this
