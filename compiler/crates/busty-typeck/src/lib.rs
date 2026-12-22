@@ -30098,6 +30098,26 @@ self.is_place(base)
                                         return Err(());
                                     }
                                 }
+                                // The bound is the **pointee's** `Clone`, and the
+                                // probe below asks `item.clone()` where `item` is
+                                // the reference the option holds: a reference
+                                // answers that by copying itself whatever `T` is,
+                                // so the blanket row would satisfy a probe whose
+                                // bound rustc asks of `T` — `Option::<&NotClone>`'s
+                                // `cloned` is rustc's `E0277`, and answering it
+                                // would hand back an `Option<&T>` the caller never
+                                // asked for. Asked of the pointee, once, and only
+                                // when it is closed: a bare parameter's bound is the
+                                // declaration's question, answered above.
+                                if self.res.is_closed(pointee)
+                                    && matches!(
+                                        self.probe_rolled_back(|c| c.applicable_method(pointee, "clone", span, true)),
+                                        Lookup::Missing
+                                    )
+                                {
+                                    refusal(self.diags, span, &format!("a `cloned` on an `Option<&{}>` whose `Clone` is not reachable from here", self.shown(pointee)));
+                                    return Err(());
+                                }
                                 // The item's own `Clone`, resolved where
                                 // `x.clone()` resolves it. The probe decides
                                 // whether the adapter can answer at all, so a
