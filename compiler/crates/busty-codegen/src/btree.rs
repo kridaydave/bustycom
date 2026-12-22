@@ -25,11 +25,12 @@ use crate::{align_of, size_of, value_of, CodegenItem, TempCounter};
 
 /// The runtime functions a module that names a `BTreeMap` or a `BTreeSet`
 /// declares.
-pub const DECLARATIONS: [&'static str; 16] = [
+pub const DECLARATIONS: [&'static str; 17] = [
     "declare ptr @busty_btree_new(i64 noundef, i64 noundef, i64 noundef, i64 noundef)",
     "declare ptr @busty_btree_new_with_cmp(i64 noundef, i64 noundef, i64 noundef, i64 noundef, ptr noundef)",
     "declare i32 @busty_btree_insert(ptr noundef, ptr noundef, ptr noundef, ptr noundef)",
     "declare i32 @busty_btree_insert_absent(ptr noundef, ptr noundef, ptr noundef)",
+    "declare void @busty_btree_release_unstored_key(ptr noundef, ptr noundef)",
     "declare ptr @busty_btree_get(ptr noundef, ptr noundef)",
     "declare i32 @busty_btree_contains(ptr noundef, ptr noundef)",
     "declare i32 @busty_btree_remove(ptr noundef, ptr noundef, ptr noundef)",
@@ -206,6 +207,7 @@ pub fn emit(
     dest_ty: Ty,
     temps: &mut TempCounter,
     ir: &mut String,
+    glues: &mut crate::Glues,
 ) -> Result<(), String> {
     let place_shaped = matches!(
         intrinsic,
@@ -363,7 +365,12 @@ pub fn emit(
             store_result(ir, "i1", &format!("%{present}"));
         }
         Intrinsic::BTreeClear => {
-            // `clear` is a drop, and the table gives back the keys it owned.
+            // `clear` is a drop, and the table gives back the keys it owned and
+            // the blocks it held — but a value that owns a buffer is released
+            // through its own glue, which is this module's knowledge and not the
+            // runtime's, so it runs here first.
+            let (_, value_ty) = map_parts(item, map_ty)?;
+            crate::emit_btree_value_drops(item, value_ty, &format!("%{block}"), temps, ir, glues)?;
             { crate::text::w(format_args!("  call void @busty_btree_clear(ptr noundef %{})\n", block), ir); };
         }
         // `key` is the bound's key by value, and `after` is 1 for the exclusive
@@ -477,6 +484,14 @@ pub fn emit(
             }
             let slot = temps.slot(&item.llvm(dest_ty));
             { crate::text::w(format_args!("  call void @busty_btree_take_val(ptr noundef %{}, i64 {}, ptr noundef %{})\n", block, index, slot), ir); };
+            // The binding is the value's owner now, so the column's slot gives it
+            // up: a value that owns a buffer would otherwise be freed twice, once
+            // by the walk that took it and once by the table's own release.
+            if crate::sequence_element_glue(item, value_ty) {
+                let at = temps.next();
+                { crate::text::w(format_args!("  %{} = call ptr @busty_btree_val_at(ptr noundef %{}, i64 {})\n", at, block, index), ir); };
+                { crate::text::w(format_args!("  store {} zeroinitializer, ptr %{}, align {}\n", item.llvm(value_ty), at, align_of(item, value_ty)), ir); };
+            }
             let loaded = temps.next();
             { crate::text::w(format_args!("  %{} = load {}, ptr %{}\n", loaded, item.llvm(dest_ty), slot), ir); };
             store_result(ir, &item.llvm(dest_ty), &format!("%{loaded}"));

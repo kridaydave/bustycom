@@ -1,8 +1,11 @@
-// kind = "refuse"
-// code = "BUSTY002"
-// phrase = "a `BTreeMap` of `S` values (a value that owns a buffer needs element glue this build does not have)"
+// kind = "pass"
 // stdout = "1\n"
 // exit = 0
+// ---
+// A table built with no annotation whose value settles on a struct holding a
+// `String`. The open path asks its bounds at the end of the body, and both answers
+// it can give are now sound: a value the element list does not name is still refused
+// by name, and a value that owns a buffer is released by its own glue.
 // ---
 // A table built with no annotation whose *value* settles on a struct holding a
 // `String`. rustc accepts the program; this build refuses it because the table's
