@@ -212,9 +212,15 @@ fn an_open_projection_is_left_open_for_a_carried_body() {
         !withheld.contains("does not settle"),
         "a carried body is substituted at the instantiation, so the finaliser is not the gate: {withheld}"
     );
+    // The chain now reads the projection as a source, so the body stops later: at the
+    // walk's own `next` when the chain is a cursor over it, and at the encoder's
+    // vocabulary when it materialises. Which of those is behind will move again; that
+    // the **finaliser** is not the gate is the claim this test makes.
     assert!(
-        withheld.contains("a local whose type the image cannot spell"),
-        "and what is left is the side file's own spelling boundary: {withheld}"
+        withheld.contains("a chain over an associated type, whose `next` is only a trait's declared method")
+            || withheld.contains("a body with")
+            || withheld.contains("a local whose type the image cannot spell"),
+        "and what is left is a later stage's own boundary, not the finaliser's: {withheld}"
     );
 }
 

@@ -7478,7 +7478,7 @@ impl<'a> Checker<'a> {
     /// gives `u8` for the parameter, and a concrete type asks the impl walk. `None`
     /// when nothing declares it, which leaves the projection open for the
     /// finalisation to refuse by name rather than guessing.
-    fn declared_item_of(&mut self, source: Ty) -> Option<Ty> {
+    pub(crate) fn declared_item_of(&mut self, source: Ty) -> Option<Ty> {
         let source = self.representative(source);
         if let Ty::Param(index) = source {
             let param = self.res.params(self.param_owner).get(index as usize)?.clone();

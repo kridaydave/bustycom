@@ -105,6 +105,13 @@ enum Source {
     /// `slice::Iter<T>` hands `&T`, so a chain over one carries addresses exactly
     /// as a chain over `v.iter()` does.
     Cursor { value: TExpr, def: DefId, elem: ElemTy },
+    /// A **projection** as the head of a chain: `streams.into_iter().map(f)` where
+    /// `streams: I: IntoIterator` answers `<I as IntoIterator>::IntoIter`. The item
+    /// is the one the *source's* declaration writes (`I: IntoIterator<Item = …>`),
+    /// the adapters above it are the same ones a sequence's are, and the walk is a
+    /// cursor — but the cursor's `next` is the trait's **declared** method, not an
+    /// impl's, because nothing here has a concrete type to resolve one from.
+    Projection { value: TExpr, elem: ElemTy },
 }
 
 impl Source {
@@ -114,7 +121,8 @@ impl Source {
             | Source::Vec { elem, .. }
             | Source::Array { elem, .. }
             | Source::Range { elem, .. }
-            | Source::Cursor { elem, .. } => *elem,
+            | Source::Cursor { elem, .. }
+            | Source::Projection { elem, .. } => *elem,
         }
     }
 }
@@ -960,6 +968,26 @@ impl<'a> Checker<'a> {
                 // answers `Once<{integer}>` while the body is being checked — so
                 // the conflation is the instantiation, and an argument that does
                 // not settle leaves the ordinary lookup to report the name.
+                // A projection is a head: `<I as IntoIterator>::IntoIter` is what
+                // `into_iter()` answers on a parameter, and every adapter and
+                // consumer above it is the same one a sequence's is. The item is the
+                // one the source's declaration writes, which is the only place it
+                // exists — no impl names it for a type this build has not settled.
+                Ty::Assoc(id) => {
+                    let Some(row) = self.res.projection_row(id) else { return Ok(None) };
+                    let (row_trait, self_ty) = (row.trait_def, row.self_ty);
+                    let Some(into_iterator) = self.res.prelude_trait_def(&mut *self.store, "IntoIterator") else {
+                        return Ok(None);
+                    };
+                    if row_trait != into_iterator {
+                        return Ok(None);
+                    }
+                    let Some(item) = self.declared_item_of(self_ty) else { return Ok(None) };
+                    let Some(elem) = ElemTy::of(self.store, item) else { return Ok(None) };
+                    let source = Source::Projection { value: receiver.clone(), elem };
+                    let item = self.item_of(&source, span)?;
+                    Chain { source, item, steps: Vec::new(), prelude: Vec::new(), bound: None }
+                }
                 Ty::Adt(_) | Ty::App(_) => {
                     let Some((template, args)) = self.res.decompose(self.representative(receiver.ty)) else { return Ok(None) };
                     let Some(def) = self.res.instantiate(&mut *self.store, template, &args) else { return Ok(None) };
@@ -2656,6 +2684,10 @@ match name.as_str() {
             // name is read off the type it is. `slice::Iter<T>` hands `&T` and
             // `alloc::vec::IntoIter<T>` hands `T`, exactly as the item they carry
             // does.
+            // A projection names no iterator type this build can write down: the
+            // type it is is the source's `IntoIter`, which the image has no
+            // spelling for. A demand on the chain is answered by the ordinary path.
+            Source::Projection { .. } => None,
             Source::Cursor { def, elem, .. } => match *def {
                 def if builtins.bytes == Some(def) => Some("Bytes<'_>".to_owned()),
                 def if builtins.chars == Some(def) => Some("Chars<'_>".to_owned()),
@@ -4209,6 +4241,19 @@ match name.as_str() {
             // once before the loop and stepped in the condition, a `Some` bind
             // that breaks on `None`. Both forms are already here — no MIR or
             // codegen kind is added for this source.
+            // A projection's walk needs `next` resolved from the trait's
+            // **declaration** — `<I as IntoIterator>::IntoIter` has no `def` to
+            // resolve one from — which is a carried call this format does not write
+            // yet. Refused by name rather than lowered to a call this build would
+            // have to guess the target of.
+            Input::Source(Source::Projection { .. }) => {
+                refusal(
+                    self.diags,
+                    span,
+                    "a chain over an associated type, whose `next` is only a trait's declared method and not one this build can call",
+                );
+                return Err(());
+            }
             Input::Source(Source::Cursor { value, def, .. }) => {
                 let it = self.mint(value.ty, true, span);
                 out.push(TStmt::Let { local: it, init: Some(value.clone()) });
