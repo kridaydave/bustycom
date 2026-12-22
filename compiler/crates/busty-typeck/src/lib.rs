@@ -12318,6 +12318,26 @@ self.is_place(base)
         self.alias_target(def).unwrap_or(Ty::Adt(def))
     }
 
+    /// The declaration a written type path names once every `type` alias in its
+    /// chain is followed.
+    ///
+    /// A variant path is resolved through the alias: `Res::Ok` for
+    /// `type Res<T> = Result<T, MyErr>` is a variant of the `Result` declaration,
+    /// and the alias declares none. Only the head declaration is answered, so a
+    /// parameterised alias's arguments stay the caller's question — the scrutinee
+    /// is where they come from.
+    fn alias_head(&self, def: DefId) -> DefId {
+        let head = match self.alias_target(def) {
+            Some(Ty::Adt(head)) => head,
+            _ => def,
+        };
+        // The right-hand side is recorded instantiated — `type Res<T> =
+        // Result<T, MyErr>` names `Result` at the alias's own parameters — so the
+        // head may be an instantiation's clone def. The template is the
+        // declaration a variant path is compared with.
+        self.res.instance(head).map(|row| row.template).unwrap_or(head)
+    }
+
     /// The written call type-argument that names a type with **no size at all**,
     /// as rustc spells it, when the parameter it binds kept the implicit `Sized`.
     ///
@@ -17813,6 +17833,80 @@ self.is_place(base)
                     }
                     return self.check_assoc_on(ty, &qualifier[0], item, callee_span, args, hint, span, &[]);
                 }
+            }
+            // A `type` alias is a name for the type it stands for, and rustc
+            // normalises the name wherever a type is read: `S::new()` for
+            // `type S = String` is `String::new()`, `M::new()` for
+            // `type M = BTreeMap<String, u8>` is the table's own `new`, and
+            // `Res::<u8>::Ok` for `type Res<T> = Result<T, MyErr>` is
+            // `Result::<u8, MyErr>::Ok` — the alias's own written arguments are
+            // what the expansion is instantiated at. This build read the alias's
+            // def instead, which declares no associated item and no variant, and
+            // refused a program rustc compiles.
+            if let Some(alias_def) =
+                self.try_type_path(qualifier, callee_span).filter(|def| self.res.aliases.get(*def).is_some())
+            {
+                let path = qualifier.join("::");
+                let mut written: &[TySrc] = &[];
+                let denoted = if self.res.params(alias_def).is_empty() {
+                    // A list written after a parameterless alias can only be the
+                    // function's own turbofish: the chain ends at a type that
+                    // declares no parameters for it to settle.
+                    written = type_args;
+                    if !type_args_ok(self, callee_span) {
+                        return Err(());
+                    }
+                    self.alias_denoted(alias_def)
+                } else if type_args.is_empty() {
+                    // A parameterised alias written bare leaves its arguments to
+                    // inference: `Res::Ok(3u8)` is `Result::<_, MyErr>::Ok(3u8)`,
+                    // and the payload settles the hole as rustc's inference does.
+                    let fresh: Vec<Ty> =
+                        (0..self.res.params(alias_def).len()).map(|_| self.fresh_generic(callee_span)).collect();
+                    match self.expand_alias(alias_def, &fresh, &path, callee_span) {
+                        Some(ty) => ty,
+                        None => return Err(()),
+                    }
+                } else {
+                    let mut concrete = Vec::with_capacity(type_args.len());
+                    for argument in type_args {
+                        concrete.push(self.ty_of(argument, callee_span).ok_or(())?);
+                    }
+                    match self.expand_alias(alias_def, &concrete, &path, callee_span) {
+                        Some(ty) => ty,
+                        None => return Err(()),
+                    }
+                };
+                // The built-in types modelled as shapes have no declaration to
+                // resolve an associated item on; their constructor tables take the
+                // name the table carries, so the alias's target is spelled back as
+                // that name.
+                match self.representative(denoted) {
+                    Ty::String
+                        if matches!(
+                            item.as_str(),
+                            "new" | "from" | "with_capacity" | "from_utf8" | "from_utf8_unchecked" | "from_utf8_lossy"
+                        ) =>
+                    {
+                        return self.check_string_ctor(item, args, hint, span);
+                    }
+                    Ty::Vec { .. } if matches!(item.as_str(), "new" | "with_capacity" | "from" | "clone") => {
+                        let callee = ["Vec".to_owned(), item.to_owned()];
+                        if let Some(made) = self.check_vec_ctor(&callee, args, hint, span) {
+                            return made;
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some((enum_def, mut inst)) = self.decompose(denoted) {
+                    if let Some(variant) = self.variant_of(enum_def, item) {
+                        if inst.is_empty() {
+                            inst = self.constructor_inst(enum_def, &path, type_args, callee_span)?;
+                        }
+                        return self.check_variant_ctor(enum_def, inst, variant, args, hint, span);
+                    }
+                }
+                return self.check_assoc_on(denoted, &path, item, callee_span, args, hint, span, written);
             }
             if let Some(def) = self.try_type_path(qualifier, callee_span) {
                 // A `type` alias names the type it stands for, and that type's
@@ -45654,7 +45748,11 @@ self.is_place(base)
                     // own code and words.
                     if path.len() > 1 {
                         let qualifier = &path[..path.len() - 1];
-                        match self.try_type_path(qualifier, *path_span) {
+                        // A `type` alias is a name for the type it stands for, so a
+                        // pattern reached through one names the scrutinee's own
+                        // variants: `Res::Ok` for `type Res<T> = Result<T, MyErr>`
+                        // is `Result`'s variant, not a second enum's.
+                        match self.try_type_path(qualifier, *path_span).map(|named| self.alias_head(named)) {
                             Some(named) if named != def => {
                                 self.diags.error(
                                     Code::TYPE_MISMATCH,
@@ -45692,7 +45790,7 @@ self.is_place(base)
                     }
                 } else if path.len() > 1 {
                     let qualifier = &path[..path.len() - 1];
-                    match self.try_type_path(qualifier, *path_span) {
+                    match self.try_type_path(qualifier, *path_span).map(|named| self.alias_head(named)) {
                         Some(named) if named != def => {
                             self.diags.error(
                                 Code::TYPE_MISMATCH,
@@ -45736,6 +45834,7 @@ self.is_place(base)
                     let named_elsewhere = (!qualifier.is_empty())
                         .then(|| self.try_type_path(qualifier, *path_span))
                         .flatten()
+                        .map(|other| self.alias_head(other))
                         .filter(|other| self.variant_of(*other, &name).is_some());
                     match named_elsewhere {
                         Some(other) => self.diags.error(
@@ -47359,12 +47458,23 @@ self.is_place(base)
         // The type the whole path names, resolved the way any type path is — so a
         // full path, an imported name and an alias all arrive here as the same type.
         let canonical = match self.try_type_path(type_segs, span) {
-            Some(def) => match self.res.builtin_kind(def) {
+            // A `type` alias is a name for the type it stands for, so
+            // `type Map = BTreeMap<String, u8>; Map::default()` is the table's own
+            // `Default` — the same resolution the path without the alias gets.
+            Some(def) => match self.res.builtin_kind(self.alias_head(def)) {
                 Some((busty_store::BuiltinKind::HashMap, _)) => "HashMap",
                 Some((busty_store::BuiltinKind::BTreeMap, _)) => "BTreeMap",
                 Some((busty_store::BuiltinKind::HashSet, _)) => "HashSet",
                 Some((busty_store::BuiltinKind::BTreeSet, _)) => "BTreeSet",
-                _ => return None,
+                // `Vec`, `Option` and `String` are modelled as shapes rather than
+                // as declarations, so a name that reached one — its own or a
+                // `type` alias's — is read off the type the alias denotes.
+                _ => match self.representative(self.alias_denoted(def)) {
+                    Ty::String => "String",
+                    Ty::Vec { .. } => "Vec",
+                    Ty::Option { .. } => "Option",
+                    _ => return None,
+                },
             },
             // `Vec`, `Option` and `String` are built-in types with no item to
             // resolve; their last path segment is the name.
@@ -47407,13 +47517,12 @@ self.is_place(base)
         expected: Option<Ty>,
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
-        let [head, item] = callee else { return None };
-        if head != "HashMap" {
-            return None;
-        }
+        let [_head, item] = callee else { return None };
         // The path names the template; the annotation names the instantiation, and
-        // it is the instantiation that carries the key and the value.
-        let def = self.try_type_path(&callee[..1], span)?;
+        // it is the instantiation that carries the key and the value. A `type`
+        // alias is a name for the template too — `type Table = HashMap<String, u8>;
+        // Table::new()` — so the def decides which type the name names.
+        let def = self.alias_head(self.try_type_path(&callee[..1], span)?);
         if !matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::HashMap, _))) {
             return None;
         }
@@ -47591,11 +47700,12 @@ self.is_place(base)
         expected: Option<Ty>,
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
-        let [head, item] = callee else { return None };
-        if head != "BTreeMap" {
-            return None;
-        }
-        let def = self.try_type_path(&callee[..1], span)?;
+        let [_head, item] = callee else { return None };
+        // The qualifier is a name for a type and a `type` alias is one of its
+        // names: `type Map = BTreeMap<String, u8>; Map::new()` is a `BTreeMap`
+        // constructor. The def decides which type the name names, never the
+        // spelling that reached it.
+        let def = self.alias_head(self.try_type_path(&callee[..1], span)?);
         if !matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::BTreeMap, _))) {
             return None;
         }
@@ -47656,11 +47766,12 @@ self.is_place(base)
         expected: Option<Ty>,
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
-        let [head, item] = callee else { return None };
-        if head != "BTreeSet" {
-            return None;
-        }
-        let def = self.try_type_path(&callee[..1], span)?;
+        let [_head, item] = callee else { return None };
+        // The qualifier is a name for a type and a `type` alias is one of its
+        // names: `type Map = BTreeSet<String, u8>; Map::new()` is a `BTreeSet`
+        // constructor. The def decides which type the name names, never the
+        // spelling that reached it.
+        let def = self.alias_head(self.try_type_path(&callee[..1], span)?);
         if !matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::BTreeSet, _))) {
             return None;
         }
@@ -47717,11 +47828,12 @@ self.is_place(base)
         expected: Option<Ty>,
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
-        let [head, item] = callee else { return None };
-        if head != "HashSet" {
-            return None;
-        }
-        let def = self.try_type_path(&callee[..1], span)?;
+        let [_head, item] = callee else { return None };
+        // The qualifier is a name for a type and a `type` alias is one of its
+        // names: `type Map = HashSet<String, u8>; Map::new()` is a `HashSet`
+        // constructor. The def decides which type the name names, never the
+        // spelling that reached it.
+        let def = self.alias_head(self.try_type_path(&callee[..1], span)?);
         if !matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::HashSet, _))) {
             return None;
         }
@@ -48925,11 +49037,12 @@ self.is_place(base)
         expected: Option<Ty>,
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
-        let [head, item] = callee else { return None };
-        if head != "VecDeque" {
-            return None;
-        }
-        let def = self.try_type_path(&callee[..1], span)?;
+        let [_head, item] = callee else { return None };
+        // The qualifier is a name for a type and a `type` alias is one of its
+        // names: `type Map = VecDeque<String, u8>; Map::new()` is a `VecDeque`
+        // constructor. The def decides which type the name names, never the
+        // spelling that reached it.
+        let def = self.alias_head(self.try_type_path(&callee[..1], span)?);
         if !matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::VecDeque, _))) {
             return None;
         }

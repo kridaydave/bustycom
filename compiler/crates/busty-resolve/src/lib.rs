@@ -954,6 +954,20 @@ pub struct ImportedBody {
     pub ret: Ty,
     pub locals: Vec<Ty>,
     pub blocks: Vec<ImportedBlock>,
+    /// Every local a panic unwinding through the instantiated frame releases, in
+    /// the order the declaring crate releases them. It crosses as itself: the
+    /// dependent runs the same unwind walk for its own frame, and a body holding a
+    /// value with a destructor leaks it unless those rows are the frame's.
+    pub releases: Vec<ImportedRelease>,
+}
+
+/// One local an instantiated frame's unwind releases, with the flag that says the
+/// value is still there and the cursor a buffer's release resumes at.
+#[derive(Clone, Copy, Debug)]
+pub struct ImportedRelease {
+    pub local: u32,
+    pub flag: Option<u32>,
+    pub from: Option<u32>,
 }
 
 /// One block of an imported body: its statements, and where control goes after
@@ -986,12 +1000,18 @@ pub enum ImportedTerm {
 #[derive(Clone, Debug)]
 pub enum ImportedOp {
     Copy { to: u32, from: u32 },
+    /// `to = move from`: a buffer's three words changed hands, leaving the source
+    /// empty so only one slot can free the allocation.
     Move { to: u32, from: u32 },
     /// `to = &(*from).field`: a borrow of a projected place, which a body cannot
     /// fold into the call it serves because the field is not the receiver itself.
     Borrow { to: u32, from: u32, deref: bool, field: Option<u32> },
     /// `to = (*from).field`: a value read out of a projected place.
     Read { to: u32, from: u32, deref: bool, field: Option<u32> },
+    /// `drop (*from).field [from <cursor>]`: the place's glue — a struct's
+    /// destructor and its fields', a `Box`'s `free` — or, with a cursor, a buffer's
+    /// release resumed at the index an interrupted one left off at.
+    Drop { from: u32, deref: bool, field: Option<u32>, cursor: Option<u32> },
     /// `to = <self_local>: <trait_def>::<method>(args…)`: a call a declared bound
     /// promised. `self_ty` is the type the dispatch is made at, in the declaring
     /// crate's parameter positions, and `autoref` the borrow the declaration's
@@ -2272,6 +2292,10 @@ impl Resolution {
                 busty_meta::BodyOp::Read { to, from, deref, field } => {
                     ops.push(ImportedOp::Read { to: *to, from: *from, deref: *deref, field: *field })
                 }
+                busty_meta::BodyOp::Drop { from, deref, field, cursor } => {
+                    ops.push(ImportedOp::Drop { from: *from, deref: *deref, field: *field, cursor: *cursor })
+                }
+
                 busty_meta::BodyOp::Call { to, path, type_args, args } => {
                     // The callee is resolved from the *declaring* crate's root, the
                     // same walk a local type takes: a path the dependency publishes
@@ -2390,6 +2414,7 @@ impl Resolution {
                 | busty_meta::BodyOp::Unit { .. }
                 | busty_meta::BodyOp::Call { .. }
                 | busty_meta::BodyOp::MethodCall { .. }
+                | busty_meta::BodyOp::Drop { .. }
                 | busty_meta::BodyOp::Panic { .. },
             )) => return false,
             busty_meta::BodyTerm::Goto(bb) => ImportedTerm::Goto(*bb),
@@ -2400,7 +2425,12 @@ impl Resolution {
         };
         blocks.push(ImportedBlock { ops, term });
         }
-        self.foreign_bodies.insert(def, ImportedBody { params: body.params, ret, locals, blocks });
+        let releases = body
+            .releases
+            .iter()
+            .map(|release| ImportedRelease { local: release.local, flag: release.flag, from: release.from })
+            .collect();
+        self.foreign_bodies.insert(def, ImportedBody { params: body.params, ret, locals, blocks, releases });
         true
     }
 
@@ -15322,7 +15352,7 @@ impl Resolution {
 
 pub fn register(
     store: &mut Store,
-    files: &[ParsedFile],
+    root: ParsedFile,
     const_fns: ConstFns,
     externs: &Externs,
     hoisted: &[(Span, (FileId, u32), Option<(FileId, u32)>)],
@@ -15457,19 +15487,14 @@ pub fn register(
     // its own item produced; a length mismatch is this compiler's own bug and says
     // so rather than silently pairing the wrong rows.
     // The driver splices a `mod name;` file's items into the module it declares,
-    // so the whole crate is one parsed tree. A second parsed file here would be
-    // items with no module to belong to.
-    let [root] = files else {
-        diags.error(
-            Code::NOT_BUILT,
-            Span::DUMMY,
-            format!("registration was handed {} parsed files, and the crate is one tree", files.len()),
-        );
-        sort_places(&mut res);
-        return res;
-    };
-    let items = count_items(&root.items);
-    let methods = count_methods(&root.items);
+    // so the whole crate is one parsed tree and `register` takes it by value. It
+    // is dropped inside this pass — before `settle_projections`, once its last
+    // reader has run — rather than when the driver's binding goes out of scope,
+    // because the peak of the compile sits in the tail of this pass and the tree
+    // is 25% of the heap there. See the release below.
+    let ParsedFile { items: tree, .. } = root;
+    let items = count_items(&tree);
+    let methods = count_methods(&tree);
     if items + methods != store.defs.len() {
         diags.error(
             Code::NOT_BUILT,
@@ -15491,7 +15516,7 @@ pub fn register(
     let mut impls: Vec<(DefId, &ImplTree, Span, bool)> = Vec::new();
     let mut extern_crates: Vec<(ModuleId, String, String, Vis, Span)> = Vec::new();
     let mut index = DefIndex::of(store);
-    register_items(store, &mut res, &root.items, CRATE_ROOT, &mut index, &mut pending, &mut impls, &mut extern_crates, &owners, diags);
+    register_items(store, &mut res, &tree, CRATE_ROOT, &mut index, &mut pending, &mut impls, &mut extern_crates, &owners, diags);
     // After the items, because a `core` module the crate (or the driver's prelude)
     // declared is the one a path means: the floor adds the modules it lacks rather
     // than standing beside it. Before the imports, because a `use core::…` is what
@@ -16294,6 +16319,20 @@ pub fn register(
     // a cycle or a second report of a refusal already given.
     alias_waiting = resolve_alias_rows(store, &mut res, alias_waiting, diags);
     report_alias_cycle(store, &alias_waiting, diags);
+
+    // The item tree's last reader has run. Every name, signature, field type,
+    // impl header and generic parameter that registration needs from the tree has
+    // been taken into `res`/`store`, and everything below — `settle_projections`,
+    // `compute_layouts`, the layout/coherence tails — reads only those. So the
+    // tree, and the `pending`/`impls`/`alias`/`deferred` tables that borrow it, go
+    // back here rather than when the driver's binding drops at the end of the
+    // phase. The compile's peak sits in the tail of this pass (BUST-995: the heap
+    // peaks at `settle_projections`), and `Vec<ItemTree>` is 25% of that heap at
+    // 50k, so releasing it one reader late would put the whole tree inside the
+    // peak. `DefIndex` keys every def by `(file, span)` precisely so the tree can
+    // be released before the last phase reads the store rather than the tree.
+    drop(alias_waiting);
+    drop(tree);
 
     // Every type's layout, now that every field has one. Nothing before this point
     // needs it: an impl's self type and its methods' signatures name types, and only

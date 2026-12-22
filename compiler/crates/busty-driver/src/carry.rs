@@ -230,6 +230,26 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
 ) -> Result<Option<busty_meta::BodyOp>, String> {
     let (to, rvalue) = match statement {
         Statement::Assign(to, rvalue) => (to, rvalue),
+        // A local this frame ends owning, and the two statements a buffer's release
+        // is made of. They are the body's own statements, carried as written: the
+        // ordering of a drop against a call on the same path is the library's, and a
+        // reader that re-derived it would move a release across a statement that
+        // reads the value.
+        Statement::Drop(place) => {
+            let (from, deref, field) = place_shape(place)?;
+            return Ok(Some(busty_meta::BodyOp::Drop { from: ctx.at(from)?, deref, field, cursor: None }));
+        }
+        Statement::DropVec { base, from } => {
+            let (start, deref, field) = place_shape(base)?;
+            let cursor = Some(ctx.at(from.0)?);
+            return Ok(Some(busty_meta::BodyOp::Drop { from: ctx.at(start)?, deref, field, cursor }));
+        }
+        Statement::MoveVec { from, to } => {
+            if !from.projections.is_empty() {
+                return Err("a move of a buffer out of a field".to_owned());
+            }
+            return Ok(Some(busty_meta::BodyOp::Move { to: ctx.at(to.0)?, from: ctx.at(from.local.0)? }));
+        }
         other => return Err(format!("a statement of shape {} (only a whole-local assignment is carried)", statement_kind(other))),
     };
     match rvalue {
@@ -329,6 +349,14 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
         // is what a bare `return` inside an arm leaves behind. The value owns
         // nothing, so it crosses as itself rather than as a dropped statement.
         Rvalue::Use(Operand::Unit) => Ok(Some(busty_meta::BodyOp::Unit { to: ctx.at(to.0)? })),
+        // `flag = true` / `flag = false`: the local that says whether a binding
+        // still holds its value. It is the same record an integer constant takes,
+        // spelled with the type that tells a reader to write `true`/`false`.
+        Rvalue::Use(Operand::Bool(value)) => Ok(Some(busty_meta::BodyOp::Const {
+            to: ctx.at(to.0)?,
+            value: i128::from(*value),
+            ty: busty_meta::MetaTy::Bool,
+        })),
         Rvalue::Use(operand) => {
             let from = whole_local(operand).ok_or_else(|| "an operand that is not a value read out of a local".to_owned())?;
             Ok(Some(busty_meta::BodyOp::Copy { to: ctx.at(to.0)?, from: ctx.at(from)? }))
@@ -576,9 +604,6 @@ pub fn encode_body(
     if !mir.globals.is_empty() {
         return Err("a body that names a `static`".to_owned());
     }
-    if mir.unwind.iter().any(|entry| entry.flag.is_some() || entry.from.is_some()) {
-        return Err("a body with a drop flag or a release cursor".to_owned());
-    }
     if !mir.consts.is_empty() {
         return Err("a body with a literal or a promoted constant".to_owned());
     }
@@ -669,7 +694,26 @@ pub fn encode_body(
     if carried_literals.len() != mir.literals.len() {
         return Err("a body with a literal or a promoted constant".to_owned());
     }
-    Ok(CarriedBody { path: path.to_owned(), params: mir.params, ret, locals, blocks })
+    // What a panic unwinding through this frame releases, in the declaring crate's
+    // own order. Each row is a local of this body, remapped like every other
+    // index, and the flag and cursor are locals of it too — the same ones the
+    // carried statements write, so a dependent's frame skips a value the body
+    // already gave away exactly where this crate's own frame does.
+    let mut releases = Vec::with_capacity(mir.unwind.len());
+    for entry in &mir.unwind {
+        releases.push(busty_meta::CarriedRelease {
+            local: ctx.at(entry.local.0)?,
+            flag: match entry.flag {
+                Some(flag) => Some(ctx.at(flag.0)?),
+                None => None,
+            },
+            from: match entry.from {
+                Some(from) => Some(ctx.at(from.0)?),
+                None => None,
+            },
+        });
+    }
+    Ok(CarriedBody { path: path.to_owned(), params: mir.params, ret, locals, blocks, releases })
 }
 
 /// The MIR a dependent emits for one instantiation of an imported template.
@@ -694,27 +738,37 @@ pub fn instantiate(
     let Some(ret) = res.subst_ty(store, imported.ret, args) else {
         return Err(format!("its return type `{}` does not settle at this instantiation", imported.ret.name()));
     };
-    // Every local that owns storage and is *not* the value leaving this frame has
-    // to be released by it, and this format carries no release. Refused by name at
-    // the instantiation — where the argument types are known and the question has
-    // an answer — rather than carried as a body that would leak the library's
-    // buffer.
-    // A return operand is a local; a body whose return names anything else was
-    // refused when it was registered.
-    // One local may be exempt, and only when every return leaves the value it
-    // holds: a body that returns one local on one path and another on the next
-    // leaves the second behind on the first, and this format carries no release
-    // for it.
+    // Every owning local has to end somewhere, and there are exactly three places.
+    // A value may **leave** this frame — the one local every return hands back, or a
+    // local this frame gives to something else on every path out, which then holds
+    // nothing and needs no release. Or it may be **released in the body**: the
+    // carried statements free it where the library frees it, and the release rows
+    // free it on the unwind path too. The third case is what a body holding a
+    // `String` needs and what this format could not say at all — a local this frame
+    // ends owning was refused by name, because a carried body that leaked the
+    // library's buffer would be a wrong answer where rustc runs.
+    //
+    // The three are asked in that order and never in place of one another: a local
+    // that is released is not thereby "handed on" (a body may release one on one
+    // path and hand it on another — the release's flag, carried as a local, is what
+    // tells the two apart at run time), and a local the record says nothing about is
+    // still refused.
+    //
+    // The second case is asked as the one question it is — could this frame still be
+    // holding the value when it returns — rather than as "did every path give it
+    // away", because the two differ for a **lowering temporary**: `if flag {
+    // sink(owned) }` builds one on the path that took the call and never on the
+    // other, so it was given away on the only path it was live on and was never the
+    // frame's to release. The answer is exact, and a local it does not clear is
+    // refused.
     let leaving = returned_local(imported);
-    // The second exemption is the other half of the same fact: a local this frame
-    // hands to something else on **every** path out holds nothing at the end, so
-    // there is nothing for a release to free. `quote`'s `extend` is the shape —
-    // its parameter is moved by `into_iter()` and the walk owns it from there —
-    // and a local moved on one path only is *not* in this set, because the frame
-    // that returns the other way would still be holding it.
-    let handed_on = handed_on_everywhere(imported);
+    let released: std::collections::HashSet<u32> = imported.releases.iter().map(|release| release.local).collect();
+    let held = possibly_held_at_exit(imported);
     for (at, ty) in locals.iter().enumerate() {
-        if Some(at as u32) == leaving || handed_on.get(at).copied().unwrap_or(false) {
+        let ends_here = Some(at as u32) == leaving
+            || released.contains(&(at as u32))
+            || !held.get(at).copied().unwrap_or(true);
+        if ends_here {
             continue;
         }
         if may_own(*ty) {
@@ -729,8 +783,16 @@ pub fn instantiate(
     let mut block = busty_mir::BasicBlock::default();
     for op in &carried.ops {
         match op {
-            busty_resolve::ImportedOp::Copy { to, from } | busty_resolve::ImportedOp::Move { to, from } => {
+            busty_resolve::ImportedOp::Copy { to, from } => {
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::Copy(Local(*from)))));
+            }
+            // A buffer's move is the statement that leaves one owner: a copy would
+            // leave two slots freeing one allocation.
+            busty_resolve::ImportedOp::Move { to, from } => {
+                block.statements.push(Statement::MoveVec {
+                    from: busty_mir::Place { local: Local(*from), projections: Vec::new() },
+                    to: Local(*to),
+                });
             }
             // The address of a field, and a value read out of one: the place the
             // record spells, rebuilt at the instantiation's own local indices.
@@ -739,6 +801,17 @@ pub fn instantiate(
             }
             busty_resolve::ImportedOp::Read { to, from, deref, field } => {
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Read(carried_place(*from, *deref, *field))));
+            }
+            // A local this frame ends owning: the release the library wrote, at the
+            // point the library wrote it. The cursor a buffer's release resumes at is
+            // a carried local, so a release interrupted by a panicking destructor
+            // continues where it stopped in this frame too.
+            busty_resolve::ImportedOp::Drop { from, deref, field, cursor } => {
+                let place = carried_place(*from, *deref, *field);
+                block.statements.push(match cursor {
+                    Some(cursor) => Statement::DropVec { base: place, from: Local(*cursor) },
+                    None => Statement::Drop(place),
+                });
             }
             // A method a declared bound promised: the instantiation is where the
             // type to dispatch at is known, so the callee is the impl's own function
@@ -896,7 +969,14 @@ pub fn instantiate(
                 let Some(ty) = res.subst_ty(store, *ty, args_types) else {
                     return Err(format!("a constant's type `{}` does not settle at this instantiation", ty.name()));
                 };
-                block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::Int(*value, ty))));
+                // A `bool` is a drop flag, and its value is the flag: an operand of
+                // the other spelling would put an integer where the branch on it
+                // reads a truth, so the type decides which operand is written.
+                let operand = match ty {
+                    Ty::Bool => Operand::Bool(*value != 0),
+                    _ => Operand::Int(*value, ty),
+                };
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(operand)));
             }
             busty_resolve::ImportedOp::Unit { to } => {
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::Unit)));
@@ -956,6 +1036,18 @@ pub fn instantiate(
     });
     blocks.push(block);
     }
+    // The frame's unwind walk, in the declaring crate's order: a panic raised after
+    // the body took ownership of a value frees it here, and one raised after the
+    // body gave it away reads the flag the carried statements cleared and skips it.
+    let unwind = imported
+        .releases
+        .iter()
+        .map(|release| busty_mir::UnwindEntry {
+            local: Local(release.local),
+            flag: release.flag.map(Local),
+            from: release.from.map(Local),
+        })
+        .collect();
     Ok(busty_mir::MirBody {
         owner,
         ret,
@@ -965,7 +1057,7 @@ pub fn instantiate(
         blocks,
         literals,
         consts: Vec::new(),
-        unwind: Vec::new(),
+        unwind,
         panics,
     })
 }
@@ -986,63 +1078,23 @@ fn returned_local(imported: &ImportedBody) -> Option<u32> {
     seen
 }
 
-/// The locals every path out of the body hands to something else.
+/// The locals this frame could still be holding when it leaves: a **may**-analysis,
+/// the exact form of the question the release rule asks.
 ///
-/// A must-analysis over the carried blocks: the entry block has moved nothing,
-/// `IN[b]` is the intersection of its predecessors' `OUT`, and `OUT[b]` adds the
-/// locals `b` moves out. A block no path reaches keeps the universal set, so an
-/// unreachable block cannot make a local look handed on. What the question needs is
-/// each **returning** block's `OUT` intersected — a local moved out before the
-/// frame returns on every path. A body with no return block at all hands nothing
-/// over, because whatever it was given is still live when it diverges.
+/// The release rule needs this, and the reason it is liveness rather than "did every
+/// path give it away" is a **lowering temporary**: `if flag { sink(owned) }` lowers to
+/// a move into a temporary `t` and a call that hands `t` on, and `t` owns on the path
+/// that took the call and was never built on the path that did not. No path leaves
+/// the frame holding it, and asked the other way the answer is no — so a body with
+/// one call under an `if` was refused over a local the library never wrote.
 ///
-/// What counts as handing a local over is the shape the record keeps: a `Move`
-/// operation, and a local passed to a call by value — an ordinary call's argument,
-/// or a receiver with no borrow on it. A local behind a borrow is the caller's
-/// still.
-fn handed_on_everywhere(imported: &ImportedBody) -> Vec<bool> {
+/// `In[b]` is the union of the predecessors' exits (parameters hold their value at
+/// entry, an unreachable block holds nothing), a statement that writes a local puts
+/// it in, and one that gives it away takes it out — a move, a by-value argument, a
+/// by-value receiver, or a release of the whole local. A local not held at any
+/// return is a local this frame owes no release, whatever the paths did inside it.
+fn possibly_held_at_exit(imported: &ImportedBody) -> Vec<bool> {
     let count = imported.locals.len();
-    let mut moved_in: Vec<Vec<bool>> = Vec::with_capacity(imported.blocks.len());
-    for block in &imported.blocks {
-        let mut moved = vec![false; count];
-        let mut hand = |local: u32, moved: &mut Vec<bool>| {
-            if let Some(slot) = moved.get_mut(local as usize) {
-                *slot = true;
-            }
-        };
-        for op in &block.ops {
-            match op {
-                busty_resolve::ImportedOp::Move { from, .. } => hand(*from, &mut moved),
-                busty_resolve::ImportedOp::Call { args, .. } => {
-                    for arg in args {
-                        if let busty_resolve::ImportedOperand::Local(local) = arg {
-                            hand(*local, &mut moved);
-                        }
-                    }
-                }
-                busty_resolve::ImportedOp::MethodCall { self_local, autoref, args, .. } => {
-                    if autoref.is_none() {
-                        hand(*self_local, &mut moved);
-                    }
-                    for arg in args {
-                        if let busty_resolve::ImportedOperand::Local(local) = arg {
-                            hand(*local, &mut moved);
-                        }
-                    }
-                }
-                busty_resolve::ImportedOp::BoundCall { self_local, autoref, args, .. } => {
-                    if autoref.is_none() {
-                        hand(*self_local, &mut moved);
-                    }
-                    for arg in args {
-                        hand(*arg, &mut moved);
-                    }
-                }
-                _ => {}
-            }
-        }
-        moved_in.push(moved);
-    }
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); imported.blocks.len()];
     for (at, block) in imported.blocks.iter().enumerate() {
         let targets: Vec<usize> = match &block.term {
@@ -1056,33 +1108,30 @@ fn handed_on_everywhere(imported: &ImportedBody) -> Vec<bool> {
             }
         }
     }
-    let known = |set: &Option<Vec<bool>>| set.clone().unwrap_or_else(|| vec![true; count]);
-    let mut input: Vec<Option<Vec<bool>>> = vec![None; imported.blocks.len()];
+    let mut entry = vec![false; count];
+    for param in 0..(imported.params as usize).min(count) {
+        entry[param] = true;
+    }
+    let mut input: Vec<Vec<bool>> = vec![vec![false; count]; imported.blocks.len()];
+    input[0] = entry;
     let mut output: Vec<Vec<bool>> = vec![vec![false; count]; imported.blocks.len()];
-    input[0] = Some(vec![false; count]);
+    output[0] = held_after(imported, 0, &input[0]);
     loop {
         let mut changed = false;
+        for at in 1..imported.blocks.len() {
+            let mut held = vec![false; count];
+            for pred in &preds[at] {
+                for (slot, there) in held.iter_mut().zip(&output[*pred]) {
+                    *slot = *slot || *there;
+                }
+            }
+            if input[at] != held {
+                input[at] = held;
+                changed = true;
+            }
+        }
         for at in 0..imported.blocks.len() {
-            if at > 0 {
-                let mut moved = match preds[at].first() {
-                    Some(first) => known(&input[*first]),
-                    None => vec![true; count],
-                };
-                for pred in preds[at].iter().skip(1) {
-                    let pred_out = output[*pred].clone();
-                    for (slot, other) in moved.iter_mut().zip(pred_out) {
-                        *slot = *slot && other;
-                    }
-                }
-                if input[at].as_ref() != Some(&moved) {
-                    input[at] = Some(moved);
-                    changed = true;
-                }
-            }
-            let mut out = input[at].clone().unwrap_or_else(|| vec![true; count]);
-            for (slot, here) in out.iter_mut().zip(&moved_in[at]) {
-                *slot = *slot || *here;
-            }
+            let out = held_after(imported, at, &input[at]);
             if output[at] != out {
                 output[at] = out;
                 changed = true;
@@ -1092,21 +1141,83 @@ fn handed_on_everywhere(imported: &ImportedBody) -> Vec<bool> {
             break;
         }
     }
-    let mut handed = vec![true; count];
-    let mut returns = false;
+    let mut held = vec![false; count];
     for (at, block) in imported.blocks.iter().enumerate() {
         if !matches!(block.term, busty_resolve::ImportedTerm::Return(_)) {
             continue;
         }
-        returns = true;
-        for (slot, out) in handed.iter_mut().zip(&output[at]) {
-            *slot = *slot && *out;
+        for (slot, there) in held.iter_mut().zip(&output[at]) {
+            *slot = *slot || *there;
         }
     }
-    match returns {
-        true => handed,
-        false => vec![false; count],
+    held
+}
+
+/// One block's exit from its entry, walked in the order the statements run.
+fn held_after(imported: &ImportedBody, at: usize, entering: &[bool]) -> Vec<bool> {
+    fn give(held: &mut [bool], local: u32) {
+        if let Some(slot) = held.get_mut(local as usize) {
+            *slot = false;
+        }
     }
+    fn took(held: &mut [bool], to: u32) {
+        if let Some(slot) = held.get_mut(to as usize) {
+            *slot = true;
+        }
+    }
+    let mut held = entering.to_vec();
+    for op in &imported.blocks[at].ops {
+        match op {
+            busty_resolve::ImportedOp::Copy { to, .. }
+            | busty_resolve::ImportedOp::Borrow { to, .. }
+            | busty_resolve::ImportedOp::Read { to, .. }
+            | busty_resolve::ImportedOp::Const { to, .. }
+            | busty_resolve::ImportedOp::Unit { to }
+            | busty_resolve::ImportedOp::Binary { to, .. }
+            | busty_resolve::ImportedOp::Panic { to, .. } => took(&mut held, *to),
+            busty_resolve::ImportedOp::Move { to, from } => {
+                took(&mut held, *to);
+                give(&mut held, *from);
+            }
+            busty_resolve::ImportedOp::Call { to, args, .. } => {
+                took(&mut held, *to);
+                for arg in args {
+                    if let busty_resolve::ImportedOperand::Local(local) = arg {
+                        give(&mut held, *local);
+                    }
+                }
+            }
+            busty_resolve::ImportedOp::MethodCall { to, self_local, autoref, args, .. } => {
+                took(&mut held, *to);
+                if autoref.is_none() {
+                    give(&mut held, *self_local);
+                }
+                for arg in args {
+                    if let busty_resolve::ImportedOperand::Local(local) = arg {
+                        give(&mut held, *local);
+                    }
+                }
+            }
+            // A bound call's arguments are bare locals, and its receiver is the local
+            // itself when the declaration takes it by value.
+            busty_resolve::ImportedOp::BoundCall { to, self_local, autoref, args, .. } => {
+                took(&mut held, *to);
+                if autoref.is_none() {
+                    give(&mut held, *self_local);
+                }
+                for arg in args {
+                    give(&mut held, *arg);
+                }
+            }
+            // A release of the whole local is the last thing that local was holding.
+            busty_resolve::ImportedOp::Drop { from, deref, field, .. } => {
+                if !deref && field.is_none() {
+                    give(&mut held, *from);
+                }
+            }
+        }
+    }
+    held
 }
 
 /// The type a method table is keyed by: the declared type under any reference the
@@ -1219,6 +1330,7 @@ mod tests {
                     .collect(),
                 term: busty_meta::BodyTerm::Return(None),
             }],
+            releases: Vec::new(),
         }
     }
 
