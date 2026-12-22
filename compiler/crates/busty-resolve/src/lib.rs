@@ -7366,6 +7366,30 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         if marker && (self.scalar(arg) || borrowed_object(arg)) && bound_args.is_empty() {
             return true;
         }
+        // A function item, a function pointer and a closure take the markers
+        // rustc gives them: each is one code address (a closure beside the
+        // environment it captured), so `Copy`, `Clone`, `Send`, `Sync` and
+        // `Sized` all hold for the two that capture nothing — and for a closure
+        // each capture is asked the same question, which is rustc's own rule:
+        // a closure over a `&mut` is neither `Copy` nor `Clone`. What is *not*
+        // answered here is the coercion into a pointer: a fn item meets a
+        // declared `fn(..)` at the position that declares it, and a bound is not
+        // a position. clap_builder's `MapValueParser<P, F>` derives `Clone` over
+        // a field the caller declared `fn(String) -> Box<str>`, and
+        // `typed_value_parser::map`'s `F: Clone` is the same question.
+        if marker && bound_args.is_empty() {
+            match self.head(arg) {
+                Ty::FnItem(_) | Ty::FnPtr(_) => return true,
+                Ty::Closure(id) => {
+                    let Some(row) = store.closures.get(id as usize) else { return true };
+                    return row
+                        .captures
+                        .iter()
+                        .all(|capture| self.bound_holds_in(store, capture.ty, bound, bound_args, subst));
+                }
+                _ => {}
+            }
+        }
         // The floor's own formatting/hash traits are declared traits, not
         // synthesised rows, so the marker shortcut misses them — but a scalar
         // satisfies them by construction (`i64: Debug`, `bool: Hash`), and the
