@@ -336,6 +336,30 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 let Some(self_ty) = ctx.spell(row.self_ty) else {
                     return Err(format!("a call to a method of `{}`, a type this image cannot spell", row.self_ty.name()));
                 };
+                // An **associated function** (`TokenStream::new()`) has no receiver
+                // to read: the call is named on its type, its arguments are the
+                // whole operand list, and the dependent resolves the row the same
+                // way it resolves a method's.
+                if row.receiver.is_none() && row.trait_def.is_none() {
+                    let mut type_args = Vec::with_capacity(typed.len());
+                    for ty in typed {
+                        let Some(spelled) = ctx.spell(*ty) else {
+                            return Err(format!("an associated function's type argument `{}` that the image cannot spell", ty.name()));
+                        };
+                        type_args.push(spelled);
+                    }
+                    let mut carried = Vec::with_capacity(args.len());
+                    for arg in args {
+                        carried.push(carried_operand(arg, ctx)?);
+                    }
+                    return Ok(Some(busty_meta::BodyOp::AssocCall {
+                        to: ctx.at(to.0)?,
+                        self_ty,
+                        method: row.name.clone(),
+                        type_args,
+                        args: carried,
+                    }));
+                }
                 let Some(Operand::Copy(receiver)) = args.first() else {
                     return Err("a method call whose receiver is not a value read out of a local".to_owned());
                 };
@@ -1281,6 +1305,52 @@ fn instantiate_body(
                     Rvalue::Call { callee: busty_mir::Callee::Func(callee), args: operands },
                 ));
             }
+            busty_resolve::ImportedOp::AssocCall { to, self_ty, method, type_args, args } => {
+                let Some(dispatch) = subst_with_closures(res, store, *self_ty, args_types, closure_map) else {
+                    return Err(format!("an associated function's type `{}` does not settle at this instantiation", self_ty.name()));
+                };
+                let Some(head) = receiver_head(store, dispatch) else {
+                    return Err(format!("an associated function of `{}`, a type this build cannot key a method table by", dispatch.name()));
+                };
+                let Some(declared) = res
+                    .method(head, method)
+                    .filter(|row| row.receiver.is_none() && row.trait_def.is_none())
+                    .map(|row| row.def)
+                else {
+                    return Err(format!("an associated function `{method}` of `{}` in the crate that declared it", dispatch.name()));
+                };
+                let callee = match type_args.is_empty() {
+                    true => declared,
+                    false => {
+                        let mut concrete = Vec::with_capacity(type_args.len());
+                        for ty in type_args {
+                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                                return Err(format!("an associated function's type argument `{}` does not settle at this instantiation", ty.name()));
+                            };
+                            concrete.push(ty);
+                        }
+                        res.instantiate(store, declared, &concrete).ok_or_else(|| {
+                            format!("a call to `{method}` cannot be instantiated at this instantiation")
+                        })?
+                    }
+                };
+                let mut operands = Vec::with_capacity(args.len());
+                for arg in args {
+                    operands.push(match arg {
+                        busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                        busty_resolve::ImportedOperand::Int { value, ty } => {
+                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                                return Err(format!("an argument's type `{}` does not settle at this instantiation", ty.name()));
+                            };
+                            Operand::Int(*value, ty)
+                        }
+                    });
+                }
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::Call { callee: busty_mir::Callee::Func(callee), args: operands },
+                ));
+            }
             busty_resolve::ImportedOp::Const { to, value, ty } => {
                 let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
                     return Err(format!("a constant's type `{}` does not settle at this instantiation", ty.name()));
@@ -1545,6 +1615,14 @@ fn held_after(imported: &ImportedBody, at: usize, entering: &[bool]) -> Vec<bool
                 if autoref.is_none() {
                     give(&mut held, *self_local);
                 }
+                for arg in args {
+                    if let busty_resolve::ImportedOperand::Local(local) = arg {
+                        give(&mut held, *local);
+                    }
+                }
+            }
+            busty_resolve::ImportedOp::AssocCall { to, args, .. } => {
+                took(&mut held, *to);
                 for arg in args {
                     if let busty_resolve::ImportedOperand::Local(local) = arg {
                         give(&mut held, *local);

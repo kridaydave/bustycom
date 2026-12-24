@@ -1050,6 +1050,9 @@ pub enum ImportedOp {
     /// here to the row the image registers for it and minted at its own type
     /// arguments where it declares any.
     MethodCall { to: u32, self_local: u32, self_ty: Ty, method: String, type_args: Vec<Ty>, autoref: Option<bool>, args: Vec<ImportedOperand> },
+    /// `to = <self_ty>::<method>(args…)`: an associated function of a type,
+    /// resolved here to its row and called with no receiver.
+    AssocCall { to: u32, self_ty: Ty, method: String, type_args: Vec<Ty>, args: Vec<ImportedOperand> },
     /// `to = <constant>`: a value spelled without a local, and the value a
     /// **return** carries where the body returns a literal.
     Const { to: u32, value: i128, ty: Ty },
@@ -2422,6 +2425,25 @@ fn install_body(
                         args: carried,
                     })
                 }
+                busty_meta::BodyOp::AssocCall { to, self_ty, method, type_args, args } => {
+                    let Some(self_ty) = resolve_meta_ty(store, res, self_ty, &paths, opaques) else { return None };
+                    let mut typed = Vec::with_capacity(type_args.len());
+                    for ty in type_args {
+                        let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                        typed.push(ty);
+                    }
+                    let mut carried = Vec::with_capacity(args.len());
+                    for arg in args {
+                        carried.push(match arg {
+                            busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Int { value, ty } => {
+                                let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                                ImportedOperand::Int { value: *value, ty }
+                            }
+                        });
+                    }
+                    ops.push(ImportedOp::AssocCall { to: *to, self_ty, method: method.clone(), type_args: typed, args: carried })
+                }
                 busty_meta::BodyOp::Closure { to, id } => ops.push(ImportedOp::Closure { to: *to, id: *id }),
                 busty_meta::BodyOp::ClosureCall { to, callee, args } => {
                     let mut carried = Vec::with_capacity(args.len());
@@ -2536,7 +2558,8 @@ fn install_body(
                 | busty_meta::BodyOp::Drop { .. }
                 | busty_meta::BodyOp::Panic { .. }
                 | busty_meta::BodyOp::Closure { .. }
-                | busty_meta::BodyOp::ClosureCall { .. },
+                | busty_meta::BodyOp::ClosureCall { .. }
+                | busty_meta::BodyOp::AssocCall { .. },
             )) => return None,
             busty_meta::BodyTerm::Goto(bb) => ImportedTerm::Goto(*bb),
             busty_meta::BodyTerm::Switch { cond, then_bb, else_bb } => {
@@ -8568,8 +8591,23 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         params: &[GenericParam],
         args: &[Ty],
     ) -> Vec<(Ty, DefId, String, Ty, Option<Ty>)> {
+        self.broken_assoc_bounds_from(store, params, args, 0)
+    }
+
+    /// [`Self::broken_assoc_bounds`] for parameters that start at `offset` in
+    /// `args`: a method's own parameters sit after its impl's in the call's
+    /// argument list, and a binding written `Item = T` names the **impl's**
+    /// parameter, so the binding is substituted against the whole list while each
+    /// parameter is paired with the argument at its own position.
+    pub fn broken_assoc_bounds_from(
+        &mut self,
+        store: &mut Store,
+        params: &[GenericParam],
+        args: &[Ty],
+        offset: usize,
+    ) -> Vec<(Ty, DefId, String, Ty, Option<Ty>)> {
         let mut broken = Vec::new();
-        for (param, arg) in params.iter().zip(args.iter()) {
+        for (param, arg) in params.iter().zip(args.get(offset..).unwrap_or(&[]).iter()) {
             self.broken_assoc_of(store, *arg, &param.assoc, args, &mut broken);
             // A clause whose *subject* is a projection pins the name the same way:
             // `where I::Item: Pair<Key = u8>` asks the binding of the type the
@@ -12574,6 +12612,15 @@ fn walk_op_paths(op: &busty_meta::BodyOp, walk: &mut impl FnMut(&busty_meta::Met
             }
         }
         busty_meta::BodyOp::MethodCall { self_ty, type_args, args, .. } => {
+            walk(self_ty);
+            for ty in type_args {
+                walk(ty);
+            }
+            for arg in args {
+                operand(arg, walk);
+            }
+        }
+        busty_meta::BodyOp::AssocCall { self_ty, type_args, args, .. } => {
             walk(self_ty);
             for ty in type_args {
                 walk(ty);

@@ -9998,7 +9998,20 @@ impl<'a> Checker<'a> {
     /// Every answer this build can still change is unified here; a concrete
     /// disagreement stays broken and is reported as the mismatch it is.
     fn first_broken_assoc(&mut self, params: &[busty_resolve::GenericParam], args: &[Ty]) -> Option<(Ty, DefId, String, Ty, Option<Ty>)> {
-        let broken = self.res.broken_assoc_bounds(self.store, params, args);
+        self.first_broken_assoc_from(params, args, 0)
+    }
+
+    /// [`Self::first_broken_assoc`] for parameters that start at `offset` in
+    /// `args`: a method's own parameters follow its impl's, and a binding
+    /// `Item = T` names the impl's parameter, which the substitution reads from
+    /// the whole list.
+    fn first_broken_assoc_from(
+        &mut self,
+        params: &[busty_resolve::GenericParam],
+        args: &[Ty],
+        offset: usize,
+    ) -> Option<(Ty, DefId, String, Ty, Option<Ty>)> {
+        let broken = self.res.broken_assoc_bounds_from(self.store, params, args, offset);
         let mut broken = broken.into_iter();
         broken.find(|(_, _, _, want, found)| !found.is_some_and(|found| self.unify(*want, found).is_some()))
     }
@@ -18528,8 +18541,8 @@ self.is_place(base)
     /// impl's binding for the settled argument is what the pinned parameter
     /// stands for. Shared by free-function binding and method own-bounds,
     /// which judge the same shape over different instantiations.
-    fn settle_assoc_params(&mut self, params: &[busty_resolve::GenericParam], inst: &[Ty]) {
-        for (param, arg) in params.iter().zip(inst.iter().copied()) {
+    fn settle_assoc_params(&mut self, params: &[busty_resolve::GenericParam], inst: &[Ty], offset: usize) {
+        for (param, arg) in params.iter().zip(inst.get(offset..).unwrap_or(&[]).iter().copied()) {
             let arg = self.settled(arg);
             for binding in &param.assoc {
                 let target = match binding.ty {
@@ -18573,7 +18586,7 @@ self.is_place(base)
             let params = self.res.params(def).to_vec();
             let inst = settled.2.clone();
             self.pin_open_from_bound(def, &inst);
-            self.settle_assoc_params(&params, &inst);
+            self.settle_assoc_params(&params, &inst, 0);
             let settled_inst: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
             let shape = self.shape_of_sig(&settled.0, &settled_inst);
             if self.refuse_zero_sized_argument(&shape, span) {
@@ -22886,7 +22899,7 @@ self.is_place(base)
         // on `E0282` and reported `T`'s bound against the `i32` fallback.
         {
             let params = method.impl_params().to_vec();
-            self.settle_assoc_params(&params, &inst);
+            self.settle_assoc_params(&params, &inst, 0);
         }
         self.check_own_bounds(&method, &inst, span)?;
         // The answer is read from the signature again once the arguments have
@@ -24135,11 +24148,12 @@ self.is_place(base)
             return Ok(());
         }
         let Some(start) = inst.len().checked_sub(method.own_params().len()) else { return Ok(()) };
-        self.settle_assoc_params(&method.own_params(), &inst[start..]);
+        self.settle_assoc_params(&method.own_params(), inst, start);
         let settled: Vec<Ty> = inst[start..].iter().map(|ty| self.settled(*ty)).collect();
+        let all: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
         // The method's own bindings are checked over its own parameters, which is
         // where a `where I: IntoIterator<Item = …>` on the method lands.
-        let own_broken = self.first_broken_assoc(&method.own_params(), &settled);
+        let own_broken = self.first_broken_assoc_from(&method.own_params(), &all, start);
         if let Some((arg, trait_def, name, want, found)) = own_broken {
             self.res.reported_assoc = Some((arg, trait_def, name.clone()));
             let (code, message) = self.assoc_bound_error(arg, trait_def, &name, want, found);
