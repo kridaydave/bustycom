@@ -128,9 +128,29 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
     /// nothing can see. Every body that carried before the braced arm existed
     /// spelled its types by the first, so its bytes are unchanged.
     fn spell(&self, ty: Ty) -> Option<busty_meta::MetaTy> {
+        // A **generic application** the image has no spelling for is not its
+        // template's path: `Once<u64>` and `Map<Once<u64>, {closure}>` are stored as
+        // the template plus an instance row, and a record writing `Once` alone would
+        // tell a dependent to lay out the template, whose size is nothing like the
+        // instantiation's. `Vec`, `Option`, `Result`, a slice and an array are their
+        // own spellings and are not an `Adt`/`Ref` here; a parameter is a position.
+        if self.bare_generic(ty) {
+            return None;
+        }
         spell(ty, self.name, self.store)
             .or_else(|| spell(ty, self.type_name, self.store))
             .or_else(|| spell_reference(ty, self.store, self.res))
+    }
+
+    /// Whether this type is a **bare application of a template that declares
+    /// parameters** — the one shape whose path is the wrong answer.
+    fn bare_generic(&self, ty: Ty) -> bool {
+        let def = match ty {
+            Ty::Adt(def) => def,
+            Ty::Ref { def, .. } => def,
+            _ => return false,
+        };
+        !self.res.params(def).is_empty()
     }
 
     /// The index a statement's operand names after the folded locals are removed.
@@ -319,12 +339,64 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                     };
                     type_args.push(spelled);
                 }
-                // A trait method the declaring crate reached by an ordinary path is
-                // refused rather than written as a type's own: the two resolve
-                // through different tables, and guessing one from the other is a
-                // wrong call rather than a refusal.
-                if row.trait_def.is_some() {
-                    return Err(format!("a call to `{}`, which a trait provides for this type rather than the type declaring it", row.name));
+                // A call the type reaches through a **trait** rather than by declaring
+                // the method: `self.inner.extend(tokens)` over `Extend::extend`. It is
+                // the record a declared bound already uses — the instantiation is
+                // where the type to dispatch at is known, so the reader resolves the
+                // one impl `<self_ty> as <trait>` has — and the method's own type
+                // arguments ride on `boundtys`, because `bound`'s fields are already
+                // the receiver borrow and the arguments.
+                if let Some(trait_def) = row.trait_def {
+                    let Some(trait_path) = ctx
+                        .res
+                        .published_traits
+                        .get(&trait_def)
+                        .cloned()
+                        .or_else(|| ctx.res.publishable_path(ctx.store, trait_def))
+                    else {
+                        return Err("a bound call through a trait this image has no path for".to_owned());
+                    };
+                    let (to, self_local) = (ctx.at(to.0)?, ctx.at(self_local)?);
+                    // `bound`'s argument slot is a list of **locals** and `boundtys`'s
+                    // is a list of **operands**: a bound call with type arguments is
+                    // also the shape that carries a constant argument —
+                    // `self.inner.tag::<T>(5)` — which never had a local to name.
+                    return Ok(Some(match type_args.is_empty() {
+                        true => {
+                            let mut carried = Vec::with_capacity(args.len().saturating_sub(1));
+                            for arg in &args[1..] {
+                                let from = whole_local(arg).ok_or_else(|| {
+                                    "a call argument that is not a value read out of a local".to_owned()
+                                })?;
+                                carried.push(ctx.at(from)?);
+                            }
+                            busty_meta::BodyOp::BoundCall {
+                                to,
+                                self_local,
+                                trait_path,
+                                method: row.name.clone(),
+                                self_ty,
+                                autoref,
+                                args: carried,
+                            }
+                        }
+                        false => {
+                            let mut carried = Vec::with_capacity(args.len().saturating_sub(1));
+                            for arg in &args[1..] {
+                                carried.push(carried_operand(arg, ctx)?);
+                            }
+                            busty_meta::BodyOp::BoundCallTys {
+                                to,
+                                self_local,
+                                trait_path,
+                                method: row.name.clone(),
+                                self_ty,
+                                type_args,
+                                autoref,
+                                args: carried,
+                            }
+                        }
+                    }));
                 }
                 let mut carried = Vec::with_capacity(args.len().saturating_sub(1));
                 for arg in &args[1..] {
@@ -844,7 +916,7 @@ pub fn instantiate(
             // A method a declared bound promised: the instantiation is where the
             // type to dispatch at is known, so the callee is the impl's own function
             // — the declaring crate emitted it, and its symbol crosses in the image.
-            busty_resolve::ImportedOp::BoundCall { to, self_local, trait_def, method, self_ty, autoref, args: written } => {
+            busty_resolve::ImportedOp::BoundCall { to, self_local, trait_def, method, self_ty, type_args, autoref, args: written } => {
                 let Some(self_ty) = res.subst_ty(store, *self_ty, args_types) else {
                     return Err(format!("a call's dispatch type `{}` does not settle at this instantiation", self_ty.name()));
                 };
@@ -864,6 +936,27 @@ pub fn instantiate(
                         "`{method}` is a body the trait declaration provides and the impl does not write, and this format carries no declaration body"
                     ));
                 }
+                // A method that declares type parameters of its own — `Extend::extend<I>`
+                // — is instantiated at the arguments the body carried, the same way a
+                // generic free call is.
+                let callee = match type_args.is_empty() {
+                    true => callee,
+                    false => {
+                        let mut concrete = Vec::with_capacity(type_args.len());
+                        for ty in type_args {
+                            let Some(ty) = res.subst_ty(store, *ty, args_types) else {
+                                return Err(format!(
+                                    "a bound call's type argument `{}` does not settle at this instantiation",
+                                    ty.name()
+                                ));
+                            };
+                            concrete.push(ty);
+                        }
+                        res.instantiate(store, callee, &concrete).ok_or_else(|| {
+                            format!("a call to `{method}` cannot be instantiated at this instantiation")
+                        })?
+                    }
+                };
                 let Some(receiver_ty) = locals.get(*self_local as usize).copied() else {
                     return Err("a call whose receiver is not a local this body declares".to_owned());
                 };
@@ -882,7 +975,15 @@ pub fn instantiate(
                     }
                 }
                 for arg in written {
-                    operands.push(Operand::Copy(Local(*arg)));
+                    operands.push(match arg {
+                        busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                        busty_resolve::ImportedOperand::Int { value, ty } => {
+                            let Some(ty) = res.subst_ty(store, *ty, args_types) else {
+                                return Err(format!("an argument's type `{}` does not settle at this instantiation", ty.name()));
+                            };
+                            Operand::Int(*value, ty)
+                        }
+                    });
                 }
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Call { callee: busty_mir::Callee::Func(callee), args: operands }));
             }
@@ -1234,7 +1335,9 @@ fn held_after(imported: &ImportedBody, at: usize, entering: &[bool]) -> Vec<bool
                     give(&mut held, *self_local);
                 }
                 for arg in args {
-                    give(&mut held, *arg);
+                    if let busty_resolve::ImportedOperand::Local(local) = arg {
+                        give(&mut held, *local);
+                    }
                 }
             }
             // A release of the whole local is the last thing that local was holding.

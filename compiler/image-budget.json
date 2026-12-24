@@ -1,41 +1,47 @@
 {
-  "allowance_bytes": 4096,
-  "basis": "release bustc, `size -A` .text + .rodata: the image a compile enters",
-  "fallback_bytes": 8192,
-  "file": 6294478,
-  "head": "51d58891bae2a588abdcc9a5cc6c330443bc69da",
-  "image": 5422649,
-  "measured": "2026-12-21T02:07Z",
-  "note": "portable:2k reads 60% of its peak as this image and a compile enters ~96% of it, so the budget is the floor of every small rung. 15 Dec: 4,081,836 B and 11.93x; today: this, and 9.96x. `--check` judges a branch against the base built from origin/master on the same runner, so the budget tightens by itself as a diet lands; this figure is the fallback for a run with no base and the record of where the campaign starts. The paired budget is 4 kB (both numbers from one host); the fallback is 8 kB because the same source reads 5,412,001 B here and 5,414,993 B on the graded runner, a 2,992 B cross-host delta.",
-  "reason": "The qualified-path comparison rule costs 6,048 B of text and closes a false refusal: PartialEq::eq(&a, &b) reported a satisfied bound as unsatisfied on every reference subject (u8, i32, String, bool, Vec, Option, tuple, Box, and the fully-qualified <T as PartialEq<T>>::eq spelling), and the method spelling a.eq(&b) reported the method missing on the same types. The 128 B qualified-path arm that yields rustc's E0308 on mismatched operands is retained deliberately: a false sentence costs every future reader far more than 128 bytes. Recorded as a one-time waiver against this landing's branch, not as a wider allowance: the paired 4 kB budget is untouched and applies to every other landing. Debt repayable from the ItemData side-table cut, priced at ~500 kB on 20k and ~90 kB on 2k.",
-  "recorded_by": "scripts/image_budget.py --record --as-writer",
-  "rodata": 892996,
-  "target_image": 4912001,
-  "text": 4529653,
-  "waivers": [
-    {
-      "bytes": 2048,
-      "reason": "the qualified-path comparison rule: measured 6,048 B of .text growth against the 4,096 B a landing gets, so this tops the allowance to 6,144 and leaves 96 B for the drift a re-merge of master moves (the same rule paired 6,032 B before the merge and 6,048 B after it, one host). Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
-      "ref": "typeck/qualified-path-reference-subject",
-      "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
-    },
-    {
-      "bytes": 6144,
-      "reason": "the comparison traits' provided members: 9,728 B of .text growth against the 4,096 B a landing gets, measured against the base this lands on (eb272f44). The same patch paired 11,824 B against 6ef13977 before #1661 moved the base's image by ~6 kB, so a waiver must be measured against the base it lands on and not the one it was first measured against. The spend is one mechanism -- the four operators answered from partial_cmp, Ord's min/max/clamp from cmp, and the trait-qualified route -- with #1661's builtin eq/ne route kept for the scalar shapes it owns.",
-      "ref": "bust-partial-ord-defaults",
-      "repay": "the ItemData side-table cut"
-    },
-    {
-      "bytes": 512,
-      "reason": "the scalar `Display` rows and the `then_some` arm: measured 4,288 B against the 4,096 B a landing gets, paired against the base built from origin/master 426eebc6c on one host. The spend is two mechanisms that cannot be split without refusing a shape the other fixes: the demand-spliced `Display` rows, +896 B of .rodata parsed only by a crate that names `Display`, and the `then_some` arm, its lowering and the niche'd `Option<&T>` answer, +3,392 B of .text. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
-      "ref": "b971-then-some-scalar-display",
-      "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
-    },
-    {
-      "bytes": 1920,
-      "reason": "the associated-function-as-value rows: measured 5,904 B of paired image growth (4,880 .text, 1,024 .rodata) against the base built from origin/master a07d1d2 on one host, against the 4,096 B a landing gets. One mechanism with three faces, none removable without refusing a shape clap_builder writes: the value path that resolves a builtin or prelude text type's associated function (and the floor function each one is), the two `into_boxed_*` handovers under an unsized box, and `Type::method(receiver)` read as the method it names. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
-      "ref": "resolve/assoc-fn-values",
-      "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
-    }
-  ]
+ "allowance_bytes": 4096,
+ "basis": "release bustc, `size -A` .text + .rodata: the image a compile enters",
+ "fallback_bytes": 8192,
+ "file": 6282178,
+ "head": "51d58891bae2a588abdcc9a5cc6c330443bc69da",
+ "image": 5410329,
+ "measured": "2026-12-21T02:07Z",
+ "note": "portable:2k reads 60% of its peak as this image and a compile enters ~96% of it, so the budget is the floor of every small rung. 15 Dec: 4,081,836 B and 11.93x; today: this, and 9.96x. `--check` judges a branch against the base built from origin/master on the same runner, so the budget tightens by itself as a diet lands; this figure is the fallback for a run with no base and the record of where the campaign starts. The paired budget is 4 kB (both numbers from one host); the fallback is 8 kB because the same source reads 5,412,001 B here and 5,414,993 B on the graded runner, a 2,992 B cross-host delta.",
+ "reason": "capability landing, a spend out of #1734's repayment and not an exemption: BUSTYBODY8 adds boundtys, the carried body of a trait's method reached through the type, with the method's own type arguments (Extend::extend<I>). Measured +9,104 B of .text (0 .rodata) against a base built from cc22c99 at matched path length. #1734 landed at 70adcad25 and repaid -95,992 B on the graded runner, so the trunk stays 86,888 B below where it stood this morning; this draw is spent there. The closure campaign inherits the repayment obligation for its own landing.)",
+ "recorded_by": "scripts/image_budget.py --record --as-writer",
+ "rodata": 901748,
+ "target_image": 4912001,
+ "text": 4508581,
+ "waivers": [
+  {
+   "bytes": 2048,
+   "reason": "the qualified-path comparison rule: measured 6,048 B of .text growth against the 4,096 B a landing gets, so this tops the allowance to 6,144 and leaves 96 B for the drift a re-merge of master moves (the same rule paired 6,032 B before the merge and 6,048 B after it, one host). Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+   "ref": "typeck/qualified-path-reference-subject",
+   "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
+  },
+  {
+   "bytes": 6144,
+   "reason": "the comparison traits' provided members: 9,728 B of .text growth against the 4,096 B a landing gets, measured against the base this lands on (eb272f44). The same patch paired 11,824 B against 6ef13977 before #1661 moved the base's image by ~6 kB, so a waiver must be measured against the base it lands on and not the one it was first measured against. The spend is one mechanism -- the four operators answered from partial_cmp, Ord's min/max/clamp from cmp, and the trait-qualified route -- with #1661's builtin eq/ne route kept for the scalar shapes it owns.",
+   "ref": "bust-partial-ord-defaults",
+   "repay": "the ItemData side-table cut"
+  },
+  {
+   "bytes": 512,
+   "reason": "the scalar `Display` rows and the `then_some` arm: measured 4,288 B against the 4,096 B a landing gets, paired against the base built from origin/master 426eebc6c on one host. The spend is two mechanisms that cannot be split without refusing a shape the other fixes: the demand-spliced `Display` rows, +896 B of .rodata parsed only by a crate that names `Display`, and the `then_some` arm, its lowering and the niche'd `Option<&T>` answer, +3,392 B of .text. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+   "ref": "b971-then-some-scalar-display",
+   "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
+  },
+  {
+   "bytes": 1920,
+   "reason": "the associated-function-as-value rows: measured 5,904 B of paired image growth (4,880 .text, 1,024 .rodata) against the base built from origin/master a07d1d2 on one host, against the 4,096 B a landing gets. One mechanism with three faces, none removable without refusing a shape clap_builder writes: the value path that resolves a builtin or prelude text type's associated function (and the floor function each one is), the two `into_boxed_*` handovers under an unsized box, and `Type::method(receiver)` read as the method it names. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+   "ref": "resolve/assoc-fn-values",
+   "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
+  },
+  {
+   "ref": "trait-method-bound",
+   "bytes": 9104,
+   "reason": "capability landing, a spend out of #1734's repayment and not an exemption: BUSTYBODY8 adds `boundtys`, the carried body of a trait's method reached through the type with the method's own type arguments (`Extend::extend<I>`), which `bound` cannot carry because its fields are already the receiver borrow and the arguments. Measured +9,104 B of .text and 0 of .rodata against a base built from cc22c99 at matched path length. #1734 landed at 70adcad25 and repaid -95,992 B on the graded runner, so the trunk stays 86,888 B below where it stood that morning and this draw is spent there, not against the allowance. The closure campaign inherits the repayment obligation for its own landing.",
+   "repay": "the closure campaign's first landing carries a net image cost of zero"
+  }
+ ]
 }

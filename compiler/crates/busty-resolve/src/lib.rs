@@ -1016,7 +1016,22 @@ pub enum ImportedOp {
     /// promised. `self_ty` is the type the dispatch is made at, in the declaring
     /// crate's parameter positions, and `autoref` the borrow the declaration's
     /// `self` asks for.
-    BoundCall { to: u32, self_local: u32, trait_def: DefId, method: String, self_ty: Ty, autoref: Option<bool>, args: Vec<u32> },
+    BoundCall {
+        to: u32,
+        self_local: u32,
+        trait_def: DefId,
+        method: String,
+        self_ty: Ty,
+        /// The method's own type arguments, empty for the `bound` record and filled
+        /// by `boundtys`. `Extend::extend<I>` is the shape: `I` is the body's own
+        /// parameter, so the instantiation has to carry which type fills it.
+        type_args: Vec<Ty>,
+        autoref: Option<bool>,
+        /// Operands, not locals: a `boundtys` call is also the shape that carries an
+        /// integer argument (`self.inner.tag::<T>(5)`), where a local would have to
+        /// exist for a constant that never had one.
+        args: Vec<ImportedOperand>,
+    },
     /// `to = <path>(<args…>)`: a call to an ordinary function the declaring crate
     /// publishes, resolved here to the def its image registers.
     Call { to: u32, def: DefId, type_args: Vec<Ty>, args: Vec<ImportedOperand> },
@@ -2411,8 +2426,40 @@ impl Resolution {
                         trait_def,
                         method: method.clone(),
                         self_ty,
+                        type_args: Vec::new(),
                         autoref: *autoref,
-                        args: args.clone(),
+                        args: args.iter().map(|at| ImportedOperand::Local(*at)).collect(),
+                    });
+                }
+                busty_meta::BodyOp::BoundCallTys { to, self_local, trait_path, method, self_ty, type_args, autoref, args } => {
+                    let Some((_, trait_def)) = extern_trait_def(store, self, base.unwrap_or(CRATE_ROOT), trait_path) else {
+                        return false;
+                    };
+                    let Some(self_ty) = resolve_meta_ty(store, self, self_ty, &paths, &mut opaques) else { return false };
+                    let mut typed = Vec::with_capacity(type_args.len());
+                    for ty in type_args {
+                        let Some(ty) = resolve_meta_ty(store, self, ty, &paths, &mut opaques) else { return false };
+                        typed.push(ty);
+                    }
+                    let mut carried = Vec::with_capacity(args.len());
+                    for arg in args {
+                        carried.push(match arg {
+                            busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Int { value, ty } => {
+                                let Some(ty) = resolve_meta_ty(store, self, ty, &paths, &mut opaques) else { return false };
+                                ImportedOperand::Int { value: *value, ty }
+                            }
+                        });
+                    }
+                    ops.push(ImportedOp::BoundCall {
+                        to: *to,
+                        self_local: *self_local,
+                        trait_def,
+                        method: method.clone(),
+                        self_ty,
+                        type_args: typed,
+                        autoref: *autoref,
+                        args: carried,
                     });
                 }
             }
@@ -2432,6 +2479,7 @@ impl Resolution {
                 busty_meta::BodyOp::Borrow { .. }
                 | busty_meta::BodyOp::Read { .. }
                 | busty_meta::BodyOp::BoundCall { .. }
+                | busty_meta::BodyOp::BoundCallTys { .. }
                 | busty_meta::BodyOp::Binary { .. }
                 | busty_meta::BodyOp::Unit { .. }
                 | busty_meta::BodyOp::Call { .. }
@@ -2583,7 +2631,16 @@ impl Resolution {
             }
             let head = self.head(method.self_ty);
             let Ty::Adt(self_def) = head else { continue };
-            let Some(path) = self.declared_path(store, self_def) else { continue };
+            // A type behind a private module is a candidate too, under the braced
+            // path a carried body would name it by: a body that dispatches on such a
+            // type calls **its** generic methods, and a method with no body in the
+            // side file is refused at the dependent's instantiation with "the impl
+            // does not write its own" — a sentence about the wrong layer. The body is
+            // only written if it carries, and the type is only published if a carried
+            // body names it, so a crate whose bodies need none of them pays nothing.
+            let Some(path) = self.declared_path(store, self_def).or_else(|| self.publishable_path(store, self_def)) else {
+                continue;
+            };
             out.push((method.def, format!("{path}::{}", method.name), head));
         }
         out
@@ -12447,6 +12504,12 @@ fn walk_op_paths(op: &busty_meta::BodyOp, walk: &mut impl FnMut(&busty_meta::Met
             }
         }
         busty_meta::BodyOp::BoundCall { self_ty, .. } => walk(self_ty),
+        busty_meta::BodyOp::BoundCallTys { self_ty, type_args, .. } => {
+            walk(self_ty);
+            for ty in type_args {
+                walk(ty);
+            }
+        }
         busty_meta::BodyOp::Binary { left, right, .. } => {
             operand(left, walk);
             operand(right, walk);

@@ -287,24 +287,30 @@ fn the_llvm_text_arm_dispatches_on_the_same_private_types() {
     assert_eq!(stdout, "3 5\n", "and each call reaches its own `take`, exactly as the native arm does");
 }
 
-/// A private type the image cannot publish **withholds the body that named it**,
-/// by the shape: a carried body naming a path no record answers fails the whole
-/// side file at the dependent, which would cost every other body in it.
+/// A private type whose **fields** the public surface could not spell is still
+/// published, for dispatch only, with each unspellable field carried as its layout.
+///
+/// The rule the public surface keeps — a field the image cannot name withholds the
+/// type — is about a type a dependent *could* have written. A dispatch-only type is
+/// unnameable in source, so no dependent can read a field of it, and refusing the
+/// record left a body that dispatches on the type with nothing to dispatch through.
+/// `proc_macro2`'s `wrapper::TokenStream` is why: it is an **enum**, and a variant's
+/// payload inherits the enum's visibility, so no payload is ever "private".
 #[test]
-fn a_private_type_the_image_cannot_spell_withholds_the_body() {
+fn a_private_type_with_unspellable_fields_is_published_for_dispatch_only() {
     let dir = scratch("unspellable");
-    // A public field whose type is a tuple: `meta_struct_of` refuses the record,
-    // so there is no path for the body's dispatch to resolve.
     let source = "\
 mod private {
     pub struct Held { pub pair: (u64, u64) }
     impl Held {
         pub fn take(&mut self, k: u64) { self.pair = (k, k); }
+        pub fn first(&self) -> u64 { self.pair.0 }
     }
 }
 pub struct Outer { inner: private::Held }
 impl Outer {
-    pub fn fill<T>(&mut self, k: u64, _tag: T) -> u64 { self.inner.take(k); k }
+    pub fn new() -> Outer { Outer { inner: private::Held { pair: (0, 0) } } }
+    pub fn fill<T>(&mut self, k: u64, _tag: T) -> u64 { self.inner.take(k); self.inner.first() }
 }
 ";
     let dep_dir = dir.join("unspellable");
@@ -324,11 +330,16 @@ impl Outer {
         dep_dir.join("dep.rs").as_os_str(),
     ]);
     assert_eq!(code, Some(0), "the dependency still compiles:\n{stderr}");
-    let body = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
-    let withheld = body
+    let image = std::fs::read_to_string(out.join("libdep.rmeta")).expect("the image");
+    let record = image
         .lines()
-        .find(|line| line.starts_with("withheld\tOuter::fill#"))
-        .unwrap_or_else(|| panic!("the body that named it is withheld by name: {body}"));
-    assert!(withheld.contains("fields this image cannot spell"), "and by the reason that stopped it: {withheld}");
-    assert!(!body.contains("methodcall\t"), "no record naming an unpublished path reaches the file: {body}");
+        .find(|line| line.starts_with("struct\t{private}::Held\t"))
+        .unwrap_or_else(|| panic!("the type the body dispatches on has a record: {image}"));
+    assert!(record.contains("opaque:"), "and the unspellable field is carried as its layout: {record}");
+    let body = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
+    assert!(body.contains("{private}::Held"), "so the body that dispatches on it carries: {body}");
+    assert!(
+        !body.lines().any(|line| line.starts_with("withheld\tOuter::fill#")),
+        "and it is not withheld: {body}"
+    );
 }

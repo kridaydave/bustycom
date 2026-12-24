@@ -21814,6 +21814,14 @@ self.is_place(base)
         written: &[Ty],
     ) -> Result<TExpr, ()> {
         let trait_name = self.res.trait_name(self.store, trait_def).to_owned();
+        // The obligation the call wrote, as rustc spells it: a `Trait::<Arg>::item`
+        // call's list is part of the bound (`S: AsRef<[u8]>`), and a sentence that
+        // drops it names an impl set the program never asked about — the same fault
+        // as blaming a call for a promise its declaration relaxed.
+        let written_bound = match written.is_empty() {
+            true => trait_name.clone(),
+            false => format!("{trait_name}<{}>", self.written_args_spelling(written)),
+        };
         // A member of a dependency's trait that no carried `impl` gives a body is
         // refused as that limit — the declaration provides the body, and the image
         // carries a declaration's member list and no symbol for a default — rather
@@ -22084,22 +22092,10 @@ self.is_place(base)
         // `AsRef<str>` is implemented), and running another argument's row would
         // answer a question the program did not ask.
         if by_written.is_none() && !written.is_empty() && self.res.impl_count(self.representative(subject), trait_def) > 0 {
-            // The argument is spelled as a generic argument and not as the value
-            // this build spells a slice with: `AsRef<[u8]>`, never `AsRef<&[u8]>`,
-            // which names an instantiation the program did not write.
-            let args = written
-                .iter()
-                .map(|ty| match self.representative(*ty) {
-                    Ty::Slice { elem, mutable: false, raw: false } => format!("[{}]", self.shown(elem.ty(self.store))),
-                    Ty::Str | Ty::StrMut | Ty::StrPointee => "str".to_owned(),
-                    other => self.shown(other),
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
             self.diags.error(
                 Code::TRAIT_NOT_IMPLEMENTED,
                 callee_span,
-                format!("the trait bound `{}: {trait_name}<{args}>` is not satisfied", self.shown(subject)),
+                format!("the trait bound `{}: {written_bound}` is not satisfied", self.shown(subject)),
             );
             return Err(());
         }
@@ -22138,7 +22134,7 @@ self.is_place(base)
                         Code::TRAIT_NOT_IMPLEMENTED,
                         callee_span,
                         format!(
-                            "the trait bound `{}: {trait_name}` is not satisfied: `{trait_name}::{item}` has no impl for it",
+                            "the trait bound `{}: {written_bound}` is not satisfied: `{trait_name}::{item}` has no impl for it",
                             self.shown(subject)
                         ),
                     );
@@ -22156,7 +22152,7 @@ self.is_place(base)
                     Code::TRAIT_NOT_IMPLEMENTED,
                     callee_span,
                     format!(
-                        "the trait bound `{}: {trait_name}` is not satisfied: `{trait_name}::{item}` has no impl for it",
+                        "the trait bound `{}: {written_bound}` is not satisfied: `{trait_name}::{item}` has no impl for it",
                         self.shown(subject)
                     ),
                 );
@@ -22266,6 +22262,22 @@ self.is_place(base)
             return None;
         }
         self.qualified_trait(qualifier)
+    }
+
+    /// The written trait arguments as a bound spells them: `[u8]` and `str`, never
+    /// the `&[u8]` / `&str` this build spells those values with, because a bound
+    /// names an instantiation and `AsRef<&[u8]>` names one the program did not
+    /// write.
+    fn written_args_spelling(&self, written: &[Ty]) -> String {
+        written
+            .iter()
+            .map(|ty| match self.representative(*ty) {
+                Ty::Slice { elem, mutable: false, raw: false } => format!("[{}]", self.shown(elem.ty(self.store))),
+                Ty::Str | Ty::StrMut | Ty::StrPointee => "str".to_owned(),
+                other => self.shown(other),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// The trait arguments a `Trait::<Arg>::item(…)` call wrote, as types. The
@@ -23529,6 +23541,7 @@ self.is_place(base)
         self.locals = saved_locals;
         let adapted = self.adapted_item(arg);
         let arg_ty = checked.map(|checked| self.representative(checked));
+
         let mut matching: Vec<Vec<Ty>> = Vec::new();
         for list in self.res.trait_arg_lists(ty, trait_def) {
             let [item] = list.as_slice() else { continue };
@@ -30758,6 +30771,41 @@ self.is_place(base)
                             self.vars = saved_vars;
                             if matches == 1 {
                                 let method = picked.expect("one matching return");
+                                let inst = self.instance_of(&method, base_ty, span);
+                                break (method, inst, base_ty);
+                            }
+                        }
+                    }
+                    // rustc settles two impls of one trait against the written
+                    // **argument's own type**, once the receiver has bound the
+                    // impl's parameters: `pair.contains(&3)` on a
+                    // `(Bound<&i64>, Bound<&i64>)`, which implements
+                    // `RangeBounds<i64>` and `RangeBounds<&i64>`, is the first,
+                    // because its `item: &T` is `&i64` there and `&&i64` in the
+                    // other. The receiver's binds are what tell the two apart, so
+                    // each shape is built from `instance_of` and not from fresh
+                    // variables, which would fit both.
+                    if let Some(arg_types) = self.argument_types(args) {
+                        if !arg_types.is_empty() && arg_types.iter().all(|arg| self.argument_type_is_settled(*arg)) {
+                            let saved_generic = self.generic.clone();
+                            let saved_vars = self.vars.clone();
+                            let mut picked: Vec<busty_resolve::Method> = Vec::new();
+                            for method in &fitting {
+                                self.generic = saved_generic.clone();
+                                self.vars = saved_vars.clone();
+                                let inst = self.instance_of(method, base_ty, span);
+                                let shape = self.shape_of_sig(&method.sig, &inst);
+                                let params = shape.params.get(1..).unwrap_or(&[]);
+                                let fits = params.len() == arg_types.len()
+                                    && params.iter().zip(arg_types.iter()).all(|(param, arg)| self.unify(*param, *arg).is_some());
+                                if fits {
+                                    picked.push(method.clone());
+                                }
+                            }
+                            self.generic = saved_generic;
+                            self.vars = saved_vars;
+                            if picked.len() == 1 {
+                                let method = picked.pop().expect("one candidate names the call");
                                 let inst = self.instance_of(&method, base_ty, span);
                                 break (method, inst, base_ty);
                             }
@@ -48782,6 +48830,22 @@ self.is_place(base)
     }
 
     /// A `BTreeMap`'s and its entry's methods, beside `check_map_method`.
+    /// The instantiated def an open application names.
+    ///
+    /// `BTreeMap<K, V>` read at an impl's `Map<String, Value>` is `Ty::App`: the
+    /// template beside the arguments, which is not an instantiation row and so not
+    /// something `builtin_kind` answers a key and a value for. Instantiating it is
+    /// what the written `BTreeMap<String, Value>` gets from `ty_of`, and every
+    /// question after that point — the key's width, the value's element, the table
+    /// the operation lands on — reads one concrete table.
+    fn applied_def(&mut self, ty: Ty) -> Option<DefId> {
+        let (def, args) = self.decompose(ty)?;
+        if args.is_empty() {
+            return Some(def);
+        }
+        self.res.instantiate(&mut *self.store, def, &args)
+    }
+
     fn check_btree_method(
         &mut self,
         receiver_expr: TExpr,
@@ -48798,6 +48862,14 @@ self.is_place(base)
                     Ty::Adt(def) => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
                     _ => return None,
                 },
+                // A table read through a field of an instantiated impl is an open
+                // application: `self.map` in serde_json's `impl Map<String, Value>`
+                // is `BTreeMap<K, V>` at that impl's arguments, which is `Ty::App`
+                // and neither an `Adt` nor a reference.
+                Ty::App(_) => match self.applied_def(receiver_expr.ty) {
+                    Some(def) => (TPlace { local: *local, projections: Vec::new() }, def),
+                    None => return None,
+                },
                 _ => return None,
             },
             TExprKind::Read { place } => match receiver_expr.ty {
@@ -48807,6 +48879,11 @@ self.is_place(base)
                     place.projections.push(TProjection::Deref);
                     (place, def)
                 }
+                // The same open application, reached through a field read.
+                Ty::App(_) => match self.applied_def(receiver_expr.ty) {
+                    Some(def) => (place.clone(), def),
+                    None => return None,
+                },
                 _ => return None,
             },
             _ => return None,
@@ -48956,6 +49033,32 @@ self.is_place(base)
                     kind: TExprKind::BTreeIter { map: place, map_ty: Ty::Adt(def), index: 0 },
                 };
                 Some(Ok(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::BTreeLen(Box::new(borrow)) }))
+            }
+            // `map.is_empty()` is the length against zero, as a set's is: nothing
+            // new is emitted and the comparison is the one `Vec::is_empty` builds.
+            "is_empty" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                let borrow = TExpr {
+                    ty: Ty::Adt(def),
+                    span: receiver_expr.span,
+                    kind: TExprKind::BTreeIter { map: place, map_ty: Ty::Adt(def), index: 0 },
+                };
+                let len = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::BTreeLen(Box::new(borrow)) };
+                let zero = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
+                Some(Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(len), Box::new(zero)) }))
+            }
+            // `map.clear()` gives every entry back and keeps the columns: the values
+            // go through their own glue and the keys through the table's.
+            "clear" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = self.check_place_can_write(&place, span, false) {
+                    return Some(Err(()));
+                }
+                Some(Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::BTreeClear(place) }))
             }
             "iter" => {
                 if !arity(0, self) {
@@ -49287,6 +49390,14 @@ self.is_place(base)
                     Ty::Adt(def) => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
                     _ => return None,
                 },
+                // A table read through a field of an instantiated impl is an open
+                // application: `self.map` in serde_json's `impl Map<String, Value>`
+                // is `BTreeMap<K, V>` at that impl's arguments, which is `Ty::App`
+                // and neither an `Adt` nor a reference.
+                Ty::App(_) => match self.applied_def(receiver_expr.ty) {
+                    Some(def) => (TPlace { local: *local, projections: Vec::new() }, def),
+                    None => return None,
+                },
                 _ => return None,
             },
             TExprKind::Read { place } => match receiver_expr.ty {
@@ -49296,6 +49407,11 @@ self.is_place(base)
                     place.projections.push(TProjection::Deref);
                     (place, def)
                 }
+                // The same open application, reached through a field read.
+                Ty::App(_) => match self.applied_def(receiver_expr.ty) {
+                    Some(def) => (place.clone(), def),
+                    None => return None,
+                },
                 _ => return None,
             },
             _ => return None,
@@ -49496,6 +49612,14 @@ self.is_place(base)
                     Ty::Adt(def) => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
                     _ => return None,
                 },
+                // A table read through a field of an instantiated impl is an open
+                // application: `self.map` in serde_json's `impl Map<String, Value>`
+                // is `BTreeMap<K, V>` at that impl's arguments, which is `Ty::App`
+                // and neither an `Adt` nor a reference.
+                Ty::App(_) => match self.applied_def(receiver_expr.ty) {
+                    Some(def) => (TPlace { local: *local, projections: Vec::new() }, def),
+                    None => return None,
+                },
                 _ => return None,
             },
             TExprKind::Read { place } => match receiver_expr.ty {
@@ -49505,6 +49629,11 @@ self.is_place(base)
                     place.projections.push(TProjection::Deref);
                     (place, def)
                 }
+                // The same open application, reached through a field read.
+                Ty::App(_) => match self.applied_def(receiver_expr.ty) {
+                    Some(def) => (place.clone(), def),
+                    None => return None,
+                },
                 _ => return None,
             },
             _ => return None,
@@ -49765,6 +49894,14 @@ self.is_place(base)
                     Ty::Adt(def) => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
                     _ => return None,
                 },
+                // A table read through a field of an instantiated impl is an open
+                // application: `self.map` in serde_json's `impl Map<String, Value>`
+                // is `BTreeMap<K, V>` at that impl's arguments, which is `Ty::App`
+                // and neither an `Adt` nor a reference.
+                Ty::App(_) => match self.applied_def(receiver_expr.ty) {
+                    Some(def) => (TPlace { local: *local, projections: Vec::new() }, def),
+                    None => return None,
+                },
                 _ => return None,
             },
             TExprKind::Read { place } => match receiver_expr.ty {
@@ -49774,6 +49911,11 @@ self.is_place(base)
                     place.projections.push(TProjection::Deref);
                     (place, def)
                 }
+                // The same open application, reached through a field read.
+                Ty::App(_) => match self.applied_def(receiver_expr.ty) {
+                    Some(def) => (place.clone(), def),
+                    None => return None,
+                },
                 _ => return None,
             },
             _ => return None,
