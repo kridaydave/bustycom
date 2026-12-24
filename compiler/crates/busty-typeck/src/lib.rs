@@ -1170,6 +1170,10 @@ pub enum TExprKind {
     BTreeSetRemove { set: TPlace, set_ty: Ty, elem: Box<TExpr> },
     /// `s.clear()`.
     BTreeClear(TPlace),
+    /// `map.append(&mut other)`: the source's entries moved into the table and
+    /// the source left empty, its slots given up so its release cannot free a
+    /// buffer the destination now owns.
+    BTreeAppend { map: TPlace, other: TPlace },
     /// `map.iter()` and its six siblings: the walk as a value — the table's block
     /// and the two cursors the range has. The seven walks hold the same three
     /// fields, so one shape builds all of them and `expr.ty` says which.
@@ -3721,6 +3725,10 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(elem);
         }
         TExprKind::BTreeClear(set) => shift_place(set),
+        TExprKind::BTreeAppend { map, other } => {
+            shift_place(map);
+            shift_place(other);
+        }
         TExprKind::BTreeWalkNew { map, .. } => shift_place(map),
         TExprKind::BTreeWalkEntry { walk, index, .. } => {
             shift_place(walk);
@@ -5414,6 +5422,12 @@ struct Checker<'a> {
     /// copies it — so the read is lowered as a place walk rather than refused as
     /// the copy a value use would make. A by-value receiver is refused below.
     receiver_borrow: u32,
+    /// Set while a *reader* of a place reached through a user `Deref` is being
+    /// checked — a method's receiver, or the `len`/`is_empty` pool — so an
+    /// unsized target's answer is the reference the impl's `deref` returns. In a
+    /// value position that reference is not a value the place has: `(**s)` as a
+    /// returned expression is rustc's `E0308`, expected `&str`, found `str`.
+    deref_reader: bool,
     /// Set while the receiver of a `collect` is being checked with the collection
     /// the call builds. That type is this build's model of item settling — rustc
     /// unifies `collect`'s collection with the iterator's item, and the chain at
@@ -6394,6 +6408,7 @@ impl<'a> Checker<'a> {
             materialised: None,
             borrow_place: false,
             receiver_borrow: 0,
+            deref_reader: false,
             place_base: 0,
             closure: None,
             inner_closures: Vec::new(),
@@ -24688,6 +24703,18 @@ self.is_place(base)
         result
     }
 
+    /// A method's receiver read as a *reader*: a place reached through a user
+    /// `Deref` whose target is unsized reads the reference the impl's `deref`
+    /// returns — `(**self).as_ref()` inside `impl AsRef<OsStr> for Str` is that
+    /// shape. The pre-lookup pools read the receiver before the ordinary receiver
+    /// path does, so they set the flag the value-position refusal keeps clear.
+    fn check_receiver_borrowed(&mut self, receiver: &ExprTree, expected: Option<Ty>) -> Result<TExpr, ()> {
+        let outer = std::mem::replace(&mut self.deref_reader, true);
+        let checked = self.check_borrowed(receiver, expected);
+        self.deref_reader = outer;
+        checked
+    }
+
     /// A formatting argument is *read*, never moved: `println!("{}", p)` borrows
     /// `p` for the duration of the call, so a type that is not `Copy` can be
     /// formatted twice. A bare local is read without a move; everything else is
@@ -25828,7 +25855,10 @@ self.is_place(base)
                         // `(**self).len()` is one wrapper deep and one value.
                         Err(()) if matches!(receiver.kind, ExprKind::Unary(UnOp::Deref, _)) => {
                             self.diags.rewind(mark);
-                            self.check_borrowed(receiver, None)?
+                            let outer = std::mem::replace(&mut self.deref_reader, true);
+                            let checked = self.check_borrowed(receiver, None);
+                            self.deref_reader = outer;
+                            checked?
                         }
                         Err(()) => return Err(()),
                     }
@@ -32313,7 +32343,9 @@ self.is_place(base)
         }
         if matches!(receiver.kind, ExprKind::Unary(UnOp::Deref, _)) {
             let outer = std::mem::replace(&mut self.collect_receiver, expected.is_some());
+            let reader = std::mem::replace(&mut self.deref_reader, true);
             let checked = self.check_expr(receiver, expected);
+            self.deref_reader = reader;
             self.collect_receiver = outer;
             match checked {
                 Ok(value) => return Ok((value, None)),
@@ -35978,7 +36010,7 @@ self.is_place(base)
         // that receiver, so the read is the borrowed one: `words[0].as_ref()` is
         // rustc's `&words[0]`.
         let mark = self.diags.checkpoint();
-        let receiver_expr = match self.check_borrowed(receiver, None) {
+        let receiver_expr = match self.check_receiver_borrowed(receiver, None) {
             Ok(expr) => expr,
             Err(()) => {
                 self.diags.rewind(mark);
@@ -36107,7 +36139,7 @@ self.is_place(base)
         // stands: `words[0].to_string()` is rustc's `&words[0]`, and a read that
         // moves would be `E0507` on a program rustc compiles. The move spelling
         // (`let a = words[0];`) is the plain `check_expr` and still refuses.
-        let receiver_expr = self.check_borrowed(receiver, None)?;
+        let receiver_expr = self.check_receiver_borrowed(receiver, None)?;
         let recv_ty = self.representative(receiver_expr.ty);
         let base_ty = match recv_ty {
             Ty::Ref { def, .. } => Ty::Adt(def),
@@ -36147,7 +36179,7 @@ self.is_place(base)
         let Some(helper) = self.res.builtins.str_is_char_boundary else { return Ok(None) };
         // `is_char_boundary` takes `&self`, so the text is read where it stands:
         // `words[0].is_char_boundary(1)` is rustc's `&words[0]`.
-        let receiver_expr = self.check_borrowed(receiver, None)?;
+        let receiver_expr = self.check_receiver_borrowed(receiver, None)?;
         let text = match self.representative(receiver_expr.ty) {
             // A `&mut str` is the same text behind the same two words: the byte
             // question (and the iterator) only reads, and the mutability word is
@@ -36242,7 +36274,7 @@ self.is_place(base)
         let Some(def) = def else { return Ok(None) };
         // `chars`, `bytes`, `char_indices` and `escape_debug` take `&self`, so the
         // text is read where it stands: `words[0].chars()` is rustc's `&words[0]`.
-        let receiver_expr = self.check_borrowed(receiver, None)?;
+        let receiver_expr = self.check_receiver_borrowed(receiver, None)?;
         let text = match self.representative(receiver_expr.ty) {
             // A `&mut str` is the same text behind the same two words: the byte
             // question (and the iterator) only reads, and the mutability word is
@@ -41053,6 +41085,7 @@ self.is_place(base)
             materialised: None,
             borrow_place: false,
             receiver_borrow: 0,
+            deref_reader: false,
             place_base: 0,
             suppressed: false,
             bound_failure: None,
@@ -49058,6 +49091,59 @@ self.is_place(base)
                 }
                 Some(Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::BTreeClear(place) }))
             }
+            // `map.append(&mut other)`: every entry of `other` moves into the
+            // table and `other` is left empty. The borrow is the signature's, so
+            // the argument names the map the entries come out of as a place; a
+            // source that is a live borrow, or the receiver's own place, is the
+            // same E0502/E0499 `Vec::append` answers.
+            "append" => {
+                if !arity(1, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = self.check_place_can_write(&place, span, false) {
+                    return Some(Err(()));
+                }
+                let source = match &args[0].kind {
+                    ExprKind::Ref { mutable: true, inner } => (**inner).clone(),
+                    _ => {
+                        let _ = self.check_expr(&args[0], Some(Ty::Ref { def, mutable: true }));
+                        return Some(Err(()));
+                    }
+                };
+                let (source_place, source_ty) = match self.check_place(&source) {
+                    Ok(place) => place,
+                    Err(()) => return Some(Err(())),
+                };
+                if let Err(()) = self.expect(source.span, source_ty, Some(Ty::Adt(def))) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = self.check_place_can_write(&source_place, source.span, false) {
+                    return Some(Err(()));
+                }
+                if self.live_borrow_of(&source_place).is_some() {
+                    let name = self.locals[source_place.local as usize].name.clone();
+                    self.diags.error(
+                        Code::BORROW_CONFLICT,
+                        source.span,
+                        format!("cannot borrow `{name}` as mutable because it is also borrowed as immutable"),
+                    );
+                    return Some(Err(()));
+                }
+                if places_overlap(&place, &source_place) {
+                    let name = self.locals[source_place.local as usize].name.clone();
+                    self.diags.error(
+                        Code::BORROW_TWICE,
+                        source.span,
+                        format!("cannot borrow `{name}` as mutable more than once at a time"),
+                    );
+                    return Some(Err(()));
+                }
+                Some(Ok(TExpr {
+                    ty: Ty::Unit,
+                    span,
+                    kind: TExprKind::BTreeAppend { map: place, other: source_place },
+                }))
+            }
             "iter" => {
                 if !arity(0, self) {
                     return Some(Err(()));
@@ -54020,21 +54106,47 @@ self.function_item_of(segments)
                                 refusal(self.diags, span, "a read through a user `Deref`");
                                 return Err(());
                             };
-                            // An unsized target has no value of its own, but the
-                            // reference the impl's `deref` returns is the whole of
-                            // it: `str` and `[T]` are the two words, so a reader
-                            // that asks for the value gets that reference.
+                            // An unsized target has no value of its own: `str` and
+                            // `[T]` are places, and a reader of one reads the
+                            // reference the impl's `deref` returns, while a value
+                            // position is rustc's `E0308` — expected `&str`, found
+                            // `str` (the two-word pair is the reference's shape).
                             let Some(target) = target else {
                                 let target_ty = self.res.deref_impl(inner_ty, false).map(|row| row.target).unwrap_or(Ty::Unit);
-                                let ty = match self.representative(target_ty) {
-                                    Ty::Str => Ty::Str,
-                                    Ty::Slice { elem, .. } => Ty::Slice { elem, mutable: false, raw: false },
+                                let (reference, found) = match self.representative(target_ty) {
+                                    Ty::Str => (Ty::Str, "str".to_owned()),
+                                    Ty::Slice { elem, .. } => (
+                                        Ty::Slice { elem, mutable: false, raw: false },
+                                        format!("[{}]", self.shown(elem.ty(self.store))),
+                                    ),
                                     other => {
                                         self.diags.error(Code::UNSUPPORTED, span, format!("a read through a user `Deref` whose target is {}", self.res.type_kind_name(other)));
                                         return Err(());
                                     }
                                 };
-                                let ty = self.expect(span, ty, expected)?;
+                                if !self.deref_reader {
+                                    return match expected {
+                                        Some(want) => {
+                                            self.diags.error(
+                                                Code::TYPE_MISMATCH,
+                                                span,
+                                                format!("mismatched types: expected `{}`, found `{found}`", self.shown(want)),
+                                            );
+                                            Err(())
+                                        }
+                                        None => {
+                                            self.diags.error(
+                                                Code::SIZED_REQUIRED,
+                                                span,
+                                                format!(
+                                                    "the size for values of type `{found}` cannot be known at compilation time: a value read through a user `Deref` has no size of its own"
+                                                ),
+                                            );
+                                            Err(())
+                                        }
+                                    };
+                                }
+                                let ty = self.expect(span, reference, expected)?;
                                 return Ok(TExpr { ty, ..call });
                             };
                             if !self.res.is_copy(self.store, self.representative(target)) {
@@ -57488,7 +57600,7 @@ impl Finalize<'_> {
             TExprKind::BTreeSetInsert { elem, .. } | TExprKind::BTreeSetContains { elem, .. } | TExprKind::BTreeSetRemove { elem, .. } => {
                 self.expr(elem, false);
             }
-            TExprKind::BTreeClear(_) | TExprKind::BTreeSetIter { .. } => {}
+            TExprKind::BTreeClear(_) | TExprKind::BTreeSetIter { .. } | TExprKind::BTreeAppend { .. } => {}
             TExprKind::BTreeWalkNew { .. } => {}
             TExprKind::BTreeWalkEntry { index, map_ty, .. } => {
                 *map_ty = self.settle_map_ty(*map_ty);

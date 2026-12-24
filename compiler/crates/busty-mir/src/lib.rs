@@ -589,6 +589,9 @@ pub enum Rvalue {
     BTreeSetRemove { set: Place, elem: Operand },
     /// `s.clear()`: the table keeps its buffer and forgets its length.
     BTreeClear(Place),
+    /// `map.append(&mut other)`: the source's sorted columns merged into the
+    /// destination and the source left empty.
+    BTreeAppend { map: Place, other: Place },
     /// `list.pop_front()` / `list.pop_back()`: the runtime takes the node off the
     /// end the flag names and writes the value into a slot, and the answer is the
     /// `Option<T>` that slot and the call's status build.
@@ -777,7 +780,7 @@ pub fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::BTreeSetInsert { elem, .. }
         | Rvalue::BTreeSetContains { elem, .. }
         | Rvalue::BTreeSetRemove { elem, .. } => vec![elem],
-        Rvalue::BTreeClear(_) => Vec::new(),
+        Rvalue::BTreeClear(_) | Rvalue::BTreeAppend { .. } => Vec::new(),
         Rvalue::BTreeOrInsert { entry, value } => vec![entry, value],
         Rvalue::BTreeNext { map, .. } => vec![map],
         Rvalue::ListStep { .. } | Rvalue::ListPop { .. } | Rvalue::ListClear { .. } => Vec::new(),
@@ -6037,6 +6040,13 @@ impl Builder<'_> {
                 self.assign(unit, Rvalue::BTreeClear(place));
                 Ok(Operand::Unit)
             }
+            TExprKind::BTreeAppend { map, other, .. } => {
+                let map = self.place(map);
+                let other = self.place(other);
+                let unit = self.temp(Ty::Unit);
+                self.assign(unit, Rvalue::BTreeAppend { map, other });
+                Ok(Operand::Unit)
+            }
             // `map.keys()` and its six siblings: the table's block, the front
             // cursor at zero and the back cursor at the length, which is the range
             // the walk covers. The three fields are the two cursors' whole state,
@@ -10488,6 +10498,10 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(elem));
                         }
                         Rvalue::BTreeClear(place) => read.push(place.local),
+                        Rvalue::BTreeAppend { map, other } => {
+                            read.push(map.local);
+                            read.push(other.local);
+                        }
                         Rvalue::ListStep { cursor } => read.push(*cursor),
                         Rvalue::ListPop { list, .. } | Rvalue::ListClear { list, .. } => read.push(list.local),
                         Rvalue::CatchUnwind { callee, value } => {
