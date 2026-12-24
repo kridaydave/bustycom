@@ -1,6 +1,6 @@
 // kind = "error"
 // code = "E0277"
-// rustc_codes = ["E0277", "E0277", "E0277", "E0277"]
+// rustc_codes = ["E0277", "E0277"]
 //
 // The applied payload's argument does not satisfy the instantiation's own bound, so
 // the instantiation this build would have held cannot be built and the program is
