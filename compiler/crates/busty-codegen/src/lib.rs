@@ -3060,9 +3060,9 @@ impl LlvmBackend {
                             }
                             Ty::BoxUnsized(_) => {
                                 let pair = temps.next();
-                                ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
+                                crate::text::w(format_args!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"), ir);
                                 let allocation = temps.next();
-                                ir.push_str(&format!("  %{allocation} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"));
+                                crate::text::w(format_args!("  %{allocation} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"), ir);
                                 { crate::text::w(format_args!("  call void @free(ptr %{})\n", allocation), ir); };
                             }
                             other => {
@@ -3287,8 +3287,8 @@ impl LlvmBackend {
                             // words rather than loading one out — so the borrow is a
                             // load of both, and no length is invented here.
                             let pair = temps.next();
-                            ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
-                            ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
+                            crate::text::w(format_args!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"), ir);
+                            crate::text::w(format_args!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0), ir);
                             continue;
                         }
                         // A trait object's borrow is the pair the place already
@@ -3297,8 +3297,8 @@ impl LlvmBackend {
                         // to them — a pointer to the pair would be a `&&mut dyn`.
                         if matches!(dest_ty, Ty::Dyn { .. }) {
                             let pair = temps.next();
-                            ir.push_str(&format!("  %{pair} = load {{ ptr, ptr }}, ptr {pointer}\n"));
-                            ir.push_str(&format!("  store {{ ptr, ptr }} %{pair}, ptr %l{}\n", dest.0));
+                            crate::text::w(format_args!("  %{pair} = load {{ ptr, ptr }}, ptr {pointer}\n"), ir);
+                            crate::text::w(format_args!("  store {{ ptr, ptr }} %{pair}, ptr %l{}\n", dest.0), ir);
                             continue;
                         }
                         { crate::text::w(format_args!("  store ptr {}, ptr %l{}\n", pointer, dest.0), ir); };
@@ -3428,7 +3428,7 @@ impl LlvmBackend {
                             Ty::FnItem(_) => value,
                             _ => {
                                 let first = temps.next();
-                                ir.push_str(&format!("  %{first} = extractvalue {{ ptr, ptr }} {value}, 0\n"));
+                                crate::text::w(format_args!("  %{first} = extractvalue {{ ptr, ptr }} {value}, 0\n"), ir);
                                 irwrite::ssa(&first)
                             }
                         };
@@ -3485,9 +3485,9 @@ impl LlvmBackend {
                             other => return Err(format!("a `Box` of a slice into a `{}`", other.name())),
                         };
                         let data = temps.next();
-                        ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} {value}, 0\n"));
+                        crate::text::w(format_args!("  %{data} = extractvalue {{ ptr, i64 }} {value}, 0\n"), ir);
                         let len = temps.next();
-                        ir.push_str(&format!("  %{len} = extractvalue {{ ptr, i64 }} {value}, 1\n"));
+                        crate::text::w(format_args!("  %{len} = extractvalue {{ ptr, i64 }} {value}, 1\n"), ir);
                         let bytes = temps.next();
                         { crate::text::w(format_args!("  %{} = mul i64 %{}, {}\n", bytes, len, elem_bytes(item, elem)), ir); };
                         let filled = temps.label();
@@ -3500,12 +3500,12 @@ impl LlvmBackend {
                         { crate::text::w(format_args!("  %{} = call ptr @malloc(i64 %{})\n", block, bytes), ir); };
                         { crate::text::w(format_args!("  call void @llvm.memcpy.p0.p0.i64(ptr %{}, ptr %{}, i64 %{}, i1 false)\n", block, data, bytes), ir); };
                         let first = temps.next();
-                        ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{block}, 0\n"));
+                        crate::text::w(format_args!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{block}, 0\n"), ir);
                         let pair = temps.next();
-                        ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} %{first}, i64 %{len}, 1\n"));
-                        ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
+                        crate::text::w(format_args!("  %{pair} = insertvalue {{ ptr, i64 }} %{first}, i64 %{len}, 1\n"), ir);
+                        crate::text::w(format_args!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0), ir);
                         { crate::text::w(format_args!("  br label %{}\n{}:\n", done, absent), ir); };
-                        ir.push_str(&format!("  store {{ ptr, i64 }} zeroinitializer, ptr %l{}\n", dest.0));
+                        crate::text::w(format_args!("  store {{ ptr, i64 }} zeroinitializer, ptr %l{}\n", dest.0), ir);
                         { crate::text::w(format_args!("  br label %{}\n{}:\n", done, done), ir); };
                     }
                     // `CString::into_boxed_c_str`: the payload's own block beside
@@ -3522,17 +3522,17 @@ impl LlvmBackend {
                         let data = temps.next();
                         { crate::text::w(format_args!("  %{} = load ptr, ptr {}\n", data, pointer), ir); };
                         let length_at = temps.next();
-                        ir.push_str(&format!("  %{length_at} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 1\n"));
+                        crate::text::w(format_args!("  %{length_at} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 1\n"), ir);
                         let length = temps.next();
                         irwrite::load_ty(&mut ir, &length, "i64", &irwrite::ssa(&length_at));
-                        ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr {pointer}\n"));
+                        crate::text::w(format_args!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr {pointer}\n"), ir);
                         let total = temps.next();
                         { crate::text::w(format_args!("  %{} = add i64 %{}, 1\n", total, length), ir); };
                         let first = temps.next();
-                        ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{data}, 0\n"));
+                        crate::text::w(format_args!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{data}, 0\n"), ir);
                         let pair = temps.next();
-                        ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} %{first}, i64 %{total}, 1\n"));
-                        ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
+                        crate::text::w(format_args!("  %{pair} = insertvalue {{ ptr, i64 }} %{first}, i64 %{total}, 1\n"), ir);
+                        crate::text::w(format_args!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0), ir);
                     }
                     // `String::into_boxed_str`: the buffer's address beside its
                     // live length, taken out of the `String`'s three words. The
@@ -3547,15 +3547,15 @@ impl LlvmBackend {
                         let data = temps.next();
                         { crate::text::w(format_args!("  %{} = load ptr, ptr {}\n", data, pointer), ir); };
                         let length_at = temps.next();
-                        ir.push_str(&format!("  %{length_at} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 1\n"));
+                        crate::text::w(format_args!("  %{length_at} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 1\n"), ir);
                         let length = temps.next();
                         irwrite::load_ty(&mut ir, &length, "i64", &irwrite::ssa(&length_at));
-                        ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr {pointer}\n"));
+                        crate::text::w(format_args!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr {pointer}\n"), ir);
                         let first = temps.next();
-                        ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{data}, 0\n"));
+                        crate::text::w(format_args!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{data}, 0\n"), ir);
                         let pair = temps.next();
-                        ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} %{first}, i64 %{length}, 1\n"));
-                        ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
+                        crate::text::w(format_args!("  %{pair} = insertvalue {{ ptr, i64 }} %{first}, i64 %{length}, 1\n"), ir);
+                        crate::text::w(format_args!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0), ir);
                     }
                     // `String::into_bytes`: the string's three words are a
                     // `Vec<u8>`'s three words, so the vector's header is the
@@ -3566,9 +3566,9 @@ impl LlvmBackend {
                             return Err(format!("a `Vec<u8>` from a `{}`, which holds no buffer", ty.name()));
                         }
                         let words = temps.next();
-                        ir.push_str(&format!("  %{words} = load {{ ptr, i64, i64 }}, ptr {pointer}\n"));
-                        ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr {pointer}\n"));
-                        ir.push_str(&format!("  store {{ ptr, i64, i64 }} %{words}, ptr %l{}\n", dest.0));
+                        crate::text::w(format_args!("  %{words} = load {{ ptr, i64, i64 }}, ptr {pointer}\n"), ir);
+                        crate::text::w(format_args!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr {pointer}\n"), ir);
+                        crate::text::w(format_args!("  store {{ ptr, i64, i64 }} %{words}, ptr %l{}\n", dest.0), ir);
                     }
                     // `&CString` where a `&CStr` is wanted: the payload's block
                     // beside its length plus the terminator, which this build's
@@ -3583,16 +3583,16 @@ impl LlvmBackend {
                         let data = temps.next();
                         { crate::text::w(format_args!("  %{} = load ptr, ptr {}\n", data, pointer), ir); };
                         let length_at = temps.next();
-                        ir.push_str(&format!("  %{length_at} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 1\n"));
+                        crate::text::w(format_args!("  %{length_at} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 1\n"), ir);
                         let length = temps.next();
                         irwrite::load_ty(&mut ir, &length, "i64", &irwrite::ssa(&length_at));
                         let total = temps.next();
                         { crate::text::w(format_args!("  %{} = add i64 %{}, 1\n", total, length), ir); };
                         let first = temps.next();
-                        ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{data}, 0\n"));
+                        crate::text::w(format_args!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{data}, 0\n"), ir);
                         let pair = temps.next();
-                        ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} %{first}, i64 %{total}, 1\n"));
-                        ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
+                        crate::text::w(format_args!("  %{pair} = insertvalue {{ ptr, i64 }} %{first}, i64 %{total}, 1\n"), ir);
+                        crate::text::w(format_args!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0), ir);
                     }
                     // `CStr::to_bytes`: the pair's address beside its length less
                     // the terminator — rustc's `CStr` counts the NUL, a program's
@@ -3600,18 +3600,18 @@ impl LlvmBackend {
                     Rvalue::CStrBytes(place) => {
                         let (pointer, _) = place_address(item, place, &mut temps, &mut ir)?;
                         let pair = temps.next();
-                        ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
+                        crate::text::w(format_args!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"), ir);
                         let data = temps.next();
-                        ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"));
+                        crate::text::w(format_args!("  %{data} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"), ir);
                         let total = temps.next();
-                        ir.push_str(&format!("  %{total} = extractvalue {{ ptr, i64 }} %{pair}, 1\n"));
+                        crate::text::w(format_args!("  %{total} = extractvalue {{ ptr, i64 }} %{pair}, 1\n"), ir);
                         let length = temps.next();
                         { crate::text::w(format_args!("  %{} = sub i64 %{}, 1\n", length, total), ir); };
                         let first = temps.next();
-                        ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{data}, 0\n"));
+                        crate::text::w(format_args!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{data}, 0\n"), ir);
                         let view = temps.next();
-                        ir.push_str(&format!("  %{view} = insertvalue {{ ptr, i64 }} %{first}, i64 %{length}, 1\n"));
-                        ir.push_str(&format!("  store {{ ptr, i64 }} %{view}, ptr %l{}\n", dest.0));
+                        crate::text::w(format_args!("  %{view} = insertvalue {{ ptr, i64 }} %{first}, i64 %{length}, 1\n"), ir);
+                        crate::text::w(format_args!("  store {{ ptr, i64 }} %{view}, ptr %l{}\n", dest.0), ir);
                     }
                     // `slice.to_vec()`: a block sized for the slice's elements, a
                     // copy of their bytes into it, and the three words a `Vec<T>`
@@ -3626,9 +3626,9 @@ impl LlvmBackend {
                             other => return Err(format!("a `to_vec` into a `{}`", other.name())),
                         };
                         let data = temps.next();
-                        ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} {value}, 0\n"));
+                        crate::text::w(format_args!("  %{data} = extractvalue {{ ptr, i64 }} {value}, 0\n"), ir);
                         let len = temps.next();
-                        ir.push_str(&format!("  %{len} = extractvalue {{ ptr, i64 }} {value}, 1\n"));
+                        crate::text::w(format_args!("  %{len} = extractvalue {{ ptr, i64 }} {value}, 1\n"), ir);
                         let bytes = temps.next();
                         { crate::text::w(format_args!("  %{} = mul i64 %{}, {}\n", bytes, len, elem_bytes(item, elem)), ir); };
                         let filled = temps.label();
@@ -3641,14 +3641,14 @@ impl LlvmBackend {
                         { crate::text::w(format_args!("  %{} = call ptr @malloc(i64 %{})\n", block, bytes), ir); };
                         { crate::text::w(format_args!("  call void @llvm.memcpy.p0.p0.i64(ptr %{}, ptr %{}, i64 %{}, i1 false)\n", block, data, bytes), ir); };
                         let first = temps.next();
-                        ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64, i64 }} zeroinitializer, ptr %{block}, 0\n"));
+                        crate::text::w(format_args!("  %{first} = insertvalue {{ ptr, i64, i64 }} zeroinitializer, ptr %{block}, 0\n"), ir);
                         let second = temps.next();
-                        ir.push_str(&format!("  %{second} = insertvalue {{ ptr, i64, i64 }} %{first}, i64 %{len}, 1\n"));
+                        crate::text::w(format_args!("  %{second} = insertvalue {{ ptr, i64, i64 }} %{first}, i64 %{len}, 1\n"), ir);
                         let third = temps.next();
-                        ir.push_str(&format!("  %{third} = insertvalue {{ ptr, i64, i64 }} %{second}, i64 %{len}, 2\n"));
-                        ir.push_str(&format!("  store {{ ptr, i64, i64 }} %{third}, ptr %l{}\n", dest.0));
+                        crate::text::w(format_args!("  %{third} = insertvalue {{ ptr, i64, i64 }} %{second}, i64 %{len}, 2\n"), ir);
+                        crate::text::w(format_args!("  store {{ ptr, i64, i64 }} %{third}, ptr %l{}\n", dest.0), ir);
                         { crate::text::w(format_args!("  br label %{}\n{}:\n", done, absent), ir); };
-                        ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr %l{}\n", dest.0));
+                        crate::text::w(format_args!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr %l{}\n", dest.0), ir);
                         { crate::text::w(format_args!("  br label %{}\n{}:\n", done, done), ir); };
                     }
                     // `value as dyn Trait`: the value's one word beside the
@@ -3680,11 +3680,11 @@ impl LlvmBackend {
                             _ => word,
                         };
                         let pair = temps.next();
-                        ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, ptr }} poison, ptr {word}, 0\n"));
+                        crate::text::w(format_args!("  %{pair} = insertvalue {{ ptr, ptr }} poison, ptr {word}, 0\n"), ir);
                         let table = vtable_symbol(item.prefix, *vtable);
                         let filled = temps.next();
-                        ir.push_str(&format!("  %{filled} = insertvalue {{ ptr, ptr }} %{pair}, ptr @{table}, 1\n"));
-                        ir.push_str(&format!("  store {{ ptr, ptr }} %{filled}, ptr %l{}\n", dest.0));
+                        crate::text::w(format_args!("  %{filled} = insertvalue {{ ptr, ptr }} %{pair}, ptr @{table}, 1\n"), ir);
+                        crate::text::w(format_args!("  store {{ ptr, ptr }} %{filled}, ptr %l{}\n", dest.0), ir);
                     }
                     // `Box<[T; N]>` where a `Box<[T]>` was wanted: the address the
                     // box holds beside the array's own length. Nothing is allocated
@@ -3693,10 +3693,10 @@ impl LlvmBackend {
                     Rvalue::BoxUnsize { value, len } => {
                         let (word, _) = value_of(item, value, &mut temps, &mut ir)?;
                         let pair = temps.next();
-                        ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} poison, ptr {word}, 0\n"));
+                        crate::text::w(format_args!("  %{pair} = insertvalue {{ ptr, i64 }} poison, ptr {word}, 0\n"), ir);
                         let filled = temps.next();
-                        ir.push_str(&format!("  %{filled} = insertvalue {{ ptr, i64 }} %{pair}, i64 {len}, 1\n"));
-                        ir.push_str(&format!("  store {{ ptr, i64 }} %{filled}, ptr %l{}\n", dest.0));
+                        crate::text::w(format_args!("  %{filled} = insertvalue {{ ptr, i64 }} %{pair}, i64 {len}, 1\n"), ir);
+                        crate::text::w(format_args!("  store {{ ptr, i64 }} %{filled}, ptr %l{}\n", dest.0), ir);
                     }
                     Rvalue::Discriminant(place) => {
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
@@ -3718,8 +3718,8 @@ impl LlvmBackend {
                     Rvalue::MakeStr(place) => {
                         let (pointer, _) = place_address(item, place, &mut temps, &mut ir)?;
                         let temp = temps.next();
-                        ir.push_str(&format!("  %{temp} = load {{ ptr, i64 }}, ptr {pointer}\n"));
-                        ir.push_str(&format!("  store {{ ptr, i64 }} %{temp}, ptr %l{}\n", dest.0));
+                        crate::text::w(format_args!("  %{temp} = load {{ ptr, i64 }}, ptr {pointer}\n"), ir);
+                        crate::text::w(format_args!("  store {{ ptr, i64 }} %{temp}, ptr %l{}\n", dest.0), ir);
                     }
                     Rvalue::Len(place) => {
                         let (_, len, _) = sequence_parts(item, place, &mut temps, &mut ir)?;
@@ -3728,7 +3728,7 @@ impl LlvmBackend {
                     // An empty `String` is three zero words, exactly as an empty
                     // vector is.
                     Rvalue::StringNew => {
-                        ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr %l{}\n", dest.0));
+                        crate::text::w(format_args!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr %l{}\n", dest.0), ir);
                     }
                     Rvalue::StringFrom(source) => {
                         emit_string_from(item, &Place { local: *dest, projections: Vec::new() }, source, &mut temps, &mut ir)?;
@@ -3918,10 +3918,10 @@ impl LlvmBackend {
                     Rvalue::StringView(base) => {
                         let (data, len, _) = sequence_parts(item, base, &mut temps, &mut ir)?;
                         let whole = temps.next();
-                        ir.push_str(&format!("  %{whole} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0\n"));
+                        crate::text::w(format_args!("  %{whole} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0\n"), ir);
                         let view = temps.next();
-                        ir.push_str(&format!("  %{view} = insertvalue {{ ptr, i64 }} %{whole}, i64 {len}, 1\n"));
-                        ir.push_str(&format!("  store {{ ptr, i64 }} %{view}, ptr %l{}\n", dest.0));
+                        crate::text::w(format_args!("  %{view} = insertvalue {{ ptr, i64 }} %{whole}, i64 {len}, 1\n"), ir);
+                        crate::text::w(format_args!("  store {{ ptr, i64 }} %{view}, ptr %l{}\n", dest.0), ir);
                     }
                     // One turn of a `chars` loop: the scalar value at this byte
                     // offset, and the offset just past it (written into the loop's
@@ -3934,10 +3934,10 @@ impl LlvmBackend {
                             "  %{decoded} = call {{ i32, i64 }} @busty_utf8_decode(ptr {data}, i64 {offset}, i64 {len})\n"
                         ));
                         let code = temps.next();
-                        ir.push_str(&format!("  %{code} = extractvalue {{ i32, i64 }} %{decoded}, 0\n"));
+                        crate::text::w(format_args!("  %{code} = extractvalue {{ i32, i64 }} %{decoded}, 0\n"), ir);
                         { crate::text::w(format_args!("  store i32 %{}, ptr %l{}\n", code, dest.0), ir); };
                         let after = temps.next();
-                        ir.push_str(&format!("  %{after} = extractvalue {{ i32, i64 }} %{decoded}, 1\n"));
+                        crate::text::w(format_args!("  %{after} = extractvalue {{ i32, i64 }} %{decoded}, 1\n"), ir);
                         { crate::text::w(format_args!("  store i64 %{}, ptr %l{}\n", after, next.0), ir); };
                     }
                     // An empty vector is three zero words; a vector with room is
@@ -4307,7 +4307,7 @@ impl LlvmBackend {
                         ir.push_str(&format!(
                             "  %{done} = insertvalue {{ ptr, i64 }} %{with_data}, i64 {len}, 1\n"
                         ));
-                        ir.push_str(&format!("  store {{ ptr, i64 }} %{done}, ptr %l{}\n", dest.0));
+                        crate::text::w(format_args!("  store {{ ptr, i64 }} %{done}, ptr %l{}\n", dest.0), ir);
                     }
                     Rvalue::StrLit { index, len } => {
                         let with_data = temps.next();
@@ -4319,7 +4319,7 @@ impl LlvmBackend {
                         ir.push_str(&format!(
                             "  %{done} = insertvalue {{ ptr, i64 }} %{with_data}, i64 {len}, 1\n"
                         ));
-                        ir.push_str(&format!("  store {{ ptr, i64 }} %{done}, ptr %l{}\n", dest.0));
+                        crate::text::w(format_args!("  store {{ ptr, i64 }} %{done}, ptr %l{}\n", dest.0), ir);
                     }
                     // A byte literal's bytes are read-only data, and the value is
                     // where they start: the pair a `&[u8]` is, or the address
@@ -4329,7 +4329,7 @@ impl LlvmBackend {
                         if item.llvm(dest_ty) == "ptr" {
                             { crate::text::w(format_args!("  store ptr {}, ptr %l{}\n", label, dest.0), ir); };
                         } else {
-                            ir.push_str(&format!("  store {{ ptr, i64 }} {{ ptr {label}, i64 {len} }}, ptr %l{}\n", dest.0));
+                            crate::text::w(format_args!("  store {{ ptr, i64 }} {{ ptr {label}, i64 {len} }}, ptr %l{}\n", dest.0), ir);
                         }
                     }
                     // A promoted constant: its value is read-only data this module
@@ -4397,7 +4397,7 @@ impl LlvmBackend {
                         ir.push_str(&format!(
                             "  %{done} = insertvalue {{ ptr, i64 }} %{with_data}, i64 %{length}, 1\n"
                         ));
-                        ir.push_str(&format!("  store {{ ptr, i64 }} %{done}, ptr %l{}\n", dest.0));
+                        crate::text::w(format_args!("  store {{ ptr, i64 }} %{done}, ptr %l{}\n", dest.0), ir);
                     }
                     Rvalue::ElementRef { base, index } => {
                         let (element, _) = checked_element(item, base, index, &mut temps, &mut ir, site)?;
@@ -4492,9 +4492,9 @@ impl LlvmBackend {
                                     ));
                                 };
                                 let tag = temps.next();
-                                ir.push_str(&format!("  %{tag} = extractvalue {{ i1, ptr }} {value}, 0\n"));
+                                crate::text::w(format_args!("  %{tag} = extractvalue {{ i1, ptr }} {value}, 0\n"), ir);
                                 let payload = temps.next();
-                                ir.push_str(&format!("  %{payload} = extractvalue {{ i1, ptr }} {value}, 1\n"));
+                                crate::text::w(format_args!("  %{payload} = extractvalue {{ i1, ptr }} {value}, 1\n"), ir);
                                 (tag, irwrite::ssa(&payload))
                             }
                         };
@@ -4940,9 +4940,9 @@ impl LlvmBackend {
                                     .ok_or_else(|| format!("a dispatch at signature {sig}, which is not declared"))?;
                                 let (pair, _) = value_of(item, first, &mut temps, &mut ir)?;
                                 let data = temps.next();
-                                ir.push_str(&format!("  %{data} = extractvalue {{ ptr, ptr }} {pair}, 0\n"));
+                                crate::text::w(format_args!("  %{data} = extractvalue {{ ptr, ptr }} {pair}, 0\n"), ir);
                                 let table = temps.next();
-                                ir.push_str(&format!("  %{table} = extractvalue {{ ptr, ptr }} {pair}, 1\n"));
+                                crate::text::w(format_args!("  %{table} = extractvalue {{ ptr, ptr }} {pair}, 1\n"), ir);
                                 // Slot 0 is the dropper, so the checker's
                                 // zero-based method number is one past it — the
                                 // offset that turns a method list into a table.
@@ -5001,9 +5001,9 @@ impl LlvmBackend {
                                 let sig = row.sig.clone();
                                 let (value, _) = value_of(item, operand, &mut temps, &mut ir)?;
                                 let code = temps.next();
-                                ir.push_str(&format!("  %{code} = extractvalue {{ ptr, ptr }} {value}, 0\n"));
+                                crate::text::w(format_args!("  %{code} = extractvalue {{ ptr, ptr }} {value}, 0\n"), ir);
                                 let env = temps.next();
-                                ir.push_str(&format!("  %{env} = extractvalue {{ ptr, ptr }} {value}, 1\n"));
+                                crate::text::w(format_args!("  %{env} = extractvalue {{ ptr, ptr }} {value}, 1\n"), ir);
                                 // The shim's first parameter is the environment, and
                                 // a shim has none when the closure captured nothing.
                                 let mut all = Vec::new();
@@ -5099,7 +5099,7 @@ impl LlvmBackend {
                                             "  %{temp} = call {{ ptr, i64, i64 }} @busty_fmt_take_string(ptr {value})\n"
                                         ));
                                         if !irwrite::is_void(item, dest_ty) {
-                                            ir.push_str(&format!("  store {{ ptr, i64, i64 }} %{temp}, ptr %l{}\n", dest.0));
+                                            crate::text::w(format_args!("  store {{ ptr, i64, i64 }} %{temp}, ptr %l{}\n", dest.0), ir);
                                         }
                                     }
                                     Intrinsic::Take => {
@@ -6196,10 +6196,10 @@ fn handle_value(
     // the second word is the table the counts and the destructor are found through
     // — `handle_ty` is that field's struct, one word wide otherwise.
     let pair = temps.next();
-    ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, ptr }} undef, ptr {block}, 0\n"));
+    crate::text::w(format_args!("  %{pair} = insertvalue {{ ptr, ptr }} undef, ptr {block}, 0\n"), ir);
     let table = table_word(pointer, temps, ir);
     let filled_pair = temps.next();
-    ir.push_str(&format!("  %{filled_pair} = insertvalue {{ ptr, ptr }} %{pair}, ptr %{table}, 1\n"));
+    crate::text::w(format_args!("  %{filled_pair} = insertvalue {{ ptr, ptr }} %{pair}, ptr %{table}, 1\n"), ir);
     let word = temps.next();
     ir.push_str(&format!(
         "  %{word} = insertvalue {handle_ty} undef, {{ ptr, ptr }} %{filled_pair}, 0\n"
@@ -6672,7 +6672,7 @@ fn pointee_of(item: &CodegenItem<'_>, ty: Ty) -> Option<Ty> {
 /// count — read out of the `{ ptr, i64 }` pair the reference is lowered as.
 fn fat_pointer_length(value: &str, temps: &mut TempCounter, ir: &mut String) -> String {
     let len = temps.next();
-    ir.push_str(&format!("  %{len} = extractvalue {{ ptr, i64 }} {value}, 1\n"));
+    crate::text::w(format_args!("  %{len} = extractvalue {{ ptr, i64 }} {value}, 1\n"), ir);
     irwrite::ssa(&len)
 }
 
@@ -7448,14 +7448,14 @@ fn intrinsic_call(
             let kept = temps.next();
             { crate::text::w(format_args!("  %{} = insertvalue {} undef, i32 0, 0\n", kept, adt_ty), ir); };
             let kept2 = temps.next();
-            ir.push_str(&format!("  %{kept2} = insertvalue {adt_ty} %{kept}, {{ ptr, i64 }} %{borrowed}, {borrowed_at}\n"));
+            crate::text::w(format_args!("  %{kept2} = insertvalue {adt_ty} %{kept}, {{ ptr, i64 }} %{borrowed}, {borrowed_at}\n"), ir);
             { crate::text::w(format_args!("  store {} %{}, ptr %l{}\n", adt_ty, kept2, dest.0), ir); };
             { crate::text::w(format_args!("  br label %{}\n", done_lbl), ir); };
             { crate::text::w(format_args!("{}:\n", owned_lbl), ir); };
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64, i64 }} %{owned}, 0\n"));
+            crate::text::w(format_args!("  %{data} = extractvalue {{ ptr, i64, i64 }} %{owned}, 0\n"), ir);
             let len = temps.next();
-            ir.push_str(&format!("  %{len} = extractvalue {{ ptr, i64, i64 }} %{owned}, 1\n"));
+            crate::text::w(format_args!("  %{len} = extractvalue {{ ptr, i64, i64 }} %{owned}, 1\n"), ir);
             let empty = temps.next();
             { crate::text::w(format_args!("  %{} = icmp eq i64 %{}, 0\n", empty, len), ir); };
             { crate::text::w(format_args!("  br i1 %{}, label %{}, label %{}\n", empty, empty_lbl, copy_owned_lbl), ir); };
@@ -7465,7 +7465,7 @@ fn intrinsic_call(
             let blank = temps.next();
             { crate::text::w(format_args!("  %{} = insertvalue {} undef, i32 1, 0\n", blank, adt_ty), ir); };
             let blank2 = temps.next();
-            ir.push_str(&format!("  %{blank2} = insertvalue {adt_ty} %{blank}, {{ ptr, i64, i64 }} zeroinitializer, {owned_at}\n"));
+            crate::text::w(format_args!("  %{blank2} = insertvalue {adt_ty} %{blank}, {{ ptr, i64, i64 }} zeroinitializer, {owned_at}\n"), ir);
             { crate::text::w(format_args!("  store {} %{}, ptr %l{}\n", adt_ty, blank2, dest.0), ir); };
             { crate::text::w(format_args!("  br label %{}\n", done_lbl), ir); };
             { crate::text::w(format_args!("{}:\n", copy_owned_lbl), ir); };
@@ -7474,15 +7474,15 @@ fn intrinsic_call(
             checked_allocation(&format!("%{buffer}"), temps, ir);
             { crate::text::w(format_args!("  call void @llvm.memcpy.p0.p0.i64(ptr %{}, ptr %{}, i64 %{}, i1 false)\n", buffer, data, len), ir); };
             let one = temps.next();
-            ir.push_str(&format!("  %{one} = insertvalue {{ ptr, i64, i64 }} undef, ptr %{buffer}, 0\n"));
+            crate::text::w(format_args!("  %{one} = insertvalue {{ ptr, i64, i64 }} undef, ptr %{buffer}, 0\n"), ir);
             let two = temps.next();
-            ir.push_str(&format!("  %{two} = insertvalue {{ ptr, i64, i64 }} %{one}, i64 %{len}, 1\n"));
+            crate::text::w(format_args!("  %{two} = insertvalue {{ ptr, i64, i64 }} %{one}, i64 %{len}, 1\n"), ir);
             let three = temps.next();
-            ir.push_str(&format!("  %{three} = insertvalue {{ ptr, i64, i64 }} %{two}, i64 %{len}, 2\n"));
+            crate::text::w(format_args!("  %{three} = insertvalue {{ ptr, i64, i64 }} %{two}, i64 %{len}, 2\n"), ir);
             let whole = temps.next();
             { crate::text::w(format_args!("  %{} = insertvalue {} undef, i32 1, 0\n", whole, adt_ty), ir); };
             let whole2 = temps.next();
-            ir.push_str(&format!("  %{whole2} = insertvalue {adt_ty} %{whole}, {{ ptr, i64, i64 }} %{three}, {owned_at}\n"));
+            crate::text::w(format_args!("  %{whole2} = insertvalue {adt_ty} %{whole}, {{ ptr, i64, i64 }} %{three}, {owned_at}\n"), ir);
             { crate::text::w(format_args!("  store {} %{}, ptr %l{}\n", adt_ty, whole2, dest.0), ir); };
             { crate::text::w(format_args!("  br label %{}\n", done_lbl), ir); };
             { crate::text::w(format_args!("{}:\n", done_lbl), ir); };
@@ -7558,7 +7558,7 @@ fn intrinsic_call(
             let pair = temps.next();
             let observed = temps.next();
             { crate::text::w(format_args!("  %{} = cmpxchg ptr {}, i64 {}, i64 {} seq_cst seq_cst\n", pair, pointer, current, new), ir); };
-            ir.push_str(&format!("  %{observed} = extractvalue {{ i64, i1 }} %{pair}, 0\n"));
+            crate::text::w(format_args!("  %{observed} = extractvalue {{ i64, i1 }} %{pair}, 0\n"), ir);
             store_result(ir, "i64", &irwrite::ssa(&observed));
         }
         // A `bool` lives in one byte. The atomic instruction works on that byte and
@@ -7591,7 +7591,7 @@ fn intrinsic_call(
             { crate::text::w(format_args!("  %{} = zext i1 {} to i8\n", wanted, current), ir); };
             { crate::text::w(format_args!("  %{} = zext i1 {} to i8\n", replacement, new), ir); };
             { crate::text::w(format_args!("  %{} = cmpxchg ptr {}, i8 %{}, i8 %{} seq_cst seq_cst\n", pair, pointer, wanted, replacement), ir); };
-            ir.push_str(&format!("  %{observed} = extractvalue {{ i8, i1 }} %{pair}, 0\n"));
+            crate::text::w(format_args!("  %{observed} = extractvalue {{ i8, i1 }} %{pair}, 0\n"), ir);
             { crate::text::w(format_args!("  %{} = trunc i8 %{} to i1\n", value, observed), ir); };
             store_result(ir, "i1", &irwrite::ssa(&value));
         }
@@ -7628,7 +7628,7 @@ fn intrinsic_call(
             let pair = temps.next();
             let observed = temps.next();
             { crate::text::w(format_args!("  %{} = cmpxchg ptr {}, ptr {}, ptr {} seq_cst seq_cst\n", pair, pointer, current, new), ir); };
-            ir.push_str(&format!("  %{observed} = extractvalue {{ ptr, i1 }} %{pair}, 0\n"));
+            crate::text::w(format_args!("  %{observed} = extractvalue {{ ptr, i1 }} %{pair}, 0\n"), ir);
             store_result(ir, "ptr", &irwrite::ssa(&observed));
         }
         // An `Arc` is the same block an `Rc` is: `{ value: T, strong: i64, weak:
@@ -8755,9 +8755,9 @@ pub(crate) fn emit_drop(
                 ));
             }
             let pair = temps.next();
-            ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
+            crate::text::w(format_args!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"), ir);
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"));
+            crate::text::w(format_args!("  %{data} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"), ir);
             // The one word a cut leaves is the block's address, and the zeroes
             // name no block: the release of that is the null branch.
             let gone = temps.next();
@@ -8775,9 +8775,9 @@ pub(crate) fn emit_drop(
         // boxed slice's is not.
         Ty::BoxStr => {
             let pair = temps.next();
-            ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
+            crate::text::w(format_args!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"), ir);
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"));
+            crate::text::w(format_args!("  %{data} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"), ir);
             let gone = temps.next();
             { crate::text::w(format_args!("  %{} = icmp eq ptr %{}, null\n", gone, data), ir); };
             let live = temps.next();
@@ -8791,9 +8791,9 @@ pub(crate) fn emit_drop(
         // has no size, so there is never an element release to run.
         Ty::BoxUnsized(_) => {
             let pair = temps.next();
-            ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"));
+            crate::text::w(format_args!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"), ir);
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"));
+            crate::text::w(format_args!("  %{data} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"), ir);
             let gone = temps.next();
             { crate::text::w(format_args!("  %{} = icmp eq ptr %{}, null\n", gone, data), ir); };
             let live = temps.next();
@@ -8825,16 +8825,16 @@ pub(crate) fn emit_drop(
         // table as a dropper. An owning box never holds a null address otherwise.
         Ty::Dyn { owned: true, .. } => {
             let pair = temps.next();
-            ir.push_str(&format!("  %{pair} = load {{ ptr, ptr }}, ptr {pointer}\n"));
+            crate::text::w(format_args!("  %{pair} = load {{ ptr, ptr }}, ptr {pointer}\n"), ir);
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = extractvalue {{ ptr, ptr }} %{pair}, 0\n"));
+            crate::text::w(format_args!("  %{data} = extractvalue {{ ptr, ptr }} %{pair}, 0\n"), ir);
             let gone = temps.next();
             let done = temps.next();
             let live = temps.next();
             { crate::text::w(format_args!("  %{} = icmp eq ptr %{}, null\n", gone, data), ir); };
             { crate::text::w(format_args!("  br i1 %{}, label %{}, label %{}\n{}:\n", gone, done, live, live), ir); };
             let table = temps.next();
-            ir.push_str(&format!("  %{table} = extractvalue {{ ptr, ptr }} %{pair}, 1\n"));
+            crate::text::w(format_args!("  %{table} = extractvalue {{ ptr, ptr }} %{pair}, 1\n"), ir);
             let entry = temps.next();
             { crate::text::w(format_args!("  %{} = getelementptr ptr, ptr %{}, i64 0\n", entry, table), ir); };
             let dropper = temps.next();
@@ -8906,11 +8906,11 @@ the counted handle that holds the block releases it through the table"
         // buffer somebody else now owns.
         Ty::String => {
             let data_at = temps.next();
-            ir.push_str(&format!("  %{data_at} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 0\n"));
+            crate::text::w(format_args!("  %{data_at} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 0\n"), ir);
             let data = temps.next();
             irwrite::load_ty(ir, &data, "ptr", &irwrite::ssa(&data_at));
             { crate::text::w(format_args!("  call void @free(ptr noundef %{})\n", data), ir); };
-            ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr {pointer}\n"));
+            crate::text::w(format_args!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr {pointer}\n"), ir);
         }
         // A struct or an enum: its glue is a function of its own, so a type that
         // contains a box of itself is a call and not a loop. The shape is
@@ -10126,27 +10126,27 @@ pub(crate) fn emit_btree_value_drops(
         return Ok(());
     }
     let len = temps.next();
-    ir.push_str(&format!("  %{len} = call i64 @busty_btree_len(ptr noundef {block})\n"));
+    crate::text::w(format_args!("  %{len} = call i64 @busty_btree_len(ptr noundef {block})\n"), ir);
     let slot = temps.slot("i64");
-    ir.push_str(&format!("  store i64 0, ptr %{slot}\n"));
+    crate::text::w(format_args!("  store i64 0, ptr %{slot}\n"), ir);
     let cursor = irwrite::ssa(&slot);
     let head = temps.next();
     let body = temps.next();
     let done = temps.next();
-    ir.push_str(&format!("  br label %{head}\n{head}:\n"));
+    crate::text::w(format_args!("  br label %{head}\n{head}:\n"), ir);
     let at = temps.next();
     irwrite::load_ty(ir, &at, "i64", &cursor);
     let has = temps.next();
-    ir.push_str(&format!("  %{has} = icmp ult i64 %{at}, %{len}\n"));
-    ir.push_str(&format!("  br i1 %{has}, label %{body}, label %{done}\n{body}:\n"));
+    crate::text::w(format_args!("  %{has} = icmp ult i64 %{at}, %{len}\n"), ir);
+    crate::text::w(format_args!("  br i1 %{has}, label %{body}, label %{done}\n{body}:\n"), ir);
     let address = temps.next();
-    ir.push_str(&format!("  %{address} = call ptr @busty_btree_val_at(ptr noundef {block}, i64 %{at})\n"));
+    crate::text::w(format_args!("  %{address} = call ptr @busty_btree_val_at(ptr noundef {block}, i64 %{at})\n"), ir);
     let next = temps.next();
-    ir.push_str(&format!("  %{next} = add i64 %{at}, 1\n"));
-    ir.push_str(&format!("  store i64 %{next}, ptr %{slot}\n"));
+    crate::text::w(format_args!("  %{next} = add i64 %{at}, 1\n"), ir);
+    crate::text::w(format_args!("  store i64 %{next}, ptr %{slot}\n"), ir);
     emit_drop(item, value, irwrite::ssa(&address), temps, ir, glues)?;
-    ir.push_str(&format!("  br label %{head}\n"));
-    ir.push_str(&format!("{done}:\n"));
+    crate::text::w(format_args!("  br label %{head}\n"), ir);
+    crate::text::w(format_args!("{done}:\n"), ir);
     Ok(())
 }
 
@@ -10765,7 +10765,7 @@ fn emit_vec_extend(
         let other = {
             let pointer = place_address(item, other, temps, ir)?.0;
             let slot = temps.next();
-            ir.push_str(&format!("  %{slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 1\n"));
+            crate::text::w(format_args!("  %{slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 1\n"), ir);
             slot
         };
         let len = temps.next();
@@ -10781,7 +10781,7 @@ fn emit_vec_extend(
     let olen_slot = {
         let pointer = place_address(item, other, temps, ir)?.0;
         let slot = temps.next();
-        ir.push_str(&format!("  %{slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 1\n"));
+        crate::text::w(format_args!("  %{slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 1\n"), ir);
         slot
     };
     let olen = temps.next();
@@ -10803,7 +10803,7 @@ fn emit_vec_extend(
     let o_base = {
         let pointer = place_address(item, other, temps, ir)?.0;
         let slot = temps.next();
-        ir.push_str(&format!("  %{slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 0\n"));
+        crate::text::w(format_args!("  %{slot} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr {pointer}, i32 0, i32 0\n"), ir);
         let data = temps.next();
         irwrite::load_ty(ir, &data, "ptr", &irwrite::ssa(&slot));
         data
@@ -11039,12 +11039,12 @@ fn store_runtime_string(
     let cap = temps.next();
     irwrite::load_ty(ir, &cap, "i64", &irwrite::ssa(&cap_slot));
     let whole = temps.next();
-    ir.push_str(&format!("  %{whole} = insertvalue {{ ptr, i64, i64 }} undef, ptr %{buffer}, 0\n"));
+    crate::text::w(format_args!("  %{whole} = insertvalue {{ ptr, i64, i64 }} undef, ptr %{buffer}, 0\n"), ir);
     let with_len = temps.next();
-    ir.push_str(&format!("  %{with_len} = insertvalue {{ ptr, i64, i64 }} %{whole}, i64 %{len}, 1\n"));
+    crate::text::w(format_args!("  %{with_len} = insertvalue {{ ptr, i64, i64 }} %{whole}, i64 %{len}, 1\n"), ir);
     let with_cap = temps.next();
-    ir.push_str(&format!("  %{with_cap} = insertvalue {{ ptr, i64, i64 }} %{with_len}, i64 %{cap}, 2\n"));
-    ir.push_str(&format!("  store {{ ptr, i64, i64 }} %{with_cap}, ptr %l{}\n", dest.0));
+    crate::text::w(format_args!("  %{with_cap} = insertvalue {{ ptr, i64, i64 }} %{with_len}, i64 %{cap}, 2\n"), ir);
+    crate::text::w(format_args!("  store {{ ptr, i64, i64 }} %{with_cap}, ptr %l{}\n", dest.0), ir);
 }
 
 /// `s.to_ascii_lowercase()` / `s.to_ascii_uppercase()`: one fresh buffer of the
@@ -11244,12 +11244,12 @@ fn emit_str_join(
     let cap = temps.next();
     irwrite::load_ty(ir, &cap, "i64", &irwrite::ssa(&cap_slot));
     let whole = temps.next();
-    ir.push_str(&format!("  %{whole} = insertvalue {{ ptr, i64, i64 }} undef, ptr %{buffer}, 0\n"));
+    crate::text::w(format_args!("  %{whole} = insertvalue {{ ptr, i64, i64 }} undef, ptr %{buffer}, 0\n"), ir);
     let with_len = temps.next();
-    ir.push_str(&format!("  %{with_len} = insertvalue {{ ptr, i64, i64 }} %{whole}, i64 %{len}, 1\n"));
+    crate::text::w(format_args!("  %{with_len} = insertvalue {{ ptr, i64, i64 }} %{whole}, i64 %{len}, 1\n"), ir);
     let with_cap = temps.next();
-    ir.push_str(&format!("  %{with_cap} = insertvalue {{ ptr, i64, i64 }} %{with_len}, i64 %{cap}, 2\n"));
-    ir.push_str(&format!("  store {{ ptr, i64, i64 }} %{with_cap}, ptr %l{}\n", dest.0));
+    crate::text::w(format_args!("  %{with_cap} = insertvalue {{ ptr, i64, i64 }} %{with_len}, i64 %{cap}, 2\n"), ir);
+    crate::text::w(format_args!("  store {{ ptr, i64, i64 }} %{with_cap}, ptr %l{}\n", dest.0), ir);
     Ok(())
 }
 
@@ -11273,10 +11273,10 @@ fn emit_str_trim(
     let len = temps.next();
     irwrite::load_ty(ir, &len, "i64", &irwrite::ssa(&len_slot));
     let whole = temps.next();
-    ir.push_str(&format!("  %{whole} = insertvalue {{ ptr, i64 }} undef, ptr %{buf}, 0\n"));
+    crate::text::w(format_args!("  %{whole} = insertvalue {{ ptr, i64 }} undef, ptr %{buf}, 0\n"), ir);
     let with_len = temps.next();
-    ir.push_str(&format!("  %{with_len} = insertvalue {{ ptr, i64 }} %{whole}, i64 %{len}, 1\n"));
-    ir.push_str(&format!("  store {{ ptr, i64 }} %{with_len}, ptr %l{}\n", dest.0));
+    crate::text::w(format_args!("  %{with_len} = insertvalue {{ ptr, i64 }} %{whole}, i64 %{len}, 1\n"), ir);
+    crate::text::w(format_args!("  store {{ ptr, i64 }} %{with_len}, ptr %l{}\n", dest.0), ir);
     Ok(())
 }
 
@@ -11313,9 +11313,9 @@ fn emit_str_test(
         { crate::text::w(format_args!("  br label %{}\n", join), ir); };
         { crate::text::w(format_args!("{}:\n", head), ir); };
         let decoded = temps.next();
-        ir.push_str(&format!("  %{decoded} = call {{ i32, i64 }} @busty_utf8_decode(ptr noundef {text_data}, i64 0, i64 {text_len})\n"));
+        crate::text::w(format_args!("  %{decoded} = call {{ i32, i64 }} @busty_utf8_decode(ptr noundef {text_data}, i64 0, i64 {text_len})\n"), ir);
         let scalar = temps.next();
-        ir.push_str(&format!("  %{scalar} = extractvalue {{ i32, i64 }} %{decoded}, 0\n"));
+        crate::text::w(format_args!("  %{scalar} = extractvalue {{ i32, i64 }} %{decoded}, 0\n"), ir);
         let hit = temps.next();
         { crate::text::w(format_args!("  %{} = call i1 {}(i32 %{})\n", hit, pred, scalar), ir); };
         { crate::text::w(format_args!("  store i1 %{}, ptr %l{}\n", hit, dest.0), ir); };
@@ -11366,9 +11366,9 @@ fn emit_str_test_by(
         Ty::Closure(id) => {
             let (value, _) = value_of(item, pred, temps, ir)?;
             let code = temps.next();
-            ir.push_str(&format!("  %{code} = extractvalue {{ ptr, ptr }} {value}, 0\n"));
+            crate::text::w(format_args!("  %{code} = extractvalue {{ ptr, ptr }} {value}, 0\n"), ir);
             let env = temps.next();
-            ir.push_str(&format!("  %{env} = extractvalue {{ ptr, ptr }} {value}, 1\n"));
+            crate::text::w(format_args!("  %{env} = extractvalue {{ ptr, ptr }} {value}, 1\n"), ir);
             let captured = item.closures.get(id as usize).is_some_and(|row| !row.captures.is_empty());
             (irwrite::ssa(&code), captured.then(|| irwrite::ssa(&env)))
         }
@@ -11511,17 +11511,17 @@ fn emit_cow_into_owned(
     let done_lbl = temps.next();
     { crate::text::w(format_args!("  br i1 %{}, label %{}, label %{}\n", owned_flag, owned_lbl, copy_lbl), ir); };
     { crate::text::w(format_args!("{}:\n", owned_lbl), ir); };
-    ir.push_str(&format!("  store {{ ptr, i64, i64 }} %{owned}, ptr %l{}\n", dest.0));
+    crate::text::w(format_args!("  store {{ ptr, i64, i64 }} %{owned}, ptr %l{}\n", dest.0), ir);
     { crate::text::w(format_args!("  br label %{}\n", done_lbl), ir); };
     { crate::text::w(format_args!("{}:\n", copy_lbl), ir); };
     // Zero the dest first (emit_string_from also does), then copy the bytes:
     // a `&str` pair temp is not a frame local, so copy inline like
     // emit_string_from's body over the extracted pair's words.
     let data = temps.next();
-    ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} %{borrowed}, 0\n"));
+    crate::text::w(format_args!("  %{data} = extractvalue {{ ptr, i64 }} %{borrowed}, 0\n"), ir);
     let len = temps.next();
-    ir.push_str(&format!("  %{len} = extractvalue {{ ptr, i64 }} %{borrowed}, 1\n"));
-    ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr %l{}\n", dest.0));
+    crate::text::w(format_args!("  %{len} = extractvalue {{ ptr, i64 }} %{borrowed}, 1\n"), ir);
+    crate::text::w(format_args!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr %l{}\n", dest.0), ir);
     let empty = temps.next();
     { crate::text::w(format_args!("  %{} = icmp eq i64 %{}, 0\n", empty, len), ir); };
     let do_copy = temps.next();
@@ -11533,13 +11533,13 @@ fn emit_cow_into_owned(
     checked_allocation(&irwrite::ssa(&buffer), temps, ir);
     { crate::text::w(format_args!("  call void @llvm.memcpy.p0.p0.i64(ptr %{}, ptr %{}, i64 %{}, i1 false)\n", buffer, data, len), ir); };
     let p0 = temps.next();
-    ir.push_str(&format!("  %{p0} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %l{}, i32 0, i32 0\n", dest.0));
+    crate::text::w(format_args!("  %{p0} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %l{}, i32 0, i32 0\n", dest.0), ir);
     { crate::text::w(format_args!("  store ptr %{}, ptr %{}\n", buffer, p0), ir); };
     let p1 = temps.next();
-    ir.push_str(&format!("  %{p1} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %l{}, i32 0, i32 1\n", dest.0));
+    crate::text::w(format_args!("  %{p1} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %l{}, i32 0, i32 1\n", dest.0), ir);
     { crate::text::w(format_args!("  store i64 %{}, ptr %{}\n", len, p1), ir); };
     let p2 = temps.next();
-    ir.push_str(&format!("  %{p2} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %l{}, i32 0, i32 2\n", dest.0));
+    crate::text::w(format_args!("  %{p2} = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %l{}, i32 0, i32 2\n", dest.0), ir);
     { crate::text::w(format_args!("  store i64 %{}, ptr %{}\n", len, p2), ir); };
     { crate::text::w(format_args!("  br label %{}\n", fin), ir); };
     { crate::text::w(format_args!("{}:\n", fin), ir); };
@@ -11934,16 +11934,16 @@ fn emit_cow_view(
     let (v, ty) = value_of(item, value, temps, ir)?;
     let (borrowed, owned, owned_flag) = cow_halves(item, ty, &v, temps, ir)?;
     let owned_data = temps.next();
-    ir.push_str(&format!("  %{owned_data} = extractvalue {{ ptr, i64, i64 }} %{owned}, 0\n"));
+    crate::text::w(format_args!("  %{owned_data} = extractvalue {{ ptr, i64, i64 }} %{owned}, 0\n"), ir);
     let owned_len = temps.next();
-    ir.push_str(&format!("  %{owned_len} = extractvalue {{ ptr, i64, i64 }} %{owned}, 1\n"));
+    crate::text::w(format_args!("  %{owned_len} = extractvalue {{ ptr, i64, i64 }} %{owned}, 1\n"), ir);
     let view = temps.next();
-    ir.push_str(&format!("  %{view} = insertvalue {{ ptr, i64 }} undef, ptr %{owned_data}, 0\n"));
+    crate::text::w(format_args!("  %{view} = insertvalue {{ ptr, i64 }} undef, ptr %{owned_data}, 0\n"), ir);
     let view2 = temps.next();
-    ir.push_str(&format!("  %{view2} = insertvalue {{ ptr, i64 }} %{view}, i64 %{owned_len}, 1\n"));
+    crate::text::w(format_args!("  %{view2} = insertvalue {{ ptr, i64 }} %{view}, i64 %{owned_len}, 1\n"), ir);
     let chosen = temps.next();
-    ir.push_str(&format!("  %{chosen} = select i1 %{owned_flag}, {{ ptr, i64 }} %{view2}, {{ ptr, i64 }} %{borrowed}\n"));
-    ir.push_str(&format!("  store {{ ptr, i64 }} %{chosen}, ptr %l{}\n", dest.0));
+    crate::text::w(format_args!("  %{chosen} = select i1 %{owned_flag}, {{ ptr, i64 }} %{view2}, {{ ptr, i64 }} %{borrowed}\n"), ir);
+    crate::text::w(format_args!("  store {{ ptr, i64 }} %{chosen}, ptr %l{}\n", dest.0), ir);
     Ok(())
 }
 
@@ -12026,7 +12026,7 @@ fn emit_string_from(
     // The three words are the destination's before the branch: a `&str` of no
     // bytes takes the other arm and never writes them, and a slot left holding
     // whatever the frame found there is a free of a pointer nobody allocated.
-    ir.push_str(&format!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr %l{}\n", base.local.0));
+    crate::text::w(format_args!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr %l{}\n", base.local.0), ir);
     let empty = temps.next();
     { crate::text::w(format_args!("  %{} = icmp eq i64 {}, 0\n", empty, bytes_len), ir); };
     let (copy_bb, done_bb) = (temps.next(), temps.next());
@@ -12225,11 +12225,11 @@ fn emit_str_remove(
     // The scalar's own width is the distance to the offset the decode answers, so
     // a last-scalar removal moves nothing and needs no second boundary test.
     let decoded = temps.next();
-    ir.push_str(&format!("  %{decoded} = call {{ i32, i64 }} @busty_utf8_decode(ptr noundef %{data}, i64 {index}, i64 %{len})\n"));
+    crate::text::w(format_args!("  %{decoded} = call {{ i32, i64 }} @busty_utf8_decode(ptr noundef %{data}, i64 {index}, i64 %{len})\n"), ir);
     let code = temps.next();
-    ir.push_str(&format!("  %{code} = extractvalue {{ i32, i64 }} %{decoded}, 0\n"));
+    crate::text::w(format_args!("  %{code} = extractvalue {{ i32, i64 }} %{decoded}, 0\n"), ir);
     let next_at = temps.next();
-    ir.push_str(&format!("  %{next_at} = extractvalue {{ i32, i64 }} %{decoded}, 1\n"));
+    crate::text::w(format_args!("  %{next_at} = extractvalue {{ i32, i64 }} %{decoded}, 1\n"), ir);
     let width = temps.next();
     { crate::text::w(format_args!("  %{} = sub i64 %{}, {}\n", width, next_at, index), ir); };
     let source = temps.next();
@@ -12629,9 +12629,9 @@ fn sequence_parts_of_value(
             // A value that is not a place is a pair this instruction already
             // computed: read its two elements out of the SSA value.
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = extractvalue {{ ptr, i64 }} {value}, 0\n"));
+            crate::text::w(format_args!("  %{data} = extractvalue {{ ptr, i64 }} {value}, 0\n"), ir);
             let len = temps.next();
-            ir.push_str(&format!("  %{len} = extractvalue {{ ptr, i64 }} {value}, 1\n"));
+            crate::text::w(format_args!("  %{len} = extractvalue {{ ptr, i64 }} {value}, 1\n"), ir);
             Ok((irwrite::ssa(&data), irwrite::ssa(&len), ty))
         }
     }
@@ -13319,12 +13319,12 @@ fn cast_value(
         // which is what `p as *const u8` is and what `is_null` asks about.
         (Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. }, Ty::RawPtr { .. } | Ty::PrimRef { .. }) => {
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = extractvalue {{ ptr, ptr }} {text}, 0\n"));
+            crate::text::w(format_args!("  %{data} = extractvalue {{ ptr, ptr }} {text}, 0\n"), ir);
             return Ok(irwrite::ssa(&data));
         }
         (Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. }, Ty::Bool) => {
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = extractvalue {{ ptr, ptr }} {text}, 0\n"));
+            crate::text::w(format_args!("  %{data} = extractvalue {{ ptr, ptr }} {text}, 0\n"), ir);
             let temp = temps.next();
             { crate::text::w(format_args!("  %{} = icmp ne ptr %{}, null\n", temp, data), ir); };
             return Ok(irwrite::ssa(&temp));

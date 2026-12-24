@@ -373,6 +373,11 @@ pub enum MetaTy {
     /// the language. `ryu::raw::format64(f: f64, result: *mut u8) -> u32` is what
     /// it exists for: a non-generic formatter a dependent can actually call.
     Ptr { mutable: bool, pointee: Box<MetaTy> },
+    /// A closure value, by its entry in the enclosing carried body's `closures`.
+    /// Its identity is that body's own — a closure is nameable in no other crate —
+    /// so the index is relative to the body that wrote it, and no dependent shares
+    /// the declaring crate's row numbers.
+    Closure(u32),
 }
 
 impl MetaTy {
@@ -402,6 +407,7 @@ impl MetaTy {
             MetaTy::Ref { path, mutable: true } => format!("&mut {path}"),
             MetaTy::Ptr { mutable: false, pointee } => format!("*const {}", pointee.encode()),
             MetaTy::Ptr { mutable: true, pointee } => format!("*mut {}", pointee.encode()),
+            MetaTy::Closure(at) => format!("closure:{at}"),
         }
     }
 
@@ -500,6 +506,9 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
             if let Some(rest) = text.strip_prefix("opaque:") {
                 let (size, align) = rest.split_once('/')?;
                 return Some(MetaTy::Opaque { size: size.parse().ok()?, align: align.parse().ok()? });
+            }
+            if let Some(rest) = text.strip_prefix("closure:") {
+                return Some(MetaTy::Closure(rest.parse().ok()?));
             }
             if let Some(inner) = text.strip_prefix("Vec<").and_then(|t| t.strip_suffix('>')) {
                 return Some(MetaTy::Vec { elem: Box::new(decode_ty(inner)?) });
@@ -2442,7 +2451,13 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// crate publishes the record the body names or withholds the body. No record is
 /// added and none is spelled differently, so a `BUSTYBODY6` file still reads; the
 /// only new thing a `7` file may contain is that token.
-pub const BODY_MAGIC: &str = "BUSTYBODY8";
+///
+/// `BUSTYBODY9` adds **a closure a body builds**: its signature, its own nested
+/// body as one `closure` record, a `closureval` operation that makes the value
+/// (`dest = { shim, env }`), and one new type token, `closure:<id>`, for a local
+/// whose type is the closure itself. Both are additions: a `BUSTYBODY8` file has no
+/// such record and no such token and reads unchanged.
+pub const BODY_MAGIC: &str = "BUSTYBODY9";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -2470,8 +2485,9 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 7] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 8] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY8", BodyVersion::Reads),
     ("BUSTYBODY7", BodyVersion::Reads),
     ("BUSTYBODY6", BodyVersion::Reads),
     ("BUSTYBODY5", BodyVersion::Reads),
@@ -2500,6 +2516,24 @@ pub struct CarriedBody {
     /// is on one path and the unwind may happen on another. A `BUSTYBODY5` file has
     /// none, which is a body whose frame owns nothing.
     pub releases: Vec<CarriedRelease>,
+    /// The closures this body builds, in the order its `closureval` operations name
+    /// them. A `BUSTYBODY8` file has none.
+    pub closures: Vec<CarriedClosure>,
+}
+
+/// One closure a carried body builds: the shape of its shim, and the shim's own
+/// body as a carried body in its own right.
+///
+/// It is a body of its own for the reason rustc gives a closure its own function:
+/// the value in this frame is a pointer to it, and a dependent that instantiates
+/// this body must emit the shim's object under its own symbol. The nested body's
+/// parameters are the closure's own — a capturing closure is withheld, so there is
+/// no environment parameter in front of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarriedClosure {
+    /// `Fn`, `FnMut` or `FnOnce`, the kind the declaring crate inferred.
+    pub kind: String,
+    pub body: CarriedBody,
 }
 
 /// One local a panic releases, and the two locals that say how much of it is left.
@@ -2661,6 +2695,13 @@ pub enum BodyOp {
     /// the one thing a dependent cannot invent, because it is a fact about the
     /// library's source and not about this program's.
     Panic { to: u32, at: String, message: String },
+    /// `to = { shim, env }`: a closure value the body builds, by its entry in the
+    /// body's own `closures`. The shim is the nested body's symbol and the value has
+    /// no environment here (a capturing closure is withheld).
+    Closure { to: u32, id: u32 },
+    /// `to = <callee>(args…)`: a call through a closure value the body holds in a
+    /// local, whose type is that of the closure entry `id`.
+    ClosureCall { to: u32, callee: u32, args: Vec<MetaOperand> },
 }
 
 /// One operand of a carried operator: a local the body keeps, or an integer
@@ -2739,36 +2780,52 @@ pub fn write_bodies(file: &BodyFile) -> Vec<u8> {
         out.push('\n');
     }
     for body in &file.bodies {
-        out.push_str("body\t");
-        out.push_str(&body.path);
-        out.push('\t');
-        out.push_str(&body.params.to_string());
-        out.push('\t');
-        out.push_str(&body.ret.encode());
-        out.push('\n');
-        for local in &body.locals {
-            out.push_str("local\t");
-            out.push_str(&local.encode());
-            out.push('\n');
-        }
-        for release in &body.releases {
-            out.push_str("release\t");
-            out.push_str(&release.local.to_string());
-            out.push('\t');
-            out.push_str(&option_local(release.flag));
-            out.push('\t');
-            out.push_str(&option_local(release.from));
-            out.push('\n');
-        }
-        for (at, block) in body.blocks.iter().enumerate() {
-            out.push_str("block\t");
-            out.push_str(&at.to_string());
-            out.push('\n');
-            write_ops(&mut out, &block.ops);
-            write_term(&mut out, &block.term);
-        }
+        write_body(&mut out, body);
     }
     out.into_bytes()
+}
+
+/// One body's records, and its closures' own bodies nested inside it. A closure's
+/// body is written as a complete body file of its own and hex-encoded into one
+/// `closure` line, so the nested reader is this same reader and a body nested any
+/// number of levels deep needs no grammar of its own.
+fn write_body(out: &mut String, body: &CarriedBody) {
+    out.push_str("body\t");
+    out.push_str(&body.path);
+    out.push('\t');
+    out.push_str(&body.params.to_string());
+    out.push('\t');
+    out.push_str(&body.ret.encode());
+    out.push('\n');
+    for local in &body.locals {
+        out.push_str("local\t");
+        out.push_str(&local.encode());
+        out.push('\n');
+    }
+    for release in &body.releases {
+        out.push_str("release\t");
+        out.push_str(&release.local.to_string());
+        out.push('\t');
+        out.push_str(&option_local(release.flag));
+        out.push('\t');
+        out.push_str(&option_local(release.from));
+        out.push('\n');
+    }
+    for (at, block) in body.blocks.iter().enumerate() {
+        out.push_str("block\t");
+        out.push_str(&at.to_string());
+        out.push('\n');
+        write_ops(out, &block.ops);
+        write_term(out, &block.term);
+    }
+    for closure in &body.closures {
+        out.push_str("closure\t");
+        out.push_str(&closure.kind);
+        out.push('\t');
+        let nested = write_bodies(&BodyFile { bodies: vec![closure.body.clone()], withheld: Vec::new() });
+        out.push_str(&hex_encode(&nested));
+        out.push('\n');
+    }
 }
 
 /// One block's statements, in the order they run.
@@ -2984,6 +3041,23 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&hex_encode(message.as_bytes()));
                     out.push('\n');
                 }
+                BodyOp::Closure { to, id } => {
+                    out.push_str("closureval\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&id.to_string());
+                    out.push('\n');
+                }
+                BodyOp::ClosureCall { to, callee, args } => {
+                    out.push_str("closurecall\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&callee.to_string());
+                    out.push('\t');
+                    let listed: Vec<String> = args.iter().map(MetaOperand::encode).collect();
+                    out.push_str(&listed.join(","));
+                    out.push('\n');
+                }
         }
     }
 }
@@ -3036,7 +3110,9 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::MethodCall { .. }
                 | BodyOp::Const { .. }
                 | BodyOp::Drop { .. }
-                | BodyOp::Panic { .. } => "",
+                | BodyOp::Panic { .. }
+                | BodyOp::Closure { .. }
+                | BodyOp::ClosureCall { .. } => "",
             });
             out.push('\t');
             out.push_str(&op_from(op).to_string());
@@ -3076,7 +3152,9 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::MethodCall { .. }
         | BodyOp::Const { .. }
         | BodyOp::Drop { .. }
-        | BodyOp::Panic { .. } => u32::MAX,
+        | BodyOp::Panic { .. }
+        | BodyOp::Closure { .. }
+        | BodyOp::ClosureCall { .. } => u32::MAX,
     }
 }
 
@@ -3090,6 +3168,7 @@ struct BodyBuilder {
     locals: Vec<MetaTy>,
     releases: Vec<CarriedRelease>,
     blocks: Vec<(Vec<BodyOp>, Option<BodyTerm>)>,
+    closures: Vec<CarriedClosure>,
 }
 
 /// End the body being read: every block has its terminator, and every terminator
@@ -3120,7 +3199,9 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::Call { .. }
                 | BodyOp::MethodCall { .. }
                 | BodyOp::Drop { .. }
-                | BodyOp::Panic { .. } => false,
+                | BodyOp::Panic { .. }
+                | BodyOp::Closure { .. }
+                | BodyOp::ClosureCall { .. } => false,
             },
             BodyTerm::Goto(bb) => *bb < count,
             BodyTerm::Switch { cond, then_bb, else_bb } => *cond < locals && *then_bb < count && *else_bb < count,
@@ -3146,6 +3227,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
         locals: builder.locals,
         blocks,
         releases: builder.releases,
+        closures: builder.closures,
     });
     Ok(())
 }
@@ -3217,6 +3299,7 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     locals: Vec::new(),
                     releases: Vec::new(),
                     blocks: Vec::new(),
+                    closures: Vec::new(),
                 });
             }
             Some("local") => {
@@ -3327,6 +3410,46 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 }
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::BoundCallTys { to, self_local, trait_path, method, self_ty, type_args, autoref, args });
+            }
+            Some("closure") => {
+                // A closure's own body, as a hex-encoded body file of its own: the
+                // nested read is this reader, so nesting needs no second grammar.
+                let kind = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
+                let payload = hex_decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let nested = read_bodies(&payload).map_err(|_| MetaError::Record(format!("line {line_no}: {line}")))?;
+                if nested.bodies.len() != 1 || !nested.withheld.is_empty() {
+                    return Err(MetaError::Record(format!("line {line_no}: {line}")));
+                }
+                let mut nested = nested;
+                let body = nested.bodies.remove(0);
+                let closure = CarriedClosure { kind, body };
+                let open = open.as_mut().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                open.closures.push(closure);
+            }
+            Some("closureval") => {
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|text| text.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let to = number(&mut parts)?;
+                let id = number(&mut parts)?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::Closure { to, id });
+            }
+            Some("closurecall") => {
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|text| text.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let to = number(&mut parts)?;
+                let callee = number(&mut parts)?;
+                let mut args = Vec::new();
+                for text in parts.next().unwrap_or("").split(',') {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    args.push(MetaOperand::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
+                }
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::ClosureCall { to, callee, args });
             }
             Some("copy") | Some("move") => {
                 let copy = line.starts_with("copy");
@@ -3555,6 +3678,7 @@ mod tests {
             locals: vec![MetaTy::Param(0)],
             blocks: vec![CarriedBlock { ops: Vec::new(), term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 0 })) }],
             releases: Vec::new(),
+            closures: Vec::new(),
         };
         let file = BodyFile {
             bodies: vec![body.clone()],
@@ -3595,6 +3719,7 @@ mod tests {
                 term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 1 })),
             }],
             releases: Vec::new(),
+            closures: Vec::new(),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -3610,7 +3735,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let mut bytes = write_bodies(&BodyFile::default());
-        assert_eq!(&bytes[..11], b"BUSTYBODY8\n");
+        assert_eq!(&bytes[..11], b"BUSTYBODY9\n");
         bytes[9] = b'1';
         assert!(read_bodies(&bytes).is_err());
     }
@@ -3645,6 +3770,7 @@ mod tests {
                 CarriedBlock { ops: Vec::new(), term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 3 })) },
             ],
             releases: Vec::new(),
+            closures: Vec::new(),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -3684,6 +3810,7 @@ mod tests {
                 term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 2 })),
             }],
             releases: Vec::new(),
+            closures: Vec::new(),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -3719,6 +3846,7 @@ mod tests {
                 term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 1 })),
             }],
             releases: Vec::new(),
+            closures: Vec::new(),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -3748,6 +3876,7 @@ mod tests {
                 CarriedBlock { ops: Vec::new(), term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 2 })) },
             ],
             releases: Vec::new(),
+            closures: Vec::new(),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -3777,6 +3906,7 @@ mod tests {
                 term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 2 })),
             }],
             releases: Vec::new(),
+            closures: Vec::new(),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -3854,6 +3984,7 @@ mod tests {
                 },
             ],
             releases: vec![CarriedRelease { local: 1, flag: Some(2), from: Some(3) }],
+            closures: Vec::new(),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -3922,11 +4053,24 @@ mod tests {
         assert!(matches!(body.blocks[0].ops[0], BodyOp::BoundCall { .. }), "a `bound` record is still `bound`");
     }
 
+    /// `BUSTYBODY9` **adds** the closure records and spells no existing record
+    /// differently, so a `BUSTYBODY8` file still reads — as a body with no
+    /// closures, which is what one written before the records existed has.
+    #[test]
+    fn an_eight_file_still_reads() {
+        let text = "BUSTYBODY8\nbody\tf\t2\tu64\nlocal\tparam:0\nlocal\tu64\nblock\t0\n\
+                    boundtys\t1\t0\tA\tm\tparam:0\tparam:0\t&\tl0\nreturn\tcopy\t1\n";
+        let file = read_bodies(text.as_bytes()).expect("the previous version's records are this version's");
+        let body = file.body("f").expect("the body reads");
+        assert!(body.closures.is_empty(), "a body written before closures were borne has none");
+        assert!(matches!(body.blocks[0].ops[0], BodyOp::BoundCallTys { .. }), "a `boundtys` record is still `boundtys`");
+    }
+
     /// A magic with no row at all is the one answer left: `Corrupt`, because this
     /// reader has nothing to say about it.
     #[test]
     fn a_magic_the_table_does_not_name_is_corrupt() {
-        let text = "BUSTYBODY9\nbody\tf\t2\tu64\n";
+        let text = "BUSTYBODY10\nbody\tf\t2\tu64\n";
         assert!(matches!(read_bodies(text.as_bytes()), Err(MetaError::Corrupt)));
     }
 

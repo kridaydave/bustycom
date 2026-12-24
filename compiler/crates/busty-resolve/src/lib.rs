@@ -959,6 +959,17 @@ pub struct ImportedBody {
     /// dependent runs the same unwind walk for its own frame, and a body holding a
     /// value with a destructor leaks it unless those rows are the frame's.
     pub releases: Vec<ImportedRelease>,
+    /// Every closure this body builds, its own and its closures', flat and in the
+    /// order the meta file numbers them. Each carries the shim's kind and its body.
+    pub closures: Vec<ImportedClosure>,
+}
+
+/// One closure a carried body builds: the kind its creating crate inferred and the
+/// shim's body, installed against this crate's types exactly as its parent is.
+#[derive(Clone, Debug)]
+pub struct ImportedClosure {
+    pub kind: busty_store::CallKind,
+    pub body: ImportedBody,
 }
 
 /// One local an instantiated frame's unwind releases, with the flag that says the
@@ -1051,6 +1062,11 @@ pub enum ImportedOp {
     /// `to = panic!(<message>)`, with the place the declaring crate's driver
     /// resolved for the statement: `<file>:<line>:<col>`, which the frame prints.
     Panic { to: u32, at: String, message: String },
+    /// `to = { shim, env }`: a closure value the body builds, by its flat entry in
+    /// the imported body's `closures`.
+    Closure { to: u32, id: u32 },
+    /// `to = <callee>(args…)`: a call through a closure value held in a local.
+    ClosureCall { to: u32, callee: u32, args: Vec<ImportedOperand> },
 }
 
 /// One operand of an imported operator, resolved against the image it came from.
@@ -2308,14 +2324,33 @@ impl Resolution {
             }
         }
         let mut opaques = Opaques::default();
+        let mut closures = Vec::new();
+        let Some(mut installed) = Resolution::install_body(store, self, body, base, &paths, &mut opaques, &mut closures) else { return false };
+        installed.closures = closures;
+        self.foreign_bodies.insert(def, installed);
+        true
+    }
+
+/// Install one carried body against this crate's types. Recursive: a closure's body
+/// installs exactly as its parent does, and takes the next flat entries in
+/// `closures`, so `Ty::Closure(n)` names one entry wherever it sits in the tree.
+fn install_body(
+    store: &mut Store,
+    res: &mut Resolution,
+    body: &busty_meta::CarriedBody,
+    base: Option<ModuleId>,
+    paths: &std::collections::HashMap<String, DefId>,
+    opaques: &mut Opaques,
+    closures: &mut Vec<ImportedClosure>,
+) -> Option<ImportedBody> {
         let mut locals = Vec::with_capacity(body.locals.len());
         for ty in &body.locals {
-            match resolve_meta_ty(store, self, ty, &paths, &mut opaques) {
+            match resolve_meta_ty(store, res, ty, &paths, opaques) {
                 Some(ty) => locals.push(ty),
-                None => return false,
+                None => return None,
             }
         }
-        let Some(ret) = resolve_meta_ty(store, self, &body.ret, &paths, &mut opaques) else { return false };
+        let Some(ret) = resolve_meta_ty(store, res, &body.ret, &paths, opaques) else { return None };
         let mut blocks = Vec::with_capacity(body.blocks.len());
         for block in &body.blocks {
         let mut ops = Vec::with_capacity(block.ops.len());
@@ -2337,16 +2372,16 @@ impl Resolution {
                     // The callee is resolved from the *declaring* crate's root, the
                     // same walk a local type takes: a path the dependency publishes
                     // is a name this crate does not share.
-                    let Some(def) = extern_fn_def(store, self, base.unwrap_or(CRATE_ROOT), path) else {
-                        return false;
+                    let Some(def) = extern_fn_def(store, res, base.unwrap_or(CRATE_ROOT), path) else {
+                        return None;
                     };
                     let mut carried = Vec::with_capacity(args.len());
                     for arg in args {
                         let arg = match arg {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
                             busty_meta::MetaOperand::Int { value, ty } => {
-                                let Some(ty) = resolve_meta_ty(store, self, ty, &paths, &mut opaques) else {
-                                    return false;
+                                let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else {
+                                    return None;
                                 };
                                 ImportedOperand::Int { value: *value, ty }
                             }
@@ -2355,16 +2390,16 @@ impl Resolution {
                     }
                     let mut typed = Vec::with_capacity(type_args.len());
                     for ty in type_args {
-                        let Some(ty) = resolve_meta_ty(store, self, ty, &paths, &mut opaques) else { return false };
+                        let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                         typed.push(ty);
                     }
                     ops.push(ImportedOp::Call { to: *to, def, type_args: typed, args: carried })
                 }
                 busty_meta::BodyOp::MethodCall { to, self_local, self_ty, method, type_args, autoref, args } => {
-                    let Some(self_ty) = resolve_meta_ty(store, self, self_ty, &paths, &mut opaques) else { return false };
+                    let Some(self_ty) = resolve_meta_ty(store, res, self_ty, &paths, opaques) else { return None };
                     let mut typed = Vec::with_capacity(type_args.len());
                     for ty in type_args {
-                        let Some(ty) = resolve_meta_ty(store, self, ty, &paths, &mut opaques) else { return false };
+                        let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                         typed.push(ty);
                     }
                     let mut carried = Vec::with_capacity(args.len());
@@ -2372,7 +2407,7 @@ impl Resolution {
                         carried.push(match arg {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
                             busty_meta::MetaOperand::Int { value, ty } => {
-                                let Some(ty) = resolve_meta_ty(store, self, ty, &paths, &mut opaques) else { return false };
+                                let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                                 ImportedOperand::Int { value: *value, ty }
                             }
                         });
@@ -2387,8 +2422,22 @@ impl Resolution {
                         args: carried,
                     })
                 }
+                busty_meta::BodyOp::Closure { to, id } => ops.push(ImportedOp::Closure { to: *to, id: *id }),
+                busty_meta::BodyOp::ClosureCall { to, callee, args } => {
+                    let mut carried = Vec::with_capacity(args.len());
+                    for arg in args {
+                        carried.push(match arg {
+                            busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Int { value, ty } => {
+                                let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                                ImportedOperand::Int { value: *value, ty }
+                            }
+                        });
+                    }
+                    ops.push(ImportedOp::ClosureCall { to: *to, callee: *callee, args: carried })
+                }
                 busty_meta::BodyOp::Const { to, value, ty } => {
-                    let Some(ty) = resolve_meta_ty(store, self, ty, &paths, &mut opaques) else { return false };
+                    let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                     ops.push(ImportedOp::Const { to: *to, value: *value, ty })
                 }
                 busty_meta::BodyOp::Unit { to } => ops.push(ImportedOp::Unit { to: *to }),
@@ -2397,14 +2446,14 @@ impl Resolution {
                         match operand {
                             busty_meta::MetaOperand::Local(at) => Some(ImportedOperand::Local(*at)),
                             busty_meta::MetaOperand::Int { value, ty } => {
-                                let ty = resolve_meta_ty(store, self, ty, &paths, opaques)?;
+                                let ty = resolve_meta_ty(store, res, ty, &paths, opaques)?;
                                 Some(ImportedOperand::Int { value: *value, ty })
                             }
                         }
                     };
-                    let left = operand(left, &mut opaques);
-                    let right = operand(right, &mut opaques);
-                    let (Some(left), Some(right)) = (left, right) else { return false };
+                    let left = operand(left, opaques);
+                    let right = operand(right, opaques);
+                    let (Some(left), Some(right)) = (left, right) else { return None };
                     ops.push(ImportedOp::Binary { to: *to, op: op.clone(), left, right })
                 }
                 busty_meta::BodyOp::Panic { to, at, message } => {
@@ -2416,10 +2465,10 @@ impl Resolution {
                     // *declaring* crate's root: `Tagged` there and `Tagged` here are
                     // two different traits, and the body was written against the
                     // first.
-                    let Some((_, trait_def)) = extern_trait_def(store, self, base.unwrap_or(CRATE_ROOT), trait_path) else {
-                        return false;
+                    let Some((_, trait_def)) = extern_trait_def(store, res, base.unwrap_or(CRATE_ROOT), trait_path) else {
+                        return None;
                     };
-                    let Some(self_ty) = resolve_meta_ty(store, self, self_ty, &paths, &mut opaques) else { return false };
+                    let Some(self_ty) = resolve_meta_ty(store, res, self_ty, &paths, opaques) else { return None };
                     ops.push(ImportedOp::BoundCall {
                         to: *to,
                         self_local: *self_local,
@@ -2432,13 +2481,13 @@ impl Resolution {
                     });
                 }
                 busty_meta::BodyOp::BoundCallTys { to, self_local, trait_path, method, self_ty, type_args, autoref, args } => {
-                    let Some((_, trait_def)) = extern_trait_def(store, self, base.unwrap_or(CRATE_ROOT), trait_path) else {
-                        return false;
+                    let Some((_, trait_def)) = extern_trait_def(store, res, base.unwrap_or(CRATE_ROOT), trait_path) else {
+                        return None;
                     };
-                    let Some(self_ty) = resolve_meta_ty(store, self, self_ty, &paths, &mut opaques) else { return false };
+                    let Some(self_ty) = resolve_meta_ty(store, res, self_ty, &paths, opaques) else { return None };
                     let mut typed = Vec::with_capacity(type_args.len());
                     for ty in type_args {
-                        let Some(ty) = resolve_meta_ty(store, self, ty, &paths, &mut opaques) else { return false };
+                        let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                         typed.push(ty);
                     }
                     let mut carried = Vec::with_capacity(args.len());
@@ -2446,7 +2495,7 @@ impl Resolution {
                         carried.push(match arg {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
                             busty_meta::MetaOperand::Int { value, ty } => {
-                                let Some(ty) = resolve_meta_ty(store, self, ty, &paths, &mut opaques) else { return false };
+                                let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                                 ImportedOperand::Int { value: *value, ty }
                             }
                         });
@@ -2472,7 +2521,7 @@ impl Resolution {
                 ImportedTerm::Return(Some(ImportedOperand::Local(*from)))
             }
             busty_meta::BodyTerm::Return(Some(busty_meta::BodyOp::Const { value, ty, .. })) => {
-                let Some(ty) = resolve_meta_ty(store, self, ty, &paths, &mut opaques) else { return false };
+                let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                 ImportedTerm::Return(Some(ImportedOperand::Int { value: *value, ty }))
             }
             busty_meta::BodyTerm::Return(Some(
@@ -2485,8 +2534,10 @@ impl Resolution {
                 | busty_meta::BodyOp::Call { .. }
                 | busty_meta::BodyOp::MethodCall { .. }
                 | busty_meta::BodyOp::Drop { .. }
-                | busty_meta::BodyOp::Panic { .. },
-            )) => return false,
+                | busty_meta::BodyOp::Panic { .. }
+                | busty_meta::BodyOp::Closure { .. }
+                | busty_meta::BodyOp::ClosureCall { .. },
+            )) => return None,
             busty_meta::BodyTerm::Goto(bb) => ImportedTerm::Goto(*bb),
             busty_meta::BodyTerm::Switch { cond, then_bb, else_bb } => {
                 ImportedTerm::Switch { cond: *cond, then_bb: *then_bb, else_bb: *else_bb }
@@ -2500,9 +2551,28 @@ impl Resolution {
             .iter()
             .map(|release| ImportedRelease { local: release.local, flag: release.flag, from: release.from })
             .collect();
-        self.foreign_bodies.insert(def, ImportedBody { params: body.params, ret, locals, blocks, releases });
-        true
+        // This body's closures hold the next flat entries, then each one's own
+        // closures follow: the same pre-order the side file numbers them in.
+        let first = closures.len();
+        for _ in &body.closures {
+            closures.push(ImportedClosure {
+                kind: busty_store::CallKind::Fn,
+                body: ImportedBody { params: 0, ret: Ty::Unit, locals: Vec::new(), blocks: Vec::new(), releases: Vec::new(), closures: Vec::new() },
+            });
+        }
+        for (at, closure) in body.closures.iter().enumerate() {
+            let kind = match closure.kind.as_str() {
+                "Fn" => busty_store::CallKind::Fn,
+                "FnMut" => busty_store::CallKind::FnMut,
+                "FnOnce" => busty_store::CallKind::FnOnce,
+                _ => return None,
+            };
+            let nested = Resolution::install_body(store, res, &closure.body, base, paths, opaques, closures)?;
+            closures[first + at] = ImportedClosure { kind, body: nested };
+        }
+        Some(ImportedBody { params: body.params, ret, locals, blocks, releases, closures: Vec::new() })
     }
+
 
     /// The path a **declared** public item is published under, from its chain of
     /// public modules, or `None` when any `mod` above it is private.
@@ -12452,28 +12522,37 @@ fn extern_self_ty(
 /// one of the declaration's parameters fills.
 fn body_own_paths(body: &busty_meta::CarriedBody) -> Vec<String> {
     let mut out = Vec::new();
-    let mut walk = |ty: &busty_meta::MetaTy| {
-        let mut push = |path: &str| out.push(path.to_owned());
-        walk_meta_paths(ty, &mut push);
-    };
-    for ty in &body.locals {
-        walk(ty);
-    }
-    walk(&body.ret);
-    // And the types its **statements** name, which are not always a local's: a
-    // body that dispatches on a type it never holds spells that type in its
-    // `methodcall` row and nowhere else — the receiver is a pointer to a value of
-    // an unnameable layout — and a path missing from this list is one `extern_adt`
-    // then looks for in the *dependent's* own root, where it is not.
-    for block in &body.blocks {
-        for op in &block.ops {
-            walk_op_paths(op, &mut walk);
-        }
-        if let busty_meta::BodyTerm::Return(Some(op)) = &block.term {
-            walk_op_paths(op, &mut walk);
-        }
-    }
+    own_paths_into(body, &mut out);
     out
+}
+
+fn own_paths_into(body: &busty_meta::CarriedBody, out: &mut Vec<String>) {
+    {
+        let mut walk = |ty: &busty_meta::MetaTy| {
+            let mut push = |path: &str| out.push(path.to_owned());
+            walk_meta_paths(ty, &mut push);
+        };
+        for ty in &body.locals {
+            walk(ty);
+        }
+        walk(&body.ret);
+        // And the types its **statements** name, which are not always a local's: a
+        // body that dispatches on a type it never holds spells that type in its
+        // `methodcall` row and nowhere else — the receiver is a pointer to a value of
+        // an unnameable layout — and a path missing from this list is one `extern_adt`
+        // then looks for in the *dependent's* own root, where it is not.
+        for block in &body.blocks {
+            for op in &block.ops {
+                walk_op_paths(op, &mut walk);
+            }
+            if let busty_meta::BodyTerm::Return(Some(op)) = &block.term {
+                walk_op_paths(op, &mut walk);
+            }
+        }
+    }
+    for closure in &body.closures {
+        own_paths_into(&closure.body, out);
+    }
 }
 
 /// The types one statement spells, walked with the same spelling [`body_own_paths`]
@@ -13001,6 +13080,10 @@ fn resolve_meta_ty(
         // alignment the writer measured, which is the whole of what a dependent
         // needs to lay the struct that holds it out.
         MetaTy::Opaque { size, align } => opaque_def(store, opaques, *size, *align).map(Ty::Adt),
+        // A closure is this body's own: the number is its flat entry in the side
+        // file's closure list, and an instantiation replaces it with the row it
+        // mints for its own shim.
+        MetaTy::Closure(at) => Some(Ty::Closure(*at)),
     }
 }
 

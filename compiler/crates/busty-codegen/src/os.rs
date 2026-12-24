@@ -684,10 +684,10 @@ pub fn emit(
                 return Err(format!("`from_raw_parts` with a length of {}, which is not a `usize`", len_ty.name()));
             }
             let with_data = temps.next();
-            ir.push_str(&format!("  %{with_data} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0\n"));
+            crate::text::w(format_args!("  %{with_data} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0\n"), ir);
             let pair = temps.next();
-            ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} %{with_data}, i64 {len}, 1\n"));
-            ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
+            crate::text::w(format_args!("  %{pair} = insertvalue {{ ptr, i64 }} %{with_data}, i64 {len}, 1\n"), ir);
+            crate::text::w(format_args!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0), ir);
             Ok(())
         }
         Intrinsic::DirEntryFileName => {
@@ -704,7 +704,7 @@ pub fn emit(
             ir.push_str(&format!(
                 "  %{text} = insertvalue {{ ptr, i64 }} %{with_ptr}, i64 %{length}, 1\n"
             ));
-            ir.push_str(&format!("  store {{ ptr, i64 }} %{text}, ptr %l{}\n", dest.0));
+            crate::text::w(format_args!("  store {{ ptr, i64 }} %{text}, ptr %l{}\n", dest.0), ir);
             Ok(())
         }
         Intrinsic::EnvVar => {
@@ -725,10 +725,10 @@ pub fn emit(
             let length = temps.next();
             { crate::text::w(format_args!("  %{} = select i1 %{}, i64 0, i64 %{}\n", length, missing, measured), ir); };
             let with_ptr = temps.next();
-            ir.push_str(&format!("  %{with_ptr} = insertvalue {{ ptr, i64 }} undef, ptr %{start}, 0\n"));
+            crate::text::w(format_args!("  %{with_ptr} = insertvalue {{ ptr, i64 }} undef, ptr %{start}, 0\n"), ir);
             let value = temps.next();
-            ir.push_str(&format!("  %{value} = insertvalue {{ ptr, i64 }} %{with_ptr}, i64 %{length}, 1\n"));
-            ir.push_str(&format!("  store {{ ptr, i64 }} %{value}, ptr %l{}\n", dest.0));
+            crate::text::w(format_args!("  %{value} = insertvalue {{ ptr, i64 }} %{with_ptr}, i64 %{length}, 1\n"), ir);
+            crate::text::w(format_args!("  store {{ ptr, i64 }} %{value}, ptr %l{}\n", dest.0), ir);
             Ok(())
         }
         // `env::args_os`: the process's argument table, captured by the
@@ -865,11 +865,11 @@ pub fn emit(
             };
             let answer = row.sig.ret;
             let shim = temps.next();
-            ir.push_str(&format!("  %{shim} = extractvalue {{ ptr, ptr }} {value}, 0\n"));
+            crate::text::w(format_args!("  %{shim} = extractvalue {{ ptr, ptr }} {value}, 0\n"), ir);
             let mut environment = "null".to_owned();
             if !row.captures.is_empty() {
                 let source = temps.next();
-                ir.push_str(&format!("  %{source} = extractvalue {{ ptr, ptr }} {value}, 1\n"));
+                crate::text::w(format_args!("  %{source} = extractvalue {{ ptr, ptr }} {value}, 1\n"), ir);
                 let bytes = crate::size_of(item, Ty::Adt(row.env));
                 let copy = temps.next();
                 { crate::text::w(format_args!("  %{} = call ptr @malloc(i64 {})\n", copy, bytes), ir); };
@@ -1134,10 +1134,10 @@ pub fn emit(
             { crate::text::w(format_args!("  br i1 %{}, label %{}, label %{}\n", small, pain, room), ir); };
             { crate::text::w(format_args!("{}:\n  call void @busty_panic_encode()\n  unreachable\n{}:\n", pain, room), ir); };
             let pair = temps.next();
-            ir.push_str(&format!("  %{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0\n"));
+            crate::text::w(format_args!("  %{pair} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0\n"), ir);
             let view = temps.next();
-            ir.push_str(&format!("  %{view} = insertvalue {{ ptr, i64 }} %{pair}, i64 %{width}, 1\n"));
-            ir.push_str(&format!("  store {{ ptr, i64 }} %{view}, ptr %l{}\n", dest.0));
+            crate::text::w(format_args!("  %{view} = insertvalue {{ ptr, i64 }} %{pair}, i64 %{width}, 1\n"), ir);
+            crate::text::w(format_args!("  store {{ ptr, i64 }} %{view}, ptr %l{}\n", dest.0), ir);
             Ok(())
         }
         Intrinsic::EnvVarOs => {
@@ -2015,9 +2015,9 @@ pub fn emit(
             let len = temps.next();
             { crate::text::w(format_args!("  %{} = call i64 @strlen(ptr %{})\n", len, text), ir); };
             let data = temps.next();
-            ir.push_str(&format!("  %{data} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{text}, 0\n"));
+            crate::text::w(format_args!("  %{data} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{text}, 0\n"), ir);
             let full = temps.next();
-            ir.push_str(&format!("  %{full} = insertvalue {{ ptr, i64 }} %{data}, i64 %{len}, 1\n"));
+            crate::text::w(format_args!("  %{full} = insertvalue {{ ptr, i64 }} %{data}, i64 %{len}, 1\n"), ir);
             store_raw(item, dest, dest_ty, &full, ir);
             Ok(())
         }
@@ -2225,13 +2225,13 @@ fn words(
         other => {
             let (value, _) = value_of(item, other, temps, ir)?;
             let slot = temps.slot("{ ptr, i64 }");
-            ir.push_str(&format!("  store {{ ptr, i64 }} {value}, ptr %{slot}\n"));
+            crate::text::w(format_args!("  store {{ ptr, i64 }} {value}, ptr %{slot}\n"), ir);
             let pointer = temps.next();
-            ir.push_str(&format!("  %{pointer} = getelementptr {{ ptr, i64 }}, ptr %{slot}, i32 0, i32 0\n"));
+            crate::text::w(format_args!("  %{pointer} = getelementptr {{ ptr, i64 }}, ptr %{slot}, i32 0, i32 0\n"), ir);
             let data = temps.next();
             { crate::text::w(format_args!("  %{} = load ptr, ptr %{}\n", data, pointer), ir); };
             let len_at = temps.next();
-            ir.push_str(&format!("  %{len_at} = getelementptr {{ ptr, i64 }}, ptr %{slot}, i32 0, i32 1\n"));
+            crate::text::w(format_args!("  %{len_at} = getelementptr {{ ptr, i64 }}, ptr %{slot}, i32 0, i32 1\n"), ir);
             let len = temps.next();
             { crate::text::w(format_args!("  %{} = load i64, ptr %{}\n", len, len_at), ir); };
             Ok((format!("%{data}"), format!("%{len}")))
@@ -2738,16 +2738,16 @@ fn push_command_pair(
     let slot = temps.next();
     { crate::text::w(format_args!("  %{} = getelementptr i8, ptr %{}, i64 {}\n", slot, record, SPEC_ENV), ir); };
     let key_at = temps.next();
-    ir.push_str(&format!("  %{key_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{slot}, i32 0, i32 0\n"));
+    crate::text::w(format_args!("  %{key_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{slot}, i32 0, i32 0\n"), ir);
     { crate::text::w(format_args!("  store ptr {}, ptr %{}\n", key, key_at), ir); };
     let key_len_at = temps.next();
-    ir.push_str(&format!("  %{key_len_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{slot}, i32 0, i32 1\n"));
+    crate::text::w(format_args!("  %{key_len_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{slot}, i32 0, i32 1\n"), ir);
     { crate::text::w(format_args!("  store i64 {}, ptr %{}\n", key_len, key_len_at), ir); };
     let value_at = temps.next();
-    ir.push_str(&format!("  %{value_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{slot}, i32 0, i32 2\n"));
+    crate::text::w(format_args!("  %{value_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{slot}, i32 0, i32 2\n"), ir);
     { crate::text::w(format_args!("  store ptr {}, ptr %{}\n", value, value_at), ir); };
     let value_len_at = temps.next();
-    ir.push_str(&format!("  %{value_len_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{slot}, i32 0, i32 3\n"));
+    crate::text::w(format_args!("  %{value_len_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{slot}, i32 0, i32 3\n"), ir);
     { crate::text::w(format_args!("  store i64 {}, ptr %{}\n", value_len, value_len_at), ir); };
     let advanced = temps.next();
     { crate::text::w(format_args!("  %{} = add i64 {}, 1\n", advanced, count), ir); };
@@ -2824,10 +2824,10 @@ fn push_command_slot(    ir: &mut String,
     let slot = temps.next();
     { crate::text::w(format_args!("  %{} = getelementptr i8, ptr %{}, i64 {}\n", slot, record, SPEC_ARGS), ir); };
     let pointer_at = temps.next();
-    ir.push_str(&format!("  %{pointer_at} = getelementptr inbounds {{ ptr, i64 }}, ptr %{slot}, i32 0, i32 0\n"));
+    crate::text::w(format_args!("  %{pointer_at} = getelementptr inbounds {{ ptr, i64 }}, ptr %{slot}, i32 0, i32 0\n"), ir);
     { crate::text::w(format_args!("  store ptr {}, ptr %{}\n", copied, pointer_at), ir); };
     let length_at = temps.next();
-    ir.push_str(&format!("  %{length_at} = getelementptr inbounds {{ ptr, i64 }}, ptr %{slot}, i32 0, i32 1\n"));
+    crate::text::w(format_args!("  %{length_at} = getelementptr inbounds {{ ptr, i64 }}, ptr %{slot}, i32 0, i32 1\n"), ir);
     { crate::text::w(format_args!("  store i64 {}, ptr %{}\n", len, length_at), ir); };
     let advanced = temps.next();
     { crate::text::w(format_args!("  %{} = add i64 {}, 1\n", advanced, count), ir); };
@@ -2911,7 +2911,7 @@ fn write_child_env(ir: &mut String, temps: &mut TempCounter, spec: &str, env_cou
     let key = temps.next();
     { crate::text::w(format_args!("  %{} = load ptr, ptr %{}\n", key, env_slot), ir); };
     let value_at = temps.next();
-    ir.push_str(&format!("  %{value_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{env_slot}, i32 0, i32 2\n"));
+    crate::text::w(format_args!("  %{value_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{env_slot}, i32 0, i32 2\n"), ir);
     let value = temps.next();
     { crate::text::w(format_args!("  %{} = load ptr, ptr %{}\n", value, value_at), ir); };
     let removal = temps.next();
@@ -2961,16 +2961,16 @@ fn push_command_removal(
     let slot = temps.next();
     { crate::text::w(format_args!("  %{} = getelementptr i8, ptr %{}, i64 {}\n", slot, record, SPEC_ENV), ir); };
     let key_at = temps.next();
-    ir.push_str(&format!("  %{key_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{slot}, i32 0, i32 0\n"));
+    crate::text::w(format_args!("  %{key_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{slot}, i32 0, i32 0\n"), ir);
     { crate::text::w(format_args!("  store ptr {}, ptr %{}\n", key, key_at), ir); };
     let key_len_at = temps.next();
-    ir.push_str(&format!("  %{key_len_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{slot}, i32 0, i32 1\n"));
+    crate::text::w(format_args!("  %{key_len_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{slot}, i32 0, i32 1\n"), ir);
     { crate::text::w(format_args!("  store i64 {}, ptr %{}\n", key_len, key_len_at), ir); };
     let value_at = temps.next();
-    ir.push_str(&format!("  %{value_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{slot}, i32 0, i32 2\n"));
+    crate::text::w(format_args!("  %{value_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{slot}, i32 0, i32 2\n"), ir);
     { crate::text::w(format_args!("  store ptr null, ptr %{}\n", value_at), ir); };
     let value_len_at = temps.next();
-    ir.push_str(&format!("  %{value_len_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{slot}, i32 0, i32 3\n"));
+    crate::text::w(format_args!("  %{value_len_at} = getelementptr inbounds {{ ptr, i64, ptr, i64 }}, ptr %{slot}, i32 0, i32 3\n"), ir);
     { crate::text::w(format_args!("  store i64 0, ptr %{}\n", value_len_at), ir); };
     let advanced = temps.next();
     { crate::text::w(format_args!("  %{} = add i64 {}, 1\n", advanced, count), ir); };
@@ -3080,7 +3080,7 @@ fn emit_command_status(
     let reported = temps.next();
     { crate::text::w(format_args!("  %{} = load i32, ptr %{}\n", reported, waited), ir); };
     let raw_at = temps.next();
-    ir.push_str(&format!("  %{raw_at} = getelementptr inbounds {{ i32 }}, ptr {status}, i32 0, i32 0\n"));
+    crate::text::w(format_args!("  %{raw_at} = getelementptr inbounds {{ i32 }}, ptr {status}, i32 0, i32 0\n"), ir);
     { crate::text::w(format_args!("  store i32 %{}, ptr %{}\n", reported, raw_at), ir); };
     // The vector `execvp` was handed is the parent's own block: the child's copy
     // went with the image it replaced, and this one is nobody's once the child is
@@ -3227,10 +3227,10 @@ fn emit_command_output(
     let err_buffer = PipeBuffer::start(ir, temps);
     let watching = temps.slot("[2 x { i32, i16, i16 }]");
     let out_watch = temps.next();
-    ir.push_str(&format!("  %{out_watch} = getelementptr inbounds [2 x {{ i32, i16, i16 }}], ptr %{watching}, i64 0, i64 0\n"));
+    crate::text::w(format_args!("  %{out_watch} = getelementptr inbounds [2 x {{ i32, i16, i16 }}], ptr %{watching}, i64 0, i64 0\n"), ir);
     store_pollfd(ir, temps, &format!("%{out_watch}"), &out_read);
     let err_watch = temps.next();
-    ir.push_str(&format!("  %{err_watch} = getelementptr inbounds [2 x {{ i32, i16, i16 }}], ptr %{watching}, i64 0, i64 1\n"));
+    crate::text::w(format_args!("  %{err_watch} = getelementptr inbounds [2 x {{ i32, i16, i16 }}], ptr %{watching}, i64 0, i64 1\n"), ir);
     store_pollfd(ir, temps, &format!("%{err_watch}"), &err_read);
 
     let (poll_head, out_ready, out_read_bb, out_done_bb, err_ready, err_read_bb, err_done_bb, swept, drained) = (
@@ -3256,7 +3256,7 @@ fn emit_command_output(
     for (watch, ready_bb, read_bb, done_bb, next_bb) in streams {
         { crate::text::w(format_args!("{}:\n", ready_bb), ir); };
         let revents_at = temps.next();
-        ir.push_str(&format!("  %{revents_at} = getelementptr inbounds {{ i32, i16, i16 }}, ptr %{watch}, i32 0, i32 2\n"));
+        crate::text::w(format_args!("  %{revents_at} = getelementptr inbounds {{ i32, i16, i16 }}, ptr %{watch}, i32 0, i32 2\n"), ir);
         let revents = temps.next();
         { crate::text::w(format_args!("  %{} = load i16, ptr %{}\n", revents, revents_at), ir); };
         let armed = temps.next();
@@ -3294,14 +3294,14 @@ fn emit_command_output(
     { crate::text::w(format_args!("  %{} = load i32, ptr %{}\n", reported, status), ir); };
     let exit_at = field_pointer(item, output_ty, 0, output, temps, ir)?;
     let raw_at = temps.next();
-    ir.push_str(&format!("  %{raw_at} = getelementptr inbounds {{ i32 }}, ptr {exit_at}, i32 0, i32 0\n"));
+    crate::text::w(format_args!("  %{raw_at} = getelementptr inbounds {{ i32 }}, ptr {exit_at}, i32 0, i32 0\n"), ir);
     { crate::text::w(format_args!("  store i32 %{}, ptr %{}\n", reported, raw_at), ir); };
     let out_field = field_pointer(item, output_ty, 1, output, temps, ir)?;
     let stdout = out_buffer.value(ir, temps);
-    ir.push_str(&format!("  store {{ ptr, i64, i64 }} {stdout}, ptr {out_field}\n"));
+    crate::text::w(format_args!("  store {{ ptr, i64, i64 }} {stdout}, ptr {out_field}\n"), ir);
     let err_field = field_pointer(item, output_ty, 2, output, temps, ir)?;
     let stderr = err_buffer.value(ir, temps);
-    ir.push_str(&format!("  store {{ ptr, i64, i64 }} {stderr}, ptr {err_field}\n"));
+    crate::text::w(format_args!("  store {{ ptr, i64, i64 }} {stderr}, ptr {err_field}\n"), ir);
     store_raw(item, dest, Ty::Int(IntTy::I64), "0", ir);
     { crate::text::w(format_args!("  br label %{}\n", end), ir); };
     { crate::text::w(format_args!("{}:\n", end), ir); };
@@ -3311,7 +3311,7 @@ fn emit_command_output(
 /// The descriptor a watch record is polling: `-1` once its stream ended.
 fn watched_descriptor(ir: &mut String, temps: &mut TempCounter, watch: &str) -> String {
     let at = temps.next();
-    ir.push_str(&format!("  %{at} = getelementptr inbounds {{ i32, i16, i16 }}, ptr {watch}, i32 0, i32 0\n"));
+    crate::text::w(format_args!("  %{at} = getelementptr inbounds {{ i32, i16, i16 }}, ptr {watch}, i32 0, i32 0\n"), ir);
     let descriptor = temps.next();
     { crate::text::w(format_args!("  %{} = load i32, ptr %{}\n", descriptor, at), ir); };
     format!("%{descriptor}")
@@ -3321,10 +3321,10 @@ fn watched_descriptor(ir: &mut String, temps: &mut TempCounter, watch: &str) -> 
 /// no state of its own.
 fn store_pollfd(ir: &mut String, temps: &mut TempCounter, at: &str, descriptor: &str) {
     let first = temps.next();
-    ir.push_str(&format!("  %{first} = insertvalue {{ i32, i16, i16 }} zeroinitializer, i32 {descriptor}, 0\n"));
+    crate::text::w(format_args!("  %{first} = insertvalue {{ i32, i16, i16 }} zeroinitializer, i32 {descriptor}, 0\n"), ir);
     let second = temps.next();
-    ir.push_str(&format!("  %{second} = insertvalue {{ i32, i16, i16 }} %{first}, i16 1, 1\n"));
-    ir.push_str(&format!("  store {{ i32, i16, i16 }} %{second}, ptr {at}\n"));
+    crate::text::w(format_args!("  %{second} = insertvalue {{ i32, i16, i16 }} %{first}, i16 1, 1\n"), ir);
+    crate::text::w(format_args!("  store {{ i32, i16, i16 }} %{second}, ptr {at}\n"), ir);
 }
 
 /// One end of a pipe, by its index in the `[2 x i32]` a `pipe` call filled.
@@ -3366,11 +3366,11 @@ impl PipeBuffer {
         let room = temps.next();
         { crate::text::w(format_args!("  %{} = load i64, ptr %{}\n", room, self.cap), ir); };
         let first = temps.next();
-        ir.push_str(&format!("  %{first} = insertvalue {{ ptr, i64, i64 }} zeroinitializer, ptr %{held}, 0\n"));
+        crate::text::w(format_args!("  %{first} = insertvalue {{ ptr, i64, i64 }} zeroinitializer, ptr %{held}, 0\n"), ir);
         let second = temps.next();
-        ir.push_str(&format!("  %{second} = insertvalue {{ ptr, i64, i64 }} %{first}, i64 %{length}, 1\n"));
+        crate::text::w(format_args!("  %{second} = insertvalue {{ ptr, i64, i64 }} %{first}, i64 %{length}, 1\n"), ir);
         let third = temps.next();
-        ir.push_str(&format!("  %{third} = insertvalue {{ ptr, i64, i64 }} %{second}, i64 %{room}, 2\n"));
+        crate::text::w(format_args!("  %{third} = insertvalue {{ ptr, i64, i64 }} %{second}, i64 %{room}, 2\n"), ir);
         format!("%{third}")
     }
 }
@@ -3411,7 +3411,7 @@ fn drain_pipe(ir: &mut String, temps: &mut TempCounter, buffer: &PipeBuffer, wat
     let free = temps.next();
     { crate::text::w(format_args!("  %{} = sub i64 %{}, %{}\n", free, room, length), ir); };
     let descriptor_at = temps.next();
-    ir.push_str(&format!("  %{descriptor_at} = getelementptr inbounds {{ i32, i16, i16 }}, ptr {watch}, i32 0, i32 0\n"));
+    crate::text::w(format_args!("  %{descriptor_at} = getelementptr inbounds {{ i32, i16, i16 }}, ptr {watch}, i32 0, i32 0\n"), ir);
     let descriptor = temps.next();
     { crate::text::w(format_args!("  %{} = load i32, ptr %{}\n", descriptor, descriptor_at), ir); };
     let got = temps.next();
@@ -3446,7 +3446,7 @@ fn exit_status_words(
     let ty = operand_ty(item, &args[0]).ok_or("an exit status with no type")?;
     let raw_at = field_pointer(item, ty, 0, &status, temps, ir)?;
     let raw_word = temps.next();
-    ir.push_str(&format!("  %{raw_word} = getelementptr inbounds {{ i32 }}, ptr {raw_at}, i32 0, i32 0\n"));
+    crate::text::w(format_args!("  %{raw_word} = getelementptr inbounds {{ i32 }}, ptr {raw_at}, i32 0, i32 0\n"), ir);
     let raw = temps.next();
     { crate::text::w(format_args!("  %{} = load i32, ptr %{}\n", raw, raw_word), ir); };
     let signal = temps.next();

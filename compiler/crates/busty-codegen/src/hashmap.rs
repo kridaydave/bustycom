@@ -360,8 +360,8 @@ pub fn emit(
             match intrinsic {
                 Intrinsic::MapKeyAt if key == Ty::Str => {
                     let pair = temps.next();
-                    ir.push_str(&format!("  %{pair} = load {{ ptr, i64 }}, ptr %{address}\n"));
-                    ir.push_str(&format!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0));
+                    crate::text::w(format_args!("  %{pair} = load {{ ptr, i64 }}, ptr %{address}\n"), ir);
+                    crate::text::w(format_args!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0), ir);
                 }
                 _ => {
                     { crate::text::w(format_args!("  store ptr %{}, ptr %l{}\n", address, dest.0), ir); };

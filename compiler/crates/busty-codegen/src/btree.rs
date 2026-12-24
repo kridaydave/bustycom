@@ -414,12 +414,12 @@ pub fn emit(
                         at
                     };
                     let loaded = temps.next();
-                    ir.push_str(&format!("  %{loaded} = load {{ ptr, i64 }}, ptr %{base}\n"));
+                    crate::text::w(format_args!("  %{loaded} = load {{ ptr, i64 }}, ptr %{base}\n"), ir);
                     store_result(ir, "{ ptr, i64 }", &format!("%{loaded}"));
                 }
                 Ty::String => {
                     let loaded = temps.next();
-                    ir.push_str(&format!("  %{loaded} = load {{ ptr, i64, i64 }}, ptr %{at}\n"));
+                    crate::text::w(format_args!("  %{loaded} = load {{ ptr, i64, i64 }}, ptr %{at}\n"), ir);
                     store_result(ir, "{ ptr, i64, i64 }", &format!("%{loaded}"));
                 }
                 _ => {
@@ -452,16 +452,16 @@ pub fn emit(
             match dest_ty {
                 Ty::String => {
                     let raw = temps.next();
-                    ir.push_str(&format!("  %{raw} = load {{ ptr, i64 }}, ptr %{slot}\n"));
+                    crate::text::w(format_args!("  %{raw} = load {{ ptr, i64 }}, ptr %{slot}\n"), ir);
                     let pointer = temps.next();
-                    ir.push_str(&format!("  %{pointer} = extractvalue {{ ptr, i64 }} %{raw}, 0\n"));
+                    crate::text::w(format_args!("  %{pointer} = extractvalue {{ ptr, i64 }} %{raw}, 0\n"), ir);
                     let length = temps.next();
-                    ir.push_str(&format!("  %{length} = extractvalue {{ ptr, i64 }} %{raw}, 1\n"));
+                    crate::text::w(format_args!("  %{length} = extractvalue {{ ptr, i64 }} %{raw}, 1\n"), ir);
                     let mut value = format!("undef");
                     for (at, word) in [pointer, length.clone(), length].into_iter().enumerate() {
                         let spelled = if at == 0 { "ptr" } else { "i64" };
                         let next = temps.next();
-                        ir.push_str(&format!("  %{next} = insertvalue {{ ptr, i64, i64 }} {value}, {spelled} %{word}, {at}\n"));
+                        crate::text::w(format_args!("  %{next} = insertvalue {{ ptr, i64, i64 }} {value}, {spelled} %{word}, {at}\n"), ir);
                         value = format!("%{next}");
                     }
                     store_result(ir, "{ ptr, i64, i64 }", &value);
