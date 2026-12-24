@@ -2478,7 +2478,12 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// `borrow` and `read` use, so a body that matches on an enum it was handed — or a
 /// field holding one — crosses with the switch on the tag local. A `BUSTYBODY10`
 /// file has no such record and reads unchanged.
-pub const BODY_MAGIC: &str = "BUSTYBODY11";
+///
+/// `BUSTYBODY12` adds one record, `assoccall`: a call to an **associated function**
+/// of a type (`TokenStream::new()`), which has no receiver local and is named on
+/// its type, its type arguments and its arguments. A `BUSTYBODY11` file has no such
+/// record and reads unchanged.
+pub const BODY_MAGIC: &str = "BUSTYBODY12";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -2506,8 +2511,9 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 10] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 11] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY11", BodyVersion::Reads),
     ("BUSTYBODY10", BodyVersion::Reads),
     ("BUSTYBODY9", BodyVersion::Reads),
     ("BUSTYBODY8", BodyVersion::Reads),
@@ -2693,6 +2699,10 @@ pub enum BodyOp {
     ///
     /// `type_args` are the method's own arguments, observed as a `call`'s are.
     MethodCall { to: u32, self_local: u32, self_ty: MetaTy, method: String, type_args: Vec<MetaTy>, autoref: Option<bool>, args: Vec<MetaOperand> },
+    /// `to = <self_ty>::<method>(<args…>)`: a call to an **associated function**
+    /// of a type — `TokenStream::new()` — which has no receiver to read and is
+    /// named on its type alone. `type_args` are the function's own arguments.
+    AssocCall { to: u32, self_ty: MetaTy, method: String, type_args: Vec<MetaTy>, args: Vec<MetaOperand> },
     /// `to = <constant>`: a value a statement spells without a local — `let x = 5;`
     /// — or the value a **return** carries, which is what `return 7` is. It is the
     /// same operand an operator's constant side uses, so it keeps its type.
@@ -3061,6 +3071,26 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&listed.join(","));
                     out.push('\n');
                 }
+                BodyOp::AssocCall { to, self_ty, method, type_args, args } => {
+                    out.push_str("assoccall\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&self_ty.encode());
+                    out.push('\t');
+                    out.push_str(method);
+                    out.push('\t');
+                    match type_args.is_empty() {
+                        true => out.push('-'),
+                        false => {
+                            let typed: Vec<String> = type_args.iter().map(MetaTy::encode).collect();
+                            out.push_str(&typed.join(","));
+                        }
+                    }
+                    out.push('\t');
+                    let listed: Vec<String> = args.iter().map(MetaOperand::encode).collect();
+                    out.push_str(&listed.join(","));
+                    out.push('\n');
+                }
                 BodyOp::Unit { to } => {
                     out.push_str("unit\t");
                     out.push_str(&to.to_string());
@@ -3205,6 +3235,7 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::Panic { .. }
                 | BodyOp::Closure { .. }
                 | BodyOp::ClosureCall { .. }
+                | BodyOp::AssocCall { .. }
                 | BodyOp::OptionSome { .. }
                 | BodyOp::OptionNone { .. }
                 | BodyOp::OptionTag { .. }
@@ -3252,6 +3283,7 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::Panic { .. }
         | BodyOp::Closure { .. }
         | BodyOp::ClosureCall { .. }
+        | BodyOp::AssocCall { .. }
         | BodyOp::OptionSome { .. }
         | BodyOp::OptionNone { .. }
         | BodyOp::OptionTag { .. }
@@ -3304,6 +3336,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::Panic { .. }
                 | BodyOp::Closure { .. }
                 | BodyOp::ClosureCall { .. }
+                | BodyOp::AssocCall { .. }
                 | BodyOp::OptionSome { .. }
                 | BodyOp::OptionNone { .. }
                 | BodyOp::OptionTag { .. }
@@ -3681,6 +3714,35 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::MethodCall { to, self_local, self_ty, method, type_args, autoref, args });
             }
+            Some("assoccall") => {
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let self_ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let method = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
+                let mut type_args = Vec::new();
+                match parts.next().unwrap_or("-") {
+                    "-" => {}
+                    field => {
+                        for text in field.split(',') {
+                            if text.is_empty() {
+                                continue;
+                            }
+                            type_args.push(MetaTy::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
+                        }
+                    }
+                }
+                let mut args = Vec::new();
+                for text in parts.next().unwrap_or("").split(',') {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    args.push(MetaOperand::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
+                }
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::AssocCall { to, self_ty, method, type_args, args });
+            }
             Some("const") => {
                 let to = parts
                     .next()
@@ -3889,10 +3951,11 @@ mod tests {
     /// a `copy` would compile a call to a local.
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
-        let mut bytes = write_bodies(&BodyFile::default());
-        assert_eq!(&bytes[..12], b"BUSTYBODY11\n");
-        bytes[11] = b'1';
-        assert!(read_bodies(&bytes).is_err());
+        let bytes = write_bodies(&BodyFile::default());
+        assert!(bytes.starts_with(b"BUSTYBODY12\n"));
+        let mut old = b"BUSTYBODY1\n".to_vec();
+        old.extend_from_slice(&bytes[12..]);
+        assert!(read_bodies(&old).is_err());
     }
 
     /// A body with a branch is blocks, a switch and a jump, and it round-trips as
@@ -4265,11 +4328,43 @@ mod tests {
         assert_eq!(read.body("f"), Some(&body));
     }
 
+    /// `BUSTYBODY12` **adds** the `assoccall` record and spells no existing record
+    /// differently, so a `BUSTYBODY11` file still reads, and the new record
+    /// round-trips with its type, name, type arguments and arguments.
+    #[test]
+    fn an_eleven_file_still_reads() {
+        let text = "BUSTYBODY11\nbody\tf\t2\tu64\nlocal\tparam:0\nlocal\tu64\nblock\t0\ncopy\t1\t0\nreturn\tcopy\t1\n";
+        let file = read_bodies(text.as_bytes()).expect("the previous version's records are this version's");
+        assert_eq!(file.body("f").expect("the body reads").blocks.len(), 1);
+        let body = CarriedBody {
+            path: "f".to_owned(),
+            params: 1,
+            ret: MetaTy::Adt("Tag".to_owned()),
+            locals: vec![MetaTy::Param(0), MetaTy::Adt("Tag".to_owned())],
+            blocks: vec![CarriedBlock {
+                ops: vec![BodyOp::AssocCall {
+                    to: 1,
+                    self_ty: MetaTy::Adt("Tag".to_owned()),
+                    method: "new".to_owned(),
+                    type_args: Vec::new(),
+                    args: vec![MetaOperand::Local(0)],
+                }],
+                term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 1 })),
+            }],
+            releases: Vec::new(),
+            closures: Vec::new(),
+        };
+        let bytes = write_bodies(&BodyFile { bodies: vec![body.clone()], withheld: Vec::new() });
+        let text = String::from_utf8(bytes.clone()).expect("text");
+        assert!(text.contains("assoccall\t1\tTag\tnew\t-\tl0\n"), "the record names its type, name and arguments: {text}");
+        assert_eq!(read_bodies(&bytes).expect("round trip").bodies, vec![body]);
+    }
+
     /// A magic with no row at all is the one answer left: `Corrupt`, because this
     /// reader has nothing to say about it.
     #[test]
     fn a_magic_the_table_does_not_name_is_corrupt() {
-        let text = "BUSTYBODY12\nbody\tf\t2\tu64\n";
+        let text = "BUSTYBODY13\nbody\tf\t2\tu64\n";
         assert!(matches!(read_bodies(text.as_bytes()), Err(MetaError::Corrupt)));
     }
 

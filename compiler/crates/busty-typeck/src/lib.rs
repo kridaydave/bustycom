@@ -10020,7 +10020,20 @@ impl<'a> Checker<'a> {
     /// Every answer this build can still change is unified here; a concrete
     /// disagreement stays broken and is reported as the mismatch it is.
     fn first_broken_assoc(&mut self, params: &[busty_resolve::GenericParam], args: &[Ty]) -> Option<(Ty, DefId, String, Ty, Option<Ty>)> {
-        let broken = self.res.broken_assoc_bounds(self.store, params, args);
+        self.first_broken_assoc_from(params, args, 0)
+    }
+
+    /// [`Self::first_broken_assoc`] for parameters that start at `offset` in
+    /// `args`: a method's own parameters follow its impl's, and a binding
+    /// `Item = T` names the impl's parameter, which the substitution reads from
+    /// the whole list.
+    fn first_broken_assoc_from(
+        &mut self,
+        params: &[busty_resolve::GenericParam],
+        args: &[Ty],
+        offset: usize,
+    ) -> Option<(Ty, DefId, String, Ty, Option<Ty>)> {
+        let broken = self.res.broken_assoc_bounds_from(self.store, params, args, offset);
         let mut broken = broken.into_iter();
         broken.find(|(_, _, _, want, found)| !found.is_some_and(|found| self.unify(*want, found).is_some()))
     }
@@ -18584,8 +18597,8 @@ self.is_place(base)
     /// impl's binding for the settled argument is what the pinned parameter
     /// stands for. Shared by free-function binding and method own-bounds,
     /// which judge the same shape over different instantiations.
-    fn settle_assoc_params(&mut self, params: &[busty_resolve::GenericParam], inst: &[Ty]) {
-        for (param, arg) in params.iter().zip(inst.iter().copied()) {
+    fn settle_assoc_params(&mut self, params: &[busty_resolve::GenericParam], inst: &[Ty], offset: usize) {
+        for (param, arg) in params.iter().zip(inst.get(offset..).unwrap_or(&[]).iter().copied()) {
             let arg = self.settled(arg);
             for binding in &param.assoc {
                 let target = match binding.ty {
@@ -18629,7 +18642,7 @@ self.is_place(base)
             let params = self.res.params(def).to_vec();
             let inst = settled.2.clone();
             self.pin_open_from_bound(def, &inst);
-            self.settle_assoc_params(&params, &inst);
+            self.settle_assoc_params(&params, &inst, 0);
             let settled_inst: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
             let shape = self.shape_of_sig(&settled.0, &settled_inst);
             if self.refuse_zero_sized_argument(&shape, span) {
@@ -22942,7 +22955,7 @@ self.is_place(base)
         // on `E0282` and reported `T`'s bound against the `i32` fallback.
         {
             let params = method.impl_params().to_vec();
-            self.settle_assoc_params(&params, &inst);
+            self.settle_assoc_params(&params, &inst, 0);
         }
         self.check_own_bounds(&method, &inst, span)?;
         // The answer is read from the signature again once the arguments have
@@ -24212,11 +24225,12 @@ self.is_place(base)
             return Ok(());
         }
         let Some(start) = inst.len().checked_sub(method.own_params().len()) else { return Ok(()) };
-        self.settle_assoc_params(&method.own_params(), &inst[start..]);
+        self.settle_assoc_params(&method.own_params(), inst, start);
         let settled: Vec<Ty> = inst[start..].iter().map(|ty| self.settled(*ty)).collect();
+        let all: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
         // The method's own bindings are checked over its own parameters, which is
         // where a `where I: IntoIterator<Item = …>` on the method lands.
-        let own_broken = self.first_broken_assoc(&method.own_params(), &settled);
+        let own_broken = self.first_broken_assoc_from(&method.own_params(), &all, start);
         if let Some((arg, trait_def, name, want, found)) = own_broken {
             self.res.reported_assoc = Some((arg, trait_def, name.clone()));
             let (code, message) = self.assoc_bound_error(arg, trait_def, &name, want, found);
@@ -49048,6 +49062,58 @@ self.is_place(base)
                     })),
                 };
                 Some(self.check_expr(&block, Some(Ty::Bool)))
+            }
+            // `map.clone_from(&other)`: the destination's entries go back through
+            // `clear`, then the source is walked and each member cloned into the
+            // table — the source is only ever borrowed, so it survives intact.
+            "clone_from" => {
+                if !arity(1, self) {
+                    return Some(Err(()));
+                }
+                let key_name = "<the key this clone copies>";
+                let value_name = "<the value this clone copies>";
+                let at = |name: &str| ExprTree {
+                    span,
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+                };
+                let called = |on: ExprTree, name: &str, args: Vec<ExprTree>| ExprTree {
+                    span,
+                    kind: ExprKind::MethodCall(Box::new(MethodCallExpr { receiver: Box::new(on), name: name.to_owned(), name_span: span, type_args: Vec::new(), args })),
+                };
+                let key_clone = if self.representative(key) == Ty::String {
+                    called(at(key_name), "to_string", Vec::new())
+                } else {
+                    called(at(key_name), "clone", Vec::new())
+                };
+                let value_clone = called(at(value_name), "clone", Vec::new());
+                let insert = called(receiver.clone(), "insert", vec![key_clone, value_clone]);
+                let walk = ExprTree {
+                    span,
+                    kind: ExprKind::For(Box::new(ForExpr {
+                        label: None,
+                        head: PatTree::Tuple {
+                            span,
+                            elems: vec![
+                                PatTree::Binding { name: key_name.to_owned(), mutable: false, by_ref: None, span },
+                                PatTree::Binding { name: value_name.to_owned(), mutable: false, by_ref: None, span },
+                            ],
+                        },
+                        iter: Box::new(args[0].clone()),
+                        body: BodyTree { stmts: vec![StmtTree { span, form: StmtForm::Expr(insert) }], tail: None },
+                    })),
+                };
+                let clear = called(receiver.clone(), "clear", Vec::new());
+                let block = ExprTree {
+                    span,
+                    kind: ExprKind::Block(Box::new(BodyTree {
+                        stmts: vec![
+                            StmtTree { span, form: StmtForm::Expr(clear) },
+                            StmtTree { span, form: StmtForm::Expr(walk) },
+                        ],
+                        tail: None,
+                    })),
+                };
+                Some(self.check_expr(&block, Some(Ty::Unit)))
             }
             // `map.append(&mut other)`: every entry of `other` moves into the
             // table and `other` is left empty. The borrow is the signature's, so
