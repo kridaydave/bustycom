@@ -327,6 +327,13 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             }
             return Ok(Some(busty_meta::BodyOp::Move { to: ctx.at(to.0)?, from: ctx.at(from.local.0)? }));
         }
+        Statement::Push { base, value } => {
+            if !base.projections.is_empty() {
+                return Err("a push into a vector behind a projection".to_owned());
+            }
+            let value = carried_operand(value, ctx)?;
+            return Ok(Some(busty_meta::BodyOp::Push { base: ctx.at(base.local.0)?, value }));
+        }
         other => return Err(format!("a statement of shape {} (only a whole-local assignment is carried)", statement_kind(other))),
     };
     match rvalue {
@@ -335,6 +342,12 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
         // *instance* a generic call names is a symbol only the dependent's own
         // compilation could produce. Both are refused by name so the reason is the
         // callee and not the call.
+        Rvalue::VecNew { elem } => {
+            let Some(spelled) = ctx.spell(elem.ty(ctx.store)) else {
+                return Err(format!("a vector of `{}`, a type this image cannot spell", elem.ty(ctx.store).name()));
+            };
+            Ok(Some(busty_meta::BodyOp::VecNew { to: ctx.at(to.0)?, elem: spelled }))
+        }
         Rvalue::Call { callee: Callee::Func(def), args } => {
             // A call whose callee declares type parameters of its own is checked
             // here at an *instantiation* of the callee, and the type arguments that
@@ -352,6 +365,40 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             // resolves the same kind and never re-runs the precedence rule that put
             // an inherent method ahead of a trait's.
             if let Some(row) = ctx.res.method_by_def(template) {
+                if row.receiver.is_none() && row.trait_def.is_some() {
+                    let Some(trait_def) = row.trait_def else { unreachable!() };
+                    let Some(trait_path) = ctx
+                        .res
+                        .published_traits
+                        .get(&trait_def)
+                        .cloned()
+                        .or_else(|| ctx.res.publishable_path(ctx.store, trait_def))
+                    else {
+                        return Err("a call through a trait this image has no path for".to_owned());
+                    };
+                    let Some(self_ty) = ctx.spell(row.self_ty) else {
+                        return Err(format!("a call to a method of `{}`, a type this image cannot spell", row.self_ty.name()));
+                    };
+                    let mut type_args = Vec::with_capacity(typed.len());
+                    for ty in typed {
+                        let Some(spelled) = ctx.spell(*ty) else {
+                            return Err(format!("a method's type argument `{}` that the image cannot spell", ty.name()));
+                        };
+                        type_args.push(spelled);
+                    }
+                    let mut carried = Vec::with_capacity(args.len());
+                    for arg in args {
+                        carried.push(carried_operand(arg, ctx)?);
+                    }
+                    return Ok(Some(busty_meta::BodyOp::TraitAssocCall {
+                        to: ctx.at(to.0)?,
+                        trait_path,
+                        method: row.name.clone(),
+                        self_ty,
+                        type_args,
+                        args: carried,
+                    }));
+                }
                 let Some(self_ty) = ctx.spell(row.self_ty) else {
                     return Err(format!("a call to a method of `{}`, a type this image cannot spell", row.self_ty.name()));
                 };
@@ -1296,6 +1343,70 @@ fn instantiate_body(
                     Rvalue::Call { callee: busty_mir::Callee::Func(callee), args: operands },
                 ));
             }
+            busty_resolve::ImportedOp::TraitAssocCall { to, trait_def, method, self_ty, type_args, args: written } => {
+                let Some(self_ty) = subst_with_closures(res, store, *self_ty, args_types, closure_map) else {
+                    return Err(format!("a call's dispatch type `{}` does not settle at this instantiation", self_ty.name()));
+                };
+                let (callee, inst) = match res.impl_method_in(store, self_ty, *trait_def, method) {
+                    Some(found) => found,
+                    None => return Err(absent_call_reason(res, store, self_ty, *trait_def, method)),
+                };
+                if !inst.is_empty() {
+                    return Err(format!("`{method}` is an impl method that declares parameters of its own, which this format does not carry"));
+                }
+                let callee = match type_args.is_empty() {
+                    true => callee,
+                    false => {
+                        let mut concrete = Vec::with_capacity(type_args.len());
+                        for ty in type_args {
+                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                                return Err(format!(
+                                    "a bound call's type argument `{}` does not settle at this instantiation",
+                                    ty.name()
+                                ));
+                            };
+                            concrete.push(ty);
+                        }
+                        res.instantiate(store, callee, &concrete).ok_or_else(|| {
+                            format!("a call to `{method}` cannot be instantiated at this instantiation")
+                        })?
+                    }
+                };
+                let mut operands = Vec::with_capacity(written.len());
+                for arg in written {
+                    operands.push(match arg {
+                        busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                        busty_resolve::ImportedOperand::Int { value, ty } => {
+                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                                return Err(format!("an argument's type `{}` does not settle at this instantiation", ty.name()));
+                            };
+                            Operand::Int(*value, ty)
+                        }
+                    });
+                }
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::Call { callee: busty_mir::Callee::Func(callee), args: operands }));
+            }
+            busty_resolve::ImportedOp::VecNew { to, elem } => {
+                let Some(ty) = subst_with_closures(res, store, *elem, args_types, closure_map) else {
+                    return Err(format!("a vector's element `{}` does not settle at this instantiation", elem.name()));
+                };
+                let Some(elem_ty) = busty_store::ElemTy::of(store, ty) else {
+                    return Err(format!("a vector of `{}` has no element shape", ty.name()));
+                };
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::VecNew { elem: elem_ty }));
+            }
+            busty_resolve::ImportedOp::Push { base, value } => {
+                let value = match value {
+                    busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                    busty_resolve::ImportedOperand::Int { value, ty } => {
+                        let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                            return Err(format!("an argument's type `{}` does not settle at this instantiation", ty.name()));
+                        };
+                        Operand::Int(*value, ty)
+                    }
+                };
+                block.statements.push(Statement::Push { base: busty_mir::Place { local: Local(*base), projections: Vec::new() }, value });
+            }
             busty_resolve::ImportedOp::MethodCall { to, self_local, self_ty, method, type_args, autoref, args } => {
                 let Some(dispatch) = subst_with_closures(res, store, *self_ty, args_types, closure_map) else {
                     return Err(format!("a method's type `{}` does not settle at this instantiation", self_ty.name()));
@@ -1677,6 +1788,20 @@ fn held_after(imported: &ImportedBody, at: usize, entering: &[bool]) -> Vec<bool
                     if let busty_resolve::ImportedOperand::Local(local) = arg {
                         give(&mut held, *local);
                     }
+                }
+            }
+            busty_resolve::ImportedOp::TraitAssocCall { to, args, .. } => {
+                took(&mut held, *to);
+                for arg in args {
+                    if let busty_resolve::ImportedOperand::Local(local) = arg {
+                        give(&mut held, *local);
+                    }
+                }
+            }
+            busty_resolve::ImportedOp::VecNew { to, .. } => took(&mut held, *to),
+            busty_resolve::ImportedOp::Push { value, .. } => {
+                if let busty_resolve::ImportedOperand::Local(local) = value {
+                    give(&mut held, *local);
                 }
             }
             // A bound call's arguments are bare locals, and its receiver is the local

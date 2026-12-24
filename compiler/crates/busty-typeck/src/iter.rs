@@ -3319,6 +3319,7 @@ match name.as_str() {
         let item = chain.elem();
         let mut block = chain.prelude.clone();
         let prepared = self.prepare(&chain, &mut block, span);
+        let mut from_iter_target: Option<(Ty, busty_resolve::Method, Vec<Ty>)> = None;
         let (terminal, ty) = match ask {
             Ask::Collect => {
                 // A chain hands the addresses of the slots its source holds, and a
@@ -3480,6 +3481,11 @@ match name.as_str() {
                     self.run(Input::Source(chain.source), &prepared, &elems, item, &terminal, span, &mut block)?;
                     return self.finish_chain(block, &terminal, Ty::String, span);
                 }
+                if let Some(want) = expected.map(|ty| self.representative(ty)) {
+                    if !matches!(want, Ty::Vec { .. } | Ty::String) {
+                        from_iter_target = self.collect_from_iter(want, item, span);
+                    }
+                }
                 let out = self.mint(Ty::Vec { elem: item }, true, span);
                 block.push(TStmt::Let { local: out, init: Some(vec_new(item, span)) });
                 // The block's tail is this local, so its buffer leaves the block with
@@ -3606,7 +3612,33 @@ match name.as_str() {
             let lift = TBlock { stmts: vec![assign(*r, lifted, span)], tail: None, ty: Ty::Unit, diverges: false };
             block.push(if_stmt(read(*seen, Ty::Bool, span), lift, false, span));
         }
-        self.finish_chain(block, &terminal, ty, span)
+        let collected = self.finish_chain(block, &terminal, ty, span)?;
+        if let Some((target, method, inst)) = from_iter_target {
+            let sig = self.shape_of_sig(&method.sig, &inst);
+            let Some(param) = sig.params.first().copied() else { return Err(()) };
+            let arg_ty = self.representative(collected.ty);
+            let arg = self.coerce(span, param, collected)?;
+            if self.unify(param, arg_ty).is_none() {
+                refusal(self.diags, span, "a `collect` whose collection `FromIterator` does not accept this iterator's items");
+                return Err(());
+            }
+            let inst: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+            return Ok(TExpr { ty: target, span, kind: TExprKind::Call { callee: method.def, inst, args: vec![arg] } });
+        }
+        Ok(collected)
+    }
+
+    fn collect_from_iter(&mut self, target: Ty, item: ElemTy, span: Span) -> Option<(Ty, busty_resolve::Method, Vec<Ty>)> {
+        if matches!(target, Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)) || !self.res.is_closed(target) {
+            return None;
+        }
+        let trait_def = self.res.prelude_trait_def(&mut *self.store, "FromIterator")?;
+        let item_ty = item.ty(self.store);
+        if !self.res.implements_args(self.store, target, trait_def, &[item_ty], &[], &[]) {
+            return None;
+        }
+        let (method, inst) = self.conversion_method(target, trait_def, &[item_ty], "from_iter", span)?;
+        Some((target, method, inst))
     }
 
     /// The block a chain became, with the consumer's answer read out of the loop's

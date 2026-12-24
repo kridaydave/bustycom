@@ -61,6 +61,12 @@
    "repay": "none claimed; the next landing on this ladder absorbs the draw"
   },
   {
+   "bytes": 9216,
+   "reason": "the collect-into-FromIterator carrying shape: measured +12,304 B (+11,728 .text, +576 .rodata) by the memory lane on the merged tree against its base, and +11,088 B in the local paired reading against origin/master 215da4daf (10,640 .text, 448 .rodata), against the 4,096 B a landing gets. The spend is one mechanism with three sides a carried `.collect()` needs at once: the FromIterator target selection and lowered `from_iter` call in typeck, and the three additive records (`assoccall`, `vecnew`, `push`) the carried body is written in and instantiated from (BUSTYBODY13; a BUSTYBODY12 file still reads). Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+   "ref": "carry/collect-from-iterator",
+   "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
+  },
+  {
    "ref": "typeck/btree-entry-api",
    "bytes": 4096,
    "reason": "the BTreeMap entry API: measured +8,000 B paired against the base built from master 3a59002d3 on one host (+7,296 .text, +704 .rodata; +8,096 against 215da4daf before the merge), against the 4,096 B a landing gets. One mechanism with four faces serde_json's Map::entry needs: `entry` with lazy `or_insert_with`, `OccupiedEntry::get/get_mut/into_mut` with a consuming key release, the probe and slot emitters, and a runtime abort for a slot whose key the table lost. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
