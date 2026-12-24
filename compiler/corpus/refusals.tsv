@@ -290,3 +290,4 @@ closure_mut_capture_clone.rs	E0277	&mut i64: Clone
 closure_mut_capture_copy.rs	E0277	&mut i64: Copy
 path_call_receiver_not_a_reference.rs	E0308	mismatched types
 unsized_call_type_argument.rs	E0277	the size for values of type `[u8]` cannot be known at compilation time
+asref_written_argument_no_impl.rs	E0277	the trait bound `S: AsRef<[u8]>` is not satisfied
