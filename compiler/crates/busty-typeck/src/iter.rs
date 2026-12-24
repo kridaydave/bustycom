@@ -974,13 +974,21 @@ impl<'a> Checker<'a> {
                 // one the source's declaration writes, which is the only place it
                 // exists — no impl names it for a type this build has not settled.
                 Ty::Assoc(id) => {
-                    // A stateful consumer on a binding is the declaration's own
-                    // `next(&mut self)`: the walk below materialises a copy, and
-                    // stepping a copy never advances the binding. The ordinary
-                    // lookup answers it as the bound call it is.
-                    if matches!(name, "next" | "next_back" | "nth" | "nth_back" | "last" | "count")
-                        && matches!(receiver.kind, TExprKind::Local(_) | TExprKind::Read { .. })
-                    {
+                    // A stateful consumer on the binding a `for` loop's head made is
+                    // the declaration's own `next(&mut self)`: the walk below
+                    // materialises a copy, and stepping a copy never advances the
+                    // binding. The ordinary lookup answers it as the bound call it
+                    // is. Only the loop's own synthetic binding is taken here — a
+                    // written `it.next()` keeps the walk it had.
+                    let loop_local = match &receiver.kind {
+                        TExprKind::Local(local) => Some(*local),
+                        TExprKind::Read { place } if place.projections.is_empty() => Some(place.local),
+                        _ => None,
+                    };
+                    let loop_iterator = loop_local.is_some_and(|local| {
+                        self.locals.get(local as usize).is_some_and(|decl| decl.name == "<the iterator of this for loop>")
+                    });
+                    if loop_iterator && matches!(name, "next" | "next_back" | "nth" | "nth_back" | "last" | "count") {
                         return Ok(None);
                     }
                     let Some(row) = self.res.projection_row(id) else { return Ok(None) };

@@ -783,9 +783,10 @@ pub fn encode_body<'a>(
     store: &Store,
     res: &busty_resolve::Resolution,
     closure_mir: &dyn Fn(u32) -> Option<&'a busty_mir::MirBody>,
+    assoc_locals: &[bool],
 ) -> Result<CarriedBody, String> {
     let mut next_closure = 0u32;
-    encode_body_at(mir, path, name, type_name, store, res, closure_mir, &mut next_closure, false)
+    encode_body_at(mir, path, name, type_name, store, res, closure_mir, &mut next_closure, false, assoc_locals)
 }
 
 /// One body or one closure's own body, with the flat closure numbering it hands
@@ -801,6 +802,7 @@ fn encode_body_at<'a>(
     closure_mir: &dyn Fn(u32) -> Option<&'a busty_mir::MirBody>,
     next_closure: &mut u32,
     nested: bool,
+    assoc_locals: &[bool],
 ) -> Result<CarriedBody, String> {
     if mir.params == 0 && !nested {
         return Err("a body with no parameters, which is a concrete function this build emits as an object".to_owned());
@@ -865,7 +867,7 @@ fn encode_body_at<'a>(
         let Some(mir) = closure_mir(*id) else {
             return Err("a closure whose shim body this crate does not hold".to_owned());
         };
-        let body = encode_body_at(mir, &format!("{path}#closure{at}"), name, type_name, store, res, closure_mir, next_closure, true)?;
+        let body = encode_body_at(mir, &format!("{path}#closure{at}"), name, type_name, store, res, closure_mir, next_closure, true, &[])?;
         closures.push(busty_meta::CarriedClosure { kind: kind.to_owned(), body });
     }
     let ctx = Encoding { folded: &folded, remap: &remap, name, type_name, store, res, closures: &closure_index, local_tys: &mir.locals };
@@ -874,7 +876,8 @@ fn encode_body_at<'a>(
         if remap[at].is_none() {
             continue;
         }
-        let Some(spelled) = ctx.spell(*ty) else {
+        let assoc_allowed = !matches!(ty, Ty::Assoc(_)) || assoc_locals.get(at).copied().unwrap_or(false);
+        let Some(spelled) = ctx.spell(*ty).filter(|_| assoc_allowed) else {
             return Err(format!(
                 "a local whose type the image cannot spell (`{}`: a tuple, a `Box`, an associated type, a reference to a parameter or a type only the library can name)",
                 ty.name()

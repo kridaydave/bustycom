@@ -14,8 +14,8 @@
  "text": 4508581,
  "waivers": [
   {
-   "bytes": 10736,
-   "reason": "capability landing naming its draw: BUSTYBODY10 adds a `for` loop over a type parameter. Measured +14,832 B (+14,256 .text, +576 .rodata) against a base built from origin/master da5d66b2b at matched path length: the option records (Some/None/tag/payload), the `inert` move cut, the `assoc:` projection token, the bound `next` lowering (its receiver borrowed, not copied, and its `Option<Self::Item>` return settled), and the drop of an associated-type local. The same patch pushes `proc_macro2` past the for-loop wall: `{imp}::TokenStream::extend` now stops at the next shape (`discriminant`), and `fallback::TokenStream::extend` at its own. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+   "bytes": 11360,
+   "reason": "capability landing naming its draw: BUSTYBODY10 adds a `for` loop over a type parameter. Measured +15,456 B (+14,880 .text, +576 .rodata) against a base built from origin/master da5d66b2b at matched path length: the option records (Some/None/tag/payload), the `inert` move cut, the `assoc:` projection token, the bound `next` lowering (its receiver borrowed, not copied, and its `Option<Self::Item>` return settled), and the drop of an associated-type local. The same patch pushes `proc_macro2` past the for-loop wall: `{imp}::TokenStream::extend` now stops at the next shape (`discriminant`), and `fallback::TokenStream::extend` at its own. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
    "ref": "carry-for-loop",
    "repay": "none claimed; the next landing on this ladder absorbs the draw"
   },

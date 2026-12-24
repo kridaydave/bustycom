@@ -22996,14 +22996,25 @@ self.is_place(base)
                 return Err(());
             }
         };
-        // `Iterator::next` answers `Option<Self::Item>`, and a projection payload
-        // is no type a local can be spelled as: read `Item` from the declaration's
-        // bound and settle the option here.
+        // `Iterator::next` answers `Option<Self::Item>`: for the iterator a `for`
+        // loop's head made, read `Item` from the declaration's bound and settle the
+        // option here. A written `it.next()` keeps the walk it had.
+        let loop_iterator = match &receiver.kind {
+            TExprKind::Local(local) => *local,
+            TExprKind::Read { place } if place.projections.is_empty() => place.local,
+            _ => u32::MAX,
+        };
+        let loop_iterator = self
+            .locals
+            .get(loop_iterator as usize)
+            .is_some_and(|decl| decl.name == "<the iterator of this for loop>");
         let mut ret = method.ret;
-        if let Ty::Option { elem: busty_store::ElemTy::Assoc(inner) } = ret {
-            let projected = self.projection(Ty::Assoc(inner));
-            if let Some(elem) = busty_store::ElemTy::of(self.store, projected) {
-                ret = Ty::Option { elem };
+        if loop_iterator {
+            if let Ty::Option { elem: busty_store::ElemTy::Assoc(inner) } = ret {
+                let projected = self.projection(Ty::Assoc(inner));
+                if let Some(elem) = busty_store::ElemTy::of(self.store, projected) {
+                    ret = Ty::Option { elem };
+                }
             }
         }
         let declared = FnSig { unsafety: false, params: method.params.clone(), ret };
