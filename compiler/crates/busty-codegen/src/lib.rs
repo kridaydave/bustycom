@@ -499,6 +499,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::BTreeLen(_)
                     | Rvalue::BTreeNext { .. }
                     | Rvalue::BTreeClear(_)
+                    | Rvalue::BTreeAppend { .. }
                     | Rvalue::ListStep { .. }
                     | Rvalue::ListPop { .. }
                     | Rvalue::ListClear { .. }
@@ -3869,6 +3870,9 @@ impl LlvmBackend {
                     }
                     Rvalue::BTreeClear(set) => {
                         btree::emit(item, Intrinsic::BTreeClear, Some(set), &[], *dest, dest_ty, &mut temps, &mut ir, &mut glues)?;
+                    }
+                    Rvalue::BTreeAppend { map, other } => {
+                        btree::emit_append(item, map, other, *dest, dest_ty, &mut temps, &mut ir, &mut glues)?;
                     }
                     Rvalue::CowView(value) => {
                         emit_cow_view(item, *dest, value, &mut temps, &mut ir)?;

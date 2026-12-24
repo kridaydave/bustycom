@@ -25,7 +25,7 @@ use crate::{align_of, size_of, value_of, CodegenItem, TempCounter};
 
 /// The runtime functions a module that names a `BTreeMap` or a `BTreeSet`
 /// declares.
-pub const DECLARATIONS: [&'static str; 17] = [
+pub const DECLARATIONS: [&'static str; 18] = [
     "declare ptr @busty_btree_new(i64 noundef, i64 noundef, i64 noundef, i64 noundef)",
     "declare ptr @busty_btree_new_with_cmp(i64 noundef, i64 noundef, i64 noundef, i64 noundef, ptr noundef)",
     "declare i32 @busty_btree_insert(ptr noundef, ptr noundef, ptr noundef, ptr noundef)",
@@ -43,6 +43,7 @@ pub const DECLARATIONS: [&'static str; 17] = [
     "declare void @busty_btree_clear(ptr noundef)",
     "declare i64 @busty_btree_bound(ptr noundef, ptr noundef, i64 noundef)",
     "declare void @busty_btree_release_bound(ptr noundef, ptr noundef)",
+    "declare void @busty_btree_append(ptr noundef, ptr noundef)",
 ];
 
 pub fn is_btree(intrinsic: Intrinsic) -> bool {
@@ -190,6 +191,66 @@ pub(crate) fn block_of_place(
     let block = temps.next();
     { crate::text::w(format_args!("  %{} = extractvalue {} %{}, 0\n", block, item.llvm(ty), value), ir); };
     Ok((block, ty))
+}
+
+/// The values of the destination a colliding key will overwrite: the source's
+/// keys are probed against the destination before the merge, and a hit's old
+/// value has its glue run before the runtime replaces it with the source's
+/// value.
+fn emit_append_value_drops(
+    item: &CodegenItem<'_>,
+    value_ty: Ty,
+    src_block: &str,
+    dst_block: &str,
+    temps: &mut TempCounter,
+    ir: &mut String,
+    glues: &mut crate::Glues,
+) -> Result<(), String> {
+    let len = temps.next();
+    let cursor_slot = temps.slot("i64");
+    let cursor = irwrite::ssa(&cursor_slot);
+    let head = temps.next();
+    let body = temps.next();
+    let at = temps.next();
+    let has = temps.next();
+    let key = temps.next();
+    let old = temps.next();
+    let hit = temps.next();
+    let drop = temps.next();
+    let step = temps.next();
+    let next = temps.next();
+    let done = temps.next();
+    { crate::text::w(format_args!(
+        "  %{len} = call i64 @busty_btree_len(ptr noundef %{src_block})\n  store i64 0, ptr %{cursor_slot}\n  br label %{head}\n{head}:\n  %{at} = load i64, ptr {cursor}\n  %{has} = icmp ult i64 %{at}, %{len}\n  br i1 %{has}, label %{body}, label %{done}\n{body}:\n  %{key} = call ptr @busty_btree_key_at(ptr noundef %{src_block}, i64 %{at})\n  %{old} = call ptr @busty_btree_get(ptr noundef %{dst_block}, ptr noundef %{key})\n  %{hit} = icmp ne ptr %{old}, null\n  br i1 %{hit}, label %{drop}, label %{step}\n{drop}:\n"
+    ), ir); };
+    crate::emit_drop(item, value_ty, irwrite::ssa(&old), temps, ir, glues)?;
+    { crate::text::w(format_args!("  br label %{step}\n{step}:\n  %{next} = add i64 %{at}, 1\n  store i64 %{next}, ptr %{cursor_slot}\n  br label %{head}\n{done}:\n"), ir); };
+    Ok(())
+}
+
+/// `map.append(&mut other)`: the source's sorted columns merged into the
+/// destination, the source left empty. A value that owns a buffer is dropped
+/// here for a key the destination already holds — the runtime knows a value's
+/// width, never its glue — and the runtime then overwrites the slot with the
+/// source's value.
+pub fn emit_append(
+    item: &CodegenItem<'_>,
+    map: &Place,
+    other: &Place,
+    _dest: Local,
+    _dest_ty: Ty,
+    temps: &mut TempCounter,
+    ir: &mut String,
+    glues: &mut crate::Glues,
+) -> Result<(), String> {
+    let (dst_block, map_ty) = block_of_place(item, map, temps, ir)?;
+    let (src_block, _) = block_of_place(item, other, temps, ir)?;
+    let (_key_ty, value_ty) = map_parts(item, map_ty)?;
+    if crate::sequence_element_glue(item, value_ty) {
+        emit_append_value_drops(item, value_ty, &src_block, &dst_block, temps, ir, glues)?;
+    }
+    { crate::text::w(format_args!("  call void @busty_btree_append(ptr noundef %{dst_block}, ptr noundef %{src_block})\n"), ir); };
+    Ok(())
 }
 
 /// Emit one `BTreeMap` or `BTreeSet` operation. `dest_ty` is the answer's type:
