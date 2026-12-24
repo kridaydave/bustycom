@@ -1070,6 +1070,11 @@ pub enum ImportedOp {
     Closure { to: u32, id: u32 },
     /// `to = <callee>(args…)`: a call through a closure value held in a local.
     ClosureCall { to: u32, callee: u32, args: Vec<ImportedOperand> },
+    OptionSome { to: u32, value: ImportedOperand },
+    OptionNone { to: u32, elem: Ty },
+    OptionTag { to: u32, from: u32, deref: bool, field: Option<u32>, negated: bool },
+    OptionPayload { to: u32, from: u32, deref: bool, field: Option<u32> },
+    Inert { from: u32, deref: bool, field: Option<u32> },
 }
 
 /// One operand of an imported operator, resolved against the image it came from.
@@ -2326,7 +2331,7 @@ impl Resolution {
                 paths.insert(path, found);
             }
         }
-        let mut opaques = Opaques::default();
+        let mut opaques = Opaques { base, ..Opaques::default() };
         let mut closures = Vec::new();
         let Some(mut installed) = Resolution::install_body(store, self, body, base, &paths, &mut opaques, &mut closures) else { return false };
         installed.closures = closures;
@@ -2429,6 +2434,29 @@ fn install_body(
                     })
                 }
                 busty_meta::BodyOp::Closure { to, id } => ops.push(ImportedOp::Closure { to: *to, id: *id }),
+                busty_meta::BodyOp::OptionSome { to, value } => {
+                    let value = match value {
+                        busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                            ImportedOperand::Int { value: *value, ty }
+                        }
+                    };
+                    ops.push(ImportedOp::OptionSome { to: *to, value })
+                }
+                busty_meta::BodyOp::OptionNone { to, elem } => {
+                    let Some(elem) = resolve_meta_ty(store, res, elem, &paths, opaques) else { return None };
+                    ops.push(ImportedOp::OptionNone { to: *to, elem })
+                }
+                busty_meta::BodyOp::OptionTag { to, from, deref, field, negated } => {
+                    ops.push(ImportedOp::OptionTag { to: *to, from: *from, deref: *deref, field: *field, negated: *negated })
+                }
+                busty_meta::BodyOp::OptionPayload { to, from, deref, field } => {
+                    ops.push(ImportedOp::OptionPayload { to: *to, from: *from, deref: *deref, field: *field })
+                }
+                busty_meta::BodyOp::Inert { from, deref, field } => {
+                    ops.push(ImportedOp::Inert { from: *from, deref: *deref, field: *field })
+                }
                 busty_meta::BodyOp::ClosureCall { to, callee, args } => {
                     let mut carried = Vec::with_capacity(args.len());
                     for arg in args {
@@ -2543,7 +2571,12 @@ fn install_body(
                 | busty_meta::BodyOp::Drop { .. }
                 | busty_meta::BodyOp::Panic { .. }
                 | busty_meta::BodyOp::Closure { .. }
-                | busty_meta::BodyOp::ClosureCall { .. },
+                | busty_meta::BodyOp::ClosureCall { .. }
+                | busty_meta::BodyOp::OptionSome { .. }
+                | busty_meta::BodyOp::OptionNone { .. }
+                | busty_meta::BodyOp::OptionTag { .. }
+                | busty_meta::BodyOp::OptionPayload { .. }
+                | busty_meta::BodyOp::Inert { .. },
             )) => return None,
             busty_meta::BodyTerm::Goto(bb) => ImportedTerm::Goto(*bb),
             busty_meta::BodyTerm::Switch { cond, then_bb, else_bb } => {
@@ -5955,17 +5988,21 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// ground matcher unchanged.
     fn header_binds_in(&self, store: &Store, header: &ImplHeader, ty: Ty) -> Option<Vec<Option<Ty>>> {
         let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
-        if self.match_subject_in(store, header.self_ty, ty, &mut binds, &[]) {
-            return Some(binds);
-        }
-        let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
-        let matched = match (self.shape(header.self_ty), self.shape(ty)) {
-            (Some((hdef, hargs)), Some((sdef, sargs))) if hdef == sdef && hargs.len() == sargs.len() => {
-                hargs.iter().zip(sargs.iter()).all(|(harg, sarg)| self.match_subject_in(store, *harg, *sarg, &mut binds, &[]))
+        let matched = if self.match_subject_in(store, header.self_ty, ty, &mut binds, &[]) {
+            true
+        } else {
+            binds = vec![None; header.params().len()];
+            match (self.shape(header.self_ty), self.shape(ty)) {
+                (Some((hdef, hargs)), Some((sdef, sargs))) if hdef == sdef && hargs.len() == sargs.len() => {
+                    hargs.iter().zip(sargs.iter()).all(|(harg, sarg)| self.match_subject_in(store, *harg, *sarg, &mut binds, &[]))
+                }
+                _ => false,
             }
-            _ => false,
         };
-        matched.then_some(binds)
+        if !matched || !self.solve_assoc_slots(store, header.params(), &[], &mut binds) {
+            return None;
+        }
+        Some(binds)
     }
 
     /// One template type against one actual type, reading a tuple on either side
@@ -7023,7 +7060,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // A parameter the self type does not settle is still settled by a
             // *binding* of another one: `where I: Iterator<Item = T>` names `T`
             // only through `I`, so the row cannot be judged until `T` is read.
-            if !self.solve_assoc_slots(header.params(), own, &mut binds) {
+            if !self.solve_assoc_slots(store, header.params(), own, &mut binds) {
                 return false;
             }
             self.row_parameters_answer(store, header.params(), &binds, own)
@@ -7123,7 +7160,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// T>` is `the type parameter T is not constrained`), so `T` is read out of the
     /// signature — syn's `lookahead.rs:336` and the `E0277 F: Sealed` that a
     /// supertrait of `Peek` was answered with.
-    fn solve_assoc_slots(&self, params: &[GenericParam], own: &[GenericParam], binds: &mut [Option<Ty>]) -> bool {
+    fn solve_assoc_slots(&self, store: &Store, params: &[GenericParam], own: &[GenericParam], binds: &mut [Option<Ty>]) -> bool {
         for index in 0..params.len() {
             let Some(arg) = binds.get(index).copied().flatten() else { continue };
             for pin in &params[index].assoc {
@@ -7132,7 +7169,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 if slot == index || slot >= binds.len() {
                     continue;
                 }
-                let Some(answer) = self.assoc_slot_answer(arg, pin.trait_def, &pin.name, own) else { continue };
+                let Some(answer) = self.assoc_slot_answer_in(store, arg, pin.trait_def, &pin.name, own) else { continue };
                 match binds[slot] {
                     None => binds[slot] = Some(answer),
                     Some(held) if held == answer => {}
@@ -7218,6 +7255,60 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         self.builtin_iter_item(carrier)
             .or_else(|| self.container_iter_item(carrier))
             .or_else(|| self.range_iter_item(carrier))
+    }
+
+    /// [`Resolution::assoc_slot_answer`] with the argument's own `impl` rows in
+    /// reach: a closed type's binding settles what the asker's pin names.
+    ///
+    /// `clap_builder` writes `impl<T, P> AnyValueParser for P where P:
+    /// TypedValueParser<Value = T>`; selecting that row for `BoolValueParser`
+    /// asks what `T` is, and the answer is the binding
+    /// `impl TypedValueParser for BoolValueParser { type Value = bool }` gives.
+    /// The container and iterator shapes above never read a row; a closed type
+    /// has no other source. Only a binding that names no parameter, or names one
+    /// outright, is substituted — a container over a parameter would have to
+    /// intern a new instantiation, which this question has no store to do.
+    fn assoc_slot_answer_in(&self, store: &Store, arg: Ty, trait_def: DefId, name: &str, own: &[GenericParam]) -> Option<Ty> {
+        if let Some(answer) = self.assoc_slot_answer(arg, trait_def, name, own) {
+            return Some(answer);
+        }
+        if !self.is_closed(arg) {
+            return None;
+        }
+        for header in &self.impls {
+            if header.trait_def != Some(trait_def) || !header.trait_args().is_empty() {
+                continue;
+            }
+            let Some((_, binding)) = header.assoc().iter().find(|(declared, _)| declared == name) else { continue };
+            let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
+            let matched = if self.match_subject_in(store, header.self_ty, arg, &mut binds, &[]) {
+                true
+            } else {
+                binds = vec![None; header.params().len()];
+                match (self.shape(header.self_ty), self.shape(arg)) {
+                    (Some((hdef, hargs)), Some((sdef, sargs))) if hdef == sdef && hargs.len() == sargs.len() => {
+                        hargs.iter().zip(sargs.iter()).all(|(h, s)| self.match_subject_in(store, *h, *s, &mut binds, &[]))
+                    }
+                    _ => false,
+                }
+            };
+            if !matched {
+                continue;
+            }
+            let Some(args) = binds.iter().copied().collect::<Option<Vec<Ty>>>() else { continue };
+            if !self.bounds_hold(store, header.params(), &args) {
+                continue;
+            }
+            let answer = match *binding {
+                Ty::Param(index) => args.get(index as usize).copied(),
+                other if self.is_closed(other) => Some(other),
+                _ => None,
+            };
+            if let Some(answer) = answer {
+                return Some(answer);
+            }
+        }
+        None
     }
 
     /// Whether a pin is `Item` of the floor's `Iterator` or `IntoIterator` — the two
@@ -13091,6 +13182,14 @@ fn resolve_meta_ty(
         // file's closure list, and an instantiation replaces it with the row it
         // mints for its own shim.
         MetaTy::Closure(at) => Some(Ty::Closure(*at)),
+        MetaTy::Assoc { self_ty, trait_path, name } => {
+            let base = opaques.base;
+            let self_ty = resolve_meta_ty(store, res, self_ty, adts, opaques)?;
+            let trait_def = base
+                .and_then(|root| extern_trait_def(store, res, root, trait_path).map(|(_, def)| def))
+                .or_else(|| res.prelude_trait_def(store, trait_path.rsplit("::").next()?))?;
+            Some(res.projection(store, self_ty, trait_def, name))
+        }
     }
 }
 
@@ -13149,6 +13248,7 @@ fn opaque_def(store: &mut Store, opaques: &mut Opaques, size: u64, align: u64) -
 struct Opaques {
     known: HashMap<(u64, u64), DefId>,
     pending: Vec<(DefId, AdtDef)>,
+    base: Option<ModuleId>,
 }
 
 fn resolve_elem_ty(
@@ -25489,7 +25589,7 @@ fn obligation_holds_args(store: &Store, res: &Resolution, subject: Ty, bound: De
             if !res.trait_args_match(store, &row.trait_args(), args, &mut binds, &[]) {
                 return false;
             }
-            if !res.solve_assoc_slots(&row.params(), own, &mut binds) {
+            if !res.solve_assoc_slots(store, &row.params(), own, &mut binds) {
                 return false;
             }
             if !res.row_parameters_answer(store, row.params(), &binds, own) {
