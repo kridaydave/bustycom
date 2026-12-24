@@ -2547,7 +2547,7 @@ enum BodyVersion {
 /// file from the immediately previous compiler was called corrupt.
 const BODY_VERSIONS: [(&str, BodyVersion); 13] = [
     (BODY_MAGIC, BodyVersion::Current),
-    ("BUSTYBODY14", BodyVersion::Reads),
+    ("BUSTYBODY13", BodyVersion::Reads),
     ("BUSTYBODY12", BodyVersion::Reads),
     ("BUSTYBODY11", BodyVersion::Reads),
     ("BUSTYBODY10", BodyVersion::Reads),
@@ -4741,6 +4741,22 @@ mod tests {
         assert!(file.body("f").is_some(), "the body reads");
     }
 
+    /// `BUSTYBODY14` adds closure environments and the iterator/place records and
+    /// spells no existing record differently, so a `BUSTYBODY13` file still reads.
+    #[test]
+    fn a_thirteen_file_still_reads() {
+        let text = "BUSTYBODY13
+body	f	2	u64
+local	param:0
+local	u64
+block	0
+copy	1	0
+return	copy	1
+";
+        let file = read_bodies(text.as_bytes()).expect("the previous version's records are this version's");
+        assert!(file.body("f").is_some(), "the body reads");
+    }
+
     /// The three records a collection body is made of round-trip through the file.
     #[test]
     fn the_collection_records_round_trip() {
@@ -4780,7 +4796,7 @@ mod tests {
     /// reader has nothing to say about it.
     #[test]
     fn a_magic_the_table_does_not_name_is_corrupt() {
-        let text = "BUSTYBODY14\nbody\tf\t2\tu64\n";
+        let text = "BUSTYBODY15\nbody\tf\t2\tu64\n";
         assert!(matches!(read_bodies(text.as_bytes()), Err(MetaError::Corrupt)));
     }
 
