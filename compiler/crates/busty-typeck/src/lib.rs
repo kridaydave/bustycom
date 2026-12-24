@@ -5414,6 +5414,12 @@ struct Checker<'a> {
     /// copies it — so the read is lowered as a place walk rather than refused as
     /// the copy a value use would make. A by-value receiver is refused below.
     receiver_borrow: u32,
+    /// Set while a *reader* of a place reached through a user `Deref` is being
+    /// checked — a method's receiver, or the `len`/`is_empty` pool — so an
+    /// unsized target's answer is the reference the impl's `deref` returns. In a
+    /// value position that reference is not a value the place has: `(**s)` as a
+    /// returned expression is rustc's `E0308`, expected `&str`, found `str`.
+    deref_reader: bool,
     /// Set while the receiver of a `collect` is being checked with the collection
     /// the call builds. That type is this build's model of item settling — rustc
     /// unifies `collect`'s collection with the iterator's item, and the chain at
@@ -6394,6 +6400,7 @@ impl<'a> Checker<'a> {
             materialised: None,
             borrow_place: false,
             receiver_borrow: 0,
+            deref_reader: false,
             place_base: 0,
             closure: None,
             inner_closures: Vec::new(),
@@ -25805,7 +25812,10 @@ self.is_place(base)
                         // `(**self).len()` is one wrapper deep and one value.
                         Err(()) if matches!(receiver.kind, ExprKind::Unary(UnOp::Deref, _)) => {
                             self.diags.rewind(mark);
-                            self.check_borrowed(receiver, None)?
+                            let outer = std::mem::replace(&mut self.deref_reader, true);
+                            let checked = self.check_borrowed(receiver, None);
+                            self.deref_reader = outer;
+                            checked?
                         }
                         Err(()) => return Err(()),
                     }
@@ -32255,7 +32265,9 @@ self.is_place(base)
         }
         if matches!(receiver.kind, ExprKind::Unary(UnOp::Deref, _)) {
             let outer = std::mem::replace(&mut self.collect_receiver, expected.is_some());
+            let reader = std::mem::replace(&mut self.deref_reader, true);
             let checked = self.check_expr(receiver, expected);
+            self.deref_reader = reader;
             self.collect_receiver = outer;
             match checked {
                 Ok(value) => return Ok((value, None)),
@@ -40994,6 +41006,7 @@ self.is_place(base)
             materialised: None,
             borrow_place: false,
             receiver_borrow: 0,
+            deref_reader: false,
             place_base: 0,
             suppressed: false,
             bound_failure: None,
@@ -53867,21 +53880,47 @@ self.function_item_of(segments)
                                 refusal(self.diags, span, "a read through a user `Deref`");
                                 return Err(());
                             };
-                            // An unsized target has no value of its own, but the
-                            // reference the impl's `deref` returns is the whole of
-                            // it: `str` and `[T]` are the two words, so a reader
-                            // that asks for the value gets that reference.
+                            // An unsized target has no value of its own: `str` and
+                            // `[T]` are places, and a reader of one reads the
+                            // reference the impl's `deref` returns, while a value
+                            // position is rustc's `E0308` — expected `&str`, found
+                            // `str` (the two-word pair is the reference's shape).
                             let Some(target) = target else {
                                 let target_ty = self.res.deref_impl(inner_ty, false).map(|row| row.target).unwrap_or(Ty::Unit);
-                                let ty = match self.representative(target_ty) {
-                                    Ty::Str => Ty::Str,
-                                    Ty::Slice { elem, .. } => Ty::Slice { elem, mutable: false, raw: false },
+                                let (reference, found) = match self.representative(target_ty) {
+                                    Ty::Str => (Ty::Str, "str".to_owned()),
+                                    Ty::Slice { elem, .. } => (
+                                        Ty::Slice { elem, mutable: false, raw: false },
+                                        format!("[{}]", self.shown(elem.ty(self.store))),
+                                    ),
                                     other => {
                                         self.diags.error(Code::UNSUPPORTED, span, format!("a read through a user `Deref` whose target is {}", self.res.type_kind_name(other)));
                                         return Err(());
                                     }
                                 };
-                                let ty = self.expect(span, ty, expected)?;
+                                if !self.deref_reader {
+                                    return match expected {
+                                        Some(want) => {
+                                            self.diags.error(
+                                                Code::TYPE_MISMATCH,
+                                                span,
+                                                format!("mismatched types: expected `{}`, found `{found}`", self.shown(want)),
+                                            );
+                                            Err(())
+                                        }
+                                        None => {
+                                            self.diags.error(
+                                                Code::SIZED_REQUIRED,
+                                                span,
+                                                format!(
+                                                    "the size for values of type `{found}` cannot be known at compilation time: a value read through a user `Deref` has no size of its own"
+                                                ),
+                                            );
+                                            Err(())
+                                        }
+                                    };
+                                }
+                                let ty = self.expect(span, reference, expected)?;
                                 return Ok(TExpr { ty, ..call });
                             };
                             if !self.res.is_copy(self.store, self.representative(target)) {

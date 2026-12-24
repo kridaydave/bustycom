@@ -288,3 +288,6 @@ closure_mut_capture_clone.rs	E0277	&mut i64: Clone
 closure_mut_capture_copy.rs	E0277	&mut i64: Copy
 path_call_receiver_not_a_reference.rs	E0308	mismatched types
 unsized_call_type_argument.rs	E0277	the size for values of type `[u8]` cannot be known at compilation time
+deref_target_read_in_value_position.rs	E0308	mismatched types
+deref_target_read_in_as_ref_str.rs	E0308	mismatched types
+deref_target_slice_read_in_value_position.rs	E0308	mismatched types
