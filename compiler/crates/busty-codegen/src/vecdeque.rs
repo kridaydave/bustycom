@@ -212,7 +212,7 @@ pub fn emit(
             match dest_ty {
                 Ty::Str => {
                     let loaded = temps.next();
-                    ir.push_str(&format!("  %{loaded} = load {{ ptr, i64 }}, ptr %{at}\n"));
+                    crate::text::w(format_args!("  %{loaded} = load {{ ptr, i64 }}, ptr %{at}\n"), ir);
                     store_result(ir, "{ ptr, i64 }", &format!("%{loaded}"));
                 }
                 _ => {

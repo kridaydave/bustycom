@@ -8214,8 +8214,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     return finish(s, inv, input_path.as_deref());
                 };
                 resolution.chain = job.chain.clone();
-                let mir = match crate::carry::instantiate(&mut s.store, &mut resolution, &imported, &job.args, job.instance) {
-                    Ok(mir) => mir,
+                let (mir, imported_closures) = match crate::carry::instantiate(&mut s.store, &mut resolution, &imported, &job.args, job.instance) {
+                    Ok(built) => built,
                     // The reason is the encoder's own sentence: "a value of type
                     // `Text` is left behind", "`m` is a body the declaration
                     // provides" — a reader has to know *which* shape stopped it,
@@ -8245,7 +8245,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     s.stamps.stamp(Phase::Mir, &s.store, &s.preludes());
                     s.stamps.stamp(Phase::BorrowCheck, &s.store, &s.preludes());
                 }
-                (mir, Vec::new())
+                (mir, imported_closures)
             }
             Some(local_body) => {
             let Some((params, deferred, scope)) = s
@@ -8461,7 +8461,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             // A closure's body is a body of its own: its MIR is built and checked here,
             // before the `--emit` question is asked, so `--emit=metadata` — the mode
             // `cargo check` uses — sees the same structural audit a linked build does.
-            let mut closure_bodies: Vec<(busty_typeck::CheckedBody, busty_mir::MirBody)> = Vec::new();
+            let mut closure_bodies: Vec<(busty_store::DefId, busty_mir::MirBody)> = Vec::new();
             let mut closure_queue: std::collections::VecDeque<busty_typeck::CheckedBody> =
                 std::mem::take(&mut checked.closures).into();
             while let Some(mut closure) = closure_queue.pop_front() {
@@ -8475,7 +8475,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     return finish(s, inv, input_path.as_deref());
                 }
                 s.resolve_panic_sites(&mut closure_mir);
-                closure_bodies.push((closure, closure_mir));
+                closure_bodies.push((closure.owner, closure_mir));
             }
                 (mir, closure_bodies)
             }
@@ -8716,10 +8716,10 @@ fn open_projection_in(res: &busty_resolve::Resolution, store: &busty_store::Stor
         // any other. Its signature is concrete by construction — a closure is only
         // created inside a body that was already instantiated — so it needs no
         // monomorphisation of its own.
-        for (closure, closure_mir) in closure_bodies.iter() {
-            let symbol = busty_codegen::item_symbol(&prefix, closure.owner);
+        for (closure_owner, closure_mir) in closure_bodies.iter() {
+            let symbol = busty_codegen::item_symbol(&prefix, *closure_owner);
             let codegen_item = CodegenItem {
-                def: closure.owner,
+                def: *closure_owner,
                 symbol: &symbol,
                 mir: &closure_mir,
                 instances: &[],
@@ -8742,11 +8742,11 @@ fn open_projection_in(res: &busty_resolve::Resolution, store: &busty_store::Stor
             };
             match busty_codegen::codegen_item(s.backend.as_mut(), codegen_item, Span::DUMMY, &mut s.diags) {
                 Some(object) => {
-                    if s.store.defs.get(closure.owner as usize).map(|row| Some(row.file) != s.prelude_file).unwrap_or(true) {
+                    if s.store.defs.get(*closure_owner as usize).map(|row| Some(row.file) != s.prelude_file).unwrap_or(true) {
                         s.objects += 1;
                     }
-                    record_object(s, inv, &object_stem, closure.owner, &object);
-                    items_with_objects.push(closure.owner);
+                    record_object(s, inv, &object_stem, *closure_owner, &object);
+                    items_with_objects.push(*closure_owner);
                 }
                 None => return finish(s, inv, input_path.as_deref()),
             }
@@ -11395,6 +11395,33 @@ fn generic_body_ast(
 /// * **Every statement and local type is in the format's vocabulary**
 ///   ([`crate::carry::encode_body`]). Anything else is withheld, because a body
 ///   that lost a statement would compile a shorter function than the library wrote.
+/// The MIR of every closure the body being carried builds, by its row in the
+/// store. A closure is a body of its own and is lowered and checked here exactly
+/// as the local emission path lowers one — this crate carries the shim's body, so
+/// the dependent can emit the same function under its own symbol.
+fn build_closure_mirs(
+    s: &mut Session,
+    resolution: &busty_resolve::Resolution,
+    body: &busty_typeck::CheckedBody,
+    out: &mut std::collections::HashMap<u32, busty_mir::MirBody>,
+) -> bool {
+    for closure in &body.closures {
+        let Some(id) = closure.closure else { return false };
+        let Some(mut mir) = busty_mir::build(&s.store, resolution, closure, closure.body, &mut s.diags) else {
+            return false;
+        };
+        if !busty_mir::borrow_check(&mut mir, &mut s.diags) {
+            return false;
+        }
+        s.resolve_panic_sites(&mut mir);
+        out.insert(id, mir);
+        if !build_closure_mirs(s, resolution, closure, out) {
+            return false;
+        }
+    }
+    true
+}
+
 fn carry_generic_bodies(
     s: &mut Session,
     resolution: &mut busty_resolve::Resolution,
@@ -11562,6 +11589,11 @@ fn carry_generic_bodies(
         // A run-time check's place is `<file>:<line>:<col>`, which only this phase
         // can spell: the library's own line map is here and gone everywhere else.
         s.resolve_panic_sites(&mut mir);
+        let mut closure_mirs: std::collections::HashMap<u32, busty_mir::MirBody> = std::collections::HashMap::new();
+        if !build_closure_mirs(s, resolution, &checked, &mut closure_mirs) {
+            withhold(&mut file, "its closure's body cannot be lowered to MIR", &path);
+            continue;
+        }
         let spell = |def: DefId| resolution.declared_path(&s.store, def);
         // A **type** may also be named by a path whose private segments are
         // `{name}`, which is how a struct behind a private module crosses: the body
@@ -11585,7 +11617,7 @@ fn carry_generic_bodies(
             named_types.borrow_mut().push(def);
             Some(path)
         };
-        let encoded = crate::carry::encode_body(&mir, &path, &spell, &spell_type, &s.store, resolution);
+        let encoded = crate::carry::encode_body(&mir, &path, &spell, &spell_type, &s.store, resolution, &|id| closure_mirs.get(&id));
         let body = match encoded {
             Ok(body) => body,
             Err(why) => {

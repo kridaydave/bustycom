@@ -112,6 +112,11 @@ struct Encoding<'a, N: Fn(DefId) -> Option<String>> {
     type_name: &'a dyn Fn(DefId) -> Option<String>,
     store: &'a Store,
     res: &'a busty_resolve::Resolution,
+    /// The declaring crate's closure row, by the flat entry the side file gives it.
+    closures: &'a std::collections::HashMap<u32, u32>,
+    /// The body's own local types, so a call through a closure local names the
+    /// closure its callee is.
+    local_tys: &'a [Ty],
 }
 
 impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
@@ -128,6 +133,12 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
     /// nothing can see. Every body that carried before the braced arm existed
     /// spelled its types by the first, so its bytes are unchanged.
     fn spell(&self, ty: Ty) -> Option<busty_meta::MetaTy> {
+        // A closure value is the body's own: its spelling is the body of the
+        // closure, and a dependent resolving it against the body's own table finds
+        // the row an instantiation mints for the shim.
+        if let Ty::Closure(id) = ty {
+            return self.closures.get(&id).map(|at| busty_meta::MetaTy::Closure(*at));
+        }
         // A **generic application** the image has no spelling for is not its
         // template's path: `Once<u64>` and `Map<Once<u64>, {closure}>` are stored as
         // the template plus an instance row, and a record writing `Once` alone would
@@ -524,6 +535,37 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 args: carried,
             }))
         }
+        // A call through a closure value the body holds in a local: the callee is
+        // the row its local's type names, and every argument is a local the body
+        // keeps.
+        Rvalue::Call { callee: Callee::Closure(operand), args } => {
+            let Operand::Copy(local) = operand else {
+                return Err("a closure call whose callee is not a value read out of a local".to_owned());
+            };
+            let Some(Ty::Closure(id)) = ctx.local_tys.get(local.0 as usize).copied() else {
+                return Err("a closure call whose callee local has no closure type".to_owned());
+            };
+            let Some(&at) = ctx.closures.get(&id) else {
+                return Err("a closure call the body does not declare".to_owned());
+            };
+            let mut carried = Vec::with_capacity(args.len());
+            for arg in args {
+                carried.push(carried_operand(arg, ctx)?);
+            }
+            Ok(Some(busty_meta::BodyOp::ClosureCall { to: ctx.at(to.0)?, callee: ctx.at(local.0)?, args: carried }))
+        }
+        // A closure value: the body's entry in its own `closures`. A capturing
+        // closure is refused by name — its environment is a struct this format does
+        // not carry yet — rather than carried with no environment at all.
+        Rvalue::Closure { id, env } => {
+            let Some(&at) = ctx.closures.get(id) else {
+                return Err("a closure value the body does not declare".to_owned());
+            };
+            if env.is_some() {
+                return Err("a closure that captures a value".to_owned());
+            }
+            Ok(Some(busty_meta::BodyOp::Closure { to: ctx.at(to.0)?, id: at }))
+        }
         // An operator over two operands — the condition of nearly every `if` a body
         // writes. A division is left out: it carries a run-time *check*, and the
         // place a check reports is not what this format carries (it carries the
@@ -690,15 +732,34 @@ fn rvalue_kind(rvalue: &Rvalue) -> &'static str {
 /// The whole body has to fit the vocabulary to be carried, and the check is made
 /// here rather than at the reader so the *declaring* crate decides: a dependent
 /// never meets a body it cannot run, only an item that was withheld.
-pub fn encode_body(
+pub fn encode_body<'a>(
     mir: &busty_mir::MirBody,
     path: &str,
     name: &impl Fn(DefId) -> Option<String>,
     type_name: &dyn Fn(DefId) -> Option<String>,
     store: &Store,
     res: &busty_resolve::Resolution,
+    closure_mir: &dyn Fn(u32) -> Option<&'a busty_mir::MirBody>,
 ) -> Result<CarriedBody, String> {
-    if mir.params == 0 {
+    let mut next_closure = 0u32;
+    encode_body_at(mir, path, name, type_name, store, res, closure_mir, &mut next_closure, false)
+}
+
+/// One body or one closure's own body, with the flat closure numbering it hands
+/// the following bodies: this body's closures take the next entries in use order,
+/// and each closure's own closures follow it.
+fn encode_body_at<'a>(
+    mir: &busty_mir::MirBody,
+    path: &str,
+    name: &impl Fn(DefId) -> Option<String>,
+    type_name: &dyn Fn(DefId) -> Option<String>,
+    store: &Store,
+    res: &busty_resolve::Resolution,
+    closure_mir: &dyn Fn(u32) -> Option<&'a busty_mir::MirBody>,
+    next_closure: &mut u32,
+    nested: bool,
+) -> Result<CarriedBody, String> {
+    if mir.params == 0 && !nested {
         return Err("a body with no parameters, which is a concrete function this build emits as an object".to_owned());
     }
     if !mir.globals.is_empty() {
@@ -719,7 +780,52 @@ pub fn encode_body(
             }
         }
     }
-    let ctx = Encoding { folded: &folded, remap: &remap, name, type_name, store, res };
+    // Every closure this body builds, in the order its values are created and
+    // across the type table, holds the next flat entries. Its own body is carried
+    // as a body in its own right, with the numbering continuing inside it.
+    let mut used: Vec<u32> = Vec::new();
+    for ty in &mir.locals {
+        if let Ty::Closure(id) = *ty {
+            if !used.contains(&id) {
+                used.push(id);
+            }
+        }
+    }
+    for block in &mir.blocks {
+        for statement in &block.statements {
+            if let Statement::Assign(_, Rvalue::Closure { id, .. }) = statement {
+                if !used.contains(id) {
+                    used.push(*id);
+                }
+            }
+        }
+    }
+    let base = *next_closure;
+    let mut closure_index: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    for (at, id) in used.iter().enumerate() {
+        closure_index.insert(*id, base + at as u32);
+    }
+    *next_closure += used.len() as u32;
+    let mut closures = Vec::with_capacity(used.len());
+    for (at, id) in used.iter().enumerate() {
+        let Some(row) = store.closures.get(*id as usize) else {
+            return Err("a closure value with no body in this crate".to_owned());
+        };
+        if !row.captures.is_empty() {
+            return Err("a closure that captures a value".to_owned());
+        }
+        let kind = match row.kind {
+            busty_store::CallKind::Fn => "Fn",
+            busty_store::CallKind::FnMut => "FnMut",
+            busty_store::CallKind::FnOnce => "FnOnce",
+        };
+        let Some(mir) = closure_mir(*id) else {
+            return Err("a closure whose shim body this crate does not hold".to_owned());
+        };
+        let body = encode_body_at(mir, &format!("{path}#closure{at}"), name, type_name, store, res, closure_mir, next_closure, true)?;
+        closures.push(busty_meta::CarriedClosure { kind: kind.to_owned(), body });
+    }
+    let ctx = Encoding { folded: &folded, remap: &remap, name, type_name, store, res, closures: &closure_index, local_tys: &mir.locals };
     let mut locals = Vec::with_capacity(kept as usize);
     for (at, ty) in mir.locals.iter().enumerate() {
         if remap[at].is_none() {
@@ -813,7 +919,7 @@ pub fn encode_body(
             },
         });
     }
-    Ok(CarriedBody { path: path.to_owned(), params: mir.params, ret, locals, blocks, releases })
+    Ok(CarriedBody { path: path.to_owned(), params: mir.params, ret, locals, blocks, releases, closures })
 }
 
 /// The MIR a dependent emits for one instantiation of an imported template.
@@ -827,15 +933,96 @@ pub fn instantiate(
     imported: &ImportedBody,
     args: &[Ty],
     owner: DefId,
+) -> Result<(busty_mir::MirBody, Vec<(DefId, busty_mir::MirBody)>), String> {
+    if imported.closures.is_empty() {
+        let mir = instantiate_body(store, res, imported, args, owner, &[])?;
+        return Ok((mir, Vec::new()));
+    }
+    // One shim def, one row and one body per closure: every closure a body builds
+    // is a function of its own, and the symbol its value carries is the one this
+    // crate emits under the instance that built it.
+    let mut shims: Vec<DefId> = Vec::with_capacity(imported.closures.len());
+    let mut map: Vec<u32> = Vec::with_capacity(imported.closures.len());
+    for (at, closure) in imported.closures.iter().enumerate() {
+        let name = format!("{{closure#{at}@dep}}");
+        let interned = store.intern_str(&name);
+        let shim = store.add_def(busty_store::DefRow {
+            file: busty_span::FileId::DUMMY,
+            span_lo: 0,
+            name: interned,
+            kind: busty_store::def_kind::FN,
+            sig: 0,
+            parent: owner,
+        });
+        shims.push(shim);
+        let row = store.add_closure(busty_store::ClosureRow {
+            shim,
+            env: 0,
+            sig: busty_store::FnSig { params: Vec::new(), ret: Ty::Unit, unsafety: false },
+            kind: closure.kind,
+            captures: Vec::new(),
+            name,
+        });
+        map.push(row);
+    }
+    for (at, closure) in imported.closures.iter().enumerate() {
+        let mut params = Vec::new();
+        for ty in closure.body.locals.iter().take(closure.body.params as usize) {
+            let Some(ty) = subst_with_closures(res, store, *ty, args, &map) else {
+                return Err(format!("a closure parameter's type `{}` does not settle at this instantiation", ty.name()));
+            };
+            params.push(ty);
+        }
+        let Some(ret) = subst_with_closures(res, store, closure.body.ret, args, &map) else {
+            return Err("a closure's return type does not settle at this instantiation".to_owned());
+        };
+        store.closures[map[at] as usize].sig = busty_store::FnSig { params: params.clone(), ret, unsafety: false };
+        res.sigs.push(shims[at], busty_store::FnSig { params, ret, unsafety: false });
+    }
+    let main = instantiate_body(store, res, imported, args, owner, &map)?;
+    let mut emitted = Vec::with_capacity(shims.len());
+    for (at, closure) in imported.closures.iter().enumerate() {
+        let mir = instantiate_body(store, res, &closure.body, args, shims[at], &map)?;
+        emitted.push((shims[at], mir));
+    }
+    Ok((main, emitted))
+}
+
+/// A type substituted at this instantiation, with a closure entry moved from the
+/// side file's flat numbering to the row this instantiation minted for it.
+fn subst_with_closures(
+    res: &mut busty_resolve::Resolution,
+    store: &mut Store,
+    ty: Ty,
+    args: &[Ty],
+    closure_map: &[u32],
+) -> Option<Ty> {
+    let ty = res.subst_ty(store, ty, args)?;
+    Some(match ty {
+        Ty::Closure(at) => match closure_map.get(at as usize) {
+            Some(row) => Ty::Closure(*row),
+            None => ty,
+        },
+        _ => ty,
+    })
+}
+
+fn instantiate_body(
+    store: &mut Store,
+    res: &mut busty_resolve::Resolution,
+    imported: &ImportedBody,
+    args: &[Ty],
+    owner: DefId,
+    closure_map: &[u32],
 ) -> Result<busty_mir::MirBody, String> {
     let mut locals = Vec::with_capacity(imported.locals.len());
     for ty in &imported.locals {
-        let Some(ty) = res.subst_ty(store, *ty, args) else {
+        let Some(ty) = subst_with_closures(res, store, *ty, args, closure_map) else {
             return Err(format!("a local's type `{}` does not settle at this instantiation", ty.name()));
         };
         locals.push(ty);
     }
-    let Some(ret) = res.subst_ty(store, imported.ret, args) else {
+    let Some(ret) = subst_with_closures(res, store, imported.ret, args, closure_map) else {
         return Err(format!("its return type `{}` does not settle at this instantiation", imported.ret.name()));
     };
     // Every owning local has to end somewhere, and there are exactly three places.
@@ -917,7 +1104,7 @@ pub fn instantiate(
             // type to dispatch at is known, so the callee is the impl's own function
             // — the declaring crate emitted it, and its symbol crosses in the image.
             busty_resolve::ImportedOp::BoundCall { to, self_local, trait_def, method, self_ty, type_args, autoref, args: written } => {
-                let Some(self_ty) = res.subst_ty(store, *self_ty, args_types) else {
+                let Some(self_ty) = subst_with_closures(res, store, *self_ty, args_types, closure_map) else {
                     return Err(format!("a call's dispatch type `{}` does not settle at this instantiation", self_ty.name()));
                 };
                 let (callee, inst) = match res.impl_method_in(store, self_ty, *trait_def, method) {
@@ -944,7 +1131,7 @@ pub fn instantiate(
                     false => {
                         let mut concrete = Vec::with_capacity(type_args.len());
                         for ty in type_args {
-                            let Some(ty) = res.subst_ty(store, *ty, args_types) else {
+                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
                                 return Err(format!(
                                     "a bound call's type argument `{}` does not settle at this instantiation",
                                     ty.name()
@@ -978,7 +1165,7 @@ pub fn instantiate(
                     operands.push(match arg {
                         busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
                         busty_resolve::ImportedOperand::Int { value, ty } => {
-                            let Some(ty) = res.subst_ty(store, *ty, args_types) else {
+                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
                                 return Err(format!("an argument's type `{}` does not settle at this instantiation", ty.name()));
                             };
                             Operand::Int(*value, ty)
@@ -993,7 +1180,7 @@ pub fn instantiate(
                     operands.push(match arg {
                         busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
                         busty_resolve::ImportedOperand::Int { value, ty } => {
-                            let Some(ty) = res.subst_ty(store, *ty, args_types) else {
+                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
                                 return Err(format!("an argument's type `{}` does not settle at this instantiation", ty.name()));
                             };
                             Operand::Int(*value, ty)
@@ -1009,7 +1196,7 @@ pub fn instantiate(
                     false => {
                         let mut concrete = Vec::with_capacity(type_args.len());
                         for ty in type_args {
-                            let Some(ty) = res.subst_ty(store, *ty, args_types) else {
+                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
                                 return Err(format!("a call's type argument `{}` does not settle at this instantiation", ty.name()));
                             };
                             concrete.push(ty);
@@ -1028,7 +1215,7 @@ pub fn instantiate(
                 ));
             }
             busty_resolve::ImportedOp::MethodCall { to, self_local, self_ty, method, type_args, autoref, args } => {
-                let Some(dispatch) = res.subst_ty(store, *self_ty, args_types) else {
+                let Some(dispatch) = subst_with_closures(res, store, *self_ty, args_types, closure_map) else {
                     return Err(format!("a method's type `{}` does not settle at this instantiation", self_ty.name()));
                 };
                 // The row is the *type's own* method: a name a trait provides for the
@@ -1051,7 +1238,7 @@ pub fn instantiate(
                     false => {
                         let mut concrete = Vec::with_capacity(type_args.len());
                         for ty in type_args {
-                            let Some(ty) = res.subst_ty(store, *ty, args_types) else {
+                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
                                 return Err(format!("a method's type argument `{}` does not settle at this instantiation", ty.name()));
                             };
                             concrete.push(ty);
@@ -1082,7 +1269,7 @@ pub fn instantiate(
                     operands.push(match arg {
                         busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
                         busty_resolve::ImportedOperand::Int { value, ty } => {
-                            let Some(ty) = res.subst_ty(store, *ty, args_types) else {
+                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
                                 return Err(format!("an argument's type `{}` does not settle at this instantiation", ty.name()));
                             };
                             Operand::Int(*value, ty)
@@ -1095,7 +1282,7 @@ pub fn instantiate(
                 ));
             }
             busty_resolve::ImportedOp::Const { to, value, ty } => {
-                let Some(ty) = res.subst_ty(store, *ty, args_types) else {
+                let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
                     return Err(format!("a constant's type `{}` does not settle at this instantiation", ty.name()));
                 };
                 // A `bool` is a drop flag, and its value is the flag: an operand of
@@ -1110,6 +1297,33 @@ pub fn instantiate(
             busty_resolve::ImportedOp::Unit { to } => {
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::Unit)));
             }
+            busty_resolve::ImportedOp::Closure { to, id } => {
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::Closure { id: *id, env: None },
+                ));
+            }
+            busty_resolve::ImportedOp::ClosureCall { to, callee, args } => {
+                let mut operands = Vec::with_capacity(args.len());
+                for arg in args {
+                    operands.push(match arg {
+                        busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                        busty_resolve::ImportedOperand::Int { value, ty } => {
+                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                                return Err(format!("a closure call argument's type `{}` does not settle at this instantiation", ty.name()));
+                            };
+                            Operand::Int(*value, ty)
+                        }
+                    });
+                }
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::Call {
+                        callee: busty_mir::Callee::Closure(Operand::Copy(Local(*callee))),
+                        args: operands,
+                    },
+                ));
+            }
             busty_resolve::ImportedOp::Binary { to, op, left, right } => {
                 let Some(symbol) = bin_op(op) else {
                     return Err(format!("an operator this build does not spell (`{op}`)"));
@@ -1118,7 +1332,7 @@ pub fn instantiate(
                     match operand {
                         busty_resolve::ImportedOperand::Local(at) => Ok(Operand::Copy(Local(*at))),
                         busty_resolve::ImportedOperand::Int { value, ty } => {
-                            let Some(ty) = res.subst_ty(store, *ty, args_types) else {
+                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
                                 return Err(format!("an operand's type `{}` does not settle at this instantiation", ty.name()));
                             };
                             Ok(Operand::Int(*value, ty))
@@ -1152,7 +1366,7 @@ pub fn instantiate(
             Terminator::Return(Some(Operand::Copy(Local(*from))))
         }
         busty_resolve::ImportedTerm::Return(Some(busty_resolve::ImportedOperand::Int { value, ty })) => {
-            let Some(ty) = res.subst_ty(store, *ty, args_types) else {
+            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
                 return Err(format!("a returned constant's type `{}` does not settle at this instantiation", ty.name()));
             };
             Terminator::Return(Some(Operand::Int(*value, ty)))
@@ -1303,7 +1517,17 @@ fn held_after(imported: &ImportedBody, at: usize, entering: &[bool]) -> Vec<bool
             | busty_resolve::ImportedOp::Const { to, .. }
             | busty_resolve::ImportedOp::Unit { to }
             | busty_resolve::ImportedOp::Binary { to, .. }
+            | busty_resolve::ImportedOp::Closure { to, .. }
             | busty_resolve::ImportedOp::Panic { to, .. } => took(&mut held, *to),
+            busty_resolve::ImportedOp::ClosureCall { to, callee, args } => {
+                took(&mut held, *to);
+                give(&mut held, *callee);
+                for arg in args {
+                    if let busty_resolve::ImportedOperand::Local(local) = arg {
+                        give(&mut held, *local);
+                    }
+                }
+            }
             busty_resolve::ImportedOp::Move { to, from } => {
                 took(&mut held, *to);
                 give(&mut held, *from);
@@ -1462,6 +1686,7 @@ mod tests {
                 term: busty_meta::BodyTerm::Return(None),
             }],
             releases: Vec::new(),
+            closures: Vec::new(),
         }
     }
 
