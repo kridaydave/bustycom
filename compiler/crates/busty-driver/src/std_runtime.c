@@ -2184,6 +2184,33 @@ void busty_btree_clear(void *mp) {
     busty_btree_release_all(m);
 }
 
+/* `BTreeMap::append`: take each source entry in key order and insert it into
+ * the destination, zeroing the source's slot so its later release cannot free a
+ * buffer the destination now owns. A colliding key's destination value has
+ * already been dropped by the caller, and `busty_btree_insert` gives back the
+ * source's key buffer on that collision and overwrites the value. */
+void busty_btree_append(void *dstp, void *srcp) {
+    busty_btree *dst = (busty_btree *)dstp;
+    busty_btree *src = (busty_btree *)srcp;
+    if (dst == NULL || src == NULL || dst == src) {
+        return;
+    }
+    while (src->len > 0) {
+        busty_btree_insert(dst, src->keys, src->vsize != 0 ? src->vals : NULL, NULL);
+        memset(src->keys, 0, src->ksize);
+        if (src->vsize != 0) {
+            memset(src->vals, 0, src->vsize);
+        }
+        src->len--;
+        if (src->len > 0) {
+            memmove(src->keys, src->keys + src->ksize, src->len * src->ksize);
+            if (src->vsize != 0) {
+                memmove(src->vals, src->vals + src->vsize, src->len * src->vsize);
+            }
+        }
+    }
+}
+
 /* `BTreeSet::range`'s ends: the index the key would occupy — the first entry
  * that is not less than `key`, or, with `after` set, the first that is greater
  * than it. `busty_btree_at` already answers that insertion point, so a range is

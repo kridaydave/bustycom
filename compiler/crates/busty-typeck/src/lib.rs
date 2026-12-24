@@ -1170,6 +1170,10 @@ pub enum TExprKind {
     BTreeSetRemove { set: TPlace, set_ty: Ty, elem: Box<TExpr> },
     /// `s.clear()`.
     BTreeClear(TPlace),
+    /// `map.append(&mut other)`: the source's entries moved into the table and
+    /// the source left empty, its slots given up so its release cannot free a
+    /// buffer the destination now owns.
+    BTreeAppend { map: TPlace, other: TPlace },
     /// `map.iter()` and its six siblings: the walk as a value — the table's block
     /// and the two cursors the range has. The seven walks hold the same three
     /// fields, so one shape builds all of them and `expr.ty` says which.
@@ -3721,6 +3725,10 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(elem);
         }
         TExprKind::BTreeClear(set) => shift_place(set),
+        TExprKind::BTreeAppend { map, other } => {
+            shift_place(map);
+            shift_place(other);
+        }
         TExprKind::BTreeWalkNew { map, .. } => shift_place(map),
         TExprKind::BTreeWalkEntry { walk, index, .. } => {
             shift_place(walk);
@@ -49047,6 +49055,59 @@ self.is_place(base)
                 }
                 Some(Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::BTreeClear(place) }))
             }
+            // `map.append(&mut other)`: every entry of `other` moves into the
+            // table and `other` is left empty. The borrow is the signature's, so
+            // the argument names the map the entries come out of as a place; a
+            // source that is a live borrow, or the receiver's own place, is the
+            // same E0502/E0499 `Vec::append` answers.
+            "append" => {
+                if !arity(1, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = self.check_place_can_write(&place, span, false) {
+                    return Some(Err(()));
+                }
+                let source = match &args[0].kind {
+                    ExprKind::Ref { mutable: true, inner } => (**inner).clone(),
+                    _ => {
+                        let _ = self.check_expr(&args[0], Some(Ty::Ref { def, mutable: true }));
+                        return Some(Err(()));
+                    }
+                };
+                let (source_place, source_ty) = match self.check_place(&source) {
+                    Ok(place) => place,
+                    Err(()) => return Some(Err(())),
+                };
+                if let Err(()) = self.expect(source.span, source_ty, Some(Ty::Adt(def))) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = self.check_place_can_write(&source_place, source.span, false) {
+                    return Some(Err(()));
+                }
+                if self.live_borrow_of(&source_place).is_some() {
+                    let name = self.locals[source_place.local as usize].name.clone();
+                    self.diags.error(
+                        Code::BORROW_CONFLICT,
+                        source.span,
+                        format!("cannot borrow `{name}` as mutable because it is also borrowed as immutable"),
+                    );
+                    return Some(Err(()));
+                }
+                if places_overlap(&place, &source_place) {
+                    let name = self.locals[source_place.local as usize].name.clone();
+                    self.diags.error(
+                        Code::BORROW_TWICE,
+                        source.span,
+                        format!("cannot borrow `{name}` as mutable more than once at a time"),
+                    );
+                    return Some(Err(()));
+                }
+                Some(Ok(TExpr {
+                    ty: Ty::Unit,
+                    span,
+                    kind: TExprKind::BTreeAppend { map: place, other: source_place },
+                }))
+            }
             "iter" => {
                 if !arity(0, self) {
                     return Some(Err(()));
@@ -57477,7 +57538,7 @@ impl Finalize<'_> {
             TExprKind::BTreeSetInsert { elem, .. } | TExprKind::BTreeSetContains { elem, .. } | TExprKind::BTreeSetRemove { elem, .. } => {
                 self.expr(elem, false);
             }
-            TExprKind::BTreeClear(_) | TExprKind::BTreeSetIter { .. } => {}
+            TExprKind::BTreeClear(_) | TExprKind::BTreeSetIter { .. } | TExprKind::BTreeAppend { .. } => {}
             TExprKind::BTreeWalkNew { .. } => {}
             TExprKind::BTreeWalkEntry { index, map_ty, .. } => {
                 *map_ty = self.settle_map_ty(*map_ty);
