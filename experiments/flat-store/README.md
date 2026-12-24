@@ -90,18 +90,18 @@ here can outlive the bytes it came from and a tier row cannot move without the j
 out from under the check and asserts all three fail.
 
 <!-- real-source:claims (rendered from real-source.json by scripts/real_source.py; re-derived and compared by scripts/check_claims.py) -->
-`MB` is 10^6 bytes, the unit BUST-11's 63.2 MB `libcore.rmeta` is in. The metadata row has two bases, and every run prints both because the basis alone can flip the verdict at the tier shape: the model's 48 B index row over a 1–3 KB on-disk item gives 0.99–2.96 MB, and the measured on-disk 904 B/item gives 3.36 MB, 5.3% of libcore's 63.2 MB.
+`MB` is 10^6 bytes, the unit BUST-11's 63.2 MB `libcore.rmeta` is in. The metadata row has two bases, and every run prints both because the basis alone can flip the verdict at the tier shape: the model's 48 B index row over a 1–3 KB on-disk item gives 0.99–2.96 MB, and the measured on-disk 726 B/item gives 4.18 MB, 6.6% of libcore's 63.2 MB.
 
 | fit | reading | HIR | metadata basis | metadata MB | total MB at 1M lines | vs the 150 MB budget |
 |---|---|---|---|---:|---:|---:|
 | real crates (8 points) | extrapolated 15.1x from the largest rung (66,034 lines) | scaled | model | 2.96 | 37.15 | under by 112.85 |
-| real crates (8 points) | extrapolated 15.1x from the largest rung (66,034 lines) | scaled | measured | 3.36 | 37.54 | under by 112.46 |
+| real crates (8 points) | extrapolated 15.1x from the largest rung (66,034 lines) | scaled | measured | 4.18 | 38.37 | under by 111.63 |
 | real crates (8 points) | extrapolated 15.1x from the largest rung (66,034 lines) | unscaled | model | 2.96 | 45.14 | under by 104.86 |
-| real crates (8 points) | extrapolated 15.1x from the largest rung (66,034 lines) | unscaled | measured | 3.36 | 45.54 | under by 104.46 |
+| real crates (8 points) | extrapolated 15.1x from the largest rung (66,034 lines) | unscaled | measured | 4.18 | 46.36 | under by 103.64 |
 | tier ladder (4 points) | **measured** at 1,000,000 lines | scaled | model | 2.96 | 74.01 | under by 75.99 |
-| tier ladder (4 points) | **measured** at 1,000,000 lines | scaled | measured | 3.36 | 74.40 | under by 75.60 |
+| tier ladder (4 points) | **measured** at 1,000,000 lines | scaled | measured | 4.18 | 75.23 | under by 74.77 |
 | tier ladder (4 points) | **measured** at 1,000,000 lines | unscaled | model | 2.96 | 94.54 | under by 55.46 |
-| tier ladder (4 points) | **measured** at 1,000,000 lines | unscaled | measured | 3.36 | 94.93 | under by 55.07 |
+| tier ladder (4 points) | **measured** at 1,000,000 lines | unscaled | measured | 4.18 | 95.75 | under by 54.25 |
 
 | gate | enforced by | reading | result |
 |---|---|---|---|
@@ -117,7 +117,7 @@ The real-crate fit's backtest holds out its largest rung (regex-automata-0.4.19 
 
 The tier fit's backtest holds out its largest rung (1m at 1,000,000 lines), fits the 3 below it, and predicts that rung's total at 74.05 MB against 74.01 MB measured (+0.06% through the origin; +0.03% with an intercept, which reads 74.03 MB). The HIR row's committed residual is +0.05% there.
 
-**The verdict is split by density and both halves are load-bearing.** On real source (extrapolated 15.1x from a largest rung of 66,034 lines) the six components land at 37.15 MB on the model basis and 37.54 MB on the measured basis, under by 112.46 on the worst of those bases. On the tier ladder's denser shape (measured at 1,000,000 lines) the same rows reach 74.01 MB on the model basis and 74.40 MB on the measured basis, and with a path row per node 94.93 MB on the measured basis, under the 150 MB budget by 55.07: both densities clear it, the real-crate figure under the required `memory` job and the tier figure under the same job, and the tier shape is a measured number executing the gate it was written for.
+**The verdict is split by density and both halves are load-bearing.** On real source (extrapolated 15.1x from a largest rung of 66,034 lines) the six components land at 37.15 MB on the model basis and 38.37 MB on the measured basis, under by 111.63 on the worst of those bases. On the tier ladder's denser shape (measured at 1,000,000 lines) the same rows reach 74.01 MB on the model basis and 75.23 MB on the measured basis, and with a path row per node 95.75 MB on the measured basis, under the 150 MB budget by 54.25: both densities clear it, the real-crate figure under the required `memory` job and the tier figure under the same job, and the tier shape is a measured number executing the gate it was written for.
 
 - **Bodies**: 64.5–123.9 B/body on real crates (median 92.0 over 8 points; pooled fit 104.6) against 87.2–87.3 on the tier ladder (median 87.3; pooled fit 87.3). The median body holds 2.4 statements on real crates and 2.0 on the tier. Bodies per MLOC: 15,913–84,848 on real crates (median 49,937; pooled fit 32,615) against 102,600–104,534 on tiers (median 104,453; pooled fit 104,546), where the budget model assumed 200,000. A range and a median are over the points, one per crate; a pooled fit is a least-squares slope over them and is the only estimator that multiplies to a B/line row, so the two are quoted side by side and neither replaces the other.
 - **HIR**: 12.0–12.0 B/node with a path per row on real crates (median 12.0), against 12.0–12.0 on tiers (median 12.0). Nodes per line: 1.27–3.43 on real crates (median 2.56) against 4.87–4.97 on the tier (median 4.97), and paths are 0.344–0.344 of the tier's counted nodes against 0.122–0.382 on real crates. The scaled row is the unscaled capacity times (nodes - paths) / nodes and nothing else: a model, never a measured byte count. It changes how many nodes the row holds and not what a node costs, so the per-node figure above is the same on either shape and the whole movement is the path share.
