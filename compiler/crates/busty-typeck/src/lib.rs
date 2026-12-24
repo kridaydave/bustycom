@@ -30609,7 +30609,7 @@ self.is_place(base)
         if let Some(checked) = self.check_map_method(receiver_expr.clone(), name, args, span) {
             return checked;
         }
-        if let Some(checked) = self.check_btree_method(receiver_expr.clone(), name, args, expected, span) {
+        if let Some(checked) = self.check_btree_method(receiver, receiver_expr.clone(), name, args, expected, span) {
             return checked;
         }
         if let Some((walk, walk_key, walk_value)) = self.btree_walk_of(receiver_expr.ty) {
@@ -39069,25 +39069,38 @@ self.is_place(base)
     /// the borrow it is, or such a borrow read back out of a local somebody bound
     /// first. `None` for any other iterable, including a table walked by value,
     /// which is no borrow this build holds.
-    fn map_walk_place(&self, iterable: &TExpr) -> Option<(TPlace, DefId)> {
+    fn map_walk_place(&mut self, iterable: &TExpr) -> Option<(TPlace, DefId)> {
+        let ty = self.representative(iterable.ty);
+        let def_of = |this: &mut Self, ty: Ty| match ty {
+            Ty::AppRef { app, .. } => this.applied_def(Ty::App(app)),
+            other => this.applied_def(other).filter(|_| matches!(other, Ty::Adt(_))),
+        };
         match &iterable.kind {
-            TExprKind::Borrow { place, .. } => match self.representative(iterable.ty) {
+            TExprKind::Borrow { place, .. } => match ty {
                 Ty::Ref { def, .. } => Some((place.clone(), def)),
+                Ty::AppRef { .. } => Some((place.clone(), def_of(self, ty)?)),
                 _ => None,
             },
-            TExprKind::MapIter { map, .. } | TExprKind::BTreeIter { map, .. } => match self.representative(iterable.ty) {
+            TExprKind::MapIter { map, .. } | TExprKind::BTreeIter { map, .. } => match ty {
                 Ty::Adt(def) | Ty::Ref { def, .. } => Some((map.clone(), def)),
+                Ty::AppRef { .. } => Some((map.clone(), def_of(self, ty)?)),
                 _ => None,
             },
-            TExprKind::Local(local) => match self.representative(iterable.ty) {
+            TExprKind::Local(local) => match ty {
                 Ty::Ref { def, .. } => Some((TPlace { local: *local, projections: vec![TProjection::Deref] }, def)),
+                Ty::AppRef { .. } => Some((TPlace { local: *local, projections: vec![TProjection::Deref] }, def_of(self, ty)?)),
                 _ => None,
             },
-            TExprKind::Read { place } => match self.representative(iterable.ty) {
+            TExprKind::Read { place } => match ty {
                 Ty::Ref { def, .. } => {
                     let mut place = place.clone();
                     place.projections.push(TProjection::Deref);
                     Some((place, def))
+                }
+                Ty::AppRef { .. } => {
+                    let mut place = place.clone();
+                    place.projections.push(TProjection::Deref);
+                    Some((place, def_of(self, ty)?))
                 }
                 _ => None,
             },
@@ -48868,6 +48881,7 @@ self.is_place(base)
 
     fn check_btree_method(
         &mut self,
+        receiver: &ExprTree,
         receiver_expr: TExpr,
         name: &str,
         args: &[ExprTree],
@@ -49079,6 +49093,71 @@ self.is_place(base)
                     return Some(Err(()));
                 }
                 Some(Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::BTreeClear(place) }))
+            }
+            // `map.clone()`: rustc's `Clone for BTreeMap` builds a fresh table and
+            // clones each key and value into it. Written down as that loop — the
+            // shapes `BTreeMap::new`, the borrowed walk, `insert` and the member's
+            // own `clone` already lower — so the value's `Clone` is its own impl
+            // or declared bound rather than a byte copy.
+            "clone" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                let out = "<the map this clone builds>";
+                let key_name = "<the key this clone copies>";
+                let value_name = "<the value this clone copies>";
+                let at = |name: &str| ExprTree {
+                    span,
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+                };
+                let called = |on: ExprTree, name: &str, args: Vec<ExprTree>| ExprTree {
+                    span,
+                    kind: ExprKind::MethodCall(Box::new(MethodCallExpr { receiver: Box::new(on), name: name.to_owned(), name_span: span, type_args: Vec::new(), args })),
+                };
+                let walked = match self.representative(receiver_expr.ty) {
+                    Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. } => receiver.clone(),
+                    _ => ExprTree { span, kind: ExprKind::Ref { mutable: false, inner: Box::new(receiver.clone()) } },
+                };
+                let key_clone = if self.representative(key) == Ty::String {
+                    called(at(key_name), "to_string", Vec::new())
+                } else {
+                    called(at(key_name), "clone", Vec::new())
+                };
+                let value_clone = called(at(value_name), "clone", Vec::new());
+                let insert = called(at(out), "insert", vec![key_clone, value_clone]);
+                let walk = ExprTree {
+                    span,
+                    kind: ExprKind::For(Box::new(ForExpr {
+                        label: None,
+                        head: PatTree::Tuple {
+                            span,
+                            elems: vec![
+                                PatTree::Binding { name: key_name.to_owned(), mutable: false, by_ref: None, span },
+                                PatTree::Binding { name: value_name.to_owned(), mutable: false, by_ref: None, span },
+                            ],
+                        },
+                        iter: Box::new(walked),
+                        body: BodyTree { stmts: vec![StmtTree { span, form: StmtForm::Expr(insert) }], tail: None },
+                    })),
+                };
+                let empty = ExprTree {
+                    span,
+                    kind: ExprKind::Call(Box::new(CallExpr { callee: vec!["BTreeMap".to_owned(), "new".to_owned()], callee_span: span, type_args: Vec::new(), args: Vec::new() })),
+                };
+                let block = ExprTree {
+                    span,
+                    kind: ExprKind::Block(Box::new(BodyTree {
+                        stmts: vec![
+                            StmtTree {
+                                span,
+                                form: StmtForm::Let(Box::new(LetStmt { name: out.to_owned(), name_span: span, mutable: true, ty: None, init: Some(empty) })),
+                            },
+                            StmtTree { span, form: StmtForm::Expr(walk) },
+                        ],
+                        tail: Some(Box::new(at(out))),
+                    })),
+                };
+                Some(self.check_expr(&block, Some(Ty::Adt(def))))
             }
             // `map.append(&mut other)`: every entry of `other` moves into the
             // table and `other` is left empty. The borrow is the signature's, so
