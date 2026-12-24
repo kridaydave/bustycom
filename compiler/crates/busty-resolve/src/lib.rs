@@ -1050,9 +1050,6 @@ pub enum ImportedOp {
     /// here to the row the image registers for it and minted at its own type
     /// arguments where it declares any.
     MethodCall { to: u32, self_local: u32, self_ty: Ty, method: String, type_args: Vec<Ty>, autoref: Option<bool>, args: Vec<ImportedOperand> },
-    /// `to = <self_ty>::<method>(args…)`: an associated function of a type,
-    /// resolved here to its row and called with no receiver.
-    AssocCall { to: u32, self_ty: Ty, method: String, type_args: Vec<Ty>, args: Vec<ImportedOperand> },
     /// `to = <constant>`: a value spelled without a local, and the value a
     /// **return** carries where the body returns a literal.
     Const { to: u32, value: i128, ty: Ty },
@@ -2447,7 +2444,16 @@ fn install_body(
                             }
                         });
                     }
-                    ops.push(ImportedOp::AssocCall { to: *to, self_ty, method: method.clone(), type_args: typed, args: carried })
+                    let head = match self_ty {
+                        Ty::Adt(def) | Ty::Ref { def, .. } => def,
+                        Ty::App(app) => res.apps.get(app as usize).map(|(def, _)| *def)?,
+                        _ => return None,
+                    };
+                    let declared = res
+                        .method(head, method)
+                        .filter(|row| row.receiver.is_none() && row.trait_def.is_none())
+                        .map(|row| row.def)?;
+                    ops.push(ImportedOp::Call { to: *to, def: declared, type_args: typed, args: carried })
                 }
                 busty_meta::BodyOp::Closure { to, id } => ops.push(ImportedOp::Closure { to: *to, id: *id }),
                 busty_meta::BodyOp::OptionSome { to, value } => {
