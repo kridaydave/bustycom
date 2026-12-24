@@ -4729,6 +4729,7 @@ fn refuses_foreign_impl_method(
     true
 }
 
+#[cold]
 fn refusal(diags: &mut Diags, span: Span, what: &str) {
     diags.error(Code::UNSUPPORTED, span, format!("{what} is not implemented in this build"));
 }
@@ -4820,6 +4821,7 @@ fn open_ty(ty: Ty) -> bool {
     matches!(ty, Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_))
 }
 
+#[cold]
 fn refusal_unpinned(diags: &mut Diags, span: Span, name: &str, params: &[String]) {
     let subject = match params {
         [one] => format!("type of the type parameter `{one}`"),
@@ -23011,11 +23013,32 @@ self.is_place(base)
                 return Err(());
             }
         };
-        let declared = FnSig { unsafety: false, params: method.params.clone(), ret: method.ret };
+        // `Iterator::next` answers `Option<Self::Item>`: for the iterator a `for`
+        // loop's head made, read `Item` from the declaration's bound and settle the
+        // option here. A written `it.next()` keeps the walk it had.
+        let loop_iterator = match &receiver.kind {
+            TExprKind::Local(local) => *local,
+            TExprKind::Read { place } if place.projections.is_empty() => place.local,
+            _ => u32::MAX,
+        };
+        let loop_iterator = self
+            .locals
+            .get(loop_iterator as usize)
+            .is_some_and(|decl| decl.name == "<the iterator of this for loop>");
+        let mut ret = method.ret;
+        if loop_iterator {
+            if let Ty::Option { elem: busty_store::ElemTy::Assoc(inner) } = ret {
+                let projected = self.projection(Ty::Assoc(inner));
+                if let Some(elem) = busty_store::ElemTy::of(self.store, projected) {
+                    ret = Ty::Option { elem };
+                }
+            }
+        }
+        let declared = FnSig { unsafety: false, params: method.params.clone(), ret };
         let checked = self.check_args(&declared, args, span, &[], None)?;
         let sig = self.store.intern_fn_ptr(declared);
         Ok(Some(TExpr {
-            ty: method.ret,
+            ty: ret,
             span,
             kind: TExprKind::BoundCall { receiver: Box::new(receiver), trait_def, slot, sig, args: checked },
         }))
@@ -25722,6 +25745,55 @@ self.is_place(base)
         }
     }
 
+    /// The place a built-in owning string's first field is read at: the
+    /// receiver's own place (`Local`, or the place a `Read` names) with `Field(0)`
+    /// in, stepping through a reference receiver's borrow first; a `Borrow`
+    /// receiver's place already is that place. `None` when the receiver is not a
+    /// place at all.
+    fn first_field_place(&self, receiver: &TExpr) -> Option<TPlace> {
+        let (mut place, deref) = match &receiver.kind {
+            TExprKind::Local(local) => (TPlace { local: *local, projections: Vec::new() }, true),
+            TExprKind::Read { place } => (place.clone(), true),
+            TExprKind::Borrow { place, .. } => (place.clone(), false),
+            _ => return None,
+        };
+        if deref && matches!(self.representative(receiver.ty), Ty::Ref { .. }) {
+            place.projections.push(TProjection::Deref);
+        }
+        place.projections.push(TProjection::Field(0));
+        Some(place)
+    }
+
+    /// A one-argument closure argument (`map`, `and_then`, `filter`): the bound's
+    /// signature is its hint, the callable has to take one argument, and a body
+    /// that does not diverge has its parameter checked against the bound.
+    fn one_argument_closure(&mut self, arg: &ExprTree, param: Ty, answer: Ty, span: Span, by_value: bool) -> Result<(TExpr, FnSig), ()> {
+        let hint = FnSig { unsafety: false, params: vec![param], ret: answer };
+        let f = self.callable_argument(arg, &hint, by_value)?;
+        let sig = self.callable_sig_with_args(&f, span, 1)?;
+        if !self.expr_diverges(&f) {
+            self.expect(span, param, Some(sig.params[0]))?;
+        }
+        Ok((f, sig))
+    }
+
+    /// `Option::map`'s answer type: a reference payload keeps its own shape, as
+    /// the niche'd `OptRef` row, and anything else has to be an `Option` payload.
+    fn option_map_result_ty(&mut self, out_ty: Ty, span: Span, answer: Ty) -> Result<Ty, ()> {
+        Ok(match self.representative(out_ty) {
+            Ty::Ref { def, mutable: out_mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable: out_mutable, raw: false },
+            Ty::PrimRef { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable, raw: false },
+            Ty::RawPtr { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable, raw: true },
+            other => match ElemTy::of(self.store, other) {
+                Some(out_elem) => Ty::Option { elem: out_elem },
+                None => {
+                    refusal(self.diags, span, &format!("`map` on an `Option` whose function answers `{}` (this build has no `Option` of that payload)", self.shown(answer)));
+                    return Err(());
+                }
+            },
+        })
+    }
+
     fn check_method_call(
         &mut self,
         receiver: &ExprTree,
@@ -26587,30 +26659,7 @@ self.is_place(base)
                 };
                 if matches!(text_receiver, Ty::Adt(def) if def == prelude.os_str || def == prelude.os_string || def == prelude.path || def == prelude.path_buf) {
                     if let Some(cow) = self.res.builtins.cow {
-                        let view_place = match &receiver_expr.kind {
-                            TExprKind::Local(local) => {
-                                let mut place = TPlace { local: *local, projections: Vec::new() };
-                                if matches!(self.representative(receiver_expr.ty), Ty::Ref { .. }) {
-                                    place.projections.push(TProjection::Deref);
-                                }
-                                place.projections.push(TProjection::Field(0));
-                                Some(place)
-                            }
-                            TExprKind::Read { place } => {
-                                let mut place = place.clone();
-                                if matches!(self.representative(receiver_expr.ty), Ty::Ref { .. }) {
-                                    place.projections.push(TProjection::Deref);
-                                }
-                                place.projections.push(TProjection::Field(0));
-                                Some(place)
-                            }
-                            TExprKind::Borrow { place, .. } => {
-                                let mut place = place.clone();
-                                place.projections.push(TProjection::Field(0));
-                                Some(place)
-                            }
-                            _ => None,
-                        };
+                        let view_place = self.first_field_place(&receiver_expr);
                         // An `&OsStr` or `&Path` receiver is the pair already, so
                         // its text is the value retyped; the two owning types are
                         // the `String` field behind their own dereference.
@@ -26661,30 +26710,7 @@ self.is_place(base)
                     return Ok(TExpr { ty, span, kind: TExprKind::TextView(Box::new(receiver_expr)) });
                 }
                 if matches!(base_ty, Ty::Adt(def) if def == prelude.os_string) {
-                    let view_place = match &receiver_expr.kind {
-                        TExprKind::Local(local) => {
-                            let mut place = TPlace { local: *local, projections: Vec::new() };
-                            if matches!(self.representative(receiver_expr.ty), Ty::Ref { .. }) {
-                                place.projections.push(TProjection::Deref);
-                            }
-                            place.projections.push(TProjection::Field(0));
-                            Some(place)
-                        }
-                        TExprKind::Read { place } => {
-                            let mut place = place.clone();
-                            if matches!(self.representative(receiver_expr.ty), Ty::Ref { .. }) {
-                                place.projections.push(TProjection::Deref);
-                            }
-                            place.projections.push(TProjection::Field(0));
-                            Some(place)
-                        }
-                        TExprKind::Borrow { place, .. } => {
-                            let mut place = place.clone();
-                            place.projections.push(TProjection::Field(0));
-                            Some(place)
-                        }
-                        _ => None,
-                    };
+                    let view_place = self.first_field_place(&receiver_expr);
                     if let Some(base) = view_place {
                         let borrowed = Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false };
                         let ty = self.expect(span, borrowed, expected)?;
@@ -26704,30 +26730,7 @@ self.is_place(base)
         if matches!(name, "as_bytes" | "to_bytes") && args.is_empty() {
             if let Some(prelude) = self.store.prelude {
                 if prelude.cstring != 0 && matches!(base_ty, Ty::Adt(def) if def == prelude.cstring) {
-                    let view_place = match &receiver_expr.kind {
-                        TExprKind::Local(local) => {
-                            let mut place = TPlace { local: *local, projections: Vec::new() };
-                            if matches!(self.representative(receiver_expr.ty), Ty::Ref { .. }) {
-                                place.projections.push(TProjection::Deref);
-                            }
-                            place.projections.push(TProjection::Field(0));
-                            Some(place)
-                        }
-                        TExprKind::Read { place } => {
-                            let mut place = place.clone();
-                            if matches!(self.representative(receiver_expr.ty), Ty::Ref { .. }) {
-                                place.projections.push(TProjection::Deref);
-                            }
-                            place.projections.push(TProjection::Field(0));
-                            Some(place)
-                        }
-                        TExprKind::Borrow { place, .. } => {
-                            let mut place = place.clone();
-                            place.projections.push(TProjection::Field(0));
-                            Some(place)
-                        }
-                        _ => None,
-                    };
+                    let view_place = self.first_field_place(&receiver_expr);
                     match view_place {
                         Some(base) => {
                             let elem = ElemTy::Int(IntTy::U8);
@@ -27535,25 +27538,8 @@ self.is_place(base)
                         writer(self)?;
                         let seen = crate::iter::reference_to(self.store, elem, mutable);
                         let hint = FnSig { unsafety: false, params: vec![seen], ret: Ty::Bool };
-                        let predicate = match &args[0].kind {
-                            ExprKind::Closure(payload) => {
-                                let ClosureExpr { params, body, by_move, ret } = &**payload;
-                                self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
-                            }
-                            _ => self.check_fn_argument(&args[0], &hint)?,
-                        };
-                        let Some(sig) = self.callable_sig(predicate.ty) else {
-                            self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(predicate.ty)));
-                            return Err(());
-                        };
-                        if sig.params.len() != 1 {
-                            self.diags.error(
-                                Code::CLOSURE_WRONG_ARG_COUNT,
-                                span,
-                                format!("this function takes {} argument{} but 0 were supplied", sig.params.len(), if sig.params.len() == 1 { "" } else { "s" }),
-                            );
-                            return Err(());
-                        }
+                        let predicate = self.callable_argument(&args[0], &hint, true)?;
+                        let sig = self.callable_sig_with_args(&predicate, span, 1)?;
                         if !self.expr_diverges(&predicate) {
                             self.expect(span, seen, Some(sig.params[0]))?;
                             self.expect(span, Ty::Bool, Some(sig.ret))?;
@@ -28009,29 +27995,7 @@ self.is_place(base)
                     // (`|e| e.len()` answers `usize` from a `&str`), and
                     // hinting `seen` refuses exactly that.
                     let fresh = self.fresh_generic(span);
-                    let hint = FnSig { unsafety: false, params: vec![seen], ret: fresh };
-                    let f = match &args[0].kind {
-                        ExprKind::Closure(payload) => {
-                            let ClosureExpr { params, body, by_move, ret } = &**payload;
-                            self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
-                        }
-                        _ => self.check_fn_argument(&args[0], &hint)?,
-                    };
-                    let Some(sig) = self.callable_sig(f.ty) else {
-                        self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
-                        return Err(());
-                    };
-                    if sig.params.len() != 1 {
-                        self.diags.error(
-                            Code::CLOSURE_WRONG_ARG_COUNT,
-                            span,
-                            format!("this function takes {} argument{} but 0 were supplied", sig.params.len(), if sig.params.len() == 1 { "" } else { "s" }),
-                        );
-                        return Err(());
-                    }
-                    if !self.expr_diverges(&f) {
-                        self.expect(span, seen, Some(sig.params[0]))?;
-                    }
+                    let (f, sig) = self.one_argument_closure(&args[0], seen, fresh, span, true)?;
                     let _ = self.expect(span, sig.ret, None)?;
                     let body_answer = self.representative(sig.ret);
                     let out_ty = match self.representative(fresh) {
@@ -28979,18 +28943,7 @@ self.is_place(base)
                         });
                     }
                     ("find", 1) => {
-                        let view = match view_of(&receiver_expr) {
-                            Some(place) => TExpr {
-                                ty: Ty::Str,
-                                span: receiver_expr.span,
-                                kind: TExprKind::StringView { base: place, bytes: false },
-                            },
-                            None => TExpr {
-                                ty: Ty::Str,
-                                span: receiver_expr.span,
-                                kind: TExprKind::StrViewOf { value: Box::new(receiver_expr), field: None },
-                            },
-                        };
+                        let view = str_view(receiver_expr);
                         let pat = self.pattern_arg(&args[0], span)?;
                         return Ok(TExpr {
                             ty: Ty::Option { elem: ElemTy::Int(IntTy::Usize) },
@@ -29000,18 +28953,7 @@ self.is_place(base)
                     }
                     // `String::rfind`: the view's last occurrence, as a byte index.
                     ("rfind", 1) => {
-                        let view = match view_of(&receiver_expr) {
-                            Some(place) => TExpr {
-                                ty: Ty::Str,
-                                span: receiver_expr.span,
-                                kind: TExprKind::StringView { base: place, bytes: false },
-                            },
-                            None => TExpr {
-                                ty: Ty::Str,
-                                span: receiver_expr.span,
-                                kind: TExprKind::StrViewOf { value: Box::new(receiver_expr), field: None },
-                            },
-                        };
+                        let view = str_view(receiver_expr);
                         let pat = self.pattern_arg(&args[0], span)?;
                         return Ok(TExpr {
                             ty: Ty::Option { elem: ElemTy::Int(IntTy::Usize) },
@@ -29451,29 +29393,7 @@ self.is_place(base)
                     let fresh = self.fresh_generic(span);
                     let default = self.check_expr_temp_ok(&args[0], Some(fresh))?;
                     let default = self.coerce(span, fresh, default)?;
-                    let hint = FnSig { unsafety: false, params: vec![elem_ty], ret: fresh };
-                    let f = match &args[1].kind {
-                        ExprKind::Closure(payload) => {
-                            let ClosureExpr { params, body, by_move, ret } = &**payload;
-                            self.check_closure(args[1].span, params, body, *by_move, ret, Some(&hint))?
-                        }
-                        _ => self.check_expr(&args[1], None)?,
-                    };
-                    let Some(sig) = self.callable_sig(f.ty) else {
-                        self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
-                        return Err(());
-                    };
-                    if sig.params.len() != 1 {
-                        self.diags.error(
-                            Code::CLOSURE_WRONG_ARG_COUNT,
-                            span,
-                            format!("this function takes {} argument{} but 0 were supplied", sig.params.len(), if sig.params.len() == 1 { "" } else { "s" }),
-                        );
-                        return Err(());
-                    }
-                    if !self.expr_diverges(&f) {
-                        self.expect(span, elem_ty, Some(sig.params[0]))?;
-                    }
+                    let (f, sig) = self.one_argument_closure(&args[1], elem_ty, fresh, span, false)?;
                     let out_ty = self.expect(span, sig.ret, Some(fresh))?;
                     return Ok(TExpr {
                         ty: out_ty,
@@ -29490,46 +29410,13 @@ self.is_place(base)
                     self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     let fresh = self.fresh_generic(span);
-                    let hint = FnSig { unsafety: false, params: vec![elem_ty], ret: fresh };
-                    let f = match &args[0].kind {
-                        ExprKind::Closure(payload) => {
-                            let ClosureExpr { params, body, by_move, ret } = &**payload;
-                            self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
-                        }
-                        _ => self.check_fn_argument(&args[0], &hint)?,
-                    };
-                    let Some(sig) = self.callable_sig(f.ty) else {
-                        self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
-                        return Err(());
-                    };
-                    if sig.params.len() != 1 {
-                        self.diags.error(
-                            Code::CLOSURE_WRONG_ARG_COUNT,
-                            span,
-                            format!("this function takes {} argument{} but 0 were supplied", sig.params.len(), if sig.params.len() == 1 { "" } else { "s" }),
-                        );
-                        return Err(());
-                    }
-                    if !self.expr_diverges(&f) {
-                        self.expect(span, elem_ty, Some(sig.params[0]))?;
-                    }
+                    let (f, sig) = self.one_argument_closure(&args[0], elem_ty, fresh, span, true)?;
                     let out_ty = self.expect(span, sig.ret, None)?;
                     let out_ty = self.payload_instantiation(out_ty, span);
                     // A function answering a reference answers the `OptRef`
                     // shape (`Option<&OsStr>` is a tag beside an address),
                     // as the `OptRef` receiver's own `map` already reads it.
-                    let result_ty = match self.representative(out_ty) {
-                        Ty::Ref { def, mutable: out_mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable: out_mutable, raw: false },
-                        Ty::PrimRef { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable, raw: false },
-                        Ty::RawPtr { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable, raw: true },
-                        other => match ElemTy::of(self.store, other) {
-                            Some(out_elem) => Ty::Option { elem: out_elem },
-                            None => {
-                                refusal(self.diags, span, &format!("`map` on an `Option` whose function answers `{}` (this build has no `Option` of that payload)", self.shown(sig.ret)));
-                                return Err(());
-                            }
-                        },
-                    };
+                    let result_ty = self.option_map_result_ty(out_ty, span, sig.ret)?;
                     return Ok(TExpr {
                         ty: result_ty,
                         span,
@@ -29542,25 +29429,7 @@ self.is_place(base)
                     self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     let fresh = self.fresh_generic(span);
-                    let hint = FnSig { unsafety: false, params: vec![elem_ty], ret: fresh };
-                    let f = match &args[0].kind {
-                        ExprKind::Closure(payload) => {
-                            let ClosureExpr { params, body, by_move, ret } = &**payload;
-                            self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
-                        }
-                        _ => self.check_fn_argument(&args[0], &hint)?,
-                    };
-                    let Some(sig) = self.callable_sig(f.ty) else {
-                        self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
-                        return Err(());
-                    };
-                    if sig.params.len() != 1 {
-                        self.diags.error(Code::CLOSURE_WRONG_ARG_COUNT, span, format!("this function takes {} argument{} but 0 were supplied", sig.params.len(), if sig.params.len() == 1 { "" } else { "s" }));
-                        return Err(());
-                    }
-                    if !self.expr_diverges(&f) {
-                        self.expect(span, elem_ty, Some(sig.params[0]))?;
-                    }
+                    let (f, sig) = self.one_argument_closure(&args[0], elem_ty, fresh, span, true)?;
                     // The hint's return is a fresh generic the closure body
                     // settles; `expect` against it keeps the variable, and the
                     // body's `Option` is what the result is. Read the body's
@@ -29645,33 +29514,8 @@ self.is_place(base)
                     let elem_ty = elem.ty(self.store);
                     let fresh = self.fresh_generic(span);
                     let hint = FnSig { unsafety: false, params: Vec::new(), ret: fresh };
-                    let closure = match &args[0].kind {
-                        ExprKind::Closure(payload) => {
-                            let ClosureExpr { params, body, by_move, ret } = &**payload;
-                            self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
-                        }
-                        _ => self.check_fn_argument(&args[0], &hint)?,
-                    };
-                    let Some(sig) = self.callable_sig(closure.ty) else {
-                        self.diags.error(
-                            Code::NOT_CALLABLE,
-                            span,
-                            format!("expected a closure, found `{}`", self.shown(closure.ty)),
-                        );
-                        return Err(());
-                    };
-                    if !sig.params.is_empty() {
-                        self.diags.error(
-                            Code::CLOSURE_WRONG_ARG_COUNT,
-                            span,
-                            format!(
-                                "this function takes {} argument{} but 0 were supplied",
-                                sig.params.len(),
-                                if sig.params.len() == 1 { "" } else { "s" }
-                            ),
-                        );
-                        return Err(());
-                    }
+                    let closure = self.callable_argument(&args[0], &hint, true)?;
+                    let sig = self.callable_sig_with_args(&closure, span, 0)?;
                     // An answer that is still a type variable is a literal at its
                     // open width, or a closure that declared no return type; the
                     // key settles the first and the second is the error `ok_or`'s
@@ -29692,33 +29536,8 @@ self.is_place(base)
                         other => Ty::PrimRef { elem: other, mutable: false },
                     };
                     let hint = FnSig { unsafety: false, params: vec![seen], ret: Ty::Bool };
-                    let predicate = match &args[0].kind {
-                        ExprKind::Closure(payload) => {
-                            let ClosureExpr { params, body, by_move, ret } = &**payload;
-                            self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
-                        }
-                        _ => self.check_fn_argument(&args[0], &hint)?,
-                    };
-                    let Some(sig) = self.callable_sig(predicate.ty) else {
-                        self.diags.error(
-                            Code::NOT_CALLABLE,
-                            span,
-                            format!("expected a closure, found `{}`", self.shown(predicate.ty)),
-                        );
-                        return Err(());
-                    };
-                    if sig.params.len() != 1 {
-                        self.diags.error(
-                            Code::CLOSURE_WRONG_ARG_COUNT,
-                            span,
-                            format!(
-                                "this function takes {} argument{} but 0 were supplied",
-                                sig.params.len(),
-                                if sig.params.len() == 1 { "" } else { "s" }
-                            ),
-                        );
-                        return Err(());
-                    }
+                    let predicate = self.callable_argument(&args[0], &hint, true)?;
+                    let sig = self.callable_sig_with_args(&predicate, span, 1)?;
                     if !self.expr_diverges(&predicate) {
                         self.expect(span, seen, Some(sig.params[0]))?;
                         self.expect(span, Ty::Bool, Some(sig.ret))?;
@@ -29755,33 +29574,8 @@ self.is_place(base)
                     // rustc's bound gives it, which is where its return type comes
                     // from; a named one keeps its own and is unified below.
                     let hint = FnSig { unsafety: false, params: Vec::new(), ret: elem_ty };
-                    let closure = match &args[0].kind {
-                        ExprKind::Closure(payload) => {
-                            let ClosureExpr { params, body, by_move, ret } = &**payload;
-                            self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
-                        }
-                        _ => self.check_fn_argument(&args[0], &hint)?,
-                    };
-                    let Some(sig) = self.callable_sig(closure.ty) else {
-                        self.diags.error(
-                            Code::NOT_CALLABLE,
-                            span,
-                            format!("expected a closure, found `{}`", self.shown(closure.ty)),
-                        );
-                        return Err(());
-                    };
-                    if !sig.params.is_empty() {
-                        self.diags.error(
-                            Code::CLOSURE_WRONG_ARG_COUNT,
-                            span,
-                            format!(
-                                "this function takes {} argument{} but 0 were supplied",
-                                sig.params.len(),
-                                if sig.params.len() == 1 { "" } else { "s" }
-                            ),
-                        );
-                        return Err(());
-                    }
+                    let closure = self.callable_argument(&args[0], &hint, true)?;
+                    let sig = self.callable_sig_with_args(&closure, span, 0)?;
                     if !self.expr_diverges(&closure) {
                         self.expect(span, elem_ty, Some(sig.ret))?;
                     }
@@ -29800,33 +29594,8 @@ self.is_place(base)
                     let opt_ty = Ty::Option { elem };
                     self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, opt_ty, span)?;
                     let hint = FnSig { unsafety: false, params: Vec::new(), ret: opt_ty };
-                    let closure = match &args[0].kind {
-                        ExprKind::Closure(payload) => {
-                            let ClosureExpr { params, body, by_move, ret } = &**payload;
-                            self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
-                        }
-                        _ => self.check_fn_argument(&args[0], &hint)?,
-                    };
-                    let Some(sig) = self.callable_sig(closure.ty) else {
-                        self.diags.error(
-                            Code::NOT_CALLABLE,
-                            span,
-                            format!("expected a closure, found `{}`", self.shown(closure.ty)),
-                        );
-                        return Err(());
-                    };
-                    if !sig.params.is_empty() {
-                        self.diags.error(
-                            Code::CLOSURE_WRONG_ARG_COUNT,
-                            span,
-                            format!(
-                                "this function takes {} argument{} but 0 were supplied",
-                                sig.params.len(),
-                                if sig.params.len() == 1 { "" } else { "s" }
-                            ),
-                        );
-                        return Err(());
-                    }
+                    let closure = self.callable_argument(&args[0], &hint, true)?;
+                    let sig = self.callable_sig_with_args(&closure, span, 0)?;
                     if !self.expr_diverges(&closure) {
                         self.expect(span, opt_ty, Some(sig.ret))?;
                     }
@@ -29968,29 +29737,7 @@ self.is_place(base)
                         let fresh = self.fresh_generic(span);
                         let default = self.check_expr_temp_ok(&args[0], Some(fresh))?;
                         let default = self.coerce(span, fresh, default)?;
-                        let hint = FnSig { unsafety: false, params: vec![elem_ty], ret: fresh };
-                        let f = match &args[1].kind {
-                            ExprKind::Closure(payload) => {
-                                let ClosureExpr { params, body, by_move, ret } = &**payload;
-                                self.check_closure(args[1].span, params, body, *by_move, ret, Some(&hint))?
-                            }
-                            _ => self.check_expr(&args[1], None)?,
-                        };
-                        let Some(sig) = self.callable_sig(f.ty) else {
-                            self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
-                            return Err(());
-                        };
-                        if sig.params.len() != 1 {
-                            self.diags.error(
-                                Code::CLOSURE_WRONG_ARG_COUNT,
-                                span,
-                                format!("this function takes {} argument{} but 0 were supplied", sig.params.len(), if sig.params.len() == 1 { "" } else { "s" }),
-                            );
-                            return Err(());
-                        }
-                        if !self.expr_diverges(&f) {
-                            self.expect(span, elem_ty, Some(sig.params[0]))?;
-                        }
+                        let (f, sig) = self.one_argument_closure(&args[1], elem_ty, fresh, span, false)?;
                         let out_ty = self.expect(span, sig.ret, Some(fresh))?;
                         return Ok(TExpr {
                             ty: out_ty,
@@ -30009,43 +29756,10 @@ self.is_place(base)
                     ("map", 1) => {
                         let elem_ty = Ty::optref_payload(elem, mutable, raw);
                         let fresh = self.fresh_generic(span);
-                        let hint = FnSig { unsafety: false, params: vec![elem_ty], ret: fresh };
-                        let f = match &args[0].kind {
-                            ExprKind::Closure(payload) => {
-                                let ClosureExpr { params, body, by_move, ret } = &**payload;
-                                self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
-                            }
-                            _ => self.check_fn_argument(&args[0], &hint)?,
-                        };
-                        let Some(sig) = self.callable_sig(f.ty) else {
-                            self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
-                            return Err(());
-                        };
-                        if sig.params.len() != 1 {
-                            self.diags.error(
-                                Code::CLOSURE_WRONG_ARG_COUNT,
-                                span,
-                                format!("this function takes {} argument{} but 0 were supplied", sig.params.len(), if sig.params.len() == 1 { "" } else { "s" }),
-                            );
-                            return Err(());
-                        }
-                        if !self.expr_diverges(&f) {
-                            self.expect(span, elem_ty, Some(sig.params[0]))?;
-                        }
+                        let (f, sig) = self.one_argument_closure(&args[0], elem_ty, fresh, span, true)?;
                         let out_ty = self.expect(span, sig.ret, None)?;
                         let out_ty = self.payload_instantiation(out_ty, span);
-                        let result_ty = match self.representative(out_ty) {
-                            Ty::Ref { def, mutable: out_mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable: out_mutable, raw: false },
-                            Ty::PrimRef { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable, raw: false },
-                            Ty::RawPtr { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable, raw: true },
-                            other => match ElemTy::of(self.store, other) {
-                                Some(out_elem) => Ty::Option { elem: out_elem },
-                                None => {
-                                    refusal(self.diags, span, &format!("`map` on an `Option` whose function answers `{}` (this build has no `Option` of that payload)", self.shown(sig.ret)));
-                                    return Err(());
-                                }
-                            },
-                        };
+                        let result_ty = self.option_map_result_ty(out_ty, span, sig.ret)?;
                         return Ok(TExpr {
                             ty: result_ty,
                             span,
@@ -30076,29 +29790,7 @@ self.is_place(base)
                     ("and_then", 1) => {
                         let payload = Ty::optref_payload(elem, mutable, raw);
                         let fresh = self.fresh_generic(span);
-                        let hint = FnSig { unsafety: false, params: vec![payload], ret: fresh };
-                        let f = match &args[0].kind {
-                            ExprKind::Closure(body) => {
-                                let ClosureExpr { params, body, by_move, ret } = &**body;
-                                self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
-                            }
-                            _ => self.check_fn_argument(&args[0], &hint)?,
-                        };
-                        let Some(sig) = self.callable_sig(f.ty) else {
-                            self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
-                            return Err(());
-                        };
-                        if sig.params.len() != 1 {
-                            self.diags.error(
-                                Code::CLOSURE_WRONG_ARG_COUNT,
-                                span,
-                                format!("this function takes {} argument{} but 0 were supplied", sig.params.len(), if sig.params.len() == 1 { "" } else { "s" }),
-                            );
-                            return Err(());
-                        }
-                        if !self.expr_diverges(&f) {
-                            self.expect(span, payload, Some(sig.params[0]))?;
-                        }
+                        let (f, sig) = self.one_argument_closure(&args[0], payload, fresh, span, true)?;
                         let _ = self.expect(span, sig.ret, None)?;
                         // The answer is an `Option` whichever way the body's return
                         // type reached this call: a fresh generic the body settles,
@@ -30158,33 +29850,8 @@ self.is_place(base)
                     ("or_else", 1) => {
                         let opt_ty = Ty::OptRef { elem, mutable, raw };
                         let hint = FnSig { unsafety: false, params: Vec::new(), ret: opt_ty };
-                        let closure = match &args[0].kind {
-                            ExprKind::Closure(payload) => {
-                                let ClosureExpr { params, body, by_move, ret } = &**payload;
-                                self.check_closure(args[0].span, params, body, *by_move, ret, Some(&hint))?
-                            }
-                            _ => self.check_fn_argument(&args[0], &hint)?,
-                        };
-                        let Some(sig) = self.callable_sig(closure.ty) else {
-                            self.diags.error(
-                                Code::NOT_CALLABLE,
-                                span,
-                                format!("expected a closure, found `{}`", self.shown(closure.ty)),
-                            );
-                            return Err(());
-                        };
-                        if !sig.params.is_empty() {
-                            self.diags.error(
-                                Code::CLOSURE_WRONG_ARG_COUNT,
-                                span,
-                                format!(
-                                    "this function takes {} argument{} but 0 were supplied",
-                                    sig.params.len(),
-                                    if sig.params.len() == 1 { "" } else { "s" }
-                                ),
-                            );
-                            return Err(());
-                        }
+                        let closure = self.callable_argument(&args[0], &hint, true)?;
+                        let sig = self.callable_sig_with_args(&closure, span, 0)?;
                         if !self.expr_diverges(&closure) {
                             self.expect(span, opt_ty, Some(sig.ret))?;
                         }
@@ -35849,29 +35516,8 @@ self.is_place(base)
     /// the backend would have to guess at.
     fn check_option_bool_predicate(&mut self, span: Span, arg: &ExprTree, seen: Ty) -> Result<TExpr, ()> {
         let hint = FnSig { unsafety: false, params: vec![seen], ret: Ty::Bool };
-        let predicate = match &arg.kind {
-            ExprKind::Closure(payload) => {
-                let ClosureExpr { params, body, by_move, ret } = &**payload;
-                self.check_closure(arg.span, params, body, *by_move, ret, Some(&hint))?
-            }
-            _ => self.check_expr(arg, None)?,
-        };
-        let Some(sig) = self.callable_sig(predicate.ty) else {
-            self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(predicate.ty)));
-            return Err(());
-        };
-        if sig.params.len() != 1 {
-            self.diags.error(
-                Code::CLOSURE_WRONG_ARG_COUNT,
-                span,
-                format!(
-                    "this function takes {} argument{} but 0 were supplied",
-                    sig.params.len(),
-                    if sig.params.len() == 1 { "" } else { "s" }
-                ),
-            );
-            return Err(());
-        }
+        let predicate = self.callable_argument(arg, &hint, false)?;
+        let sig = self.callable_sig_with_args(&predicate, span, 1)?;
         if !self.expr_diverges(&predicate) {
             self.expect(span, seen, Some(sig.params[0]))?;
             self.expect(span, Ty::Bool, Some(sig.ret))?;
@@ -37964,7 +37610,8 @@ self.is_place(base)
                     stepped = pointee;
                 }
                 None => {
-                    if !matches!(ty, Ty::Adt(_) | Ty::App(_)) || self.res.impl_method(ty, iterator, "next").is_none() {
+                    let declared = matches!(ty, Ty::Adt(_) | Ty::App(_)) && self.res.impl_method(ty, iterator, "next").is_some();
+                    if !declared && !matches!(ty, Ty::Assoc(_)) {
                         return Ok(None);
                     }
                 }
@@ -37974,7 +37621,7 @@ self.is_place(base)
         // to bind: an impl whose binding names a type nothing declares is refused
         // where it is written, and one that never resolves is refused here rather
         // than iterated as something.
-        let item = self.assoc_binding_in(stepped, iterator, "Item", span);
+        let item = self.declared_item_of_param(stepped).or_else(|| self.assoc_binding_in(stepped, iterator, "Item", span));
         if item.is_none() {
             return Err(());
         }
@@ -41922,6 +41569,41 @@ self.is_place(base)
         let answer = self.check_expr(arg, None);
         self.fn_item_hint = saved;
         answer
+    }
+
+    /// A method argument a `Fn(..)` bound types. A closure written in place is
+    /// checked against the bound's own signature, so its return type is the
+    /// bound's; a named callable is the caller's fallback: an ordinary value
+    /// (`by_value == false`), or a function item with the bound's signature in
+    /// reach (`by_value == true`, through [`Checker::check_fn_argument`]).
+    fn callable_argument(&mut self, arg: &ExprTree, hint: &FnSig, by_value: bool) -> Result<TExpr, ()> {
+        match &arg.kind {
+            ExprKind::Closure(payload) => {
+                let ClosureExpr { params, body, by_move, ret } = &**payload;
+                self.check_closure(arg.span, params, body, *by_move, ret, Some(hint))
+            }
+            _ if by_value => self.check_fn_argument(arg, hint),
+            _ => self.check_expr(arg, None),
+        }
+    }
+
+    /// The callable signature an argument carries, refused in rustc's words when
+    /// the value is not callable at all (`E0618`) or its parameter count is not
+    /// the `args` the bound declares (`E0593`).
+    fn callable_sig_with_args(&mut self, f: &TExpr, span: Span, args: usize) -> Result<FnSig, ()> {
+        let Some(sig) = self.callable_sig(f.ty) else {
+            self.diags.error(Code::NOT_CALLABLE, span, format!("expected a closure, found `{}`", self.shown(f.ty)));
+            return Err(());
+        };
+        if sig.params.len() != args {
+            self.diags.error(
+                Code::CLOSURE_WRONG_ARG_COUNT,
+                span,
+                format!("this function takes {} argument{} but 0 were supplied", sig.params.len(), if sig.params.len() == 1 { "" } else { "s" }),
+            );
+            return Err(());
+        }
+        Ok(sig)
     }
 
     /// Whether an argument is written as the name of a generic function, the one
@@ -52989,6 +52671,20 @@ self.function_item_of(segments)
                                 };
                                 let ty = self.expect(span, borrowed, expected)?;
                                 return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(value), to: borrowed } });
+                            }
+                            // `&*s.to_ascii_lowercase()`: the text view of a
+                            // `String` the expression built, borrowed through its
+                            // `Deref`. rustc calls `deref` on the temporary and keeps
+                            // the string until the statement ends, so the view is read
+                            // inside the window the string lives — the same held slot
+                            // a temporary's `as_bytes()` takes.
+                            Ty::String if !*mutable => {
+                                let ty = self.expect(span, Ty::Str, expected)?;
+                                return Ok(TExpr {
+                                    ty,
+                                    span,
+                                    kind: TExprKind::StringViewTemporary { value: Box::new(value), bytes: false },
+                                });
                             }
                             _ => {}
                         }
