@@ -2457,7 +2457,13 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// (`dest = { shim, env }`), and one new type token, `closure:<id>`, for a local
 /// whose type is the closure itself. Both are additions: a `BUSTYBODY8` file has no
 /// such record and no such token and reads unchanged.
-pub const BODY_MAGIC: &str = "BUSTYBODY9";
+///
+/// `BUSTYBODY10` adds the three records a `.collect()` into a `FromIterator`
+/// collection is made of: `vecnew` (an empty vector at its element type), `push`
+/// (one item appended to a vector local) and `assoccall` (a call to a trait's
+/// **associated function**, which has no receiver to name). All three are
+/// additions: a `BUSTYBODY9` file has none of them and reads unchanged.
+pub const BODY_MAGIC: &str = "BUSTYBODY10";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -2485,8 +2491,9 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 8] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 9] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY9", BodyVersion::Reads),
     ("BUSTYBODY8", BodyVersion::Reads),
     ("BUSTYBODY7", BodyVersion::Reads),
     ("BUSTYBODY6", BodyVersion::Reads),
@@ -2657,6 +2664,16 @@ pub enum BodyOp {
     /// crate before it was carried, so a type argument that settles nothing was
     /// already rustc's `E0282` there. An empty list is a monomorphic callee.
     Call { to: u32, path: String, type_args: Vec<MetaTy>, args: Vec<MetaOperand> },
+    /// `to = <trait_path>::<method>(<type_args…>)(<args…>)`: a call to a trait's
+    /// **associated function** — a method with no receiver (`FromIterator::from_iter`).
+    /// It resolves to the impl `<self_ty> as <trait_path>` provides, and its own type
+    /// arguments ride beside the arguments the way `boundtys` carries them.
+    AssocCall { to: u32, trait_path: String, method: String, self_ty: MetaTy, type_args: Vec<MetaTy>, args: Vec<MetaOperand> },
+    /// `to = Vec::new()` at the element type the vector holds: the empty buffer a
+    /// body that builds a collection starts from.
+    VecNew { to: u32, elem: MetaTy },
+    /// `push <base>, <value>`: one item appended to a vector local.
+    Push { base: u32, value: MetaOperand },
     /// `to = <self_local>:<self_ty>::<method>(<args…>)`: a call to a **method of a
     /// type** — an inherent method, or one a trait provides where the declaring
     /// crate's checker already picked the impl over any inherent method of that
@@ -3058,6 +3075,42 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&listed.join(","));
                     out.push('\n');
                 }
+                BodyOp::AssocCall { to, trait_path, method, self_ty, type_args, args } => {
+                    out.push_str("assoccall\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(trait_path);
+                    out.push('\t');
+                    out.push_str(method);
+                    out.push('\t');
+                    out.push_str(&self_ty.encode());
+                    out.push('\t');
+                    match type_args.is_empty() {
+                        true => out.push('-'),
+                        false => {
+                            let typed: Vec<String> = type_args.iter().map(MetaTy::encode).collect();
+                            out.push_str(&typed.join(","));
+                        }
+                    }
+                    out.push('\t');
+                    let listed: Vec<String> = args.iter().map(MetaOperand::encode).collect();
+                    out.push_str(&listed.join(","));
+                    out.push('\n');
+                }
+                BodyOp::VecNew { to, elem } => {
+                    out.push_str("vecnew\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&elem.encode());
+                    out.push('\n');
+                }
+                BodyOp::Push { base, value } => {
+                    out.push_str("push\t");
+                    out.push_str(&base.to_string());
+                    out.push('\t');
+                    out.push_str(&value.encode());
+                    out.push('\n');
+                }
         }
     }
 }
@@ -3112,7 +3165,10 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::Drop { .. }
                 | BodyOp::Panic { .. }
                 | BodyOp::Closure { .. }
-                | BodyOp::ClosureCall { .. } => "",
+                | BodyOp::ClosureCall { .. }
+                | BodyOp::AssocCall { .. }
+                | BodyOp::VecNew { .. }
+                | BodyOp::Push { .. } => "",
             });
             out.push('\t');
             out.push_str(&op_from(op).to_string());
@@ -3154,7 +3210,10 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::Drop { .. }
         | BodyOp::Panic { .. }
         | BodyOp::Closure { .. }
-        | BodyOp::ClosureCall { .. } => u32::MAX,
+        | BodyOp::ClosureCall { .. }
+        | BodyOp::AssocCall { .. }
+        | BodyOp::VecNew { .. }
+        | BodyOp::Push { .. } => u32::MAX,
     }
 }
 
@@ -3201,7 +3260,10 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::Drop { .. }
                 | BodyOp::Panic { .. }
                 | BodyOp::Closure { .. }
-                | BodyOp::ClosureCall { .. } => false,
+                | BodyOp::ClosureCall { .. }
+                | BodyOp::AssocCall { .. }
+                | BodyOp::VecNew { .. }
+                | BodyOp::Push { .. } => false,
             },
             BodyTerm::Goto(bb) => *bb < count,
             BodyTerm::Switch { cond, then_bb, else_bb } => *cond < locals && *then_bb < count && *else_bb < count,
@@ -3450,6 +3512,52 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 }
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::ClosureCall { to, callee, args });
+            }
+            Some("assoccall") => {
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|text| text.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let to = number(&mut parts)?;
+                let trait_path = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
+                let method = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
+                let self_ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let mut type_args = Vec::new();
+                let typed = parts.next().unwrap_or("-");
+                if typed != "-" {
+                    for text in typed.split(',') {
+                        if text.is_empty() {
+                            continue;
+                        }
+                        type_args.push(MetaTy::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
+                    }
+                }
+                let mut args = Vec::new();
+                for text in parts.next().unwrap_or("").split(',') {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    args.push(MetaOperand::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
+                }
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::AssocCall { to, trait_path, method, self_ty, type_args, args });
+            }
+            Some("vecnew") => {
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let elem = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::VecNew { to, elem });
+            }
+            Some("push") => {
+                let base = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let value = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::Push { base, value });
             }
             Some("copy") | Some("move") => {
                 let copy = line.starts_with("copy");
@@ -3734,10 +3842,11 @@ mod tests {
     /// a `copy` would compile a call to a local.
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
-        let mut bytes = write_bodies(&BodyFile::default());
-        assert_eq!(&bytes[..11], b"BUSTYBODY9\n");
-        bytes[9] = b'1';
-        assert!(read_bodies(&bytes).is_err());
+        let bytes = write_bodies(&BodyFile::default());
+        assert_eq!(&bytes[..12], b"BUSTYBODY10\n");
+        let mut old = b"BUSTYBODY1\n".to_vec();
+        old.extend_from_slice(&bytes[12..]);
+        assert!(read_bodies(&old).is_err());
     }
 
     /// A body with a branch is blocks, a switch and a jump, and it round-trips as
@@ -4066,11 +4175,62 @@ mod tests {
         assert!(matches!(body.blocks[0].ops[0], BodyOp::BoundCallTys { .. }), "a `boundtys` record is still `boundtys`");
     }
 
+    /// `BUSTYBODY10` **adds** the three records a `.collect()` body is made of and
+    /// spells no existing record differently, so a `BUSTYBODY9` file still reads —
+    /// as a body with none of those operations, which is what one written before
+    /// they existed has.
+    #[test]
+    fn a_nine_file_still_reads() {
+        let text = "BUSTYBODY9\nbody\tf\t2\tu64\nlocal\tparam:0\nlocal\tu64\nblock\t0\n\
+                    bound\t1\t0\tA\tm\tparam:0\t&\t0\nreturn\tcopy\t1\n";
+        let file = read_bodies(text.as_bytes()).expect("the previous version's records are this version's");
+        let body = file.body("f").expect("the body reads");
+        assert!(body.closures.is_empty(), "a body written before closures were borne has none");
+        assert!(matches!(body.blocks[0].ops[0], BodyOp::BoundCall { .. }), "a `bound` record is still `bound`");
+    }
+
+    /// The three records a collection body is made of round-trip through the file:
+    /// an empty vector, an item pushed into it, and a trait's associated function
+    /// called on it.
+    #[test]
+    fn the_collection_records_round_trip() {
+        let body = CarriedBody {
+            path: "f".to_owned(),
+            params: 1,
+            ret: MetaTy::Adt("Bag".to_owned()),
+            locals: vec![
+                MetaTy::Param(0),
+                MetaTy::Vec { elem: Box::new(MetaTy::Primitive("u64".to_owned())) },
+                MetaTy::Adt("Bag".to_owned()),
+            ],
+            releases: Vec::new(),
+            blocks: vec![CarriedBlock {
+                ops: vec![
+                    BodyOp::VecNew { to: 1, elem: MetaTy::Primitive("u64".to_owned()) },
+                    BodyOp::Push { base: 1, value: MetaOperand::Local(0) },
+                    BodyOp::AssocCall {
+                        to: 2,
+                        trait_path: "FromIterator".to_owned(),
+                        method: "from_iter".to_owned(),
+                        self_ty: MetaTy::Adt("Bag".to_owned()),
+                        type_args: vec![MetaTy::Primitive("u64".to_owned())],
+                        args: vec![MetaOperand::Local(1)],
+                    },
+                ],
+                term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 2 })),
+            }],
+            closures: Vec::new(),
+        };
+        let written = write_bodies(&BodyFile { bodies: vec![body.clone()], withheld: Vec::new() });
+        let read = read_bodies(&written).expect("round trip");
+        assert_eq!(read.bodies, vec![body]);
+    }
+
     /// A magic with no row at all is the one answer left: `Corrupt`, because this
     /// reader has nothing to say about it.
     #[test]
     fn a_magic_the_table_does_not_name_is_corrupt() {
-        let text = "BUSTYBODY10\nbody\tf\t2\tu64\n";
+        let text = "BUSTYBODY11\nbody\tf\t2\tu64\n";
         assert!(matches!(read_bodies(text.as_bytes()), Err(MetaError::Corrupt)));
     }
 

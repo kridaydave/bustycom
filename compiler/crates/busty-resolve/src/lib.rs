@@ -1043,6 +1043,13 @@ pub enum ImportedOp {
         /// exist for a constant that never had one.
         args: Vec<ImportedOperand>,
     },
+    /// `to = <trait_def>::<method>(args…)`: a call to a trait's associated function,
+    /// resolved at the instantiation to the impl `<self_ty> as <trait_def>` provides.
+    AssocCall { to: u32, trait_def: DefId, method: String, self_ty: Ty, type_args: Vec<Ty>, args: Vec<ImportedOperand> },
+    /// `to = Vec::new()`: an empty vector at the element type.
+    VecNew { to: u32, elem: Ty },
+    /// `push <base>, <value>`: one item appended to a vector local.
+    Push { base: u32, value: ImportedOperand },
     /// `to = <path>(<args…>)`: a call to an ordinary function the declaring crate
     /// publishes, resolved here to the def its image registers.
     Call { to: u32, def: DefId, type_args: Vec<Ty>, args: Vec<ImportedOperand> },
@@ -2480,6 +2487,49 @@ fn install_body(
                         args: args.iter().map(|at| ImportedOperand::Local(*at)).collect(),
                     });
                 }
+                busty_meta::BodyOp::AssocCall { to, trait_path, method, self_ty, type_args, args } => {
+                    let Some((_, trait_def)) = extern_trait_def(store, res, base.unwrap_or(CRATE_ROOT), trait_path) else {
+                        return None;
+                    };
+                    let Some(self_ty) = resolve_meta_ty(store, res, self_ty, &paths, opaques) else { return None };
+                    let mut typed = Vec::with_capacity(type_args.len());
+                    for ty in type_args {
+                        let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                        typed.push(ty);
+                    }
+                    let mut carried = Vec::with_capacity(args.len());
+                    for arg in args {
+                        carried.push(match arg {
+                            busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Int { value, ty } => {
+                                let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                                ImportedOperand::Int { value: *value, ty }
+                            }
+                        });
+                    }
+                    ops.push(ImportedOp::AssocCall {
+                        to: *to,
+                        trait_def,
+                        method: method.clone(),
+                        self_ty,
+                        type_args: typed,
+                        args: carried,
+                    })
+                }
+                busty_meta::BodyOp::VecNew { to, elem } => {
+                    let Some(elem) = resolve_meta_ty(store, res, elem, &paths, opaques) else { return None };
+                    ops.push(ImportedOp::VecNew { to: *to, elem })
+                }
+                busty_meta::BodyOp::Push { base, value } => {
+                    let value = match value {
+                        busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                            ImportedOperand::Int { value: *value, ty }
+                        }
+                    };
+                    ops.push(ImportedOp::Push { base: *base, value })
+                }
                 busty_meta::BodyOp::BoundCallTys { to, self_local, trait_path, method, self_ty, type_args, autoref, args } => {
                     let Some((_, trait_def)) = extern_trait_def(store, res, base.unwrap_or(CRATE_ROOT), trait_path) else {
                         return None;
@@ -2536,7 +2586,10 @@ fn install_body(
                 | busty_meta::BodyOp::Drop { .. }
                 | busty_meta::BodyOp::Panic { .. }
                 | busty_meta::BodyOp::Closure { .. }
-                | busty_meta::BodyOp::ClosureCall { .. },
+                | busty_meta::BodyOp::ClosureCall { .. }
+                | busty_meta::BodyOp::AssocCall { .. }
+                | busty_meta::BodyOp::VecNew { .. }
+                | busty_meta::BodyOp::Push { .. },
             )) => return None,
             busty_meta::BodyTerm::Goto(bb) => ImportedTerm::Goto(*bb),
             busty_meta::BodyTerm::Switch { cond, then_bb, else_bb } => {
@@ -12589,6 +12642,17 @@ fn walk_op_paths(op: &busty_meta::BodyOp, walk: &mut impl FnMut(&busty_meta::Met
                 walk(ty);
             }
         }
+        busty_meta::BodyOp::AssocCall { self_ty, type_args, args, .. } => {
+            walk(self_ty);
+            for ty in type_args {
+                walk(ty);
+            }
+            for arg in args {
+                operand(arg, walk);
+            }
+        }
+        busty_meta::BodyOp::VecNew { elem, .. } => walk(elem),
+        busty_meta::BodyOp::Push { value, .. } => operand(value, walk),
         busty_meta::BodyOp::Binary { left, right, .. } => {
             operand(left, walk);
             operand(right, walk);

@@ -42,6 +42,12 @@
    "bytes": 9104,
    "reason": "capability landing, a spend out of #1734's repayment and not an exemption: BUSTYBODY8 adds `boundtys`, the carried body of a trait's method reached through the type with the method's own type arguments (`Extend::extend<I>`), which `bound` cannot carry because its fields are already the receiver borrow and the arguments. Measured +9,104 B of .text and 0 of .rodata against a base built from cc22c99 at matched path length. #1734 landed at 70adcad25 and repaid -95,992 B on the graded runner, so the trunk stays 86,888 B below where it stood that morning and this draw is spent there, not against the allowance. The closure campaign inherits the repayment obligation for its own landing.",
    "repay": "the closure campaign's first landing carries a net image cost of zero"
+  },
+  {
+   "bytes": 7168,
+   "reason": "the collect-into-FromIterator carrying shape: measured 11,088 B of paired image growth (10,640 .text, 448 .rodata) against a base built from origin/master 215da4daf at matched path length on this host, against the 4,096 B a landing gets. The spend is one mechanism with three sides a carried `.collect()` needs at once: the FromIterator target selection and lowered `from_iter` call in typeck, and the three additive records (`assoccall`, `vecnew`, `push`) the carried body is written in and instantiated from (BUSTYBODY10; a BUSTYBODY9 file still reads). Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+   "ref": "carry/collect-from-iterator",
+   "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
   }
  ]
 }

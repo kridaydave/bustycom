@@ -304,7 +304,7 @@ fn the_side_body_file_carries_what_the_image_withholds() {
     let side = out.join("libdep.bmeta");
     assert!(side.exists(), "the side body file is written beside the image: {}", side.display());
     let text = std::fs::read_to_string(&side).expect("readable");
-    assert!(text.starts_with("BUSTYBODY9\n"), "the file names its own format and version: {text}");
+    assert!(text.starts_with("BUSTYBODY10\n"), "the file names its own format and version: {text}");
     assert!(text.contains("body\tident\t1\tparam:0"), "a carried body, with its parameter list: {text}");
     assert!(text.contains("body\ttake\t2\tparam:0"), "and one with two value parameters: {text}");
     assert!(text.contains("block\t0\n"), "every body is blocks, in index order: {text}");
@@ -854,7 +854,7 @@ fn a_borrow_of_a_field_passed_to_a_call_crosses() {
     let dir = scratch("field-borrow");
     let out = dependency(&dir);
     let bodies = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side body file");
-    assert!(bodies.starts_with("BUSTYBODY9\n"), "the file names the format that spells a place: {bodies}");
+    assert!(bodies.starts_with("BUSTYBODY10\n"), "the file names the format that spells a place: {bodies}");
     assert!(bodies.contains("borrow\t"), "the borrow is a carried statement: {bodies}");
     assert!(bodies.contains("\td.f0\n"), "and its place is one dereference and one field: {bodies}");
     assert!(!bodies.contains("withheld\tMachine::keep_and_bump"), "the body is carried, not withheld: {bodies}");
