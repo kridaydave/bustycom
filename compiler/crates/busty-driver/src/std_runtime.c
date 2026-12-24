@@ -2115,6 +2115,17 @@ void busty_btree_release_unstored_key(void *mp, const void *key) {
     busty_btree_release_key((busty_btree *)mp, key);
 }
 
+/* An `OccupiedEntry` read after its table lost the key. rustc refuses that
+ * program at checkout because its entry borrows the map; this build's entry
+ * carries the block and key, so the read ends here rather than dereferencing
+ * null. */
+void busty_btree_entry_missing(void) {
+    static const char message[] = "entry read after its map changed\n";
+    if (write(2, message, sizeof message - 1) < 0) {
+    }
+    abort();
+}
+
 /* The value's address for `key`, or NULL. */
 void *busty_btree_get(void *mp, const void *key) {
     busty_btree *m = (busty_btree *)mp;

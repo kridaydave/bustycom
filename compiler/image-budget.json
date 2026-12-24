@@ -42,6 +42,12 @@
    "bytes": 9104,
    "reason": "capability landing, a spend out of #1734's repayment and not an exemption: BUSTYBODY8 adds `boundtys`, the carried body of a trait's method reached through the type with the method's own type arguments (`Extend::extend<I>`), which `bound` cannot carry because its fields are already the receiver borrow and the arguments. Measured +9,104 B of .text and 0 of .rodata against a base built from cc22c99 at matched path length. #1734 landed at 70adcad25 and repaid -95,992 B on the graded runner, so the trunk stays 86,888 B below where it stood that morning and this draw is spent there, not against the allowance. The closure campaign inherits the repayment obligation for its own landing.",
    "repay": "the closure campaign's first landing carries a net image cost of zero"
+  },
+  {
+   "ref": "typeck/btree-entry-api",
+   "bytes": 4096,
+   "reason": "the BTreeMap entry API: measured +8,096 B paired against a base built from master 215da4daf on one host (+7,392 .text, +704 .rodata), against the 4,096 B a landing gets. One mechanism with four faces serde_json's Map::entry needs: `entry` with lazy `or_insert_with`, `OccupiedEntry::get/get_mut/into_mut` with a consuming key release, the probe and slot emitters, and a runtime abort for a slot whose key the table lost. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+   "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
   }
  ]
 }
