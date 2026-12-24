@@ -209,5 +209,5 @@ fn a_seven_file_is_not_the_format_this_build_writes() {
     let dir = scratch("seven");
     let out = dependency(&dir, None);
     let side = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
-    assert!(side.starts_with("BUSTYBODY11\n"), "this build writes the version that spells `boundtys`: {side}");
+    assert!(side.starts_with("BUSTYBODY12\n"), "this build writes the version that spells `boundtys`: {side}");
 }
