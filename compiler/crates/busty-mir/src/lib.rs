@@ -1835,6 +1835,12 @@ impl Builder<'_> {
                     self.terminate(Terminator::Goto(join));
                     self.switch_to(join);
                 }
+                // `{:?}` on a `BTreeMap`: `{k: v, ...}` in the table's key order,
+                // each key and value written through its own `Debug`.
+                TFmtPart::BTreeMapDbg { expr: value, key_ref, value_ref } => {
+                    let held = self.fmt_argument(value, pending)?;
+                    self.write_btree_map_debug(formatter, held, *key_ref, *value_ref)?;
+                }
                 // A tuple's `{:?}` in the alternate form: `(`, then one member per
                 // indented line and a comma after each, which for a one-element
                 // tuple is the comma the plain form writes too.
@@ -2582,6 +2588,111 @@ impl Builder<'_> {
         self.append_lit(formatter, "]");
         // `close_bb` is both the empty list's block and both loops' exit; it ends
         // the part, so a statement after it continues in this block.
+        Ok(())
+    }
+
+    /// `{:?}` of a `BTreeMap`: rustc's `DebugMap`, `{a: 1, b: 2}` in the table's
+    /// key order with each key and value through its own `Debug`. Both forms are
+    /// rustc's: the alternate puts one entry per indented line with a trailing
+    /// comma, and an empty table is `{}` in either form.
+    fn write_btree_map_debug(&mut self, formatter: Operand, held: Local, key_ref: Ty, value_ref: Ty) -> Result<(), ()> {
+        let map_ty = self.mir.locals[held.0 as usize];
+        let block = self.temp(map_ty);
+        self.assign(block, Rvalue::Read(Place { local: held, projections: Vec::new() }));
+        let block = Operand::Copy(block);
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let len = self.temp(usize_ty);
+        self.assign(len, Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeLen), args: vec![block.clone()] });
+        self.append_lit(formatter, "{");
+        let pretty = self.alternate_here(formatter);
+        let empty = self.temp(Ty::Bool);
+        self.assign(empty, Rvalue::Binary(BinOp::Eq, Operand::Copy(len), Operand::Int(0, usize_ty)));
+        let close_bb = self.new_block();
+        let mode_bb = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(empty), then_bb: close_bb, else_bb: mode_bb });
+        self.switch_to(mode_bb);
+        // The alternate form indents every entry once; both forms then share one
+        // loop, branching only on the separator and the trailing comma.
+        let open = self.new_block();
+        let loop_bb = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(pretty), then_bb: open, else_bb: loop_bb });
+        self.switch_to(open);
+        self.pretty_indent(formatter, 1);
+        self.terminate(Terminator::Goto(loop_bb));
+        self.switch_to(loop_bb);
+        let idx = self.temp(usize_ty);
+        self.assign(idx, Rvalue::Use(Operand::Int(0, usize_ty)));
+        let head = self.new_block();
+        let body = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let more = self.temp(Ty::Bool);
+        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(idx), Operand::Copy(len)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body, else_bb: done });
+        self.switch_to(body);
+        let wide_sep = self.new_block();
+        let plain_sep = self.new_block();
+        let comma_sep = self.new_block();
+        let write = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(pretty), then_bb: wide_sep, else_bb: plain_sep });
+        self.switch_to(wide_sep);
+        self.pretty_break(formatter);
+        self.terminate(Terminator::Goto(write));
+        self.switch_to(plain_sep);
+        let nonfirst = self.temp(Ty::Bool);
+        self.assign(nonfirst, Rvalue::Binary(BinOp::Gt, Operand::Copy(idx), Operand::Int(0, usize_ty)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(nonfirst), then_bb: comma_sep, else_bb: write });
+        self.switch_to(comma_sep);
+        self.append_lit(formatter, ", ");
+        self.terminate(Terminator::Goto(write));
+        self.switch_to(write);
+        self.write_btree_debug_entry(formatter, &block, Operand::Copy(idx), key_ref, value_ref)?;
+        let trailing = self.new_block();
+        let advance = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(pretty), then_bb: trailing, else_bb: advance });
+        self.switch_to(trailing);
+        self.append_lit(formatter, ",");
+        self.terminate(Terminator::Goto(advance));
+        self.switch_to(advance);
+        let next = self.temp(usize_ty);
+        self.assign(next, Rvalue::Binary(BinOp::Add, Operand::Copy(idx), Operand::Int(1, usize_ty)));
+        self.assign(idx, Rvalue::Use(Operand::Copy(next)));
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(done);
+        let close_wide = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(pretty), then_bb: close_wide, else_bb: close_bb });
+        self.switch_to(close_wide);
+        self.pretty_indent(formatter, -1);
+        self.pretty_break(formatter);
+        self.terminate(Terminator::Goto(close_bb));
+        self.switch_to(close_bb);
+        self.append_lit(formatter, "}");
+        Ok(())
+    }
+
+    /// One `key: value` of a map's `{:?}`, read at the entry's index.
+    fn write_btree_debug_entry(
+        &mut self,
+        formatter: Operand,
+        block: &Operand,
+        index: Operand,
+        key_ref: Ty,
+        value_ref: Ty,
+    ) -> Result<(), ()> {
+        let key = self.temp(key_ref);
+        self.assign(
+            key,
+            Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeKeyAt), args: vec![block.clone(), index.clone()] },
+        );
+        self.write_debug_payload(formatter, Operand::Copy(key), key_ref)?;
+        self.append_lit(formatter, ": ");
+        let value = self.temp(value_ref);
+        self.assign(
+            value,
+            Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeValAt), args: vec![block.clone(), index] },
+        );
+        self.write_debug_payload(formatter, Operand::Copy(value), value_ref)?;
         Ok(())
     }
 

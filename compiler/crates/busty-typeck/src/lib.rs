@@ -1569,6 +1569,10 @@ pub enum TFmtPart {
     /// with one loop; they are told apart because a slice is *not* a `Vec` —
     /// `Debug` prints it the same way and `Display` has no impl for either.
     SliceDbg { expr: Box<TExpr>, elem: ElemTy },
+    /// `{:?}` on a `BTreeMap`: `{a: 1, b: 2}` in the table's key order, each
+    /// key and value through its own `Debug`. `key_ref` and `value_ref` are the
+    /// shapes a borrowed walk reads an entry at.
+    BTreeMapDbg { expr: Box<TExpr>, key_ref: Ty, value_ref: Ty },
     /// `{:?}` on a raw pointer: `0x` and the address in lowercase hex, which
     /// is rustc's `Ptr` debug shape — the leaf a derived `Debug` over a
     /// `*const T` field writes through.
@@ -3309,6 +3313,7 @@ fn shift_expr(expr: &mut TExpr) {
                     | TFmtPart::ResultDbg { expr, .. }
                     | TFmtPart::OptionDbg { expr, .. } | TFmtPart::VecDbg { expr, .. }
                     | TFmtPart::SliceDbg { expr, .. }
+                    | TFmtPart::BTreeMapDbg { expr, .. }
                     | TFmtPart::Call { expr, .. } | TFmtPart::Ptr(expr) => shift_expr(expr),
                     TFmtPart::Char { expr, .. } => shift_expr(expr),
                     TFmtPart::Spec { inner, .. } => match &mut **inner {
@@ -15246,6 +15251,33 @@ self.is_place(base)
         Ok(made)
     }
 
+    /// A `BTreeMap`'s `{:?}` parts: the table walked in key order, each key and
+    /// value printed through its own `Debug`. The key and the value are checked
+    /// here, before lowering, so a value with no `Debug` is rustc's E0277 at the
+    /// format rather than a MIR lowering with no arm.
+    fn btree_map_debug_parts(&mut self, arg: TExpr, span: Span) -> Result<Vec<TFmtPart>, ()> {
+        let Some(def) = self.applied_def(self.representative(arg.ty)) else { return Err(()); };
+        let Some((busty_store::BuiltinKind::BTreeMap, params)) = self.res.builtin_kind(def) else { return Err(()); };
+        let (Some(&key), Some(&value)) = (params.first(), params.get(1)) else { return Err(()); };
+        for subject in [key, value] {
+            let Some(elem) = ElemTy::of(self.store, self.representative(subject)) else { return Err(()); };
+            self.debug_element(elem, Ty::Adt(def), span)?;
+        }
+        let entry_ref = |checker: &mut Self, ty: Ty| -> Ty {
+            match checker.representative(ty) {
+                Ty::Str | Ty::String => Ty::Str,
+                Ty::Adt(def) => Ty::Ref { def, mutable: false },
+                other => match ElemTy::of(checker.store, other) {
+                    Some(elem) => Ty::PrimRef { elem, mutable: false },
+                    None => Ty::Str,
+                },
+            }
+        };
+        let key_ref = entry_ref(self, key);
+        let value_ref = entry_ref(self, value);
+        Ok(vec![TFmtPart::BTreeMapDbg { expr: Box::new(arg), key_ref, value_ref }])
+    }
+
     /// Whether MIR's element printer has a shape for this element, so a
     /// container's `{:?}` is answered here rather than reaching a lowering that
     /// has no arm for it — an internal error is the one failure a green build can
@@ -15842,6 +15874,13 @@ self.is_place(base)
         // scalar payloads are read through the pointer and written by shape.
         Ty::OptRef { elem, .. } if debug => {
             return Ok(vec![TFmtPart::OptionDbg { expr: Box::new(arg), elem }]);
+        }
+        // `{:?}` on a `BTreeMap`: rustc's `DebugMap`, every entry in the table's
+        // key order with its key and value written through their own `Debug`.
+        Ty::Adt(def)
+            if debug && matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::BTreeMap, _))) =>
+        {
+            return self.btree_map_debug_parts(arg, span);
         }
         Ty::Adt(def) => {
             let trait_def = match debug {
@@ -49116,6 +49155,34 @@ self.is_place(base)
                 }
                 Some(Ok(self.btree_walk_value(walk, false, place, Ty::Adt(def), key, value, own, span)))
             }
+            // `self.map.fmt(formatter)`: rustc's `Debug for BTreeMap`, written
+            // through the formatter the way `format!("{:?}", map)` writes its
+            // parts. This is the call serde_json's `impl Debug for Map` makes.
+            "fmt" => {
+                if !arity(1, self) {
+                    return Some(Err(()));
+                }
+                let (Some(formatter), Some(result)) = (self.res.builtins.formatter, self.res.builtins.result) else {
+                    return Some(Err(()));
+                };
+                let saved_reborrow = self.reborrow_read;
+                self.reborrow_read = true;
+                let target = self.check_expr(&args[0], Some(Ty::Ref { def: formatter, mutable: true }));
+                self.reborrow_read = saved_reborrow;
+                let target = match target {
+                    Ok(target) => target,
+                    Err(()) => return Some(Err(())),
+                };
+                let parts = match self.fmt_parts(receiver_expr.clone(), Ty::Adt(def), FmtKind::Debug, span) {
+                    Ok(parts) => parts,
+                    Err(()) => return Some(Err(())),
+                };
+                Some(Ok(TExpr {
+                    ty: Ty::Adt(result),
+                    span,
+                    kind: TExprKind::Fmt { target: TFmtTarget::Writer(Box::new(target)), parts },
+                }))
+            }
             other => {
                 refusal(self.diags, span, &format!("a `BTreeMap` method this build does not implement (`{other}`)"));
                 Some(Err(()))
@@ -57913,6 +57980,11 @@ impl Finalize<'_> {
                         | TFmtPart::VecDbg { expr, elem }
                         | TFmtPart::SliceDbg { expr, elem } => {
                             *elem = self.resolve_elem(*elem);
+                            self.expr(expr, false);
+                        }
+                        TFmtPart::BTreeMapDbg { expr, key_ref, value_ref } => {
+                            *key_ref = self.resolve(*key_ref);
+                            *value_ref = self.resolve(*value_ref);
                             self.expr(expr, false);
                         }
                         TFmtPart::Call { callee, inst, expr: arg, ret } => {
