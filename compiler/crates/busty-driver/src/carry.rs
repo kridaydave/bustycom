@@ -139,6 +139,21 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
         if let Ty::Closure(id) = ty {
             return self.closures.get(&id).map(|at| busty_meta::MetaTy::Closure(*at));
         }
+        // An associated type of a parameter's bound: the self type and the trait's
+        // published path travel with it, so a dependent rebuilds the projection
+        // and an instantiation normalises it to the concrete type.
+        if let Ty::Assoc(id) = ty {
+            let row = self.res.projection_row(id)?;
+            let trait_path = self
+                .res
+                .published_traits
+                .get(&row.trait_def)
+                .cloned()
+                .or_else(|| self.res.publishable_path(self.store, row.trait_def))?;
+            let name = self.store.get_str(row.name)?.to_owned();
+            let base = self.spell(row.self_ty)?;
+            return Some(busty_meta::MetaTy::Assoc { self_ty: Box::new(base), trait_path, name });
+        }
         // A **generic application** the image has no spelling for is not its
         // template's path: `Once<u64>` and `Map<Once<u64>, {closure}>` are stored as
         // the template plus an instance row, and a record writing `Once` alone would
@@ -293,6 +308,10 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
         // ordering of a drop against a call on the same path is the library's, and a
         // reader that re-derived it would move a release across a statement that
         // reads the value.
+        Statement::Inert(place) => {
+            let (from, deref, field) = place_shape(place)?;
+            return Ok(Some(busty_meta::BodyOp::Inert { from: ctx.at(from)?, deref, field }));
+        }
         Statement::Drop(place) => {
             let (from, deref, field) = place_shape(place)?;
             return Ok(Some(busty_meta::BodyOp::Drop { from: ctx.at(from)?, deref, field, cursor: None }));
@@ -469,7 +488,13 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
         })),
         Rvalue::Use(operand) => {
             let from = whole_local(operand).ok_or_else(|| "an operand that is not a value read out of a local".to_owned())?;
-            Ok(Some(busty_meta::BodyOp::Copy { to: ctx.at(to.0)?, from: ctx.at(from)? }))
+            // An owning local's `Use(Copy)` is a move: the value changes hands, so
+            // the source is given away rather than left as a second owner.
+            let owning = ctx.local_tys.get(from as usize).is_some_and(|ty| !ctx.res.is_copy(ctx.store, *ty));
+            Ok(Some(match owning {
+                true => busty_meta::BodyOp::Move { to: ctx.at(to.0)?, from: ctx.at(from)? },
+                false => busty_meta::BodyOp::Copy { to: ctx.at(to.0)?, from: ctx.at(from)? },
+            }))
         }
         // The receiver borrow a bound call is handed: folded into that call, which
         // carries the local whose place it borrows instead of a reference this
@@ -565,6 +590,24 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 return Err("a closure that captures a value".to_owned());
             }
             Ok(Some(busty_meta::BodyOp::Closure { to: ctx.at(to.0)?, id: at }))
+        }
+        Rvalue::OptionSome(operand) => Ok(Some(busty_meta::BodyOp::OptionSome {
+            to: ctx.at(to.0)?,
+            value: carried_operand(operand, ctx)?,
+        })),
+        Rvalue::OptionNone { elem } => {
+            let Some(spelled) = ctx.spell(elem.ty(ctx.store)) else {
+                return Err("an option whose element type the image cannot spell".to_owned());
+            };
+            Ok(Some(busty_meta::BodyOp::OptionNone { to: ctx.at(to.0)?, elem: spelled }))
+        }
+        Rvalue::OptionTag { value, negated } => {
+            let (from, deref, field) = place_shape(value)?;
+            Ok(Some(busty_meta::BodyOp::OptionTag { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field, negated: *negated }))
+        }
+        Rvalue::OptionPayload(place) => {
+            let (from, deref, field) = place_shape(place)?;
+            Ok(Some(busty_meta::BodyOp::OptionPayload { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
         }
         // An operator over two operands — the condition of nearly every `if` a body
         // writes. A division is left out: it carries a run-time *check*, and the
@@ -1076,10 +1119,19 @@ fn instantiate_body(
             // A buffer's move is the statement that leaves one owner: a copy would
             // leave two slots freeing one allocation.
             busty_resolve::ImportedOp::Move { to, from } => {
-                block.statements.push(Statement::MoveVec {
-                    from: busty_mir::Place { local: Local(*from), projections: Vec::new() },
-                    to: Local(*to),
-                });
+                // A buffer changes hands as its three words — the one owner is the
+                // destination. Any other owning value is copied and its source cut
+                // inert, which is the move `let b = a;` lowers to.
+                let buffered = matches!(locals.get(*to as usize), Some(Ty::Vec { .. } | Ty::String));
+                if buffered {
+                    block.statements.push(Statement::MoveVec {
+                        from: busty_mir::Place { local: Local(*from), projections: Vec::new() },
+                        to: Local(*to),
+                    });
+                } else {
+                    block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::Copy(Local(*from)))));
+                    block.statements.push(Statement::Inert(busty_mir::Place { local: Local(*from), projections: Vec::new() }));
+                }
             }
             // The address of a field, and a value read out of one: the place the
             // record spells, rebuilt at the instantiation's own local indices.
@@ -1324,6 +1376,42 @@ fn instantiate_body(
                     },
                 ));
             }
+            busty_resolve::ImportedOp::OptionSome { to, value } => {
+                let value = match value {
+                    busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                    busty_resolve::ImportedOperand::Int { value, ty } => {
+                        let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                            return Err(format!("an option's value type `{}` does not settle at this instantiation", ty.name()));
+                        };
+                        Operand::Int(*value, ty)
+                    }
+                };
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::OptionSome(value)));
+            }
+            busty_resolve::ImportedOp::OptionNone { to, elem } => {
+                let Some(elem) = subst_with_closures(res, store, *elem, args_types, closure_map) else {
+                    return Err(format!("an option's element type `{}` does not settle at this instantiation", elem.name()));
+                };
+                let Some(elem) = busty_store::ElemTy::of(store, elem) else {
+                    return Err(format!("an option's element type `{}` is not an element type", elem.name()));
+                };
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::OptionNone { elem }));
+            }
+            busty_resolve::ImportedOp::OptionTag { to, from, deref, field, negated } => {
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::OptionTag { value: carried_place(*from, *deref, *field), negated: *negated },
+                ));
+            }
+            busty_resolve::ImportedOp::OptionPayload { to, from, deref, field } => {
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::OptionPayload(carried_place(*from, *deref, *field)),
+                ));
+            }
+            busty_resolve::ImportedOp::Inert { from, deref, field } => {
+                block.statements.push(Statement::Inert(carried_place(*from, *deref, *field)));
+            }
             busty_resolve::ImportedOp::Binary { to, op, left, right } => {
                 let Some(symbol) = bin_op(op) else {
                     return Err(format!("an operator this build does not spell (`{op}`)"));
@@ -1518,7 +1606,16 @@ fn held_after(imported: &ImportedBody, at: usize, entering: &[bool]) -> Vec<bool
             | busty_resolve::ImportedOp::Unit { to }
             | busty_resolve::ImportedOp::Binary { to, .. }
             | busty_resolve::ImportedOp::Closure { to, .. }
+            | busty_resolve::ImportedOp::OptionSome { to, .. }
+            | busty_resolve::ImportedOp::OptionNone { to, .. }
+            | busty_resolve::ImportedOp::OptionTag { to, .. }
+            | busty_resolve::ImportedOp::OptionPayload { to, .. }
             | busty_resolve::ImportedOp::Panic { to, .. } => took(&mut held, *to),
+            busty_resolve::ImportedOp::Inert { from, deref, field } => {
+                if !deref && field.is_none() {
+                    give(&mut held, *from);
+                }
+            }
             busty_resolve::ImportedOp::ClosureCall { to, callee, args } => {
                 took(&mut held, *to);
                 give(&mut held, *callee);

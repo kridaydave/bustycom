@@ -22981,11 +22981,21 @@ self.is_place(base)
                 return Err(());
             }
         };
-        let declared = FnSig { unsafety: false, params: method.params.clone(), ret: method.ret };
+        // `Iterator::next` answers `Option<Self::Item>`, and a projection payload
+        // is no type a local can be spelled as: read `Item` from the declaration's
+        // bound and settle the option here.
+        let mut ret = method.ret;
+        if let Ty::Option { elem: busty_store::ElemTy::Assoc(inner) } = ret {
+            let projected = self.projection(Ty::Assoc(inner));
+            if let Some(elem) = busty_store::ElemTy::of(self.store, projected) {
+                ret = Ty::Option { elem };
+            }
+        }
+        let declared = FnSig { unsafety: false, params: method.params.clone(), ret };
         let checked = self.check_args(&declared, args, span, &[], None)?;
         let sig = self.store.intern_fn_ptr(declared);
         Ok(Some(TExpr {
-            ty: method.ret,
+            ty: ret,
             span,
             kind: TExprKind::BoundCall { receiver: Box::new(receiver), trait_def, slot, sig, args: checked },
         }))
@@ -37917,7 +37927,8 @@ self.is_place(base)
                     stepped = pointee;
                 }
                 None => {
-                    if !matches!(ty, Ty::Adt(_) | Ty::App(_)) || self.res.impl_method(ty, iterator, "next").is_none() {
+                    let declared = matches!(ty, Ty::Adt(_) | Ty::App(_)) && self.res.impl_method(ty, iterator, "next").is_some();
+                    if !declared && !matches!(ty, Ty::Assoc(_)) {
                         return Ok(None);
                     }
                 }
@@ -37927,7 +37938,7 @@ self.is_place(base)
         // to bind: an impl whose binding names a type nothing declares is refused
         // where it is written, and one that never resolves is refused here rather
         // than iterated as something.
-        let item = self.assoc_binding_in(stepped, iterator, "Item", span);
+        let item = self.declared_item_of_param(stepped).or_else(|| self.assoc_binding_in(stepped, iterator, "Item", span));
         if item.is_none() {
             return Err(());
         }

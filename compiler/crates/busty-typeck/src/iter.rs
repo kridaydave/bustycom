@@ -974,6 +974,15 @@ impl<'a> Checker<'a> {
                 // one the source's declaration writes, which is the only place it
                 // exists — no impl names it for a type this build has not settled.
                 Ty::Assoc(id) => {
+                    // A stateful consumer on a binding is the declaration's own
+                    // `next(&mut self)`: the walk below materialises a copy, and
+                    // stepping a copy never advances the binding. The ordinary
+                    // lookup answers it as the bound call it is.
+                    if matches!(name, "next" | "next_back" | "nth" | "nth_back" | "last" | "count")
+                        && matches!(receiver.kind, TExprKind::Local(_) | TExprKind::Read { .. })
+                    {
+                        return Ok(None);
+                    }
                     let Some(row) = self.res.projection_row(id) else { return Ok(None) };
                     let (row_trait, self_ty) = (row.trait_def, row.self_ty);
                     let Some(into_iterator) = self.res.prelude_trait_def(&mut *self.store, "IntoIterator") else {
