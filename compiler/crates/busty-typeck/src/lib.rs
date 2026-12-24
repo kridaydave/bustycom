@@ -52570,6 +52570,20 @@ self.function_item_of(segments)
                                 let ty = self.expect(span, borrowed, expected)?;
                                 return Ok(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(value), to: borrowed } });
                             }
+                            // `&*s.to_ascii_lowercase()`: the text view of a
+                            // `String` the expression built, borrowed through its
+                            // `Deref`. rustc calls `deref` on the temporary and keeps
+                            // the string until the statement ends, so the view is read
+                            // inside the window the string lives — the same held slot
+                            // a temporary's `as_bytes()` takes.
+                            Ty::String if !*mutable => {
+                                let ty = self.expect(span, Ty::Str, expected)?;
+                                return Ok(TExpr {
+                                    ty,
+                                    span,
+                                    kind: TExprKind::StringViewTemporary { value: Box::new(value), bytes: false },
+                                });
+                            }
                             _ => {}
                         }
                     }
