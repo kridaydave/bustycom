@@ -1264,7 +1264,7 @@ fn owns_something(store: &Store, ty: Ty) -> bool {
 /// already asks through its `Option` arm, so `option_owns` is not a third question
 /// here and the sites that used to spell all three out are asking this one.
 fn releases_on_drop(store: &Store, ty: Ty) -> bool {
-    owns_something(store, ty) || owns_buffer(ty)
+    owns_something(store, ty) || owns_buffer(ty) || matches!(ty, Ty::Assoc(_))
 }
 
 /// Whether a type owns a buffer the runtime frees rather than one its own glue
