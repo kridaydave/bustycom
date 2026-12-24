@@ -112,7 +112,7 @@ fn the_side_body_file_carries_a_closure() {
     let dir = scratch("side");
     let out = dependency_of(&dir, DEP);
     let text = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
-    assert!(text.starts_with("BUSTYBODY12\n"), "the file names the version that spells a closure: {text}");
+    assert!(text.starts_with("BUSTYBODY13\n"), "the file names the version that spells a closure: {text}");
     assert!(text.contains("body\tcalls_a_closure"), "the body is carried: {text}");
     assert!(text.contains("closure\tFn\t"), "the closure's own body is nested in the record: {text}");
     assert!(text.contains("closureval\t"), "the body builds the closure: {text}");

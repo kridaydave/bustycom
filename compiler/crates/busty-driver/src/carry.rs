@@ -390,7 +390,7 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                     for arg in args {
                         carried.push(carried_operand(arg, ctx)?);
                     }
-                    return Ok(Some(busty_meta::BodyOp::AssocCall {
+                    return Ok(Some(busty_meta::BodyOp::TraitAssocCall {
                         to: ctx.at(to.0)?,
                         trait_path,
                         method: row.name.clone(),
@@ -402,13 +402,6 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 let Some(self_ty) = ctx.spell(row.self_ty) else {
                     return Err(format!("a call to a method of `{}`, a type this image cannot spell", row.self_ty.name()));
                 };
-                let Some(Operand::Copy(receiver)) = args.first() else {
-                    return Err("a method call whose receiver is not a value read out of a local".to_owned());
-                };
-                let (self_local, autoref) = match ctx.folded.get(&receiver.0) {
-                    Some((local, mutable)) => (*local, Some(*mutable)),
-                    None => (receiver.0, None),
-                };
                 let mut type_args = Vec::with_capacity(typed.len());
                 for ty in typed {
                     let Some(spelled) = ctx.spell(*ty) else {
@@ -416,6 +409,30 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                     };
                     type_args.push(spelled);
                 }
+                // An **associated function** (`TokenStream::new()`) has no receiver
+                // to read: the call is named on its type, its arguments are the
+                // whole operand list, and the dependent resolves the row the same
+                // way it resolves a method's.
+                if row.receiver.is_none() && row.trait_def.is_none() {
+                    let mut carried = Vec::with_capacity(args.len());
+                    for arg in args {
+                        carried.push(carried_operand(arg, ctx)?);
+                    }
+                    return Ok(Some(busty_meta::BodyOp::AssocCall {
+                        to: ctx.at(to.0)?,
+                        self_ty,
+                        method: row.name.clone(),
+                        type_args,
+                        args: carried,
+                    }));
+                }
+                let Some(Operand::Copy(receiver)) = args.first() else {
+                    return Err("a method call whose receiver is not a value read out of a local".to_owned());
+                };
+                let (self_local, autoref) = match ctx.folded.get(&receiver.0) {
+                    Some((local, mutable)) => (*local, Some(*mutable)),
+                    None => (receiver.0, None),
+                };
                 // A call the type reaches through a **trait** rather than by declaring
                 // the method: `self.inner.extend(tokens)` over `Extend::extend`. It is
                 // the record a declared bound already uses — the instantiation is
@@ -1326,7 +1343,7 @@ fn instantiate_body(
                     Rvalue::Call { callee: busty_mir::Callee::Func(callee), args: operands },
                 ));
             }
-            busty_resolve::ImportedOp::AssocCall { to, trait_def, method, self_ty, type_args, args: written } => {
+            busty_resolve::ImportedOp::TraitAssocCall { to, trait_def, method, self_ty, type_args, args: written } => {
                 let Some(self_ty) = subst_with_closures(res, store, *self_ty, args_types, closure_map) else {
                     return Err(format!("a call's dispatch type `{}` does not settle at this instantiation", self_ty.name()));
                 };
@@ -1773,7 +1790,7 @@ fn held_after(imported: &ImportedBody, at: usize, entering: &[bool]) -> Vec<bool
                     }
                 }
             }
-            busty_resolve::ImportedOp::AssocCall { to, args, .. } => {
+            busty_resolve::ImportedOp::TraitAssocCall { to, args, .. } => {
                 took(&mut held, *to);
                 for arg in args {
                     if let busty_resolve::ImportedOperand::Local(local) = arg {
