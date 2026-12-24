@@ -6755,6 +6755,8 @@ pub struct Session {
     /// with the image: a record naming a path the image does not carry fails the
     /// whole side file at the dependent.
     pub carried_private_types: Vec<(DefId, String)>,
+    /// The private free functions carried bodies call, by def and braced path.
+    pub carried_private_fns: Vec<(DefId, String)>,
     /// Objects the backend produced.
     pub objects: u32,
     /// Every object file this run wrote, so a failed build can take them back:
@@ -6985,6 +6987,7 @@ impl Session {
             ablate_prelude: std::env::var_os("BUSTY_ABLATE_PRELUDE").is_some(),
             carried: busty_meta::BodyFile::default(),
             carried_private_types: Vec::new(),
+            carried_private_fns: Vec::new(),
             crate_files: Vec::new(),
             items_checked: 0,
             objects: 0,
@@ -8846,6 +8849,7 @@ fn open_projection_in(res: &busty_resolve::Resolution, store: &busty_store::Stor
             &*s.expansion,
             &s.carried,
             &s.carried_private_types,
+            &s.carried_private_fns,
             &mut s.diags,
         );
         let bytes = busty_meta::write_meta(&index);
@@ -9520,6 +9524,7 @@ fn metadata_image(
     expansion: &dyn busty_syntax::Expand,
     carried: &busty_meta::BodyFile,
     carried_private: &[(DefId, String)],
+    carried_private_fns: &[(DefId, String)],
     diags: &mut Diags,
 ) -> busty_meta::MetaIndex {
     let prefix = symbol_prefix(inv);
@@ -9932,6 +9937,19 @@ fn metadata_image(
             params,
             ret,
             unsafety: unsafe_def(store, def),
+        });
+    }
+    for (def, path) in carried_private_fns {
+        let Some(sig) = res.sig(*def).cloned() else { continue };
+        let Some(params) = sig.params.iter().map(|ty| signature_ty(res, store, *ty, &published_name)).collect::<Option<Vec<_>>>() else { continue };
+        let Some(ret) = signature_ty(res, store, sig.ret, &published_name) else { continue };
+        index.fns.push(busty_meta::MetaFn {
+            path: path.clone(),
+            symbol: busty_codegen::item_symbol(&prefix, *def),
+            type_params: Vec::new(),
+            params,
+            ret,
+            unsafety: unsafe_def(store, *def),
         });
     }
     for (path, item) in &const_candidates {
@@ -10826,29 +10844,47 @@ fn publish_methods(
     carried: &busty_meta::BodyFile,
     diags: &mut Diags,
 ) {
+    let template_paths: Vec<(DefId, String)> = types
+        .iter()
+        .filter_map(|(id, path)| res.instance(*id).map(|row| (row.template, path.clone())))
+        .collect();
     let published_name = |def: DefId| {
         types
             .iter()
             .find(|(id, _)| *id == def)
             .map(|(_, path)| path.clone())
+            .or_else(|| template_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
             .or_else(|| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
     };
     for (def, type_path) in types {
         let self_ty = Ty::Adt(*def);
+        let private_type = type_path.contains('{');
         // Collected before they are spelled: a signature's spelling borrows the
         // resolver mutably, and the method table is a borrow of it.
-        let rows: Vec<busty_resolve::Method> = res
+        let mut rows: Vec<busty_resolve::Method> = res
             .methods
             .with_head(self_ty)
-            .filter(|method| method.trait_def.is_none() && matches!(method.vis, busty_syntax::Vis::Public))
+            .filter(|method| method.trait_def.is_none() && (private_type || matches!(method.vis, busty_syntax::Vis::Public)))
             .cloned()
             .collect();
+        if private_type {
+            let self_name = store.def_name(*def).map(str::to_owned);
+            for method in res.methods.iter() {
+                if method.trait_def.is_some() || rows.iter().any(|seen| seen.def == method.def) {
+                    continue;
+                }
+                let Ty::Adt(head_def) = method.self_ty else { continue };
+                if store.def_name(head_def).map(str::to_owned) == self_name {
+                    rows.push(method.clone());
+                }
+            }
+        }
         for method in rows {
             // A method in an `impl` that declares its own parameters stays out: its
             // signature names both lists as `param:<pos>`, and one argument list
             // cannot fill two. A method that declares parameters *itself* is
             // published with them, the way a free function is.
-            if !res.params(method.impl_def).is_empty() {
+            if !res.params(method.impl_def).is_empty() && !private_type {
                 let item_path = format!("{type_path}::{}", method.name);
                 diags.push(busty_diag::Diagnostic::warning(
                     None,
@@ -10867,7 +10903,20 @@ fn publish_methods(
             // instantiation, which is a refusal about the wrong layer. Withheld by
             // name instead, with the writer's own reason — `a body that ends in a
             // branch` is the statement that stopped it, and `generic` is not.
-            let key = busty_resolve::carried_key(&item_path, &busty_codegen::item_symbol(&prefix, method.def));
+            let symbol = busty_codegen::item_symbol(&prefix, method.def);
+            let mut key = busty_resolve::carried_key(&item_path, &symbol);
+            if !own_params.is_empty() && carried.body(&key).is_none() {
+                // An instance type's path is the braced one the body spells; the
+                // body was filed under the template's own path, which shares the
+                // method symbol. Find it by that symbol when the two paths differ.
+                if let Some(found) = carried
+                    .bodies
+                    .iter()
+                    .find(|body| body.path.rsplit_once('#').is_some_and(|(_, seen)| seen == symbol))
+                {
+                    key = found.path.clone();
+                }
+            }
             if !own_params.is_empty() && carried.body(&key).is_none() {
                 withhold_generic_method(index, carried, &item_path, &key, diags);
                 continue;
@@ -11181,7 +11230,8 @@ fn ty_to_meta(
             ElemTy::Tuple(_) => None,
             // Nor for an associated type or a parameter: a declaration that names
             // one in an option is a template, and templates are not spelled here.
-            ElemTy::Assoc(_) | ElemTy::Param(_) => None,
+            ElemTy::Param(index) => Some(MetaTy::Param(index)),
+            ElemTy::Assoc(_) => None,
             // A container element is its row in the store's table, which this
             // writer does not hold: a signature that names one is kept out of the
             // image rather than written down wrong.
@@ -11451,6 +11501,7 @@ fn carry_generic_bodies(
     // identity crosses and the name does not. Demand-driven on purpose: a crate
     // whose bodies need none of them pays no byte for the table.
     let mut private_types: Vec<(DefId, String)> = Vec::new();
+    let mut private_fns: Vec<(DefId, String)> = Vec::new();
     // What the open checks below found a declaration does not promise. One
     // vector, drained per body, because a record is about a *parameter* and the
     // def it belongs to is the body being checked.
@@ -11594,42 +11645,37 @@ fn carry_generic_bodies(
             withhold(&mut file, "its closure's body cannot be lowered to MIR", &path);
             continue;
         }
-        let spell = |def: DefId| resolution.declared_path(&s.store, def);
+        let spell = |def: DefId| resolution.carried_path(&s.store, def);
         // A **type** may also be named by a path whose private segments are
         // `{name}`, which is how a struct behind a private module crosses: the body
         // has to dispatch on the type itself, and braces make the identity
         // publishable and unnameable at once — the same spelling a sealed trait
         // already crosses by. Whatever is spelled that way is collected here,
         // because the image only publishes a private type a carried body names.
-        let named_types = std::cell::RefCell::new(Vec::new());
+        let named_types: std::cell::RefCell<Vec<(DefId, String)>> = std::cell::RefCell::new(Vec::new());
         let spell_type = |def: DefId| -> Option<String> {
-            if let Some(path) = resolution.declared_path(&s.store, def) {
-                return Some(path);
-            }
             let file = s.store.defs.get(def as usize).map(|row| row.file)?;
             if preludes.contains(&file) {
                 return None;
             }
-            let path = resolution.publishable_path(&s.store, def)?;
-            if !path.contains('{') {
-                return None;
+            let path = resolution.body_path(&s.store, def)?;
+            if path.contains('{') {
+                named_types.borrow_mut().push((def, path.clone()));
             }
-            named_types.borrow_mut().push(def);
             Some(path)
         };
         // An associated-type local is spelled for the positions this landing
         // opened — the `for` loop's iterator, and a body that builds a closure
         // (the chain's iterator) — and a written `it.next()` keeps its old walk.
         let assoc_locals: Vec<bool> = if checked.closures.is_empty() {
-            checked
-                .locals
-                .iter()
-                .map(|local| local.name == "<the iterator of this for loop>")
+            (0..mir.locals.len())
+                .map(|at| checked.locals.get(at).is_some_and(|local| local.name == "<the iterator of this for loop>"))
                 .collect()
         } else {
-            vec![true; checked.locals.len()]
+            vec![true; mir.locals.len()]
         };
-        let encoded = crate::carry::encode_body(&mir, &path, &spell, &spell_type, &s.store, resolution, &|id| closure_mirs.get(&id), &assoc_locals);
+        let named_fns = std::cell::RefCell::new(Vec::new());
+        let encoded = crate::carry::encode_body(&mir, &path, &spell, &spell_type, &s.store, resolution, &|id| closure_mirs.get(&id), &assoc_locals, &named_fns);
         let body = match encoded {
             Ok(body) => body,
             Err(why) => {
@@ -11637,21 +11683,27 @@ fn carry_generic_bodies(
                 continue;
             }
         };
+        for def in named_fns.borrow().iter().copied() {
+            if private_fns.iter().any(|(seen, _)| *seen == def) {
+                continue;
+            }
+            let Some(private_path) = resolution.body_path(&s.store, def) else { continue };
+            if !private_path.contains('{') {
+                continue;
+            }
+            private_fns.push((def, private_path));
+        }
         // A private type a body names is published with the body or not at all: a
         // record naming a path the image does not carry fails the *whole* side
         // file at the dependent, which would cost every other body in it.
         let mut published_here: Vec<(DefId, String)> = Vec::new();
         let mut unrepresentable = None;
-        for def in named_types.borrow_mut().drain(..) {
+        for (def, private_path) in named_types.borrow_mut().drain(..) {
             if private_types.iter().any(|(seen, _)| *seen == def)
                 || published_here.iter().any(|(seen, _): &(DefId, String)| *seen == def)
             {
                 continue;
             }
-            let Some(private_path) = resolution.publishable_path(&s.store, def) else {
-                unrepresentable = Some("a type it names as the path this image publishes it under".to_owned());
-                break;
-            };
             if meta_struct_beneath(resolution, def, &private_path, &spell, &s.store, true).is_none() {
                 unrepresentable = Some(format!(
                     "a type it dispatches on (`{private_path}`) whose fields this image cannot spell"
@@ -11737,6 +11789,7 @@ fn carry_generic_bodies(
     // to build.
     resolution.pending.clear();
     s.carried_private_types = private_types;
+    s.carried_private_fns = private_fns;
     file
 }
 
@@ -11831,12 +11884,13 @@ fn queue_instances(
                         }
                     }
                 }
-                let carried = resolution.loaded_bodies.get(&krate).and_then(|file| file.body(&path)).cloned();
-                if carried.is_none() {
-                    if let Some(file) = resolution.loaded_bodies.get(&krate) {
-                        eprintln!("DBG want={path} have={:?}", file.bodies.iter().map(|b| b.path.clone()).collect::<Vec<_>>());
-                    }
-                }
+                let carried = resolution.loaded_bodies.get(&krate).and_then(|file| {
+                    file.body(&path).cloned().or_else(|| {
+                        let symbol = path.rsplit_once('#').map(|(_, symbol)| symbol.to_owned())?;
+                        file.bodies.iter().find(|body| body.path.rsplit_once('#').is_some_and(|(_, seen)| seen == symbol)).cloned()
+                    })
+                });
+
                 match carried {
                     Some(body) => {
                         if !resolution.install_carried(&mut s.store, template, &body, &krate) {

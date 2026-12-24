@@ -788,7 +788,10 @@ impl<'a> Checker<'a> {
         // method rustc finds. `iter`, `iter_mut` and `next` are not taken here:
         // they are the sequence's own names and the value's, not an `Iterator`
         // method the bound promises.
-        if name != "iter" && name != "iter_mut" && name != "next" && (is_adapter(name) || is_consumer(name)) {
+        if name != "iter" && name != "iter_mut" && name != "next"
+            && matches!(self.representative(receiver.ty), Ty::Param(_))
+            && (is_adapter(name) || is_consumer(name))
+        {
             if let Some(item) = self.declared_item_of_param(receiver.ty) {
                 if let Some(elem) = ElemTy::of(self.store, item) {
                     let source = Source::Vec { value: receiver, elem };
@@ -1007,11 +1010,11 @@ impl<'a> Checker<'a> {
                     // steps because nothing here has a concrete type to resolve an
                     // impl from.
                     let Some(iterator) = self.res.prelude_trait_def(&mut *self.store, "Iterator") else { return Ok(None) };
-                    let busty_resolve::NearestDeclared::One(trait_def, slot, method) =
-                        self.res.nearest_declared_method(&[iterator], name)
-                    else {
-                        return Ok(None);
+                    let found = match self.res.nearest_declared_method(&[iterator], "next") {
+                        busty_resolve::NearestDeclared::One(trait_def, slot, method) => (trait_def, slot, method),
+                        _ => return Ok(None),
                     };
+                    let (trait_def, slot, method) = found;
                     let source = Source::Projection { value: receiver.clone(), elem, trait_def, slot, method: Box::new(method) };
                     let item = self.item_of(&source, span)?;
                     Chain { source, item, steps: Vec::new(), prelude: Vec::new(), bound: None }

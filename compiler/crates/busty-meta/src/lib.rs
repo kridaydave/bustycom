@@ -378,6 +378,16 @@ pub enum MetaTy {
     /// so the index is relative to the body that wrote it, and no dependent shares
     /// the declaring crate's row numbers.
     Closure(u32),
+    /// The environment struct a carried closure captures into, by its entry in
+    /// the enclosing carried body's `closures`: the dependent synthesises a
+    /// struct for it with the capture fields spelled here.
+    ClosureEnv(u32),
+    /// The address of a captured place (`Ty::Ptr`): the pointee is the capture's
+    /// type or the closure's environment.
+    CaptureRef(Box<MetaTy>),
+    /// The environment of the closure whose body this is: named inside the body
+    /// itself, where it is only ever the pointee the shim walks through.
+    OwnEnv,
     /// An associated type of a parameter's bound, `<self as trait>::name` — the
     /// iterator a `for` loop over a type parameter walks. The self type crosses as
     /// itself, so a dependent substituting the instantiation normalises the
@@ -413,6 +423,9 @@ impl MetaTy {
             MetaTy::Ptr { mutable: false, pointee } => format!("*const {}", pointee.encode()),
             MetaTy::Ptr { mutable: true, pointee } => format!("*mut {}", pointee.encode()),
             MetaTy::Closure(at) => format!("closure:{at}"),
+            MetaTy::ClosureEnv(at) => format!("closureenv:{at}"),
+            MetaTy::CaptureRef(pointee) => format!("capref:{}", pointee.encode()),
+            MetaTy::OwnEnv => "ownenv".to_owned(),
             MetaTy::Assoc { self_ty, trait_path, name } => format!("assoc:{trait_path}#{name}#{}", self_ty.encode()),
         }
     }
@@ -515,6 +528,15 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
             }
             if let Some(rest) = text.strip_prefix("closure:") {
                 return Some(MetaTy::Closure(rest.parse().ok()?));
+            }
+            if let Some(rest) = text.strip_prefix("closureenv:") {
+                return Some(MetaTy::ClosureEnv(rest.parse().ok()?));
+            }
+            if let Some(rest) = text.strip_prefix("capref:") {
+                return Some(MetaTy::CaptureRef(Box::new(decode_ty(rest)?)));
+            }
+            if text == "ownenv" {
+                return Some(MetaTy::OwnEnv);
             }
             if let Some(rest) = text.strip_prefix("assoc:") {
                 let mut parts = rest.splitn(3, '#');
@@ -2483,13 +2505,19 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// of a type (`TokenStream::new()`), which has no receiver local and is named on
 /// its type, its type arguments and its arguments. A `BUSTYBODY11` file has no such
 /// record and reads unchanged.
-/// `BUSTYBODY13` adds the three records a `.collect()` into a `FromIterator`
+/// `BUSTYBODY14` adds the three records a `.collect()` into a `FromIterator`
 /// collection is made of: `vecnew` (an empty vector at its element type), `push`
 /// (one item appended to a vector local) and `traitassoc` (a call to a **trait's**
 /// associated function, which has no receiver but dispatches through the trait).
 /// All three are additions: a `BUSTYBODY12` file has none of them and reads
 /// unchanged.
-pub const BODY_MAGIC: &str = "BUSTYBODY13";
+/// `BUSTYBODY14` adds what a carried closure's **captures** need: a capture row on
+/// the closure record, `closureenv`/`capref` type tokens for the environment
+/// struct and the address of a captured place, `store` for writing a capture into
+/// the environment, `closureenvval` for a closure value that carries one, and the
+/// place/assignment records a body's iterator loop and enum construction use
+/// (`len`, `index`, `aggregate`, `borrowp`).
+pub const BODY_MAGIC: &str = "BUSTYBODY14";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -2517,8 +2545,9 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 12] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 13] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY14", BodyVersion::Reads),
     ("BUSTYBODY12", BodyVersion::Reads),
     ("BUSTYBODY11", BodyVersion::Reads),
     ("BUSTYBODY10", BodyVersion::Reads),
@@ -2569,7 +2598,19 @@ pub struct CarriedBody {
 pub struct CarriedClosure {
     /// `Fn`, `FnMut` or `FnOnce`, the kind the declaring crate inferred.
     pub kind: String,
+    /// The environment fields, in struct order: each capture's type and whether
+    /// the field holds the address of the captured place.
+    pub captures: Vec<CarriedCapture>,
     pub body: CarriedBody,
+}
+
+/// One field of a closure's environment: the captured type, and whether the
+/// field holds its address (`by_ref`) rather than the value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarriedCapture {
+    pub ty: MetaTy,
+    pub by_ref: bool,
+    pub mutable: bool,
 }
 
 /// One local a panic releases, and the two locals that say how much of it is left.
@@ -2767,6 +2808,22 @@ pub enum BodyOp {
     /// `inert <place>`: the source of a move cut where it sits, so the frame
     /// releases only the value that took the words.
     Inert { from: u32, deref: bool, field: Option<u32> },
+    /// `to = len((*from).field)`.
+    Len { to: u32, from: u32, deref: bool, field: Option<u32> },
+    /// `to = base[index]` over a sequence local.
+    Index { to: u32, base: u32, deref: bool, field: Option<u32>, index: MetaOperand },
+    /// `(*into).field = value`: one capture written into a closure's environment.
+    Store { into: u32, deref: bool, field: Option<u32>, value: MetaOperand },
+    /// `to = { shim, env }`: a closure value whose environment is a local.
+    ClosureEnv { to: u32, id: u32, env: u32 },
+    /// `to = <ty>::<variant>(fields…)`: a struct or enum variant value.
+    Aggregate { to: u32, ty: MetaTy, variant: Option<u32>, fields: Vec<MetaOperand> },
+    /// `to = &<from>.<projections>` for a place the two-part spelling cannot say.
+    BorrowPath { to: u32, from: u32, place: String },
+    /// `to = <from>.<projections>` for a read the two-part spelling cannot say.
+    ReadPath { to: u32, from: u32, place: String },
+    /// `push (*base).field, value`: one item appended to a vector behind a place.
+    PushPath { base: u32, deref: bool, field: Option<u32>, value: MetaOperand },
 }
 
 /// One operand of a carried operator: a local the body keeps, or an integer
@@ -2886,6 +2943,16 @@ fn write_body(out: &mut String, body: &CarriedBody) {
     for closure in &body.closures {
         out.push_str("closure\t");
         out.push_str(&closure.kind);
+        out.push('\t');
+        let captures: Vec<String> = closure
+            .captures
+            .iter()
+            .map(|capture| format!("{}|{}|{}", capture.ty.encode(), capture.by_ref as u8, capture.mutable as u8))
+            .collect();
+        out.push_str(&match captures.is_empty() {
+            true => "-".to_owned(),
+            false => captures.join(";"),
+        });
         out.push('\t');
         let nested = write_bodies(&BodyFile { bodies: vec![closure.body.clone()], withheld: Vec::new() });
         out.push_str(&hex_encode(&nested));
@@ -3232,6 +3299,86 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&place_text(*deref, *field));
                     out.push('\n');
                 }
+                BodyOp::Len { to, from, deref, field } => {
+                    out.push_str("len\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&from.to_string());
+                    out.push('\t');
+                    out.push_str(&place_text(*deref, *field));
+                    out.push('\n');
+                }
+                BodyOp::Index { to, base, deref, field, index } => {
+                    out.push_str("index\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&base.to_string());
+                    out.push('\t');
+                    out.push_str(&place_text(*deref, *field));
+                    out.push('\t');
+                    out.push_str(&index.encode());
+                    out.push('\n');
+                }
+                BodyOp::Store { into, deref, field, value } => {
+                    out.push_str("store\t");
+                    out.push_str(&into.to_string());
+                    out.push('\t');
+                    out.push_str(&place_text(*deref, *field));
+                    out.push('\t');
+                    out.push_str(&value.encode());
+                    out.push('\n');
+                }
+                BodyOp::ClosureEnv { to, id, env } => {
+                    out.push_str("closureenvval\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&id.to_string());
+                    out.push('\t');
+                    out.push_str(&env.to_string());
+                    out.push('\n');
+                }
+                BodyOp::Aggregate { to, ty, variant, fields } => {
+                    out.push_str("aggregate\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&match variant {
+                        Some(v) => v.to_string(),
+                        None => "-".to_owned(),
+                    });
+                    out.push('\t');
+                    out.push_str(&ty.encode());
+                    out.push('\t');
+                    let listed: Vec<String> = fields.iter().map(MetaOperand::encode).collect();
+                    out.push_str(&listed.join(","));
+                    out.push('\n');
+                }
+                BodyOp::BorrowPath { to, from, place } => {
+                    out.push_str("borrowp\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&from.to_string());
+                    out.push('\t');
+                    out.push_str(place);
+                    out.push('\n');
+                }
+                BodyOp::ReadPath { to, from, place } => {
+                    out.push_str("readp\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&from.to_string());
+                    out.push('\t');
+                    out.push_str(place);
+                    out.push('\n');
+                }
+                BodyOp::PushPath { base, deref, field, value } => {
+                    out.push_str("pushpath\t");
+                    out.push_str(&base.to_string());
+                    out.push('\t');
+                    out.push_str(&place_text(*deref, *field));
+                    out.push('\t');
+                    out.push_str(&value.encode());
+                    out.push('\n');
+                }
         }
     }
 }
@@ -3295,7 +3442,15 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::OptionNone { .. }
                 | BodyOp::OptionTag { .. }
                 | BodyOp::OptionPayload { .. }
-                | BodyOp::Inert { .. } => "",
+                | BodyOp::Inert { .. }
+                | BodyOp::Len { .. }
+                | BodyOp::Index { .. }
+                | BodyOp::Store { .. }
+                | BodyOp::ClosureEnv { .. }
+                | BodyOp::Aggregate { .. }
+                | BodyOp::BorrowPath { .. }
+                | BodyOp::ReadPath { .. }
+                | BodyOp::PushPath { .. } => "",
             });
             out.push('\t');
             out.push_str(&op_from(op).to_string());
@@ -3346,7 +3501,15 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::OptionNone { .. }
         | BodyOp::OptionTag { .. }
         | BodyOp::OptionPayload { .. }
-        | BodyOp::Inert { .. } => u32::MAX,
+        | BodyOp::Inert { .. }
+        | BodyOp::Len { .. }
+        | BodyOp::Index { .. }
+        | BodyOp::Store { .. }
+        | BodyOp::ClosureEnv { .. }
+        | BodyOp::Aggregate { .. }
+        | BodyOp::BorrowPath { .. }
+        | BodyOp::ReadPath { .. }
+        | BodyOp::PushPath { .. } => u32::MAX,
     }
 }
 
@@ -3402,7 +3565,15 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::OptionNone { .. }
                 | BodyOp::OptionTag { .. }
                 | BodyOp::OptionPayload { .. }
-                | BodyOp::Inert { .. } => false,
+                | BodyOp::Inert { .. }
+                | BodyOp::Len { .. }
+                | BodyOp::Index { .. }
+                | BodyOp::Store { .. }
+                | BodyOp::ClosureEnv { .. }
+                | BodyOp::Aggregate { .. }
+                | BodyOp::BorrowPath { .. }
+                | BodyOp::ReadPath { .. }
+                | BodyOp::PushPath { .. } => false,
             },
             BodyTerm::Goto(bb) => *bb < count,
             BodyTerm::Switch { cond, then_bb, else_bb } => *cond < locals && *then_bb < count && *else_bb < count,
@@ -3616,14 +3787,29 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 // A closure's own body, as a hex-encoded body file of its own: the
                 // nested read is this reader, so nesting needs no second grammar.
                 let kind = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
-                let payload = hex_decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let first = parts.next().unwrap_or("").to_owned();
+                let (capture_text, payload_text) = match parts.next() {
+                    Some(payload) => (first, payload.to_owned()),
+                    None => ("-".to_owned(), first),
+                };
+                let mut captures = Vec::new();
+                if capture_text != "-" {
+                    for entry in capture_text.split(';') {
+                        let mut pieces = entry.split('|');
+                        let ty = MetaTy::decode(pieces.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                        let by_ref = pieces.next().unwrap_or("0") == "1";
+                        let mutable = pieces.next().unwrap_or("0") == "1";
+                        captures.push(CarriedCapture { ty, by_ref, mutable });
+                    }
+                }
+                let payload = hex_decode(&payload_text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let nested = read_bodies(&payload).map_err(|_| MetaError::Record(format!("line {line_no}: {line}")))?;
                 if nested.bodies.len() != 1 || !nested.withheld.is_empty() {
                     return Err(MetaError::Record(format!("line {line_no}: {line}")));
                 }
                 let mut nested = nested;
                 let body = nested.bodies.remove(0);
-                let closure = CarriedClosure { kind, body };
+                let closure = CarriedClosure { kind, captures, body };
                 let open = open.as_mut().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 open.closures.push(closure);
             }
@@ -3689,6 +3875,85 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let (deref, field) = read_place(parts.next().unwrap_or("-")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::Inert { from, deref, field });
+            }
+            Some("len") => {
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let to = number(&mut parts)?;
+                let from = number(&mut parts)?;
+                let (deref, field) = read_place(parts.next().unwrap_or("-")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::Len { to, from, deref, field });
+            }
+            Some("index") => {
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let to = number(&mut parts)?;
+                let base = number(&mut parts)?;
+                let (deref, field) = read_place(parts.next().unwrap_or("-")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let index = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::Index { to, base, deref, field, index });
+            }
+            Some("store") => {
+                let into = parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (deref, field) = read_place(parts.next().unwrap_or("-")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let value = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::Store { into, deref, field, value });
+            }
+            Some("closureenvval") => {
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let to = number(&mut parts)?;
+                let id = number(&mut parts)?;
+                let env = number(&mut parts)?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::ClosureEnv { to, id, env });
+            }
+            Some("aggregate") => {
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let to = number(&mut parts)?;
+                let variant = match parts.next().unwrap_or("-") {
+                    "-" => None,
+                    text => Some(text.parse::<u32>().map_err(|_| MetaError::Record(format!("line {line_no}: {line}")))?),
+                };
+                let ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let mut fields = Vec::new();
+                for text in parts.next().unwrap_or("").split(',') {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    fields.push(MetaOperand::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
+                }
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::Aggregate { to, ty, variant, fields });
+            }
+            Some("borrowp") | Some("readp") => {
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let to = number(&mut parts)?;
+                let from = number(&mut parts)?;
+                let place = parts.next().unwrap_or("").to_owned();
+                let (ops, _) = current(&mut open, one_block, line)?;
+                if line.starts_with("borrowp") {
+                    ops.push(BodyOp::BorrowPath { to, from, place });
+                } else {
+                    ops.push(BodyOp::ReadPath { to, from, place });
+                }
+            }
+            Some("pushpath") => {
+                let base = parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (deref, field) = read_place(parts.next().unwrap_or("-")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let value = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::PushPath { base, deref, field, value });
             }
             Some("copy") | Some("move") => {
                 let copy = line.starts_with("copy");
@@ -4059,7 +4324,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY13\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY14\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());
@@ -4467,7 +4732,7 @@ mod tests {
         assert_eq!(read_bodies(&bytes).expect("round trip").bodies, vec![body]);
     }
 
-    /// `BUSTYBODY13` **adds** the three records a `.collect()` body is made of and
+    /// `BUSTYBODY14` **adds** the three records a `.collect()` body is made of and
     /// spells no existing record differently, so a `BUSTYBODY12` file still reads.
     #[test]
     fn a_twelve_file_still_reads() {

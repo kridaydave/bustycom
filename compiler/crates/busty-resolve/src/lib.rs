@@ -969,6 +969,9 @@ pub struct ImportedBody {
 #[derive(Clone, Debug)]
 pub struct ImportedClosure {
     pub kind: busty_store::CallKind,
+    /// The environment struct template instance this closure captures into, when
+    /// it captures anything.
+    pub env: Option<DefId>,
     pub body: ImportedBody,
 }
 
@@ -1082,6 +1085,14 @@ pub enum ImportedOp {
     OptionTag { to: u32, from: u32, deref: bool, field: Option<u32>, negated: bool },
     OptionPayload { to: u32, from: u32, deref: bool, field: Option<u32> },
     Inert { from: u32, deref: bool, field: Option<u32> },
+    Len { to: u32, from: u32, deref: bool, field: Option<u32> },
+    Index { to: u32, base: u32, deref: bool, field: Option<u32>, index: ImportedOperand },
+    Store { into: u32, deref: bool, field: Option<u32>, value: ImportedOperand },
+    ClosureEnv { to: u32, id: u32, env: u32 },
+    Aggregate { to: u32, ty: Ty, variant: Option<u32>, fields: Vec<ImportedOperand> },
+    BorrowPath { to: u32, from: u32, place: String },
+    ReadPath { to: u32, from: u32, place: String },
+    PushPath { base: u32, deref: bool, field: Option<u32>, value: ImportedOperand },
 }
 
 /// One operand of an imported operator, resolved against the image it came from.
@@ -2358,11 +2369,82 @@ fn install_body(
     opaques: &mut Opaques,
     closures: &mut Vec<ImportedClosure>,
 ) -> Option<ImportedBody> {
+        let saved_envs = std::mem::take(&mut opaques.closure_envs);
+        let mut envs: Vec<DefId> = Vec::with_capacity(body.closures.len());
+        for closure in &body.closures {
+            if closure.captures.is_empty() {
+                envs.push(0);
+                continue;
+            }
+            let mut fields = Vec::with_capacity(closure.captures.len());
+            for capture in &closure.captures {
+                let Some(ty) = resolve_meta_ty(store, res, &capture.ty, &paths, opaques) else {
+                    opaques.closure_envs = saved_envs;
+                    return None;
+                };
+                let ty = match capture.by_ref {
+                    true => Ty::Ptr(store.intern_pointee(ty)),
+                    false => ty,
+                };
+                fields.push(busty_store::FieldDef {
+                    name: Some(fields.len().to_string()),
+                    ty,
+                    span: Span::DUMMY,
+                    vis: busty_store::FieldVis::Public,
+                });
+            }
+            let tmpl = push_extern_def(store, &format!("__busty_closure_env_{}", opaques.closure_envs.len()), def_kind::STRUCT);
+            let n = opaques.type_params as usize;
+            let params: Vec<GenericParam> = (0..n)
+                .map(|at| GenericParam {
+                    name: format!("T{at}"),
+                    bounds: Vec::new(),
+                    markers: Vec::new(),
+                    call: None,
+                    assoc: Vec::new(),
+                    applied: Vec::new(),
+                    higher_ranked: Vec::new(),
+                    subject: Vec::new(),
+                    is_const: false,
+                    const_ty: None,
+                    default: None,
+                    span: Span::DUMMY,
+                })
+                .collect();
+            res.push_params(tmpl, params);
+            res.set_adt(
+                tmpl,
+                busty_store::AdtDef {
+                    name: format!("__busty_closure_env_{}", envs.len()),
+                    kind: busty_store::AdtKind::Struct,
+                    variants: vec![busty_store::VariantDef { name: String::new(), fields, tuple: true, named: false, value: 0 }],
+                    transparent: false,
+                    align: 0,
+                    c_order: true,
+                    non_exhaustive: false,
+                },
+            );
+            let inst = if n == 0 {
+                tmpl
+            } else {
+                let args: Vec<Ty> = (0..n as u32).map(Ty::Param).collect();
+                let Some(inst) = res.instantiate(store, tmpl, &args) else {
+                    opaques.closure_envs = saved_envs;
+                    return None;
+                };
+                inst
+            };
+            envs.push(inst);
+        }
+        opaques.closure_envs = envs.clone();
         let mut locals = Vec::with_capacity(body.locals.len());
         for ty in &body.locals {
             match resolve_meta_ty(store, res, ty, &paths, opaques) {
                 Some(ty) => locals.push(ty),
-                None => return None,
+                None => {
+                    opaques.closure_envs = saved_envs;
+                    return None;
+                }
             }
         }
         let Some(ret) = resolve_meta_ty(store, res, &body.ret, &paths, opaques) else { return None };
@@ -2535,6 +2617,62 @@ fn install_body(
                 busty_meta::BodyOp::Inert { from, deref, field } => {
                     ops.push(ImportedOp::Inert { from: *from, deref: *deref, field: *field })
                 }
+                busty_meta::BodyOp::Len { to, from, deref, field } => {
+                    ops.push(ImportedOp::Len { to: *to, from: *from, deref: *deref, field: *field })
+                }
+                busty_meta::BodyOp::Index { to, base, deref, field, index } => {
+                    let index = match index {
+                        busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                            ImportedOperand::Int { value: *value, ty }
+                        }
+                    };
+                    ops.push(ImportedOp::Index { to: *to, base: *base, deref: *deref, field: *field, index })
+                }
+                busty_meta::BodyOp::Store { into, deref, field, value } => {
+                    let value = match value {
+                        busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                            ImportedOperand::Int { value: *value, ty }
+                        }
+                    };
+                    ops.push(ImportedOp::Store { into: *into, deref: *deref, field: *field, value })
+                }
+                busty_meta::BodyOp::ClosureEnv { to, id, env } => {
+                    ops.push(ImportedOp::ClosureEnv { to: *to, id: *id, env: *env })
+                }
+                busty_meta::BodyOp::Aggregate { to, ty, variant, fields } => {
+                    let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                    let mut carried = Vec::with_capacity(fields.len());
+                    for field in fields {
+                        carried.push(match field {
+                            busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Int { value, ty } => {
+                                let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                                ImportedOperand::Int { value: *value, ty }
+                            }
+                        });
+                    }
+                    ops.push(ImportedOp::Aggregate { to: *to, ty, variant: *variant, fields: carried })
+                }
+                busty_meta::BodyOp::BorrowPath { to, from, place } => {
+                    ops.push(ImportedOp::BorrowPath { to: *to, from: *from, place: place.clone() })
+                }
+                busty_meta::BodyOp::ReadPath { to, from, place } => {
+                    ops.push(ImportedOp::ReadPath { to: *to, from: *from, place: place.clone() })
+                }
+                busty_meta::BodyOp::PushPath { base, deref, field, value } => {
+                    let value = match value {
+                        busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                            ImportedOperand::Int { value: *value, ty }
+                        }
+                    };
+                    ops.push(ImportedOp::PushPath { base: *base, deref: *deref, field: *field, value })
+                }
                 busty_meta::BodyOp::ClosureCall { to, callee, args } => {
                     let mut carried = Vec::with_capacity(args.len());
                     for arg in args {
@@ -2658,7 +2796,15 @@ fn install_body(
                 | busty_meta::BodyOp::OptionNone { .. }
                 | busty_meta::BodyOp::OptionTag { .. }
                 | busty_meta::BodyOp::OptionPayload { .. }
-                | busty_meta::BodyOp::Inert { .. },
+                | busty_meta::BodyOp::Inert { .. }
+                | busty_meta::BodyOp::Len { .. }
+                | busty_meta::BodyOp::Index { .. }
+                | busty_meta::BodyOp::Store { .. }
+                | busty_meta::BodyOp::ClosureEnv { .. }
+                | busty_meta::BodyOp::Aggregate { .. }
+                | busty_meta::BodyOp::BorrowPath { .. }
+                | busty_meta::BodyOp::ReadPath { .. }
+                | busty_meta::BodyOp::PushPath { .. },
             )) => return None,
             busty_meta::BodyTerm::Goto(bb) => ImportedTerm::Goto(*bb),
             busty_meta::BodyTerm::Switch { cond, then_bb, else_bb } => {
@@ -2679,6 +2825,7 @@ fn install_body(
         for _ in &body.closures {
             closures.push(ImportedClosure {
                 kind: busty_store::CallKind::Fn,
+                env: None,
                 body: ImportedBody { params: 0, ret: Ty::Unit, locals: Vec::new(), blocks: Vec::new(), releases: Vec::new(), closures: Vec::new() },
             });
         }
@@ -2689,14 +2836,40 @@ fn install_body(
                 "FnOnce" => busty_store::CallKind::FnOnce,
                 _ => return None,
             };
+            let saved_own = opaques.own_env;
+            opaques.own_env = match envs.get(at).copied() {
+                Some(0) | None => None,
+                Some(def) => Some(def),
+            };
             let nested = Resolution::install_body(store, res, &closure.body, base, paths, opaques, closures)?;
-            closures[first + at] = ImportedClosure { kind, body: nested };
+            opaques.own_env = saved_own;
+            let env = match envs.get(at).copied() {
+                Some(0) | None => None,
+                Some(def) => Some(def),
+            };
+            closures[first + at] = ImportedClosure { kind, env, body: nested };
         }
+        opaques.closure_envs = saved_envs;
         Some(ImportedBody { params: body.params, ret, locals, blocks, releases, closures: Vec::new() })
     }
 
 
-    /// The path a **declared** public item is published under, from its chain of
+    /// Replace the compiler's internal root-module names for shipped crates with the
+/// spelling a program writes.
+fn spell_internal_roots(mut path: String) -> String {
+    for (internal, spelled) in [("__busty_alloc_crate", "alloc"), ("__busty_proc_macro_crate", "proc_macro")] {
+        if path == internal {
+            return spelled.to_owned();
+        }
+        if let Some(rest) = path.strip_prefix(&format!("{internal}::")) {
+            path = format!("{spelled}::{rest}");
+            return path;
+        }
+    }
+    path
+}
+
+/// The path a **declared** public item is published under, from its chain of
     /// public modules, or `None` when any `mod` above it is private.
     ///
     /// It is the same walk [`crate`]'s metadata writer makes, in the one place a
@@ -2776,6 +2949,38 @@ fn install_body(
         Some(segments.join("::"))
     }
 
+    /// The path a carried body names an item by: the declared path with the
+    /// compiler's internal names for the shipped sysroot crates spelled the way a
+    /// program writes them (`proc_macro`, `alloc`).
+    pub fn carried_path(&self, store: &Store, def: DefId) -> Option<String> {
+        let path = self.declared_path(store, def)?;
+        Some(Self::spell_internal_roots(path))
+    }
+
+    /// The path a carried body names a **type** by: its published path when the
+    /// item is public, and a braced one when it is not — a private module segment
+    /// or a private item inside a public module both hide behind braces that no
+    /// source can write.
+    pub fn body_path(&self, store: &Store, def: DefId) -> Option<String> {
+        let module = self.module_of(def);
+        let row = self.modules.modules.get(module as usize)?;
+        let name = store.def_name(def)?;
+        let public = row
+            .types
+            .iter()
+            .chain(row.values.iter())
+            .any(|entry| store.get_str(entry.name) == Some(name) && matches!(entry.vis, busty_syntax::Vis::Public));
+        let path = self.declared_path(store, def).or_else(|| self.publishable_path(store, def))?;
+        let path = Self::spell_internal_roots(path);
+        if public || path.contains('{') {
+            return Some(path);
+        }
+        Some(match path.rsplit_once("::") {
+            Some((base, leaf)) => format!("{base}::{{{leaf}}}"),
+            None => format!("{{{path}}}"),
+        })
+    }
+
     /// Every **public generic function** this crate declares, with the path the image
     /// publishes it under: the candidates whose bodies can cross in the side file.
     ///
@@ -2815,14 +3020,18 @@ fn install_body(
     pub fn public_generic_methods(&self, store: &Store) -> Vec<(DefId, String, Ty)> {
         let mut out = Vec::new();
         for method in self.methods.iter() {
-            if !matches!(method.vis, busty_syntax::Vis::Public) || self.params(method.def).is_empty() {
-                continue;
-            }
-            if !self.params(method.impl_def).is_empty() {
+            if self.params(method.def).is_empty() {
                 continue;
             }
             let head = self.head(method.self_ty);
             let Ty::Adt(self_def) = head else { continue };
+            let private_type = self.body_path(store, self_def).is_some_and(|path| path.contains('{'));
+            if !matches!(method.vis, busty_syntax::Vis::Public) && !private_type {
+                continue;
+            }
+            if !self.params(method.impl_def).is_empty() && !private_type {
+                continue;
+            }
             // A type behind a private module is a candidate too, under the braced
             // path a carried body would name it by: a body that dispatches on such a
             // type calls **its** generic methods, and a method with no body in the
@@ -2830,7 +3039,7 @@ fn install_body(
             // does not write its own" — a sentence about the wrong layer. The body is
             // only written if it carries, and the type is only published if a carried
             // body names it, so a crate whose bodies need none of them pays nothing.
-            let Some(path) = self.declared_path(store, self_def).or_else(|| self.publishable_path(store, self_def)) else {
+            let Some(path) = self.body_path(store, self_def) else {
                 continue;
             };
             out.push((method.def, format!("{path}::{}", method.name), head));
@@ -6674,6 +6883,14 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 return Some(ty);
             }
         }
+        // A vector's `IntoIterator` is the vector itself in this build: `for x in v`
+        // steps the buffer with `PopFront`, and a carried `for` loop over a type
+        // parameter instantiated at a `Vec` asks the same question.
+        if name == "IntoIter" {
+            if let Ty::Vec { .. } = self_ty {
+                return Some(self_ty);
+            }
+        }
         match self.assoc_unique(store, self_ty, row.trait_def, &name) {
             Some(ty) => Some(ty),
             None => Some(self.projection(store, self_ty, row.trait_def, &name)),
@@ -6804,6 +7021,14 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // same way.
         if args.is_empty() && self.trait_of(trait_def).is_some_and(|decl| decl.auto) {
             return true;
+        }
+        // A vector's `Clone` is its element's: `impl<T: Clone> Clone for Vec<T>`
+        // is a builtin rule in the checker, and an obligation an impl header asks
+        // about an open `Vec<T>` reaches it here.
+        if args.is_empty() && self.trait_of(trait_def).is_some_and(|decl| decl.builtin && decl.name == "Clone") {
+            if let Ty::Vec { elem } = ty {
+                return self.implements_args(store, elem.ty(store), trait_def, args, own, subst);
+            }
         }
         let ty = ty_matched(self, ty);
         // An object type implements its own trait and every supertrait it
@@ -11407,16 +11632,22 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 busty_meta::MetaKind::Enum => def_kind::ENUM,
                 busty_meta::MetaKind::Union => def_kind::UNION,
             };
-            let def = push_extern_def(store, name, kind);
-            res.places.push((def, module));
-            res.modules.modules[module as usize].types.push(Name {
-                name: store.intern_str(name),
-                def,
-                vis: Vis::Public,
-                imported: false,
-                owner: None,
-            });
-            adts.insert(structure.path.clone(), def);
+            let def = match adts.get(&structure.path).copied() {
+                Some(existing) => existing,
+                None => {
+                    let def = push_extern_def(store, name, kind);
+                    res.places.push((def, module));
+                    res.modules.modules[module as usize].types.push(Name {
+                        name: store.intern_str(name),
+                        def,
+                        vis: Vis::Public,
+                        imported: false,
+                        owner: None,
+                    });
+                    adts.insert(structure.path.clone(), def);
+                    def
+                }
+            };
             // The type's own symbol, which the image carries for the same reason a
             // `fn` record carries one: a def id is this compilation's, so a
             // dependent that has to name the type's identity — `TypeId`'s fold —
@@ -12867,24 +13098,74 @@ fn extern_adt(
         return Some(*def);
     }
     let segments = path_segments(path)?;
-    let root = res.child(store, CRATE_ROOT, &segments[0]).map(|child| child.module)?;
+    let rewritten: Vec<String> = match segments[0].as_str() {
+        "proc_macro" => {
+            let mut mapped = segments.clone();
+            mapped[0] = "__busty_proc_macro_crate".to_owned();
+            mapped
+        }
+        "alloc" => {
+            let mut mapped = segments.clone();
+            mapped[0] = "__busty_alloc_crate".to_owned();
+            mapped
+        }
+        _ => segments.clone(),
+    };
+    if segments.len() == 1 && res.child(store, CRATE_ROOT, &segments[0]).is_none() {
+        for prefix in ["std::rc", "alloc::rc", "std::sync", "std::option", "core::option", "std::string", "alloc::string"] {
+            let mut spelled: Vec<String> = prefix.split("::").map(str::to_owned).collect();
+            spelled.push(segments[0].clone());
+            if let Ok(def) = res.item_path(store, CRATE_ROOT, &spelled, false, Namespace::Type, Span::DUMMY) {
+                if matches!(
+                    store.defs.get(def as usize).map(|row| row.kind),
+                    Some(def_kind::STRUCT | def_kind::ENUM | def_kind::UNION)
+                ) {
+                    return Some(def);
+                }
+            }
+        }
+    }
+    let root = res.child(store, CRATE_ROOT, &segments[0]).map(|child| child.module);
+    let root = match root {
+        Some(root) => root,
+        None => res.child(store, CRATE_ROOT, &rewritten[0]).map(|child| child.module)?,
+    };
     if res.module(root).def.is_some() && !matches!(segments[0].as_str(), "core" | "std") {
         return None;
     }
-    res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY)
+    let found = res
+        .item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY)
+        .or_else(|_| res.item_path(store, CRATE_ROOT, &rewritten, false, Namespace::Type, Span::DUMMY))
         .ok()
-        // The def's own kind, not `res.adt`: a floor declaration's `AdtDef` is
-        // written when the crate's fields are resolved, which is *after* the
-        // images are read, so asking for the row here would refuse every shipped
-        // type — `core::ffi::CStr` among them. The kind is what this test is
-        // about (a trait or an alias is a name in the type namespace too, and
-        // neither is an `Adt`), and it is on the def row from the first walk.
         .filter(|def| {
             matches!(
                 store.defs.get(*def as usize).map(|row| row.kind),
                 Some(def_kind::STRUCT | def_kind::ENUM | def_kind::UNION)
             )
-        })
+        });
+    if found.is_some() {
+        return found;
+    }
+    if segments.len() == 1 {
+        let name = &segments[0];
+        let mut prefixes: Vec<Vec<String>> = Vec::new();
+        for prefix in ["std::rc", "alloc::rc", "std::sync", "std::option", "core::option", "std::string", "alloc::string"] {
+            let mut spelled: Vec<String> = prefix.split("::").map(str::to_owned).collect();
+            spelled.push(name.clone());
+            prefixes.push(spelled);
+        }
+        for spelled in prefixes {
+            if let Ok(def) = res.item_path(store, CRATE_ROOT, &spelled, false, Namespace::Type, Span::DUMMY) {
+                if matches!(
+                    store.defs.get(def as usize).map(|row| row.kind),
+                    Some(def_kind::STRUCT | def_kind::ENUM | def_kind::UNION)
+                ) {
+                    return Some(def);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// A trait the image files **for dispatch only**, registered on first sight.
@@ -13299,6 +13580,12 @@ fn resolve_meta_ty(
         // file's closure list, and an instantiation replaces it with the row it
         // mints for its own shim.
         MetaTy::Closure(at) => Some(Ty::Closure(*at)),
+        MetaTy::ClosureEnv(at) => opaques.closure_envs.get(*at as usize).copied().map(Ty::Adt),
+        MetaTy::CaptureRef(pointee) => {
+            let inner = resolve_meta_ty(store, res, pointee, adts, opaques)?;
+            Some(Ty::Ptr(store.intern_pointee(inner)))
+        }
+        MetaTy::OwnEnv => opaques.own_env.map(Ty::Adt),
         MetaTy::Assoc { self_ty, trait_path, name } => {
             let base = opaques.base;
             let self_ty = resolve_meta_ty(store, res, self_ty, adts, opaques)?;
@@ -13366,6 +13653,12 @@ struct Opaques {
     known: HashMap<(u64, u64), DefId>,
     pending: Vec<(DefId, AdtDef)>,
     base: Option<ModuleId>,
+    /// The environment struct for each closure the body being installed builds.
+    closure_envs: Vec<DefId>,
+    /// The environment of the closure whose shim body is being installed.
+    own_env: Option<DefId>,
+    /// Type parameters the enclosing generic item declares.
+    type_params: u32,
 }
 
 fn resolve_elem_ty(

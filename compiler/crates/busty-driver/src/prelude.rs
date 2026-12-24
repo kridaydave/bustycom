@@ -2210,6 +2210,20 @@ pub fn get_mut(this: &mut Rc<T>) -> UpgradeResult<&mut T> {
 __busty_rc_get_mut(this)
 }
 }
+impl<T: Clone> Rc<T> {
+/// The value itself, cloned first when this handle is not the only one.
+pub fn make_mut(this: &mut Rc<T>) -> &mut T {
+let shared: &Rc<T> = &*this;
+if __busty_rc_strong_count(shared) != 1 || __busty_rc_weak_count(shared) != 0 {
+let value: T = (**this).clone();
+*this = Rc::new(value);
+}
+match Rc::get_mut(this) {
+Some(value) => value,
+None => { loop {} }
+}
+}
+}
 pub struct Weak<T> {
 p: __ptr<T>,
 }
