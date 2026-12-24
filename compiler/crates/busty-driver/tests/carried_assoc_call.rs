@@ -200,5 +200,5 @@ fn the_side_file_is_the_current_body_version() {
     let dir = scratch("version");
     let out = dependency(&dir, None);
     let side = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
-    assert!(side.starts_with("BUSTYBODY10\n"), "this build writes the version that spells `assoccall`: {side}");
+    assert!(side.starts_with("BUSTYBODY11\n"), "this build writes the version that spells `assoccall`: {side}");
 }
