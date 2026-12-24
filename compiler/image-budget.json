@@ -50,6 +50,12 @@
    "repay": "the closure campaign's first landing carries a net image cost of zero"
   },
   {
+   "bytes": 5120,
+   "reason": "capability landing naming its draw: `disc` adds the match's tag read (`Rvalue::Discriminant`) as one carried-body record, its reader, and the instantiation's statement. Measured +8,944 B (+8,896 .text, +48 .rodata) against the base built on the lane from origin/master 91067ea03 at matched path length. The same patch moves `quote` past the discriminant wall onto the next withheld body. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+   "ref": "carry-discriminant-pr",
+   "repay": "none claimed; the next landing on this ladder absorbs the draw"
+  },
+  {
    "bytes": 7168,
    "reason": "the collect-into-FromIterator carrying shape: measured 11,088 B of paired image growth (10,640 .text, 448 .rodata) against a base built from origin/master 215da4daf at matched path length on this host, against the 4,096 B a landing gets. The spend is one mechanism with three sides a carried `.collect()` needs at once: the FromIterator target selection and lowered `from_iter` call in typeck, and the three additive records (`assoccall`, `vecnew`, `push`) the carried body is written in and instantiated from (BUSTYBODY10; a BUSTYBODY9 file still reads). Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
    "ref": "carry/collect-from-iterator",

@@ -1019,6 +1019,9 @@ pub enum ImportedOp {
     Borrow { to: u32, from: u32, deref: bool, field: Option<u32> },
     /// `to = (*from).field`: a value read out of a projected place.
     Read { to: u32, from: u32, deref: bool, field: Option<u32> },
+    /// `to = discriminant((*from).field)`: an enum's tag read out of a projected
+    /// place, which is the first half of a `match` on an enum value.
+    Disc { to: u32, from: u32, deref: bool, field: Option<u32> },
     /// `drop (*from).field [from <cursor>]`: the place's glue — a struct's
     /// destructor and its fields', a `Box`'s `free` — or, with a cursor, a buffer's
     /// release resumed at the index an interrupted one left off at.
@@ -2376,6 +2379,9 @@ fn install_body(
                 busty_meta::BodyOp::Read { to, from, deref, field } => {
                     ops.push(ImportedOp::Read { to: *to, from: *from, deref: *deref, field: *field })
                 }
+                busty_meta::BodyOp::Disc { to, from, deref, field } => {
+                    ops.push(ImportedOp::Disc { to: *to, from: *from, deref: *deref, field: *field })
+                }
                 busty_meta::BodyOp::Drop { from, deref, field, cursor } => {
                     ops.push(ImportedOp::Drop { from: *from, deref: *deref, field: *field, cursor: *cursor })
                 }
@@ -2605,6 +2611,7 @@ fn install_body(
             busty_meta::BodyTerm::Return(Some(
                 busty_meta::BodyOp::Borrow { .. }
                 | busty_meta::BodyOp::Read { .. }
+                | busty_meta::BodyOp::Disc { .. }
                 | busty_meta::BodyOp::BoundCall { .. }
                 | busty_meta::BodyOp::BoundCallTys { .. }
                 | busty_meta::BodyOp::Binary { .. }

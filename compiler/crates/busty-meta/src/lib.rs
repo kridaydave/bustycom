@@ -2471,15 +2471,20 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// whose type is the closure itself. Both are additions: a `BUSTYBODY8` file has no
 /// such record and no such token and reads unchanged.
 ///
-/// `BUSTYBODY10` added the `optionsome`/`optionnone`/`optiontag`/`optionpayload`
-/// and `inert` records and the `assoc:` token.
+/// `BUSTYBODY10` adds the option and `inert` records and the `assoc:` token.
 ///
-/// `BUSTYBODY11` adds the three records a `.collect()` into a `FromIterator`
+/// `BUSTYBODY11` adds one record, `disc`: a match's tag read,
+/// `to = discriminant((*from).field)`. It carries the place in the same spelling
+/// `borrow` and `read` use, so a body that matches on an enum it was handed — or a
+/// field holding one — crosses with the switch on the tag local. A `BUSTYBODY10`
+/// file has no such record and reads unchanged.
+///
+/// `BUSTYBODY12` adds the three records a `.collect()` into a `FromIterator`
 /// collection is made of: `vecnew` (an empty vector at its element type), `push`
 /// (one item appended to a vector local) and `assoccall` (a call to a trait's
 /// **associated function**, which has no receiver to name). All three are
-/// additions: a `BUSTYBODY10` file has none of them and reads unchanged.
-pub const BODY_MAGIC: &str = "BUSTYBODY11";
+/// additions: a `BUSTYBODY11` file has none of them and reads unchanged.
+pub const BODY_MAGIC: &str = "BUSTYBODY12";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -2507,8 +2512,9 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 10] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 11] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY11", BodyVersion::Reads),
     ("BUSTYBODY10", BodyVersion::Reads),
     ("BUSTYBODY9", BodyVersion::Reads),
     ("BUSTYBODY8", BodyVersion::Reads),
@@ -2622,6 +2628,10 @@ pub enum BodyOp {
     Borrow { to: u32, from: u32, deref: bool, field: Option<u32> },
     /// `to = (*from).field` — a value read out of a projected place.
     Read { to: u32, from: u32, deref: bool, field: Option<u32> },
+    /// `to = discriminant((*from).field)` — the tag of an enum value, read out of
+    /// the same place a `read` names. A `match` on an enum lowers to this read and
+    /// a switch on the local, so a body that matches a value it was handed crosses.
+    Disc { to: u32, from: u32, deref: bool, field: Option<u32> },
     /// `drop (*from).field [from <cursor>]`: release the place. With no cursor it is
     /// the place's glue — a struct's `Drop::drop` and its fields', a `Box`'s `free` —
     /// which is the statement a body that ends owning a value is made of. With one it
@@ -2946,6 +2956,15 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&place_text(*deref, *field));
                     out.push('\n');
                 }
+                BodyOp::Disc { to, from, deref, field } => {
+                    out.push_str("disc\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&from.to_string());
+                    out.push('\t');
+                    out.push_str(&place_text(*deref, *field));
+                    out.push('\n');
+                }
                 BodyOp::Drop { from, deref, field, cursor } => {
                     out.push_str("drop\t");
                     out.push_str(&from.to_string());
@@ -3229,7 +3248,7 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 // A return operand is a local, and the reader only ever writes
                 // those two shapes; anything else is a body this writer should
                 // not have been handed.
-                BodyOp::Borrow { .. } | BodyOp::Read { .. } | BodyOp::BoundCall { .. } | BodyOp::BoundCallTys { .. }
+                BodyOp::Borrow { .. } | BodyOp::Read { .. } | BodyOp::Disc { .. } | BodyOp::BoundCall { .. } | BodyOp::BoundCallTys { .. }
                 | BodyOp::Binary { .. }
                 | BodyOp::Unit { .. }
                 | BodyOp::Call { .. }
@@ -3279,7 +3298,7 @@ fn op_from(op: &BodyOp) -> u32 {
         BodyOp::Copy { from, .. } | BodyOp::Move { from, .. } => *from,
         // `op_from` is asked about a return operand, which this writer only ever
         // spells as a copy or a move.
-        BodyOp::Borrow { .. } | BodyOp::Read { .. } | BodyOp::BoundCall { .. } | BodyOp::BoundCallTys { .. }
+        BodyOp::Borrow { .. } | BodyOp::Read { .. } | BodyOp::Disc { .. } | BodyOp::BoundCall { .. } | BodyOp::BoundCallTys { .. }
         | BodyOp::Binary { .. }
         | BodyOp::Unit { .. }
         | BodyOp::Call { .. }
@@ -3335,7 +3354,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 BodyOp::Copy { from, .. } | BodyOp::Move { from, .. } => *from < locals,
                 // A constant names no local, so there is no range to check.
                 BodyOp::Const { .. } => true,
-                BodyOp::Borrow { .. } | BodyOp::Read { .. } | BodyOp::BoundCall { .. } | BodyOp::BoundCallTys { .. }
+                BodyOp::Borrow { .. } | BodyOp::Read { .. } | BodyOp::Disc { .. } | BodyOp::BoundCall { .. } | BodyOp::BoundCallTys { .. }
                 | BodyOp::Binary { .. }
                 | BodyOp::Unit { .. }
                 | BodyOp::Call { .. }
@@ -3829,6 +3848,16 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     false => BodyOp::Read { to, from, deref, field },
                 });
             }
+            Some("disc") => {
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|text| text.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let to = number(&mut parts)?;
+                let from = number(&mut parts)?;
+                let (deref, field) = read_place(parts.next().unwrap_or("-")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::Disc { to, from, deref, field });
+            }
             // The four terminators. Each closes a block, and a block closes once:
             // a second terminator is a file whose control flow cannot be read.
             Some(kind @ ("return" | "goto" | "switch" | "unreachable")) => {
@@ -3969,7 +3998,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert_eq!(&bytes[..12], b"BUSTYBODY11\n");
+        assert_eq!(&bytes[..12], b"BUSTYBODY12\n");
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());
@@ -4310,11 +4339,46 @@ mod tests {
         assert!(matches!(body.blocks[0].ops[0], BodyOp::BoundCallTys { .. }), "a `boundtys` record is still `boundtys`");
     }
 
-    /// `BUSTYBODY11` **adds** the three records a `.collect()` body is made of and
-    /// spells no existing record differently, so a `BUSTYBODY10` file still reads.
+    /// `BUSTYBODY11` **adds** one record, `disc`, and spells no existing one
+    /// differently, so a `BUSTYBODY10` file still reads — as a body that never reads
+    /// a tag, which is what one written before the record existed has.
     #[test]
     fn a_ten_file_still_reads() {
         let text = "BUSTYBODY10\nbody\tf\t2\tu64\nlocal\tparam:0\nlocal\tu64\nblock\t0\ncopy\t1\t0\nreturn\tcopy\t1\n";
+        let file = read_bodies(text.as_bytes()).expect("the previous version's records are this version's");
+        let body = file.body("f").expect("the body reads");
+        assert_eq!(body.blocks.len(), 1, "a body written before the tag read has no tag record");
+    }
+
+    /// The `disc` record round-trips with the place it reads, and the reader
+    /// refuses a place it cannot spell rather than guessing one.
+    #[test]
+    fn a_disc_record_round_trips() {
+        let body = CarriedBody {
+            path: "f".to_owned(),
+            params: 1,
+            ret: MetaTy::Primitive("u64".to_owned()),
+            locals: vec![MetaTy::Param(0), MetaTy::Primitive("u64".to_owned()), MetaTy::Primitive("i32".to_owned())],
+            blocks: vec![CarriedBlock {
+                ops: vec![
+                    BodyOp::Disc { to: 2, from: 0, deref: true, field: Some(1) },
+                    BodyOp::Disc { to: 2, from: 0, deref: false, field: None },
+                ],
+                term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 1 })),
+            }],
+            releases: Vec::new(),
+            closures: Vec::new(),
+        };
+        let bytes = write_bodies(&BodyFile { bodies: vec![body.clone()], withheld: Vec::new() });
+        let read = read_bodies(&bytes).expect("a written body reads");
+        assert_eq!(read.body("f"), Some(&body));
+    }
+
+    /// `BUSTYBODY12` **adds** the three records a `.collect()` body is made of and
+    /// spells no existing record differently, so a `BUSTYBODY11` file still reads.
+    #[test]
+    fn an_eleven_file_still_reads() {
+        let text = "BUSTYBODY11\nbody\tf\t2\tu64\nlocal\tparam:0\nlocal\tu64\nblock\t0\ncopy\t1\t0\nreturn\tcopy\t1\n";
         let file = read_bodies(text.as_bytes()).expect("the previous version's records are this version's");
         assert!(file.body("f").is_some(), "the body reads");
     }
@@ -4360,7 +4424,7 @@ mod tests {
     /// reader has nothing to say about it.
     #[test]
     fn a_magic_the_table_does_not_name_is_corrupt() {
-        let text = "BUSTYBODY12\nbody\tf\t2\tu64\n";
+        let text = "BUSTYBODY13\nbody\tf\t2\tu64\n";
         assert!(matches!(read_bodies(text.as_bytes()), Err(MetaError::Corrupt)));
     }
 

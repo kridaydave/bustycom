@@ -561,6 +561,13 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             let (from, deref, field) = place_shape(place)?;
             Ok(Some(busty_meta::BodyOp::Read { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
         }
+        // `dest = discriminant((*from).field)`: the tag a `match` on an enum reads,
+        // and its switch is on the local this writes. The place crosses in the
+        // spelling `borrow` and `read` use.
+        Rvalue::Discriminant(place) => {
+            let (from, deref, field) = place_shape(place)?;
+            Ok(Some(busty_meta::BodyOp::Disc { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
+        }
         Rvalue::Call { callee: Callee::Bound { trait_def, slot, self_ty }, args } => {
             let Some(method) = ctx.res.trait_method(*trait_def, *slot) else {
                 return Err("a bound call naming a method its trait does not declare".to_owned());
@@ -1191,6 +1198,9 @@ fn instantiate_body(
             busty_resolve::ImportedOp::Read { to, from, deref, field } => {
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Read(carried_place(*from, *deref, *field))));
             }
+            busty_resolve::ImportedOp::Disc { to, from, deref, field } => {
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::Discriminant(carried_place(*from, *deref, *field))));
+            }
             // A local this frame ends owning: the release the library wrote, at the
             // point the library wrote it. The cursor a buffer's release resumes at is
             // a carried local, so a release interrupted by a panicking destructor
@@ -1716,6 +1726,7 @@ fn held_after(imported: &ImportedBody, at: usize, entering: &[bool]) -> Vec<bool
             busty_resolve::ImportedOp::Copy { to, .. }
             | busty_resolve::ImportedOp::Borrow { to, .. }
             | busty_resolve::ImportedOp::Read { to, .. }
+            | busty_resolve::ImportedOp::Disc { to, .. }
             | busty_resolve::ImportedOp::Const { to, .. }
             | busty_resolve::ImportedOp::Unit { to }
             | busty_resolve::ImportedOp::Binary { to, .. }
