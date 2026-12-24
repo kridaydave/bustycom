@@ -52,7 +52,7 @@
   {
    "ref": "typeck/btree-entry-api",
    "bytes": 4096,
-   "reason": "the BTreeMap entry API: measured +8,096 B paired against a base built from master 215da4daf on one host (+7,392 .text, +704 .rodata), against the 4,096 B a landing gets. One mechanism with four faces serde_json's Map::entry needs: `entry` with lazy `or_insert_with`, `OccupiedEntry::get/get_mut/into_mut` with a consuming key release, the probe and slot emitters, and a runtime abort for a slot whose key the table lost. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+   "reason": "the BTreeMap entry API: measured +8,000 B paired against the base built from master 3a59002d3 on one host (+7,296 .text, +704 .rodata; +8,096 against 215da4daf before the merge), against the 4,096 B a landing gets. One mechanism with four faces serde_json's Map::entry needs: `entry` with lazy `or_insert_with`, `OccupiedEntry::get/get_mut/into_mut` with a consuming key release, the probe and slot emitters, and a runtime abort for a slot whose key the table lost. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
    "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
   }
  ]
