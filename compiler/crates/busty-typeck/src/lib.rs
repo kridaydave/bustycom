@@ -48856,6 +48856,135 @@ self.is_place(base)
                 };
                 Some(self.check_expr(&block, Some(Ty::Adt(def))))
             }
+            // `map.eq(&other)`: rustc's `PartialEq for BTreeMap` — the two lengths
+            // agree, then every entry of this table is found in the other with a
+            // value its own `==` accepts. Written down as that walk, lookup and
+            // comparison so an owning value runs its derived `PartialEq` rather
+            // than having its header's bytes compared.
+            "eq" => {
+                if !arity(1, self) {
+                    return Some(Err(()));
+                }
+                let out = "<the answer this comparison builds>";
+                let key_name = "<the key this comparison reads>";
+                let value_name = "<the value this comparison reads>";
+                let other_value = "<the value this comparison holds>";
+                let at = |name: &str| ExprTree {
+                    span,
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+                };
+                let called = |on: ExprTree, name: &str, args: Vec<ExprTree>| ExprTree {
+                    span,
+                    kind: ExprKind::MethodCall(Box::new(MethodCallExpr { receiver: Box::new(on), name: name.to_owned(), name_span: span, type_args: Vec::new(), args })),
+                };
+                // The argument is a shared borrow of the other table; the lookups
+                // are calls on the table itself rather than on the borrow.
+                let other = match &args[0].kind {
+                    ExprKind::Ref { mutable: false, inner } => (**inner).clone(),
+                    _ => args[0].clone(),
+                };
+                let walked = match self.representative(receiver_expr.ty) {
+                    Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. } => receiver.clone(),
+                    _ => ExprTree { span, kind: ExprKind::Ref { mutable: false, inner: Box::new(receiver.clone()) } },
+                };
+                let same_length = ExprTree {
+                    span,
+                    kind: ExprKind::Binary(
+                        BinOp::Eq,
+                        Box::new(called(receiver.clone(), "len", Vec::new())),
+                        Box::new(called(other.clone(), "len", Vec::new())),
+                    ),
+                };
+                let lookup = ExprTree {
+                    span,
+                    kind: ExprKind::Match(Box::new(MatchExpr {
+                        scrutinee: Box::new(called(other, "get", vec![at(key_name)])),
+                        arms: vec![
+                            ArmTree {
+                                pattern: PatTree::Variant {
+                                    path: vec!["Some".to_owned()],
+                                    path_span: span,
+                                    args: vec![PatTree::Binding { name: other_value.to_owned(), mutable: false, by_ref: None, span }],
+                                    parens: true,
+                                    rest: None,
+                                },
+                                guard: None,
+                                body: ExprTree {
+                                    span,
+                                    kind: ExprKind::Binary(BinOp::Eq, Box::new(at(value_name)), Box::new(at(other_value))),
+                                },
+                                span,
+                            },
+                            ArmTree {
+                                pattern: PatTree::Wild,
+                                guard: None,
+                                body: ExprTree { span, kind: ExprKind::Bool(false) },
+                                span,
+                            },
+                        ],
+                        for_head: false,
+                    })),
+                };
+                let assign = ExprTree {
+                    span,
+                    kind: ExprKind::Assign(Box::new(AssignExpr {
+                        place: PlaceTree { base: out.to_owned(), base_span: span, type_args: Vec::new(), derefs: 0, fields: Vec::new(), span },
+                        compound: None,
+                        value: Box::new(lookup),
+                    })),
+                };
+                let guarded = ExprTree {
+                    span,
+                    kind: ExprKind::If(Box::new(IfExpr {
+                        cond: Box::new(at(out)),
+                        then: BodyTree { stmts: vec![StmtTree { span, form: StmtForm::Expr(assign) }], tail: None },
+                        otherwise: None,
+                    })),
+                };
+                let walk = ExprTree {
+                    span,
+                    kind: ExprKind::For(Box::new(ForExpr {
+                        label: None,
+                        head: PatTree::Tuple {
+                            span,
+                            elems: vec![
+                                PatTree::Binding { name: key_name.to_owned(), mutable: false, by_ref: None, span },
+                                PatTree::Binding { name: value_name.to_owned(), mutable: false, by_ref: None, span },
+                            ],
+                        },
+                        iter: Box::new(walked),
+                        body: BodyTree { stmts: vec![StmtTree { span, form: StmtForm::Expr(guarded) }], tail: None },
+                    })),
+                };
+                let compared = ExprTree {
+                    span,
+                    kind: ExprKind::If(Box::new(IfExpr {
+                        cond: Box::new(at(out)),
+                        then: BodyTree { stmts: vec![StmtTree { span, form: StmtForm::Expr(walk) }], tail: None },
+                        otherwise: None,
+                    })),
+                };
+                let block = ExprTree {
+                    span,
+                    kind: ExprKind::Block(Box::new(BodyTree {
+                        stmts: vec![
+                            StmtTree {
+                                span,
+                                form: StmtForm::Let(Box::new(LetStmt {
+                                    name: out.to_owned(),
+                                    name_span: span,
+                                    mutable: true,
+                                    ty: None,
+                                    init: Some(same_length),
+                                })),
+                            },
+                            StmtTree { span, form: StmtForm::Expr(compared) },
+                        ],
+                        tail: Some(Box::new(at(out))),
+                    })),
+                };
+                Some(self.check_expr(&block, Some(Ty::Bool)))
+            }
             // `map.append(&mut other)`: every entry of `other` moves into the
             // table and `other` is left empty. The borrow is the signature's, so
             // the argument names the map the entries come out of as a place; a
