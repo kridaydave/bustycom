@@ -336,18 +336,18 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 let Some(self_ty) = ctx.spell(row.self_ty) else {
                     return Err(format!("a call to a method of `{}`, a type this image cannot spell", row.self_ty.name()));
                 };
+                let mut type_args = Vec::with_capacity(typed.len());
+                for ty in typed {
+                    let Some(spelled) = ctx.spell(*ty) else {
+                        return Err(format!("a method's type argument `{}` that the image cannot spell", ty.name()));
+                    };
+                    type_args.push(spelled);
+                }
                 // An **associated function** (`TokenStream::new()`) has no receiver
                 // to read: the call is named on its type, its arguments are the
                 // whole operand list, and the dependent resolves the row the same
                 // way it resolves a method's.
                 if row.receiver.is_none() && row.trait_def.is_none() {
-                    let mut type_args = Vec::with_capacity(typed.len());
-                    for ty in typed {
-                        let Some(spelled) = ctx.spell(*ty) else {
-                            return Err(format!("an associated function's type argument `{}` that the image cannot spell", ty.name()));
-                        };
-                        type_args.push(spelled);
-                    }
                     let mut carried = Vec::with_capacity(args.len());
                     for arg in args {
                         carried.push(carried_operand(arg, ctx)?);
@@ -367,13 +367,6 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                     Some((local, mutable)) => (*local, Some(*mutable)),
                     None => (receiver.0, None),
                 };
-                let mut type_args = Vec::with_capacity(typed.len());
-                for ty in typed {
-                    let Some(spelled) = ctx.spell(*ty) else {
-                        return Err(format!("a method's type argument `{}` that the image cannot spell", ty.name()));
-                    };
-                    type_args.push(spelled);
-                }
                 // A call the type reaches through a **trait** rather than by declaring
                 // the method: `self.inner.extend(tokens)` over `Extend::extend`. It is
                 // the record a declared bound already uses — the instantiation is
@@ -1307,17 +1300,17 @@ fn instantiate_body(
             }
             busty_resolve::ImportedOp::AssocCall { to, self_ty, method, type_args, args } => {
                 let Some(dispatch) = subst_with_closures(res, store, *self_ty, args_types, closure_map) else {
-                    return Err(format!("an associated function's type `{}` does not settle at this instantiation", self_ty.name()));
+                    return Err(format!("a method's type `{}` does not settle at this instantiation", self_ty.name()));
                 };
                 let Some(head) = receiver_head(store, dispatch) else {
-                    return Err(format!("an associated function of `{}`, a type this build cannot key a method table by", dispatch.name()));
+                    return Err(format!("a method of `{}`, a type this build cannot key a method table by", dispatch.name()));
                 };
                 let Some(declared) = res
                     .method(head, method)
                     .filter(|row| row.receiver.is_none() && row.trait_def.is_none())
                     .map(|row| row.def)
                 else {
-                    return Err(format!("an associated function `{method}` of `{}` in the crate that declared it", dispatch.name()));
+                    return Err(format!("a method `{method}` of `{}` in the crate that declared it", dispatch.name()));
                 };
                 let callee = match type_args.is_empty() {
                     true => declared,
@@ -1325,7 +1318,7 @@ fn instantiate_body(
                         let mut concrete = Vec::with_capacity(type_args.len());
                         for ty in type_args {
                             let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
-                                return Err(format!("an associated function's type argument `{}` does not settle at this instantiation", ty.name()));
+                                return Err(format!("a method's type argument `{}` does not settle at this instantiation", ty.name()));
                             };
                             concrete.push(ty);
                         }
