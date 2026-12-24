@@ -14,6 +14,12 @@
  "text": 4508581,
  "waivers": [
   {
+   "bytes": 10736,
+   "reason": "capability landing naming its draw: BUSTYBODY10 adds a `for` loop over a type parameter. Measured +14,832 B (+14,256 .text, +576 .rodata) against a base built from origin/master da5d66b2b at matched path length: the option records (Some/None/tag/payload), the `inert` move cut, the `assoc:` projection token, the bound `next` lowering (its receiver borrowed, not copied, and its `Option<Self::Item>` return settled), and the drop of an associated-type local. The same patch pushes `proc_macro2` past the for-loop wall: `{imp}::TokenStream::extend` now stops at the next shape (`discriminant`), and `fallback::TokenStream::extend` at its own. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+   "ref": "carry-for-loop",
+   "repay": "none claimed; the next landing on this ladder absorbs the draw"
+  },
+  {
    "bytes": 2048,
    "reason": "the qualified-path comparison rule: measured 6,048 B of .text growth against the 4,096 B a landing gets, so this tops the allowance to 6,144 and leaves 96 B for the drift a re-merge of master moves (the same rule paired 6,032 B before the merge and 6,048 B after it, one host). Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
    "ref": "typeck/qualified-path-reference-subject",
@@ -38,9 +44,9 @@
    "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
   },
   {
-   "ref": "trait-method-bound",
    "bytes": 9104,
    "reason": "capability landing, a spend out of #1734's repayment and not an exemption: BUSTYBODY8 adds `boundtys`, the carried body of a trait's method reached through the type with the method's own type arguments (`Extend::extend<I>`), which `bound` cannot carry because its fields are already the receiver borrow and the arguments. Measured +9,104 B of .text and 0 of .rodata against a base built from cc22c99 at matched path length. #1734 landed at 70adcad25 and repaid -95,992 B on the graded runner, so the trunk stays 86,888 B below where it stood that morning and this draw is spent there, not against the allowance. The closure campaign inherits the repayment obligation for its own landing.",
+   "ref": "trait-method-bound",
    "repay": "the closure campaign's first landing carries a net image cost of zero"
   }
  ]
