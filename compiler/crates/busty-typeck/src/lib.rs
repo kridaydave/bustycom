@@ -35656,8 +35656,18 @@ self.is_place(base)
             self.diags.error(Code::MOVE_OUT_OF_REF, span, format!("cannot move out of static item `{name}`"));
             return Err(());
         }
+        let written = self.receiver_text(syntax, place);
+        self.move_field_place(receiver_expr, &written, span)
+    }
+
+    /// The field-move rules `move_field_receiver` and the consuming entry
+    /// receiver share, once the place is known to have projections and the
+    /// diagnostic has its name: the field is moved out of its parent slot, which
+    /// is cut when the value owns anything so the parent's own release cannot
+    /// free what the answer now owns.
+    fn move_field_place(&mut self, receiver_expr: &mut TExpr, written: &str, span: Span) -> Result<bool, ()> {
+        let TExprKind::Read { place } = &receiver_expr.kind else { return Ok(false) };
         let place = place.clone();
-        let written = self.receiver_text(syntax, &place);
         if self.place_through_env(&place) {
             refusal(
                 self.diags,
@@ -50197,7 +50207,7 @@ self.is_place(base)
     /// An entry a method takes by value: the binding is consumed, and the value
     /// it held is handed on as a move so the slot it came from is emptied and
     /// its own release cannot free a buffer the map now owns.
-    fn consume_entry_receiver(&mut self, receiver: TExpr, what: &str, span: Span) -> Result<TExpr, ()> {
+    fn consume_entry_receiver(&mut self, mut receiver: TExpr, _what: &str, span: Span) -> Result<TExpr, ()> {
         match &receiver.kind {
             TExprKind::Local(local) => {
                 let local = *local;
@@ -50209,9 +50219,14 @@ self.is_place(base)
                 self.move_out(local, span)?;
                 Ok(TExpr { ty: receiver.ty, span: receiver.span, kind: TExprKind::Move { place: TPlace { local, projections: Vec::new() } } })
             }
-            TExprKind::Read { .. } => {
-                refusal(self.diags, span, &format!("an `{what}` on a field (the entry would be copied out of a value that still owns it)"));
-                Err(())
+            // A field of an owning wrapper — `serde_json::map::VacantEntry::insert`
+            // calls `self.vacant.insert(v)` on its own struct — is the ordinary
+            // field move: the field is taken out of the wrapper and its slot cut,
+            // so the wrapper's release cannot free the key the table now owns.
+            TExprKind::Read { place } => {
+                let written = self.place_field_text(place);
+                self.move_field_place(&mut receiver, &written, span)?;
+                Ok(receiver)
             }
             _ => Ok(receiver),
         }
@@ -50343,8 +50358,9 @@ self.is_place(base)
             }
             ("VacantEntry", "insert") => self.check_btree_vacant_insert(receiver, value, args, span),
             // `key` borrows the probe key the entry still owns, so the entry is
-            // left alive and the answer is the address of its `key` field.
-            ("VacantEntry", "key") => self.check_btree_vacant_key(receiver, key, args, span),
+            // left alive and the answer is the address of its `key` field. Both
+            // entry shapes carry that key as their second field.
+            ("VacantEntry" | "OccupiedEntry", "key") => self.check_btree_entry_key(receiver, key, args, span),
             // `into_mut` consumes the entry and gives its probe key back, then
             // answers the slot the key holds in the table. A key the table no
             // longer holds — a `remove` between the `entry` and this call, which
@@ -50406,17 +50422,17 @@ self.is_place(base)
         Ok(TExpr { ty, span, kind: TExprKind::BTreeEntryValue { entry: Box::new(receiver), mutable } })
     }
 
-    /// `vacant.key()`: a borrow of the probe key the entry owns. The entry is
-    /// not consumed, and the answer points into its own `key` field rather than
-    /// at a copy, so the key the table will take is the one the caller read.
-    fn check_btree_vacant_key(&mut self, receiver: TExpr, key: Ty, args: &[ExprTree], span: Span) -> Result<TExpr, ()> {
+    /// `entry.key()` on a vacant or occupied entry: a borrow of the probe key
+    /// the entry owns. The entry is not consumed, and the answer points into its
+    /// own `key` field rather than at a copy, so the key the table will take is
+    /// the one the caller read. `VacantEntry` and `OccupiedEntry` are both
+    /// `{ map, key }`, so the second field is the one either arm names.
+    fn check_btree_entry_key(&mut self, receiver: TExpr, key: Ty, args: &[ExprTree], span: Span) -> Result<TExpr, ()> {
         if !args.is_empty() {
             self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
             return Err(());
         }
         let ty = self.reference_of(key, false);
-        // `VacantEntry { map, key }`: the key is the second field, matching the
-        // block-and-key pair codegen extracts for every entry shape.
         Ok(TExpr { ty, span, kind: TExprKind::FieldRef { base: Box::new(receiver), deref: false, index: 1, mutable: false } })
     }
 
