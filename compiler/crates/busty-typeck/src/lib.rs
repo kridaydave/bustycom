@@ -24685,6 +24685,18 @@ self.is_place(base)
         result
     }
 
+    /// A method's receiver read as a *reader*: a place reached through a user
+    /// `Deref` whose target is unsized reads the reference the impl's `deref`
+    /// returns — `(**self).as_ref()` inside `impl AsRef<OsStr> for Str` is that
+    /// shape. The pre-lookup pools read the receiver before the ordinary receiver
+    /// path does, so they set the flag the value-position refusal keeps clear.
+    fn check_receiver_borrowed(&mut self, receiver: &ExprTree, expected: Option<Ty>) -> Result<TExpr, ()> {
+        let outer = std::mem::replace(&mut self.deref_reader, true);
+        let checked = self.check_borrowed(receiver, expected);
+        self.deref_reader = outer;
+        checked
+    }
+
     /// A formatting argument is *read*, never moved: `println!("{}", p)` borrows
     /// `p` for the duration of the call, so a type that is not `Copy` can be
     /// formatted twice. A bare local is read without a move; everything else is
@@ -35980,7 +35992,7 @@ self.is_place(base)
         // that receiver, so the read is the borrowed one: `words[0].as_ref()` is
         // rustc's `&words[0]`.
         let mark = self.diags.checkpoint();
-        let receiver_expr = match self.check_borrowed(receiver, None) {
+        let receiver_expr = match self.check_receiver_borrowed(receiver, None) {
             Ok(expr) => expr,
             Err(()) => {
                 self.diags.rewind(mark);
@@ -36109,7 +36121,7 @@ self.is_place(base)
         // stands: `words[0].to_string()` is rustc's `&words[0]`, and a read that
         // moves would be `E0507` on a program rustc compiles. The move spelling
         // (`let a = words[0];`) is the plain `check_expr` and still refuses.
-        let receiver_expr = self.check_borrowed(receiver, None)?;
+        let receiver_expr = self.check_receiver_borrowed(receiver, None)?;
         let recv_ty = self.representative(receiver_expr.ty);
         let base_ty = match recv_ty {
             Ty::Ref { def, .. } => Ty::Adt(def),
@@ -36149,7 +36161,7 @@ self.is_place(base)
         let Some(helper) = self.res.builtins.str_is_char_boundary else { return Ok(None) };
         // `is_char_boundary` takes `&self`, so the text is read where it stands:
         // `words[0].is_char_boundary(1)` is rustc's `&words[0]`.
-        let receiver_expr = self.check_borrowed(receiver, None)?;
+        let receiver_expr = self.check_receiver_borrowed(receiver, None)?;
         let text = match self.representative(receiver_expr.ty) {
             // A `&mut str` is the same text behind the same two words: the byte
             // question (and the iterator) only reads, and the mutability word is
@@ -36244,7 +36256,7 @@ self.is_place(base)
         let Some(def) = def else { return Ok(None) };
         // `chars`, `bytes`, `char_indices` and `escape_debug` take `&self`, so the
         // text is read where it stands: `words[0].chars()` is rustc's `&words[0]`.
-        let receiver_expr = self.check_borrowed(receiver, None)?;
+        let receiver_expr = self.check_receiver_borrowed(receiver, None)?;
         let text = match self.representative(receiver_expr.ty) {
             // A `&mut str` is the same text behind the same two words: the byte
             // question (and the iterator) only reads, and the mutability word is
