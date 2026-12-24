@@ -50,6 +50,12 @@
    "repay": "the closure campaign's first landing carries a net image cost of zero"
   },
   {
+   "bytes": 5120,
+   "reason": "capability landing naming its draw: `disc` adds the match's tag read (`Rvalue::Discriminant`) as one carried-body record, its reader, and the instantiation's statement. Measured +8,944 B (+8,896 .text, +48 .rodata) against the base built on the lane from origin/master 91067ea03 at matched path length. The same patch moves `quote` past the discriminant wall onto the next withheld body. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+   "ref": "carry-discriminant-pr",
+   "repay": "none claimed; the next landing on this ladder absorbs the draw"
+  },
+  {
    "ref": "typeck/btree-entry-api",
    "bytes": 4096,
    "reason": "the BTreeMap entry API: measured +8,000 B paired against the base built from master 3a59002d3 on one host (+7,296 .text, +704 .rodata; +8,096 against 215da4daf before the merge), against the 4,096 B a landing gets. One mechanism with four faces serde_json's Map::entry needs: `entry` with lazy `or_insert_with`, `OccupiedEntry::get/get_mut/into_mut` with a consuming key release, the probe and slot emitters, and a runtime abort for a slot whose key the table lost. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
