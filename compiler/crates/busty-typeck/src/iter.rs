@@ -1851,6 +1851,56 @@ match name.as_str() {
                 self.diags.error(Code::WRONG_ARG_COUNT, span, "this method takes 0 arguments");
                 return Err(());
             }
+            // An item that is a type with its own `IntoIterator` impl (a wrapper
+            // around a sequence, `proc_macro2::TokenStream`) flattens through its
+            // `into_iter()`: each answer is collected and extended in, the same
+            // loop `flat_map` lowers.
+            if let Some(to) = self.flatten_iter_item(chain.elem())? {
+                let item = chain.elem();
+                let item_name = "<the flattened item>";
+                let at = |name: &str| ExprTree {
+                    span,
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+                };
+                let iter_call = ExprTree {
+                    span,
+                    kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                        receiver: Box::new(at(item_name)),
+                        name: "into_iter".to_owned(),
+                        name_span: span,
+                        type_args: Vec::new(),
+                        args: Vec::new(),
+                    })),
+                };
+                let collect_call = ExprTree {
+                    span,
+                    kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                        receiver: Box::new(iter_call),
+                        name: "collect".to_owned(),
+                        name_span: span,
+                        type_args: Vec::new(),
+                        args: Vec::new(),
+                    })),
+                };
+                let closure = ExprTree {
+                    span,
+                    kind: ExprKind::Closure(Box::new(ClosureExpr {
+                        params: vec![ClosureParamTree {
+                            pattern: PatTree::Binding { name: item_name.to_owned(), mutable: false, by_ref: None, span },
+                            ty: None,
+                            span,
+                        }],
+                        body: Box::new(collect_call),
+                        by_move: false,
+                        ret: None,
+                    })),
+                };
+                let item_ty = item.ty(self.store);
+                let want = FnSig { unsafety: false, params: vec![item_ty], ret: Ty::Vec { elem: to } };
+                let (f, _) = self.iter_closure(&closure, &want, Some(Ty::Vec { elem: to }), span)?;
+                chain.steps.push(Step::FlatMap { f, inner: to });
+                return Ok(());
+            }
             let to = self.flatten_item(chain.elem(), span)?;
             chain.steps.push(Step::Flatten { to });
             return Ok(());
@@ -2300,6 +2350,19 @@ match name.as_str() {
             },
             _ => None,
         }
+    }
+
+    /// The item a `flatten` hands on when the item before it is a type with its
+    /// own `IntoIterator` (a struct holding a sequence): its `Item` binding is
+    /// what the flattened walk yields. `None` for anything without one, which
+    /// leaves the caller's own refusal standing.
+    fn flatten_iter_item(&mut self, item: ElemTy) -> Result<Option<ElemTy>, ()> {
+        let ty = self.representative(item.ty(self.store));
+        if !matches!(ty, Ty::Adt(_) | Ty::App(_)) {
+            return Ok(None);
+        }
+        let Some(inner) = self.declared_item_of(ty) else { return Ok(None) };
+        Ok(ElemTy::of(self.store, inner))
     }
 
     /// The item a `flatten` hands on, from the item the step before it carries.

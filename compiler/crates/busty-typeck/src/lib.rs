@@ -26166,7 +26166,21 @@ self.is_place(base)
                         };
                         (TExpr { ty: self.locals[local as usize].ty, span: receiver.span, kind }, Some(local))
                     }
-                    None => (self.check_expr(receiver, None)?, None),
+                    // A name the enclosing body holds and this closure does not
+                    // declare yet is a capture, read through its environment field
+                    // exactly as a name already captured above is. Falling to the
+                    // value arm captured it there and moved it out on the way in,
+                    // so a `&mut self` method's own borrow then met a binding the
+                    // receiver read had already emptied — `vec.as_mut()` inside a
+                    // closure refused `borrow of moved value: vec`.
+                    None => match self.capture(&payload.segments[0], receiver.span) {
+                        Some(local) => {
+                            let access = self.capture_of(local).expect("a captured local carries its field");
+                            let kind = TExprKind::Read { place: self.capture_place(access) };
+                            (TExpr { ty: self.locals[local as usize].ty, span: receiver.span, kind }, Some(local))
+                        }
+                        None => (self.check_expr(receiver, None)?, None),
+                    },
                 }
             }
             // A bare range index as a receiver (`v[1..].iter()`): the unsized
@@ -36742,7 +36756,18 @@ self.is_place(base)
         }
         let (place, _) = self.check_place(receiver)?;
         if receiver_local.is_some() {
-            return self.check_place_can_write(&place, span, writing);
+            self.check_place_can_write(&place, span, writing)?;
+            if let Some(local) = receiver_local {
+                if let Some(access) = self.capture_of(local) {
+                    if let Some(closure) = self.closure.as_mut() {
+                        if let Some(row) = closure.captures.get_mut(access.field as usize) {
+                            row.mutable = true;
+                        }
+                        closure.kind = CallKind::FnMut;
+                    }
+                }
+            }
+            return Ok(());
         }
         if self.place_write_state(&place).1 {
             let written = self.receiver_text(receiver, &place);
