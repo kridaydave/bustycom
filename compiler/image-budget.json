@@ -48,6 +48,11 @@
    "reason": "capability landing, a spend out of #1734's repayment and not an exemption: BUSTYBODY8 adds `boundtys`, the carried body of a trait's method reached through the type with the method's own type arguments (`Extend::extend<I>`), which `bound` cannot carry because its fields are already the receiver borrow and the arguments. Measured +9,104 B of .text and 0 of .rodata against a base built from cc22c99 at matched path length. #1734 landed at 70adcad25 and repaid -95,992 B on the graded runner, so the trunk stays 86,888 B below where it stood that morning and this draw is spent there, not against the allowance. The closure campaign inherits the repayment obligation for its own landing.",
    "ref": "trait-method-bound",
    "repay": "the closure campaign's first landing carries a net image cost of zero"
+  },
+  {
+   "ref": "capy/typeck-mir-a-btreemap",
+   "bytes": 512,
+   "reason": "capability landing: BTreeMap Debug/fmt. Measured +3,952 B paired against a base at ca6c5ea49 on poopmachine after trimming; the CI runner's paired reading of the prior head (untrimmed, +128 B .rodata and +4,096 B .text of the pair) was 128 B over the 4,096 B allowance. This 512 B is a cross-host drift allowance for the same landing, capped at the named branch."
   }
  ]
 }

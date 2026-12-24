@@ -2588,7 +2588,7 @@ impl Builder<'_> {
     /// rustc's: the alternate puts one entry per indented line with a trailing
     /// comma, and an empty table is `{}` in either form.
     fn write_btree_map_debug(&mut self, formatter: Operand, held: Local, key_ref: Ty, value_ref: Ty) -> Result<(), ()> {
-        let map_ty = self.mir.locals.get(held.0 as usize).copied().unwrap_or(Ty::Unit);
+        let map_ty = self.mir.locals[held.0 as usize];
         let block = self.temp(map_ty);
         self.assign(block, Rvalue::Read(Place { local: held, projections: Vec::new() }));
         let block = Operand::Copy(block);
@@ -2677,7 +2677,6 @@ impl Builder<'_> {
             key,
             Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeKeyAt), args: vec![block.clone(), index.clone()] },
         );
-        self.set_flag(key, false);
         self.write_debug_payload(formatter, Operand::Copy(key), key_ref)?;
         self.append_lit(formatter, ": ");
         let value = self.temp(value_ref);
@@ -2685,7 +2684,6 @@ impl Builder<'_> {
             value,
             Rvalue::Call { callee: Callee::Intrinsic(Intrinsic::BTreeValAt), args: vec![block.clone(), index] },
         );
-        self.set_flag(value, false);
         self.write_debug_payload(formatter, Operand::Copy(value), value_ref)?;
         Ok(())
     }

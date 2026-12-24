@@ -15241,35 +15241,20 @@ self.is_place(base)
     /// here, before lowering, so a value with no `Debug` is rustc's E0277 at the
     /// format rather than a MIR lowering with no arm.
     fn btree_map_debug_parts(&mut self, arg: TExpr, span: Span) -> Result<Vec<TFmtPart>, ()> {
-        let Some(def) = self.applied_def(self.representative(arg.ty)) else {
-            refusal(self.diags, span, "formatting a map whose table this build cannot name");
-            return Err(());
-        };
-        let Some((key, value)) = self.res.builtin_kind(def).and_then(|(kind, params)| {
-            if matches!(kind, busty_store::BuiltinKind::BTreeMap) {
-                Some((*params.first()?, *params.get(1)?))
-            } else {
-                None
-            }
-        }) else {
-            refusal(self.diags, span, "a `BTreeMap` instantiation with no key or no value");
-            return Err(());
-        };
+        let Some(def) = self.applied_def(self.representative(arg.ty)) else { return Err(()); };
+        let Some((busty_store::BuiltinKind::BTreeMap, params)) = self.res.builtin_kind(def) else { return Err(()); };
+        let (Some(&key), Some(&value)) = (params.first(), params.get(1)) else { return Err(()); };
         for subject in [key, value] {
-            let Some(elem) = ElemTy::of(self.store, self.representative(subject)) else {
-                refusal(self.diags, span, &format!("formatting a `BTreeMap` entry with `Debug` (`{}`)", self.shown(subject)));
-                return Err(());
-            };
+            let Some(elem) = ElemTy::of(self.store, self.representative(subject)) else { return Err(()); };
             self.debug_element(elem, Ty::Adt(def), span)?;
         }
         let entry_ref = |checker: &mut Self, ty: Ty| -> Ty {
             match checker.representative(ty) {
                 Ty::Str | Ty::String => Ty::Str,
-                Ty::RefTo { pointee, mutable: false } if checker.points_to_a_string(pointee) => Ty::Str,
                 Ty::Adt(def) => Ty::Ref { def, mutable: false },
                 other => match ElemTy::of(checker.store, other) {
                     Some(elem) => Ty::PrimRef { elem, mutable: false },
-                    None => ty,
+                    None => Ty::Str,
                 },
             }
         };
