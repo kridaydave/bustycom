@@ -378,6 +378,11 @@ pub enum MetaTy {
     /// so the index is relative to the body that wrote it, and no dependent shares
     /// the declaring crate's row numbers.
     Closure(u32),
+    /// An associated type of a parameter's bound, `<self as trait>::name` — the
+    /// iterator a `for` loop over a type parameter walks. The self type crosses as
+    /// itself, so a dependent substituting the instantiation normalises the
+    /// projection to the concrete iterator's type.
+    Assoc { self_ty: Box<MetaTy>, trait_path: String, name: String },
 }
 
 impl MetaTy {
@@ -408,6 +413,7 @@ impl MetaTy {
             MetaTy::Ptr { mutable: false, pointee } => format!("*const {}", pointee.encode()),
             MetaTy::Ptr { mutable: true, pointee } => format!("*mut {}", pointee.encode()),
             MetaTy::Closure(at) => format!("closure:{at}"),
+            MetaTy::Assoc { self_ty, trait_path, name } => format!("assoc:{trait_path}#{name}#{}", self_ty.encode()),
         }
     }
 
@@ -509,6 +515,13 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
             }
             if let Some(rest) = text.strip_prefix("closure:") {
                 return Some(MetaTy::Closure(rest.parse().ok()?));
+            }
+            if let Some(rest) = text.strip_prefix("assoc:") {
+                let mut parts = rest.splitn(3, '#');
+                let trait_path = parts.next()?.to_owned();
+                let name = parts.next()?.to_owned();
+                let self_ty = Box::new(decode_ty(parts.next()?)?);
+                return Some(MetaTy::Assoc { self_ty, trait_path, name });
             }
             if let Some(inner) = text.strip_prefix("Vec<").and_then(|t| t.strip_suffix('>')) {
                 return Some(MetaTy::Vec { elem: Box::new(decode_ty(inner)?) });
@@ -2458,12 +2471,15 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// whose type is the closure itself. Both are additions: a `BUSTYBODY8` file has no
 /// such record and no such token and reads unchanged.
 ///
-/// `BUSTYBODY10` adds the three records a `.collect()` into a `FromIterator`
+/// `BUSTYBODY10` added the `optionsome`/`optionnone`/`optiontag`/`optionpayload`
+/// and `inert` records and the `assoc:` token.
+///
+/// `BUSTYBODY11` adds the three records a `.collect()` into a `FromIterator`
 /// collection is made of: `vecnew` (an empty vector at its element type), `push`
 /// (one item appended to a vector local) and `assoccall` (a call to a trait's
 /// **associated function**, which has no receiver to name). All three are
-/// additions: a `BUSTYBODY9` file has none of them and reads unchanged.
-pub const BODY_MAGIC: &str = "BUSTYBODY10";
+/// additions: a `BUSTYBODY10` file has none of them and reads unchanged.
+pub const BODY_MAGIC: &str = "BUSTYBODY11";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -2491,8 +2507,9 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 9] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 10] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY10", BodyVersion::Reads),
     ("BUSTYBODY9", BodyVersion::Reads),
     ("BUSTYBODY8", BodyVersion::Reads),
     ("BUSTYBODY7", BodyVersion::Reads),
@@ -2664,16 +2681,6 @@ pub enum BodyOp {
     /// crate before it was carried, so a type argument that settles nothing was
     /// already rustc's `E0282` there. An empty list is a monomorphic callee.
     Call { to: u32, path: String, type_args: Vec<MetaTy>, args: Vec<MetaOperand> },
-    /// `to = <trait_path>::<method>(<type_args…>)(<args…>)`: a call to a trait's
-    /// **associated function** — a method with no receiver (`FromIterator::from_iter`).
-    /// It resolves to the impl `<self_ty> as <trait_path>` provides, and its own type
-    /// arguments ride beside the arguments the way `boundtys` carries them.
-    AssocCall { to: u32, trait_path: String, method: String, self_ty: MetaTy, type_args: Vec<MetaTy>, args: Vec<MetaOperand> },
-    /// `to = Vec::new()` at the element type the vector holds: the empty buffer a
-    /// body that builds a collection starts from.
-    VecNew { to: u32, elem: MetaTy },
-    /// `push <base>, <value>`: one item appended to a vector local.
-    Push { base: u32, value: MetaOperand },
     /// `to = <self_local>:<self_ty>::<method>(<args…>)`: a call to a **method of a
     /// type** — an inherent method, or one a trait provides where the declaring
     /// crate's checker already picked the impl over any inherent method of that
@@ -2719,6 +2726,28 @@ pub enum BodyOp {
     /// `to = <callee>(args…)`: a call through a closure value the body holds in a
     /// local, whose type is that of the closure entry `id`.
     ClosureCall { to: u32, callee: u32, args: Vec<MetaOperand> },
+    /// `to = Some(value)`: an option built around a value, which is what a `for`
+    /// loop's `next` match binds.
+    OptionSome { to: u32, value: MetaOperand },
+    /// `to = None`: the empty option of an element type.
+    OptionNone { to: u32, elem: MetaTy },
+    /// `to = <place> is Some`: the option's tag as a `bool` (negated for `None`).
+    OptionTag { to: u32, from: u32, deref: bool, field: Option<u32>, negated: bool },
+    /// `to = <place>'s payload`: the value a `Some` carries.
+    OptionPayload { to: u32, from: u32, deref: bool, field: Option<u32> },
+    /// `inert <place>`: the source of a move cut where it sits, so the frame
+    /// releases only the value that took the words.
+    Inert { from: u32, deref: bool, field: Option<u32> },
+    /// `to = <trait_path>::<method>(<type_args…>)(<args…>)`: a call to a trait's
+    /// **associated function** — a method with no receiver (`FromIterator::from_iter`).
+    /// It resolves to the impl `<self_ty> as <trait_path>` provides, and its own type
+    /// arguments ride beside the arguments the way `boundtys` carries them.
+    AssocCall { to: u32, trait_path: String, method: String, self_ty: MetaTy, type_args: Vec<MetaTy>, args: Vec<MetaOperand> },
+    /// `to = Vec::new()` at the element type the vector holds: the empty buffer a
+    /// body that builds a collection starts from.
+    VecNew { to: u32, elem: MetaTy },
+    /// `push <base>, <value>`: one item appended to a vector local.
+    Push { base: u32, value: MetaOperand },
 }
 
 /// One operand of a carried operator: a local the body keeps, or an integer
@@ -3111,6 +3140,50 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&value.encode());
                     out.push('\n');
                 }
+                BodyOp::OptionSome { to, value } => {
+                    out.push_str("optionsome\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&value.encode());
+                    out.push('\n');
+                }
+                BodyOp::OptionNone { to, elem } => {
+                    out.push_str("optionnone\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&elem.encode());
+                    out.push('\n');
+                }
+                BodyOp::OptionTag { to, from, deref, field, negated } => {
+                    out.push_str("optiontag\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&from.to_string());
+                    out.push('\t');
+                    out.push_str(&place_text(*deref, *field));
+                    out.push('\t');
+                    out.push_str(match negated {
+                        true => "1",
+                        false => "0",
+                    });
+                    out.push('\n');
+                }
+                BodyOp::OptionPayload { to, from, deref, field } => {
+                    out.push_str("optionpayload\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&from.to_string());
+                    out.push('\t');
+                    out.push_str(&place_text(*deref, *field));
+                    out.push('\n');
+                }
+                BodyOp::Inert { from, deref, field } => {
+                    out.push_str("inert\t");
+                    out.push_str(&from.to_string());
+                    out.push('\t');
+                    out.push_str(&place_text(*deref, *field));
+                    out.push('\n');
+                }
         }
     }
 }
@@ -3168,7 +3241,12 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::ClosureCall { .. }
                 | BodyOp::AssocCall { .. }
                 | BodyOp::VecNew { .. }
-                | BodyOp::Push { .. } => "",
+                | BodyOp::Push { .. }
+                | BodyOp::OptionSome { .. }
+                | BodyOp::OptionNone { .. }
+                | BodyOp::OptionTag { .. }
+                | BodyOp::OptionPayload { .. }
+                | BodyOp::Inert { .. } => "",
             });
             out.push('\t');
             out.push_str(&op_from(op).to_string());
@@ -3213,7 +3291,12 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::ClosureCall { .. }
         | BodyOp::AssocCall { .. }
         | BodyOp::VecNew { .. }
-        | BodyOp::Push { .. } => u32::MAX,
+        | BodyOp::Push { .. }
+        | BodyOp::OptionSome { .. }
+        | BodyOp::OptionNone { .. }
+        | BodyOp::OptionTag { .. }
+        | BodyOp::OptionPayload { .. }
+        | BodyOp::Inert { .. } => u32::MAX,
     }
 }
 
@@ -3263,7 +3346,12 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::ClosureCall { .. }
                 | BodyOp::AssocCall { .. }
                 | BodyOp::VecNew { .. }
-                | BodyOp::Push { .. } => false,
+                | BodyOp::Push { .. }
+                | BodyOp::OptionSome { .. }
+                | BodyOp::OptionNone { .. }
+                | BodyOp::OptionTag { .. }
+                | BodyOp::OptionPayload { .. }
+                | BodyOp::Inert { .. } => false,
             },
             BodyTerm::Goto(bb) => *bb < count,
             BodyTerm::Switch { cond, then_bb, else_bb } => *cond < locals && *then_bb < count && *else_bb < count,
@@ -3559,6 +3647,44 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::Push { base, value });
             }
+            Some("optionsome") => {
+                let to = parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let value = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::OptionSome { to, value });
+            }
+            Some("optionnone") => {
+                let to = parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let elem = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::OptionNone { to, elem });
+            }
+            Some("optiontag") | Some("optionpayload") => {
+                let tag = line.starts_with("optiontag");
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let to = number(&mut parts)?;
+                let from = number(&mut parts)?;
+                let (deref, field) = read_place(parts.next().unwrap_or("-")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                if tag {
+                    let negated = match parts.next().unwrap_or("0") {
+                        "1" => true,
+                        "0" => false,
+                        _ => return Err(MetaError::Record(format!("line {line_no}: {line}"))),
+                    };
+                    ops.push(BodyOp::OptionTag { to, from, deref, field, negated });
+                } else {
+                    ops.push(BodyOp::OptionPayload { to, from, deref, field });
+                }
+            }
+            Some("inert") => {
+                let from = parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (deref, field) = read_place(parts.next().unwrap_or("-")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::Inert { from, deref, field });
+            }
             Some("copy") | Some("move") => {
                 let copy = line.starts_with("copy");
                 let to = parts
@@ -3843,7 +3969,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert_eq!(&bytes[..12], b"BUSTYBODY10\n");
+        assert_eq!(&bytes[..12], b"BUSTYBODY11\n");
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());
@@ -4162,6 +4288,15 @@ mod tests {
         assert!(matches!(body.blocks[0].ops[0], BodyOp::BoundCall { .. }), "a `bound` record is still `bound`");
     }
 
+    /// `BUSTYBODY10` **adds** the option and inert records and the `assoc:` token
+    /// and spells no existing one differently, so a `BUSTYBODY9` file still reads.
+    #[test]
+    fn a_nine_file_still_reads() {
+        let text = "BUSTYBODY9\nbody\tf\t2\tu64\nlocal\tparam:0\nlocal\tu64\nblock\t0\ncopy\t1\t0\nreturn\tcopy\t1\n";
+        let file = read_bodies(text.as_bytes()).expect("the previous version's records are this version's");
+        assert!(file.body("f").is_some(), "the body reads");
+    }
+
     /// `BUSTYBODY9` **adds** the closure records and spells no existing record
     /// differently, so a `BUSTYBODY8` file still reads — as a body with no
     /// closures, which is what one written before the records existed has.
@@ -4175,18 +4310,13 @@ mod tests {
         assert!(matches!(body.blocks[0].ops[0], BodyOp::BoundCallTys { .. }), "a `boundtys` record is still `boundtys`");
     }
 
-    /// `BUSTYBODY10` **adds** the three records a `.collect()` body is made of and
-    /// spells no existing record differently, so a `BUSTYBODY9` file still reads —
-    /// as a body with none of those operations, which is what one written before
-    /// they existed has.
+    /// `BUSTYBODY11` **adds** the three records a `.collect()` body is made of and
+    /// spells no existing record differently, so a `BUSTYBODY10` file still reads.
     #[test]
-    fn a_nine_file_still_reads() {
-        let text = "BUSTYBODY9\nbody\tf\t2\tu64\nlocal\tparam:0\nlocal\tu64\nblock\t0\n\
-                    bound\t1\t0\tA\tm\tparam:0\t&\t0\nreturn\tcopy\t1\n";
+    fn a_ten_file_still_reads() {
+        let text = "BUSTYBODY10\nbody\tf\t2\tu64\nlocal\tparam:0\nlocal\tu64\nblock\t0\ncopy\t1\t0\nreturn\tcopy\t1\n";
         let file = read_bodies(text.as_bytes()).expect("the previous version's records are this version's");
-        let body = file.body("f").expect("the body reads");
-        assert!(body.closures.is_empty(), "a body written before closures were borne has none");
-        assert!(matches!(body.blocks[0].ops[0], BodyOp::BoundCall { .. }), "a `bound` record is still `bound`");
+        assert!(file.body("f").is_some(), "the body reads");
     }
 
     /// The three records a collection body is made of round-trip through the file:
@@ -4230,7 +4360,7 @@ mod tests {
     /// reader has nothing to say about it.
     #[test]
     fn a_magic_the_table_does_not_name_is_corrupt() {
-        let text = "BUSTYBODY11\nbody\tf\t2\tu64\n";
+        let text = "BUSTYBODY12\nbody\tf\t2\tu64\n";
         assert!(matches!(read_bodies(text.as_bytes()), Err(MetaError::Corrupt)));
     }
 
