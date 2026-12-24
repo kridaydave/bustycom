@@ -8356,11 +8356,23 @@ out.push('"');
                 }
             }
             pub fn into_iter(self) -> self::token_stream::IntoIter { self::token_stream::IntoIter { items: self.trees, pos: 0 } }
-            /// rustc's `Extend<TokenTree> for TokenStream`, the append `quote`
-            /// leans on. This build's `core::iter` declares no `Extend` trait to
-            /// implement, so the method is inherent and appends in place.
-            pub fn extend(&mut self, trees: Vec<TokenTree>) {
-                for tree in trees { self.trees.push(tree); }
+        }
+
+        /// rustc's two `Extend` impls for `TokenStream`: a stream absorbs any
+        /// `IntoIterator` of token trees or of streams, which is the append `quote`
+        /// leans on.
+        impl core::iter::Extend<TokenTree> for TokenStream {
+            fn extend<I: IntoIterator<Item = TokenTree>>(&mut self, trees: I) {
+                self.trees.extend(trees);
+            }
+        }
+
+        impl core::iter::Extend<TokenStream> for TokenStream {
+            fn extend<I: IntoIterator<Item = TokenStream>>(&mut self, streams: I) {
+                for stream in streams {
+                    let TokenStream { trees } = stream;
+                    self.trees.extend(trees);
+                }
             }
         }
 
@@ -8368,8 +8380,8 @@ out.push('"');
 
         /// `impl From<TokenTree> for TokenStream`: rustc has it, and a derive that
         /// answers with one group or identifier writes `TokenStream::from(tree)`.
-        /// `Extend` and `FromIterator` are rustc's too, but this build's `core::iter`
-        /// declares neither trait, so neither impl can exist here.
+        /// `FromIterator` is rustc's too, but nothing carried here collects through
+        /// it yet, so no impl is declared.
         impl From<TokenTree> for TokenStream {
             fn from(tree: TokenTree) -> TokenStream {
                 let mut trees: Vec<TokenTree> = Vec::new();
@@ -9131,10 +9143,9 @@ i += 2;
 /// be one, and the names it does not declare are refused as surface this build owes
 /// rather than answered with a fabricated value. What is absent, and why:
 ///
-/// - `Extend` and `FromIterator`, which `proc-macro2`'s wrapper uses on
-///   `proc_macro::TokenStream`: this build's `core::iter` declares neither trait, so
-///   there is no `impl` to write. That is the wall behind this one, and it is not
-///   `proc_macro`'s.
+/// - `FromIterator`, which `proc-macro2`'s wrapper uses on
+///   `proc_macro::TokenStream`: nothing a dependent's carried body reaches
+///   collects through it yet.
 /// - `Group::span_open`/`span_close` are declared but `Span` has no source map
 ///   behind it in this build, and the location methods (`start`, `end`, `file`,
 ///   `local_file`, `byte_range`, `source_text`) are absent for the same reason.
@@ -9201,12 +9212,19 @@ pub fn from_str_unchecked(src: &str) -> TokenStream {
 let _ = src;
 outside_a_procedural_macro()
 }
-/// rustc's `Extend<TokenTree> for TokenStream`, the append `quote` leans on.
-/// This build's `core::iter` declares no `Extend` trait to implement, so the
-/// method is inherent here; appending to a stream outside a procedural macro
-/// is the same panic every producer of one is.
-pub fn extend(&mut self, trees: Vec<TokenTree>) {
+}
+/// rustc's `Extend<TokenTree> for TokenStream` and `Extend<TokenStream> for
+/// TokenStream`, the appends `quote` leans on; appending to a stream outside a
+/// procedural macro is the same panic every producer of one is.
+impl core::iter::Extend<TokenTree> for TokenStream {
+fn extend<I: IntoIterator<Item = TokenTree>>(&mut self, trees: I) {
 let _ = trees;
+outside_a_procedural_macro()
+}
+}
+impl core::iter::Extend<TokenStream> for TokenStream {
+fn extend<I: IntoIterator<Item = TokenStream>>(&mut self, streams: I) {
+let _ = streams;
 outside_a_procedural_macro()
 }
 }
