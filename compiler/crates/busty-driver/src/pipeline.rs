@@ -9766,7 +9766,7 @@ fn metadata_image(
     // writable in a dependent — braces cannot appear in an identifier — and a
     // dependent that never instantiates such a body never reads the record.
     for (def, path) in carried_private {
-        if let Some(mut structure) = meta_struct_of(res, *def, path, &published_name, &*store) {
+        if let Some(mut structure) = meta_struct_beneath(res, *def, path, &published_name, &*store, true) {
             structure.symbol = busty_codegen::item_symbol(&prefix, *def);
             index.structs.push(structure);
         }
@@ -10916,6 +10916,27 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
     adt_name: &F,
     store: &Store,
 ) -> Option<busty_meta::MetaStruct> {
+    meta_struct_beneath(res, def, path, adt_name, store, false)
+}
+
+/// The same record, for a type the image publishes **for dispatch only** — the
+/// braced path a carried body names.
+///
+/// Such a type is unnameable in source, so no dependent can read a field of it, and
+/// a payload this image cannot spell is carried as its layout instead of refusing
+/// the record. That is what an **enum variant's** payload needs: a variant field
+/// inherits the enum's visibility, so the public-surface rule above would refuse
+/// `proc_macro2`'s `wrapper::TokenStream` — `enum { Compiler(proc_macro::TokenStream),
+/// Fallback(fallback::TokenStream) }` — and a body that dispatches on it then had no
+/// record to dispatch through.
+fn meta_struct_beneath<F: Fn(DefId) -> Option<String>>(
+    res: &busty_resolve::Resolution,
+    def: DefId,
+    path: &str,
+    adt_name: &F,
+    store: &Store,
+    dispatch_only: bool,
+) -> Option<busty_meta::MetaStruct> {
     let adt = res.adt(def)?;
     let mut structure = busty_meta::MetaStruct {
         path: path.to_owned(),
@@ -10964,7 +10985,7 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
             // shape that has no name would be an answer to something else.
             let ty = match ty_to_meta(field.ty, adt_name, store) {
                 Some(ty) => ty,
-                None if !public => busty_meta::MetaTy::Opaque {
+                None if !public || dispatch_only => busty_meta::MetaTy::Opaque {
                     size: busty_store::size_of(field.ty, &res.layouts, &store.tuples, &store.pointees),
                     align: busty_store::align_of(field.ty, &res.layouts, &store.tuples, &store.pointees),
                 },
@@ -11587,7 +11608,7 @@ fn carry_generic_bodies(
                 unrepresentable = Some("a type it names as the path this image publishes it under".to_owned());
                 break;
             };
-            if meta_struct_of(resolution, def, &private_path, &spell, &s.store).is_none() {
+            if meta_struct_beneath(resolution, def, &private_path, &spell, &s.store, true).is_none() {
                 unrepresentable = Some(format!(
                     "a type it dispatches on (`{private_path}`) whose fields this image cannot spell"
                 ));
