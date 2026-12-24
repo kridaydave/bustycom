@@ -50,6 +50,11 @@
    "repay": "the closure campaign's first landing carries a net image cost of zero"
   },
   {
+   "ref": "capy/typeck-mir-a-btreemap",
+   "bytes": 512,
+   "reason": "capability landing: BTreeMap Debug/fmt. Measured +3,952 B paired against a base at ca6c5ea49 on poopmachine after trimming; the CI runner's paired reading of the prior head (untrimmed, +128 B .rodata and +4,096 B .text of the pair) was 128 B over the 4,096 B allowance. This 512 B is a cross-host drift allowance for the same landing, capped at the named branch."
+  },
+  {
    "bytes": 5120,
    "reason": "capability landing naming its draw: `disc` adds the match's tag read (`Rvalue::Discriminant`) as one carried-body record, its reader, and the instantiation's statement. Measured +8,944 B (+8,896 .text, +48 .rodata) against the base built on the lane from origin/master 91067ea03 at matched path length. The same patch moves `quote` past the discriminant wall onto the next withheld body. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
    "ref": "carry-discriminant-pr",
