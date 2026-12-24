@@ -1731,17 +1731,17 @@ map: __ptr<u8>,
 at: usize,
 end: usize,
 }
-pub struct VacantEntry<K, V> {
+pub struct VacantEntry<'a, K, V> {
 map: __ptr<u8>,
 key: K,
 }
-pub struct OccupiedEntry<K, V> {
+pub struct OccupiedEntry<'a, K, V> {
 map: __ptr<u8>,
 key: K,
 }
-pub enum Entry<K, V> {
-Vacant(VacantEntry<K, V>),
-Occupied(OccupiedEntry<K, V>),
+pub enum Entry<'a, K, V> {
+Vacant(VacantEntry<'a, K, V>),
+Occupied(OccupiedEntry<'a, K, V>),
 }
 }
 /// `btree_set::Iter`: rustc's borrowed walk of the sorted set, which `quote`

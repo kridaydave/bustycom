@@ -71,6 +71,12 @@
    "reason": "capability landing naming its draw: BUSTYBODY14 carries `quote`'s `extend` instantiation (capturing closure environments, `len`/`index`/`aggregate`/`borrowp`/`readp`/`pushpath`, private fn and generic private-method records, the `Vec` `IntoIter`/`PopFront` normalisation, and `Rc::make_mut` in the shipped surface). The memory lane measured +32,928 B against its base (+31,344 .text, +1,584 .rodata) against the 4,096 B allowance, and the same run cleared 10x at `portable:2k` (own 10.21x, tree 10.21x) on every rep. The Captain approved this draw out of #1734's repayment; the closure campaign's next landing repays it.",
    "ref": "carry/extend-instantiation-and-captures",
    "repay": "the closure campaign's next landing repays the 28,832 B draw"
+  },
+  {
+   "ref": "typeck/btree-entry-api",
+   "bytes": 4096,
+   "reason": "the BTreeMap entry API: measured +8,000 B paired against the base built from master 3a59002d3 on one host (+7,296 .text, +704 .rodata; +8,096 against 215da4daf before the merge), against the 4,096 B a landing gets. One mechanism with four faces serde_json's Map::entry needs: `entry` with lazy `or_insert_with`, `OccupiedEntry::get/get_mut/into_mut` with a consuming key release, the probe and slot emitters, and a runtime abort for a slot whose key the table lost. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+   "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
   }
  ]
 }

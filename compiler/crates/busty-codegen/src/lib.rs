@@ -474,6 +474,7 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::BTreeInsert { key, value, .. } => vec![key, value],
                     Rvalue::BTreeGet { key, .. } | Rvalue::BTreeContains { key, .. } | Rvalue::BTreeRemove { key, .. } | Rvalue::BTreeEntryNew { key, .. } => vec![key],
                     Rvalue::BTreeOrInsert { entry, value } => vec![entry, value],
+                    Rvalue::BTreeEntryPresent { entry } | Rvalue::BTreeEntryIntoMut { entry } | Rvalue::BTreeEntryValue { entry, .. } => vec![entry],
                     Rvalue::BTreeSetInsert { elem, .. }
                     | Rvalue::BTreeSetContains { elem, .. }
                     | Rvalue::BTreeSetRemove { elem, .. } => vec![elem],
@@ -1855,6 +1856,34 @@ impl LlvmBackend {
                     )
                 })
         });
+        let uses_btree_ops = item.mir.blocks.iter().any(|block| {
+            block.statements.iter().any(|s| {
+                matches!(
+                    s,
+                    Statement::Assign(
+                        _,
+                        Rvalue::BTreeNew { .. }
+                            | Rvalue::BTreeInsert { .. }
+                            | Rvalue::BTreeGet { .. }
+                            | Rvalue::BTreeContains { .. }
+                            | Rvalue::BTreeRemove { .. }
+                            | Rvalue::BTreeLen(_)
+                            | Rvalue::BTreeEntryNew { .. }
+                            | Rvalue::BTreeWalkNew { .. }
+                            | Rvalue::BTreeOrInsert { .. }
+                            | Rvalue::BTreeEntryPresent { .. }
+                            | Rvalue::BTreeEntryIntoMut { .. }
+                            | Rvalue::BTreeEntryValue { .. }
+                            | Rvalue::BTreeNext { .. }
+                            | Rvalue::BTreeSetInsert { .. }
+                            | Rvalue::BTreeSetContains { .. }
+                            | Rvalue::BTreeSetRemove { .. }
+                            | Rvalue::BTreeClear(_)
+                            | Rvalue::BTreeAppend { .. }
+                    )
+                )
+            })
+        });
         let used_str_test = item.mir.blocks.iter().any(|block| block.statements.iter().any(|s| matches!(s, Statement::Assign(_, Rvalue::StrTest { .. }))));
         let uses_char_decode = item.mir.blocks.iter().any(|block| {
             block.statements.iter().any(|statement| {
@@ -2495,7 +2524,7 @@ impl LlvmBackend {
                 declares.push('\n');
             }
         }
-        if used_intrinsics.iter().copied().any(btree::is_btree)
+        if uses_btree_ops || used_intrinsics.iter().copied().any(btree::is_btree)
             || glue_defs.iter().any(|def| btree::is_btree_adt(item, *def))
         {
             for declaration in btree::DECLARATIONS {
@@ -3840,6 +3869,16 @@ impl LlvmBackend {
                     }
                     Rvalue::BTreeOrInsert { entry, value } => {
                         emit_btree_or_insert(item, *dest, entry, value, &mut temps, &mut ir, &mut glues)?;
+                    }
+                    Rvalue::BTreeEntryPresent { entry } => {
+                        emit_btree_entry_present(item, *dest, entry, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::BTreeEntryIntoMut { entry } => {
+                        emit_btree_entry_slot(item, *dest, entry, true, &mut temps, &mut ir)?;
+                    }
+                    Rvalue::BTreeEntryValue { entry, mutable } => {
+                        let _ = mutable;
+                        emit_btree_entry_slot(item, *dest, entry, false, &mut temps, &mut ir)?;
                     }
                     Rvalue::BTreeNext { map, index } => {
                         let _ = (map, index);
@@ -5827,6 +5866,9 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
         Rvalue::BTreeOrInsert { entry, value } => {
             note(entry, site, uses);
             note(value, site, uses);
+        }
+        Rvalue::BTreeEntryPresent { entry } | Rvalue::BTreeEntryIntoMut { entry } | Rvalue::BTreeEntryValue { entry, .. } => {
+            note(entry, site, uses);
         }
         Rvalue::BTreeNext { map, index } => {
             note(map, site, uses);
@@ -11897,6 +11939,78 @@ fn emit_btree_or_insert(
     }
     { crate::text::w(format_args!("  call void @busty_btree_release_unstored_key(ptr noundef {}, ptr noundef %{})\n", block, key_address), ir); };
     { crate::text::w(format_args!("  br label %{}\n{}:\n", done, done), ir); };
+    Ok(())
+}
+
+/// The key and value types an entry instantiation carries: `Entry<K, V>`,
+/// `VacantEntry<K, V>`, `OccupiedEntry<K, V>` or the `BTreeEntry<K, V>`
+/// payload all spell the pair the same way.
+fn btree_entry_types(item: &CodegenItem<'_>, entry_ty: Ty) -> Result<(Ty, Ty), String> {
+    let Ty::Adt(def) = entry_ty else {
+        return Err(format!("an entry shaped `{}`", entry_ty.name()));
+    };
+    let from_builtin = item.builtin_row(def).map(|row| row.args.clone()).unwrap_or_default();
+    let params = if from_builtin.is_empty() {
+        item.instance_types(def).map(|args| args.to_vec()).unwrap_or_default()
+    } else {
+        from_builtin
+    };
+    match (params.first().copied(), params.get(1).copied()) {
+        (Some(k), Some(v)) => Ok((k, v)),
+        _ => Err("a `btree_map::Entry` instantiation with no key or value".to_owned()),
+    }
+}
+
+/// Whether the entry's key is already in its table.
+fn emit_btree_entry_present(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    entry: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (entry_value, entry_ty) = value_of(item, entry, temps, ir)?;
+    let (key_ty, _) = btree_entry_types(item, entry_ty)?;
+    let (block, key_value) = entry_block_and_key(item, &entry_value, entry_ty, temps, ir)?;
+    let key_address = temps.slot(&item.llvm(key_ty));
+    { crate::text::w(format_args!("  store {} {}, ptr %{}, align {}\n", item.llvm(key_ty), key_value, key_address, align_of(item, key_ty)), ir); };
+    let status = temps.next();
+    { crate::text::w(format_args!("  %{} = call i32 @busty_btree_contains(ptr noundef {}, ptr noundef %{})\n", status, block, key_address), ir); };
+    let flag = temps.next();
+    { crate::text::w(format_args!("  %{} = icmp ne i32 %{}, 0\n", flag, status), ir); };
+    { crate::text::w(format_args!("  store i1 %{}, ptr %l{}\n", flag, dest.0), ir); };
+    Ok(())
+}
+
+/// `o.get()` / `o.get_mut()` / `o.into_mut()`: the stored value's address.
+/// `release_key` is `into_mut`'s: it consumes the entry, so the probe key an
+/// occupied entry still owns goes back. A key the table no longer holds — a
+/// `remove` between the `entry` and this read, which rustc refuses at checkout
+/// because its entry borrows the table — is a loud abort in the runtime rather
+/// than a null dereference.
+fn emit_btree_entry_slot(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    entry: &Operand,
+    release_key: bool,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (entry_value, entry_ty) = value_of(item, entry, temps, ir)?;
+    let (key_ty, _) = btree_entry_types(item, entry_ty)?;
+    let (block, key_value) = entry_block_and_key(item, &entry_value, entry_ty, temps, ir)?;
+    let key_address = temps.slot(&item.llvm(key_ty));
+    { crate::text::w(format_args!("  store {} {}, ptr %{}, align {}\n", item.llvm(key_ty), key_value, key_address, align_of(item, key_ty)), ir); };
+    let at = temps.next();
+    { crate::text::w(format_args!("  %{} = call ptr @busty_btree_get(ptr noundef {}, ptr noundef %{})\n", at, block, key_address), ir); };
+    if release_key {
+        { crate::text::w(format_args!("  call void @busty_btree_release_unstored_key(ptr noundef {}, ptr noundef %{})\n", block, key_address), ir); };
+    }
+    let gone = temps.next();
+    let ok = temps.next();
+    let missing = temps.next();
+    { crate::text::w(format_args!("  %{gone} = icmp eq ptr %{at}, null\n  br i1 %{gone}, label %{missing}, label %{ok}\n{missing}:\n  call void @busty_btree_entry_missing()\n  unreachable\n{ok}:\n"), ir); };
+    { crate::text::w(format_args!("  store ptr %{}, ptr %l{}\n", at, dest.0), ir); };
     Ok(())
 }
 
