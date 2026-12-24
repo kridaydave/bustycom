@@ -876,7 +876,7 @@ fn encode_body_at<'a>(
         if remap[at].is_none() {
             continue;
         }
-        let assoc_allowed = !matches!(ty, Ty::Assoc(_)) || assoc_locals.get(at).copied().unwrap_or(false);
+        let assoc_allowed = !matches!(ty, Ty::Assoc(_)) || (nested && !assoc_locals.is_empty()) || assoc_locals.get(at).copied().unwrap_or(false);
         let Some(spelled) = ctx.spell(*ty).filter(|_| assoc_allowed) else {
             return Err(format!(
                 "a local whose type the image cannot spell (`{}`: a tuple, a `Box`, an associated type, a reference to a parameter or a type only the library can name)",

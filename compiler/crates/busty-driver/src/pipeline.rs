@@ -11617,11 +11617,18 @@ fn carry_generic_bodies(
             named_types.borrow_mut().push(def);
             Some(path)
         };
-        let assoc_locals: Vec<bool> = checked
-            .locals
-            .iter()
-            .map(|local| local.name == "<the iterator of this for loop>")
-            .collect();
+        // An associated-type local is spelled for the positions this landing
+        // opened — the `for` loop's iterator, and a body that builds a closure
+        // (the chain's iterator) — and a written `it.next()` keeps its old walk.
+        let assoc_locals: Vec<bool> = if checked.closures.is_empty() {
+            checked
+                .locals
+                .iter()
+                .map(|local| local.name == "<the iterator of this for loop>")
+                .collect()
+        } else {
+            vec![true; checked.locals.len()]
+        };
         let encoded = crate::carry::encode_body(&mir, &path, &spell, &spell_type, &s.store, resolution, &|id| closure_mirs.get(&id), &assoc_locals);
         let body = match encoded {
             Ok(body) => body,
