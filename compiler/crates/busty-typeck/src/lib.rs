@@ -50342,6 +50342,9 @@ self.is_place(base)
                 self.check_btree_entry_or_insert(receiver, key, value, name, args, span)
             }
             ("VacantEntry", "insert") => self.check_btree_vacant_insert(receiver, value, args, span),
+            // `key` borrows the probe key the entry still owns, so the entry is
+            // left alive and the answer is the address of its `key` field.
+            ("VacantEntry", "key") => self.check_btree_vacant_key(receiver, key, args, span),
             // `into_mut` consumes the entry and gives its probe key back, then
             // answers the slot the key holds in the table. A key the table no
             // longer holds — a `remove` between the `entry` and this call, which
@@ -50401,6 +50404,20 @@ self.is_place(base)
             return Err(());
         };
         Ok(TExpr { ty, span, kind: TExprKind::BTreeEntryValue { entry: Box::new(receiver), mutable } })
+    }
+
+    /// `vacant.key()`: a borrow of the probe key the entry owns. The entry is
+    /// not consumed, and the answer points into its own `key` field rather than
+    /// at a copy, so the key the table will take is the one the caller read.
+    fn check_btree_vacant_key(&mut self, receiver: TExpr, key: Ty, args: &[ExprTree], span: Span) -> Result<TExpr, ()> {
+        if !args.is_empty() {
+            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
+            return Err(());
+        }
+        let ty = self.reference_of(key, false);
+        // `VacantEntry { map, key }`: the key is the second field, matching the
+        // block-and-key pair codegen extracts for every entry shape.
+        Ok(TExpr { ty, span, kind: TExprKind::FieldRef { base: Box::new(receiver), deref: false, index: 1, mutable: false } })
     }
 
     /// `entry.insert(v)` on a vacant entry: the value takes the key's place in
