@@ -49048,6 +49048,58 @@ self.is_place(base)
                 };
                 Some(self.check_expr(&block, Some(Ty::Bool)))
             }
+            // `map.clone_from(&other)`: the destination's entries go back through
+            // `clear`, then the source is walked and each member cloned into the
+            // table — the source is only ever borrowed, so it survives intact.
+            "clone_from" => {
+                if !arity(1, self) {
+                    return Some(Err(()));
+                }
+                let key_name = "<the key this clone copies>";
+                let value_name = "<the value this clone copies>";
+                let at = |name: &str| ExprTree {
+                    span,
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+                };
+                let called = |on: ExprTree, name: &str, args: Vec<ExprTree>| ExprTree {
+                    span,
+                    kind: ExprKind::MethodCall(Box::new(MethodCallExpr { receiver: Box::new(on), name: name.to_owned(), name_span: span, type_args: Vec::new(), args })),
+                };
+                let key_clone = if self.representative(key) == Ty::String {
+                    called(at(key_name), "to_string", Vec::new())
+                } else {
+                    called(at(key_name), "clone", Vec::new())
+                };
+                let value_clone = called(at(value_name), "clone", Vec::new());
+                let insert = called(receiver.clone(), "insert", vec![key_clone, value_clone]);
+                let walk = ExprTree {
+                    span,
+                    kind: ExprKind::For(Box::new(ForExpr {
+                        label: None,
+                        head: PatTree::Tuple {
+                            span,
+                            elems: vec![
+                                PatTree::Binding { name: key_name.to_owned(), mutable: false, by_ref: None, span },
+                                PatTree::Binding { name: value_name.to_owned(), mutable: false, by_ref: None, span },
+                            ],
+                        },
+                        iter: Box::new(args[0].clone()),
+                        body: BodyTree { stmts: vec![StmtTree { span, form: StmtForm::Expr(insert) }], tail: None },
+                    })),
+                };
+                let clear = called(receiver.clone(), "clear", Vec::new());
+                let block = ExprTree {
+                    span,
+                    kind: ExprKind::Block(Box::new(BodyTree {
+                        stmts: vec![
+                            StmtTree { span, form: StmtForm::Expr(clear) },
+                            StmtTree { span, form: StmtForm::Expr(walk) },
+                        ],
+                        tail: None,
+                    })),
+                };
+                Some(self.check_expr(&block, Some(Ty::Unit)))
+            }
             // `map.append(&mut other)`: every entry of `other` moves into the
             // table and `other` is left empty. The borrow is the signature's, so
             // the argument names the map the entries come out of as a place; a
