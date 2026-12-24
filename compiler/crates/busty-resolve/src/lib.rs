@@ -5948,17 +5948,21 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// ground matcher unchanged.
     fn header_binds_in(&self, store: &Store, header: &ImplHeader, ty: Ty) -> Option<Vec<Option<Ty>>> {
         let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
-        if self.match_subject_in(store, header.self_ty, ty, &mut binds, &[]) {
-            return Some(binds);
-        }
-        let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
-        let matched = match (self.shape(header.self_ty), self.shape(ty)) {
-            (Some((hdef, hargs)), Some((sdef, sargs))) if hdef == sdef && hargs.len() == sargs.len() => {
-                hargs.iter().zip(sargs.iter()).all(|(harg, sarg)| self.match_subject_in(store, *harg, *sarg, &mut binds, &[]))
+        let matched = if self.match_subject_in(store, header.self_ty, ty, &mut binds, &[]) {
+            true
+        } else {
+            binds = vec![None; header.params().len()];
+            match (self.shape(header.self_ty), self.shape(ty)) {
+                (Some((hdef, hargs)), Some((sdef, sargs))) if hdef == sdef && hargs.len() == sargs.len() => {
+                    hargs.iter().zip(sargs.iter()).all(|(harg, sarg)| self.match_subject_in(store, *harg, *sarg, &mut binds, &[]))
+                }
+                _ => false,
             }
-            _ => false,
         };
-        matched.then_some(binds)
+        if !matched || !self.solve_assoc_slots(store, header.params(), &[], &mut binds) {
+            return None;
+        }
+        Some(binds)
     }
 
     /// One template type against one actual type, reading a tuple on either side
@@ -7016,7 +7020,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // A parameter the self type does not settle is still settled by a
             // *binding* of another one: `where I: Iterator<Item = T>` names `T`
             // only through `I`, so the row cannot be judged until `T` is read.
-            if !self.solve_assoc_slots(header.params(), own, &mut binds) {
+            if !self.solve_assoc_slots(store, header.params(), own, &mut binds) {
                 return false;
             }
             self.row_parameters_answer(store, header.params(), &binds, own)
@@ -7116,7 +7120,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// T>` is `the type parameter T is not constrained`), so `T` is read out of the
     /// signature — syn's `lookahead.rs:336` and the `E0277 F: Sealed` that a
     /// supertrait of `Peek` was answered with.
-    fn solve_assoc_slots(&self, params: &[GenericParam], own: &[GenericParam], binds: &mut [Option<Ty>]) -> bool {
+    fn solve_assoc_slots(&self, store: &Store, params: &[GenericParam], own: &[GenericParam], binds: &mut [Option<Ty>]) -> bool {
         for index in 0..params.len() {
             let Some(arg) = binds.get(index).copied().flatten() else { continue };
             for pin in &params[index].assoc {
@@ -7125,7 +7129,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 if slot == index || slot >= binds.len() {
                     continue;
                 }
-                let Some(answer) = self.assoc_slot_answer(arg, pin.trait_def, &pin.name, own) else { continue };
+                let Some(answer) = self.assoc_slot_answer_in(store, arg, pin.trait_def, &pin.name, own) else { continue };
                 match binds[slot] {
                     None => binds[slot] = Some(answer),
                     Some(held) if held == answer => {}
@@ -7211,6 +7215,60 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         self.builtin_iter_item(carrier)
             .or_else(|| self.container_iter_item(carrier))
             .or_else(|| self.range_iter_item(carrier))
+    }
+
+    /// [`Resolution::assoc_slot_answer`] with the argument's own `impl` rows in
+    /// reach: a closed type's binding settles what the asker's pin names.
+    ///
+    /// `clap_builder` writes `impl<T, P> AnyValueParser for P where P:
+    /// TypedValueParser<Value = T>`; selecting that row for `BoolValueParser`
+    /// asks what `T` is, and the answer is the binding
+    /// `impl TypedValueParser for BoolValueParser { type Value = bool }` gives.
+    /// The container and iterator shapes above never read a row; a closed type
+    /// has no other source. Only a binding that names no parameter, or names one
+    /// outright, is substituted — a container over a parameter would have to
+    /// intern a new instantiation, which this question has no store to do.
+    fn assoc_slot_answer_in(&self, store: &Store, arg: Ty, trait_def: DefId, name: &str, own: &[GenericParam]) -> Option<Ty> {
+        if let Some(answer) = self.assoc_slot_answer(arg, trait_def, name, own) {
+            return Some(answer);
+        }
+        if !self.is_closed(arg) {
+            return None;
+        }
+        for header in &self.impls {
+            if header.trait_def != Some(trait_def) || !header.trait_args().is_empty() {
+                continue;
+            }
+            let Some((_, binding)) = header.assoc().iter().find(|(declared, _)| declared == name) else { continue };
+            let mut binds: Vec<Option<Ty>> = vec![None; header.params().len()];
+            let matched = if self.match_subject_in(store, header.self_ty, arg, &mut binds, &[]) {
+                true
+            } else {
+                binds = vec![None; header.params().len()];
+                match (self.shape(header.self_ty), self.shape(arg)) {
+                    (Some((hdef, hargs)), Some((sdef, sargs))) if hdef == sdef && hargs.len() == sargs.len() => {
+                        hargs.iter().zip(sargs.iter()).all(|(h, s)| self.match_subject_in(store, *h, *s, &mut binds, &[]))
+                    }
+                    _ => false,
+                }
+            };
+            if !matched {
+                continue;
+            }
+            let Some(args) = binds.iter().copied().collect::<Option<Vec<Ty>>>() else { continue };
+            if !self.bounds_hold(store, header.params(), &args) {
+                continue;
+            }
+            let answer = match *binding {
+                Ty::Param(index) => args.get(index as usize).copied(),
+                other if self.is_closed(other) => Some(other),
+                _ => None,
+            };
+            if let Some(answer) = answer {
+                return Some(answer);
+            }
+        }
+        None
     }
 
     /// Whether a pin is `Item` of the floor's `Iterator` or `IntoIterator` — the two
@@ -25482,7 +25540,7 @@ fn obligation_holds_args(store: &Store, res: &Resolution, subject: Ty, bound: De
             if !res.trait_args_match(store, &row.trait_args(), args, &mut binds, &[]) {
                 return false;
             }
-            if !res.solve_assoc_slots(&row.params(), own, &mut binds) {
+            if !res.solve_assoc_slots(store, &row.params(), own, &mut binds) {
                 return false;
             }
             if !res.row_parameters_answer(store, row.params(), &binds, own) {
