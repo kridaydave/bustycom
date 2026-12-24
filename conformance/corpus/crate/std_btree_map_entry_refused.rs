@@ -1,21 +1,14 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "1\n"
 // exit = 0
-// phrase = "a `btree_map::OccupiedEntry` method this build does not implement (`into_mut`)"
 //
-// `OccupiedEntry::into_mut` answers a slot read out of an entry's `{ block, key }`
-// pair, and that pair is not a borrow of the table. A `remove` between the `entry`
-// call and the read leaves the block without the key, `busty_btree_get` answers NULL,
-// and the read is a dereference of null — rustc refuses that program at checkout with
-// E0499 because its entry borrows the map, which this build's entry does not.
-//
-// So the method is refused by name, with the cause in the sentence, until an entry
-// can prove its slot. `VacantEntry::insert` and `or_insert` are answered: they write
-// through the pair and then re-probe, which a stale slot cannot break.
-//
-// The `stdout` and `exit` lines are what rustc does with this program; bustc stops at
-// the method and never reaches them, which is what a `refuse` case records.
+// `OccupiedEntry::into_mut` used to be refused here by name: the entry's
+// block-and-key pair is not a borrow of the table, so a `remove` between the
+// `entry` call and the read would have left `busty_btree_get` answering NULL.
+// The slot read is answered now, and a key the table lost ends at a loud abort
+// in the runtime rather than a null dereference; the entry is consumed as a
+// move so its probe key is given back once and never freed by its binding.
+// The program is the shape serde_json's `Entry::or_insert` needs.
 // ---
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;

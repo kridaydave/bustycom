@@ -578,6 +578,13 @@ pub enum Rvalue {
     BTreeWalkNew { map: Place },
     /// `e.or_insert(v)`: the stored value's address.
     BTreeOrInsert { entry: Operand, value: Operand },
+    /// Whether the entry's key is already in its table.
+    BTreeEntryPresent { entry: Operand },
+    /// `o.into_mut()`: the stored value's address after the entry's probe key
+    /// has been given back.
+    BTreeEntryIntoMut { entry: Operand },
+    /// `o.get()` / `o.get_mut()`: the stored value's address, entry left alive.
+    BTreeEntryValue { entry: Operand, mutable: bool },
     /// `m.iter()`'s running index: the `i`th entry in key order.
     BTreeNext { map: Operand, index: Local },
     /// `s.insert(v)`: 1 when the value was already in the table, which is the
@@ -782,6 +789,7 @@ pub fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         | Rvalue::BTreeSetRemove { elem, .. } => vec![elem],
         Rvalue::BTreeClear(_) | Rvalue::BTreeAppend { .. } => Vec::new(),
         Rvalue::BTreeOrInsert { entry, value } => vec![entry, value],
+        Rvalue::BTreeEntryPresent { entry } | Rvalue::BTreeEntryIntoMut { entry } | Rvalue::BTreeEntryValue { entry, .. } => vec![entry],
         Rvalue::BTreeNext { map, .. } => vec![map],
         Rvalue::ListStep { .. } | Rvalue::ListPop { .. } | Rvalue::ListClear { .. } => Vec::new(),
         Rvalue::CatchUnwind { callee, .. } => vec![callee],
@@ -6124,6 +6132,55 @@ impl Builder<'_> {
                 self.assign(dest, Rvalue::BTreeOrInsert { entry, value });
                 Ok(Operand::Copy(dest))
             }
+            // `e.or_insert_with(f)`: the closure is built before the branch — rustc
+            // evaluates the argument value whether or not the key is there — and
+            // called only on the absent arm, so a default that owns a buffer is
+            // never built on a key the table already holds. The present arm gives
+            // the entry's probe key back and reads the slot the table kept.
+            TExprKind::BTreeOrInsertWith { entry, value, value_ty } => {
+                let entry_ty = entry.ty;
+                let entry = self.lower_expr(entry)?;
+                let held = self.temp(entry_ty);
+                self.assign(held, Rvalue::Use(entry));
+                let callee = self.lower_expr(value)?;
+                let callee_ty = value.ty;
+                let callee_kind = self.callable_callee(callee, callee_ty)?;
+                let present = self.temp(Ty::Bool);
+                self.assign(present, Rvalue::BTreeEntryPresent { entry: Operand::Copy(held) });
+                let present_bb = self.new_block();
+                let absent_bb = self.new_block();
+                let join = self.new_block();
+                let dest = self.temp(expr.ty);
+                self.terminate(Terminator::Switch { cond: Operand::Copy(present), then_bb: present_bb, else_bb: absent_bb });
+                self.switch_to(present_bb);
+                self.assign(dest, Rvalue::BTreeEntryIntoMut { entry: Operand::Copy(held) });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(absent_bb);
+                let made = self.temp(*value_ty);
+                self.assign(made, Rvalue::Call { callee: callee_kind, args: Vec::new() });
+                self.assign(dest, Rvalue::BTreeOrInsert { entry: Operand::Copy(held), value: Operand::Copy(made) });
+                self.terminate(Terminator::Goto(join));
+                self.switch_to(join);
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::BTreeEntryIntoMut { entry } => {
+                let entry = self.lower_expr(entry)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::BTreeEntryIntoMut { entry });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::BTreeEntryValue { entry, mutable } => {
+                // `get`/`get_mut` read the entry through a borrow: the local keeps
+                // its drop flag, so the probe key the entry owns is released when
+                // the binding goes rather than being handed off as a move.
+                let entry = match &entry.kind {
+                    TExprKind::Local(local) => Operand::Copy(Local(*local)),
+                    _ => self.lower_expr(entry)?,
+                };
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::BTreeEntryValue { entry, mutable: *mutable });
+                Ok(Operand::Copy(dest))
+            }
             TExprKind::BTreeIter { map, map_ty, .. }
             | TExprKind::BTreeSetIter { set: map, set_ty: map_ty }
             | TExprKind::BTreeSetRange { set: map, set_ty: map_ty, .. } => Ok(self.map_block(map, *map_ty)),
@@ -10597,6 +10654,9 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         Rvalue::BTreeOrInsert { entry, value } => {
                             read.extend(operand_local(entry));
                             read.extend(operand_local(value));
+                        }
+                        Rvalue::BTreeEntryPresent { entry } | Rvalue::BTreeEntryIntoMut { entry } | Rvalue::BTreeEntryValue { entry, .. } => {
+                            read.extend(operand_local(entry));
                         }
                         Rvalue::BTreeNext { map, index } => {
                             read.extend(operand_local(map));
