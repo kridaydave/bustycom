@@ -1067,6 +1067,11 @@ pub enum ImportedOp {
     Closure { to: u32, id: u32 },
     /// `to = <callee>(args…)`: a call through a closure value held in a local.
     ClosureCall { to: u32, callee: u32, args: Vec<ImportedOperand> },
+    OptionSome { to: u32, value: ImportedOperand },
+    OptionNone { to: u32, elem: Ty },
+    OptionTag { to: u32, from: u32, deref: bool, field: Option<u32>, negated: bool },
+    OptionPayload { to: u32, from: u32, deref: bool, field: Option<u32> },
+    Inert { from: u32, deref: bool, field: Option<u32> },
 }
 
 /// One operand of an imported operator, resolved against the image it came from.
@@ -2323,7 +2328,7 @@ impl Resolution {
                 paths.insert(path, found);
             }
         }
-        let mut opaques = Opaques::default();
+        let mut opaques = Opaques { base, ..Opaques::default() };
         let mut closures = Vec::new();
         let Some(mut installed) = Resolution::install_body(store, self, body, base, &paths, &mut opaques, &mut closures) else { return false };
         installed.closures = closures;
@@ -2423,6 +2428,29 @@ fn install_body(
                     })
                 }
                 busty_meta::BodyOp::Closure { to, id } => ops.push(ImportedOp::Closure { to: *to, id: *id }),
+                busty_meta::BodyOp::OptionSome { to, value } => {
+                    let value = match value {
+                        busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                            ImportedOperand::Int { value: *value, ty }
+                        }
+                    };
+                    ops.push(ImportedOp::OptionSome { to: *to, value })
+                }
+                busty_meta::BodyOp::OptionNone { to, elem } => {
+                    let Some(elem) = resolve_meta_ty(store, res, elem, &paths, opaques) else { return None };
+                    ops.push(ImportedOp::OptionNone { to: *to, elem })
+                }
+                busty_meta::BodyOp::OptionTag { to, from, deref, field, negated } => {
+                    ops.push(ImportedOp::OptionTag { to: *to, from: *from, deref: *deref, field: *field, negated: *negated })
+                }
+                busty_meta::BodyOp::OptionPayload { to, from, deref, field } => {
+                    ops.push(ImportedOp::OptionPayload { to: *to, from: *from, deref: *deref, field: *field })
+                }
+                busty_meta::BodyOp::Inert { from, deref, field } => {
+                    ops.push(ImportedOp::Inert { from: *from, deref: *deref, field: *field })
+                }
                 busty_meta::BodyOp::ClosureCall { to, callee, args } => {
                     let mut carried = Vec::with_capacity(args.len());
                     for arg in args {
@@ -2536,7 +2564,12 @@ fn install_body(
                 | busty_meta::BodyOp::Drop { .. }
                 | busty_meta::BodyOp::Panic { .. }
                 | busty_meta::BodyOp::Closure { .. }
-                | busty_meta::BodyOp::ClosureCall { .. },
+                | busty_meta::BodyOp::ClosureCall { .. }
+                | busty_meta::BodyOp::OptionSome { .. }
+                | busty_meta::BodyOp::OptionNone { .. }
+                | busty_meta::BodyOp::OptionTag { .. }
+                | busty_meta::BodyOp::OptionPayload { .. }
+                | busty_meta::BodyOp::Inert { .. },
             )) => return None,
             busty_meta::BodyTerm::Goto(bb) => ImportedTerm::Goto(*bb),
             busty_meta::BodyTerm::Switch { cond, then_bb, else_bb } => {
@@ -13142,6 +13175,14 @@ fn resolve_meta_ty(
         // file's closure list, and an instantiation replaces it with the row it
         // mints for its own shim.
         MetaTy::Closure(at) => Some(Ty::Closure(*at)),
+        MetaTy::Assoc { self_ty, trait_path, name } => {
+            let base = opaques.base;
+            let self_ty = resolve_meta_ty(store, res, self_ty, adts, opaques)?;
+            let trait_def = base
+                .and_then(|root| extern_trait_def(store, res, root, trait_path).map(|(_, def)| def))
+                .or_else(|| res.prelude_trait_def(store, trait_path.rsplit("::").next()?))?;
+            Some(res.projection(store, self_ty, trait_def, name))
+        }
     }
 }
 
@@ -13200,6 +13241,7 @@ fn opaque_def(store: &mut Store, opaques: &mut Opaques, size: u64, align: u64) -
 struct Opaques {
     known: HashMap<(u64, u64), DefId>,
     pending: Vec<(DefId, AdtDef)>,
+    base: Option<ModuleId>,
 }
 
 fn resolve_elem_ty(
