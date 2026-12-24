@@ -1226,6 +1226,13 @@ fn subst_with_closures(
     closure_map: &[u32],
 ) -> Option<Ty> {
     let ty = res.subst_ty(store, ty, args)?;
+    if let Ty::Assoc(id) = ty {
+        if let Some(row) = res.projection_row(id) {
+            if store.get_str(row.name) == Some("IntoIter") && matches!(row.self_ty, Ty::Vec { .. }) {
+                return Some(row.self_ty);
+            }
+        }
+    }
     Some(match ty {
         Ty::Closure(at) => match closure_map.get(at as usize) {
             Some(row) => Ty::Closure(*row),

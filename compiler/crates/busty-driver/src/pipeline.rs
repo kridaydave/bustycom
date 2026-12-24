@@ -9940,6 +9940,9 @@ fn metadata_image(
         });
     }
     for (def, path) in carried_private_fns {
+        if !res.params(*def).is_empty() {
+            continue;
+        }
         let Some(sig) = res.sig(*def).cloned() else { continue };
         let Some(params) = sig.params.iter().map(|ty| signature_ty(res, store, *ty, &published_name)).collect::<Option<Vec<_>>>() else { continue };
         let Some(ret) = signature_ty(res, store, sig.ret, &published_name) else { continue };

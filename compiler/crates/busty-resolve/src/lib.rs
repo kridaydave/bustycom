@@ -6883,14 +6883,6 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 return Some(ty);
             }
         }
-        // A vector's `IntoIterator` is the vector itself in this build: `for x in v`
-        // steps the buffer with `PopFront`, and a carried `for` loop over a type
-        // parameter instantiated at a `Vec` asks the same question.
-        if name == "IntoIter" {
-            if let Ty::Vec { .. } = self_ty {
-                return Some(self_ty);
-            }
-        }
         match self.assoc_unique(store, self_ty, row.trait_def, &name) {
             Some(ty) => Some(ty),
             None => Some(self.projection(store, self_ty, row.trait_def, &name)),
