@@ -11624,22 +11624,16 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 busty_meta::MetaKind::Enum => def_kind::ENUM,
                 busty_meta::MetaKind::Union => def_kind::UNION,
             };
-            let def = match adts.get(&structure.path).copied() {
-                Some(existing) => existing,
-                None => {
-                    let def = push_extern_def(store, name, kind);
-                    res.places.push((def, module));
-                    res.modules.modules[module as usize].types.push(Name {
-                        name: store.intern_str(name),
-                        def,
-                        vis: Vis::Public,
-                        imported: false,
-                        owner: None,
-                    });
-                    adts.insert(structure.path.clone(), def);
-                    def
-                }
-            };
+            let def = push_extern_def(store, name, kind);
+            res.places.push((def, module));
+            res.modules.modules[module as usize].types.push(Name {
+                name: store.intern_str(name),
+                def,
+                vis: Vis::Public,
+                imported: false,
+                owner: None,
+            });
+            adts.insert(structure.path.clone(), def);
             // The type's own symbol, which the image carries for the same reason a
             // `fn` record carries one: a def id is this compilation's, so a
             // dependent that has to name the type's identity — `TypeId`'s fold —
