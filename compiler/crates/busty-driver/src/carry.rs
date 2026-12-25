@@ -84,6 +84,7 @@ fn spell_reference(ty: Ty, store: &Store, res: &busty_resolve::Resolution) -> Op
     let (mutable, pointee) = match ty {
         Ty::Ref { def, mutable } => (mutable, Ty::Adt(def)),
         Ty::RawPtr { elem: busty_store::ElemTy::Adt(def), mutable } => (mutable, Ty::Adt(def)),
+        Ty::RefTo { pointee, mutable } => (mutable, store.pointee_of(pointee)?),
         _ => return None,
     };
     Some(busty_meta::MetaTy::Ptr {
@@ -117,6 +118,11 @@ struct Encoding<'a, N: Fn(DefId) -> Option<String>> {
     /// The body's own local types, so a call through a closure local names the
     /// closure its callee is.
     local_tys: &'a [Ty],
+    /// The environment struct of the closure whose shim body this is.
+    own_env: Option<DefId>,
+    /// The private free functions the body calls, collected so the image publishes
+    /// them under the path the body names.
+    named_fns: &'a std::cell::RefCell<Vec<DefId>>,
 }
 
 impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
@@ -138,6 +144,26 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
         // the row an instantiation mints for the shim.
         if let Ty::Closure(id) = ty {
             return self.closures.get(&id).map(|at| busty_meta::MetaTy::Closure(*at));
+        }
+        // A closure's environment is this body's own: the creating side names it
+        // by its entry, and a shim body names its own by `ownenv`.
+        if let Ty::Adt(def) = ty {
+            let env_of = self.closures.iter().find_map(|(id, at)| {
+                self.store.closures.get(*id as usize).filter(|row| row.env == def).map(|_| *at)
+            });
+            if let Some(at) = env_of {
+                return Some(busty_meta::MetaTy::ClosureEnv(at));
+            }
+        }
+        if let Ty::Ptr(pointee) = ty {
+            if let Some(target) = self.store.pointee_of(pointee) {
+                if let Ty::Adt(def) = target {
+                    if Some(def) == self.own_env {
+                        return Some(busty_meta::MetaTy::CaptureRef(Box::new(busty_meta::MetaTy::OwnEnv)));
+                    }
+                }
+                return self.spell(target).map(|inner| busty_meta::MetaTy::CaptureRef(Box::new(inner)));
+            }
         }
         // An associated type of a parameter's bound: the self type and the trait's
         // published path travel with it, so a dependent rebuilds the projection
@@ -161,10 +187,10 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
         // instantiation's. `Vec`, `Option`, `Result`, a slice and an array are their
         // own spellings and are not an `Adt`/`Ref` here; a parameter is a position.
         if self.bare_generic(ty) {
-            return None;
+            return spell_reference(ty, self.store, self.res);
         }
-        spell(ty, self.name, self.store)
-            .or_else(|| spell(ty, self.type_name, self.store))
+        spell(ty, self.type_name, self.store)
+            .or_else(|| spell(ty, self.name, self.store))
             .or_else(|| spell_reference(ty, self.store, self.res))
     }
 
@@ -312,6 +338,10 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             let (from, deref, field) = place_shape(place)?;
             return Ok(Some(busty_meta::BodyOp::Inert { from: ctx.at(from)?, deref, field }));
         }
+        Statement::Store { place, value } => {
+            let (into, deref, field) = place_shape(place)?;
+            return Ok(Some(busty_meta::BodyOp::Store { into: ctx.at(into)?, deref, field, value: carried_operand(value, ctx)? }));
+        }
         Statement::Drop(place) => {
             let (from, deref, field) = place_shape(place)?;
             return Ok(Some(busty_meta::BodyOp::Drop { from: ctx.at(from)?, deref, field, cursor: None }));
@@ -328,11 +358,12 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             return Ok(Some(busty_meta::BodyOp::Move { to: ctx.at(to.0)?, from: ctx.at(from.local.0)? }));
         }
         Statement::Push { base, value } => {
-            if !base.projections.is_empty() {
-                return Err("a push into a vector behind a projection".to_owned());
-            }
             let value = carried_operand(value, ctx)?;
-            return Ok(Some(busty_meta::BodyOp::Push { base: ctx.at(base.local.0)?, value }));
+            if base.projections.is_empty() {
+                return Ok(Some(busty_meta::BodyOp::Push { base: ctx.at(base.local.0)?, value }));
+            }
+            let (base_local, deref, field) = place_shape(base)?;
+            return Ok(Some(busty_meta::BodyOp::PushPath { base: ctx.at(base_local)?, deref, field, value }));
         }
         other => return Err(format!("a statement of shape {} (only a whole-local assignment is carried)", statement_kind(other))),
     };
@@ -511,11 +542,22 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             if typed.is_empty() && !ctx.res.params(template).is_empty() {
                 return Err("a call to a function that declares type parameters of its own".to_owned());
             }
-            let Some(path) = (ctx.name)(template) else {
-                return Err(format!(
-                    "a call to `{}`, whose path this image does not publish",
-                    ctx.store.def_name(template).unwrap_or("?")
-                ));
+            let path = match ctx.res.body_path(ctx.store, template) {
+                Some(path) => {
+                    if path.contains('{') {
+                        ctx.named_fns.borrow_mut().push(template);
+                    }
+                    path
+                }
+                None => match (ctx.name)(template) {
+                    Some(path) => path,
+                    None => {
+                        return Err(format!(
+                            "a call to `{}`, whose path this image does not publish",
+                            ctx.store.def_name(template).unwrap_or("?")
+                        ));
+                    }
+                },
             };
             let mut type_args = Vec::with_capacity(typed.len());
             for ty in typed {
@@ -568,16 +610,38 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
         // a **field** rather than the receiver itself: `local = &mut (*self).field`
         // is the body of `proc_macro2`'s `TokenStream::extend`. `MetaTy::Ref` cannot
         // spell a reference to a field, so the place crosses as the record.
-        Rvalue::Borrow(place) => {
-            let (from, deref, field) = place_shape(place)?;
-            Ok(Some(busty_meta::BodyOp::Borrow { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
-        }
+        Rvalue::Borrow(place) => match place_shape(place) {
+            Ok((from, deref, field)) => {
+                Ok(Some(busty_meta::BodyOp::Borrow { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
+            }
+            Err(_) => {
+                let mut parts = Vec::new();
+                for projection in &place.projections {
+                    match projection {
+                        busty_mir::Projection::Deref => parts.push("d".to_owned()),
+                        busty_mir::Projection::Field(index) => parts.push(format!("f{index}")),
+                    }
+                }
+                Ok(Some(busty_meta::BodyOp::BorrowPath { to: ctx.at(to.0)?, from: ctx.at(place.local.0)?, place: parts.join(".") }))
+            }
+        },
         // `dest = (*from).field`: a value read out of a place, which is what a body
         // that returns a field the library keeps is made of.
-        Rvalue::Read(place) => {
-            let (from, deref, field) = place_shape(place)?;
-            Ok(Some(busty_meta::BodyOp::Read { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
-        }
+        Rvalue::Read(place) => match place_shape(place) {
+            Ok((from, deref, field)) => {
+                Ok(Some(busty_meta::BodyOp::Read { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
+            }
+            Err(_) => {
+                let mut parts = Vec::new();
+                for projection in &place.projections {
+                    match projection {
+                        busty_mir::Projection::Deref => parts.push("d".to_owned()),
+                        busty_mir::Projection::Field(index) => parts.push(format!("f{index}")),
+                    }
+                }
+                Ok(Some(busty_meta::BodyOp::ReadPath { to: ctx.at(to.0)?, from: ctx.at(place.local.0)?, place: parts.join(".") }))
+            }
+        },
         // `dest = discriminant((*from).field)`: the tag a `match` on an enum reads,
         // and its switch is on the local this writes. The place crosses in the
         // spelling `borrow` and `read` use.
@@ -657,10 +721,10 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             let Some(&at) = ctx.closures.get(id) else {
                 return Err("a closure value the body does not declare".to_owned());
             };
-            if env.is_some() {
-                return Err("a closure that captures a value".to_owned());
-            }
-            Ok(Some(busty_meta::BodyOp::Closure { to: ctx.at(to.0)?, id: at }))
+            Ok(Some(match env {
+                Some(local) => busty_meta::BodyOp::ClosureEnv { to: ctx.at(to.0)?, id: at, env: ctx.at(local.0)? },
+                None => busty_meta::BodyOp::Closure { to: ctx.at(to.0)?, id: at },
+            }))
         }
         Rvalue::OptionSome(operand) => Ok(Some(busty_meta::BodyOp::OptionSome {
             to: ctx.at(to.0)?,
@@ -679,6 +743,33 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
         Rvalue::OptionPayload(place) => {
             let (from, deref, field) = place_shape(place)?;
             Ok(Some(busty_meta::BodyOp::OptionPayload { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
+        }
+        Rvalue::Len(place) => {
+            let (from, deref, field) = place_shape(place)?;
+            Ok(Some(busty_meta::BodyOp::Len { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
+        }
+        Rvalue::Index { base, index } => {
+            let (base_local, deref, field) = place_shape(base)?;
+            Ok(Some(busty_meta::BodyOp::Index {
+                to: ctx.at(to.0)?,
+                base: ctx.at(base_local)?,
+                deref,
+                field,
+                index: carried_operand(index, ctx)?,
+            }))
+        }
+        Rvalue::Aggregate { variant, fields } => {
+            let Some(ty) = ctx.local_tys.get(to.0 as usize).copied() else {
+                return Err("an aggregate whose destination local has no type".to_owned());
+            };
+            let Some(ty) = ctx.spell(ty) else {
+                return Err(format!("an aggregate of `{}`, a type this image cannot spell", ty.name()));
+            };
+            let mut carried = Vec::with_capacity(fields.len());
+            for field in fields {
+                carried.push(carried_operand(field, ctx)?);
+            }
+            Ok(Some(busty_meta::BodyOp::Aggregate { to: ctx.at(to.0)?, ty, variant: *variant, fields: carried }))
         }
         // An operator over two operands — the condition of nearly every `if` a body
         // writes. A division is left out: it carries a run-time *check*, and the
@@ -855,9 +946,10 @@ pub fn encode_body<'a>(
     res: &busty_resolve::Resolution,
     closure_mir: &dyn Fn(u32) -> Option<&'a busty_mir::MirBody>,
     assoc_locals: &[bool],
+    named_fns: &std::cell::RefCell<Vec<DefId>>,
 ) -> Result<CarriedBody, String> {
     let mut next_closure = 0u32;
-    encode_body_at(mir, path, name, type_name, store, res, closure_mir, &mut next_closure, false, assoc_locals)
+    encode_body_at(mir, path, name, type_name, store, res, closure_mir, &mut next_closure, false, assoc_locals, None, named_fns)
 }
 
 /// One body or one closure's own body, with the flat closure numbering it hands
@@ -874,6 +966,8 @@ fn encode_body_at<'a>(
     next_closure: &mut u32,
     nested: bool,
     assoc_locals: &[bool],
+    own_env: Option<DefId>,
+    named_fns: &std::cell::RefCell<Vec<DefId>>,
 ) -> Result<CarriedBody, String> {
     if mir.params == 0 && !nested {
         return Err("a body with no parameters, which is a concrete function this build emits as an object".to_owned());
@@ -922,26 +1016,30 @@ fn encode_body_at<'a>(
         closure_index.insert(*id, base + at as u32);
     }
     *next_closure += used.len() as u32;
+    let ctx = Encoding { folded: &folded, remap: &remap, name, type_name, store, res, closures: &closure_index, local_tys: &mir.locals, own_env, named_fns };
     let mut closures = Vec::with_capacity(used.len());
     for (at, id) in used.iter().enumerate() {
-        let Some(row) = store.closures.get(*id as usize) else {
+        let Some(row) = store.closures.get(*id as usize).cloned() else {
             return Err("a closure value with no body in this crate".to_owned());
         };
-        if !row.captures.is_empty() {
-            return Err("a closure that captures a value".to_owned());
-        }
         let kind = match row.kind {
             busty_store::CallKind::Fn => "Fn",
             busty_store::CallKind::FnMut => "FnMut",
             busty_store::CallKind::FnOnce => "FnOnce",
         };
+        let mut captures = Vec::with_capacity(row.captures.len());
+        for capture in &row.captures {
+            let Some(ty) = ctx.spell(capture.ty) else {
+                return Err(format!("a closure capture of `{}`, a type this image cannot spell", capture.ty.name()));
+            };
+            captures.push(busty_meta::CarriedCapture { ty, by_ref: capture.by_ref, mutable: capture.mutable });
+        }
         let Some(mir) = closure_mir(*id) else {
             return Err("a closure whose shim body this crate does not hold".to_owned());
         };
-        let body = encode_body_at(mir, &format!("{path}#closure{at}"), name, type_name, store, res, closure_mir, next_closure, true, &[])?;
-        closures.push(busty_meta::CarriedClosure { kind: kind.to_owned(), body });
+        let body = encode_body_at(mir, &format!("{path}#closure{at}"), name, type_name, store, res, closure_mir, next_closure, true, &[], Some(row.env), named_fns)?;
+        closures.push(busty_meta::CarriedClosure { kind: kind.to_owned(), captures, body });
     }
-    let ctx = Encoding { folded: &folded, remap: &remap, name, type_name, store, res, closures: &closure_index, local_tys: &mir.locals };
     let mut locals = Vec::with_capacity(kept as usize);
     for (at, ty) in mir.locals.iter().enumerate() {
         if remap[at].is_none() {
@@ -1072,12 +1170,25 @@ pub fn instantiate(
             parent: owner,
         });
         shims.push(shim);
+        let env = match closure.env {
+            None => 0,
+            Some(env_inst) => {
+                let Some(Ty::Adt(def)) = res.subst_ty(store, Ty::Adt(env_inst), args) else {
+                    return Err("a closure environment does not settle at this instantiation".to_owned());
+                };
+                def
+            }
+        };
+        let captures = match env == 0 {
+            true => Vec::new(),
+            false => vec![busty_store::Capture { ty: Ty::Unit, by_ref: false, mutable: false }],
+        };
         let row = store.add_closure(busty_store::ClosureRow {
             shim,
-            env: 0,
+            env,
             sig: busty_store::FnSig { params: Vec::new(), ret: Ty::Unit, unsafety: false },
             kind: closure.kind,
-            captures: Vec::new(),
+            captures,
             name,
         });
         map.push(row);
@@ -1115,6 +1226,13 @@ fn subst_with_closures(
     closure_map: &[u32],
 ) -> Option<Ty> {
     let ty = res.subst_ty(store, ty, args)?;
+    if let Ty::Assoc(id) = ty {
+        if let Some(row) = res.projection_row(id) {
+            if store.get_str(row.name) == Some("IntoIter") && matches!(row.self_ty, Ty::Vec { .. }) {
+                return Some(row.self_ty);
+            }
+        }
+    }
     Some(match ty {
         Ty::Closure(at) => match closure_map.get(at as usize) {
             Some(row) => Ty::Closure(*row),
@@ -1236,17 +1354,35 @@ fn instantiate_body(
                 let Some(self_ty) = subst_with_closures(res, store, *self_ty, args_types, closure_map) else {
                     return Err(format!("a call's dispatch type `{}` does not settle at this instantiation", self_ty.name()));
                 };
+                if method == "next" && matches!(self_ty, Ty::Vec { .. }) && type_args.is_empty() {
+                    block.statements.push(Statement::Assign(
+                        Local(*to),
+                        Rvalue::PopFront(busty_mir::Place { local: Local(*self_local), projections: Vec::new() }),
+                    ));
+                    continue;
+                }
                 let (callee, inst) = match res.impl_method_in(store, self_ty, *trait_def, method) {
                     Some(found) => found,
                     None => return Err(absent_call_reason(res, store, self_ty, *trait_def, method)),
                 };
-                // An impl that declares parameters of its own, or one whose method
-                // the declaration *provides*, needs an instantiation of a body this
-                // format did not carry: refused by name rather than compiled from
-                // half of one.
-                if !inst.is_empty() {
-                    return Err(format!("`{method}` is an impl method that declares parameters of its own, which this format does not carry"));
-                }
+                // A method the impl declares parameters on is instantiated at the
+                // implicit arguments its caller supplied, so the callee the MIR
+                // names is the clone the compiler lowers for that one type.
+                let callee = match inst.is_empty() {
+                    true => callee,
+                    false => {
+                        let mut concrete = Vec::with_capacity(inst.len());
+                        for ty in inst {
+                            let Some(ty) = subst_with_closures(res, store, ty, args_types, closure_map) else {
+                                return Err(format!("a call's impl type argument `{}` does not settle at this instantiation", ty.name()));
+                            };
+                            concrete.push(ty);
+                        }
+                        res.instantiate(store, callee, &concrete).ok_or_else(|| {
+                            format!("a call to `{method}` cannot be instantiated at this instantiation")
+                        })?
+                    }
+                };
                 if res.method_by_def(callee).is_some_and(|row| row.provided.is_some()) {
                     return Err(format!(
                         "`{method}` is a body the trait declaration provides and the impl does not write, and this format carries no declaration body"
@@ -1351,9 +1487,21 @@ fn instantiate_body(
                     Some(found) => found,
                     None => return Err(absent_call_reason(res, store, self_ty, *trait_def, method)),
                 };
-                if !inst.is_empty() {
-                    return Err(format!("`{method}` is an impl method that declares parameters of its own, which this format does not carry"));
-                }
+                let callee = match inst.is_empty() {
+                    true => callee,
+                    false => {
+                        let mut concrete = Vec::with_capacity(inst.len());
+                        for ty in inst {
+                            let Some(ty) = subst_with_closures(res, store, ty, args_types, closure_map) else {
+                                return Err(format!("a call's impl type argument `{}` does not settle at this instantiation", ty.name()));
+                            };
+                            concrete.push(ty);
+                        }
+                        res.instantiate(store, callee, &concrete).ok_or_else(|| {
+                            format!("a call to `{method}` cannot be instantiated at this instantiation")
+                        })?
+                    }
+                };
                 let callee = match type_args.is_empty() {
                     true => callee,
                     false => {
@@ -1491,9 +1639,119 @@ fn instantiate_body(
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::Unit)));
             }
             busty_resolve::ImportedOp::Closure { to, id } => {
+                let id = closure_map.get(*id as usize).copied().unwrap_or(*id);
                 block.statements.push(Statement::Assign(
                     Local(*to),
-                    Rvalue::Closure { id: *id, env: None },
+                    Rvalue::Closure { id, env: None },
+                ));
+            }
+            busty_resolve::ImportedOp::ClosureEnv { to, id, env } => {
+                let id = closure_map.get(*id as usize).copied().unwrap_or(*id);
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::Closure { id, env: Some(Local(*env)) },
+                ));
+            }
+            busty_resolve::ImportedOp::Len { to, from, deref, field } => {
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::Len(carried_place(*from, *deref, *field)),
+                ));
+            }
+            busty_resolve::ImportedOp::Index { to, base, deref, field, index } => {
+                let index = match index {
+                    busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                    busty_resolve::ImportedOperand::Int { value, ty } => {
+                        let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                            return Err(format!("an index's type `{}` does not settle at this instantiation", ty.name()));
+                        };
+                        Operand::Int(*value, ty)
+                    }
+                };
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::Index { base: carried_place(*base, *deref, *field), index },
+                ));
+            }
+            busty_resolve::ImportedOp::Store { into, deref, field, value } => {
+                let value = match value {
+                    busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                    busty_resolve::ImportedOperand::Int { value, ty } => {
+                        let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                            return Err(format!("a stored value's type `{}` does not settle at this instantiation", ty.name()));
+                        };
+                        Operand::Int(*value, ty)
+                    }
+                };
+                block.statements.push(Statement::Store { place: carried_place(*into, *deref, *field), value });
+            }
+            busty_resolve::ImportedOp::Aggregate { to, ty, variant, fields } => {
+                let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                    return Err(format!("an aggregate's type `{}` does not settle at this instantiation", ty.name()));
+                };
+                let mut operands = Vec::with_capacity(fields.len());
+                for field in fields {
+                    operands.push(match field {
+                        busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                        busty_resolve::ImportedOperand::Int { value, ty } => {
+                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                                return Err(format!("an aggregate field's type `{}` does not settle at this instantiation", ty.name()));
+                            };
+                            Operand::Int(*value, ty)
+                        }
+                    });
+                }
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::Aggregate { variant: *variant, fields: operands },
+                ));
+            }
+            busty_resolve::ImportedOp::PushPath { base, deref, field, value } => {
+                let value = match value {
+                    busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                    busty_resolve::ImportedOperand::Int { value, ty } => {
+                        let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                            return Err(format!("a pushed value's type `{}` does not settle at this instantiation", ty.name()));
+                        };
+                        Operand::Int(*value, ty)
+                    }
+                };
+                block.statements.push(Statement::Push { base: carried_place(*base, *deref, *field), value });
+            }
+            busty_resolve::ImportedOp::ReadPath { to, from, place } => {
+                let mut projections = Vec::new();
+                if place != "-" {
+                    for part in place.split('.') {
+                        if part == "d" {
+                            projections.push(busty_mir::Projection::Deref);
+                        } else if let Some(index) = part.strip_prefix('f').and_then(|text| text.parse::<u32>().ok()) {
+                            projections.push(busty_mir::Projection::Field(index));
+                        } else {
+                            return Err(format!("a carried place names an unknown projection `{part}`"));
+                        }
+                    }
+                }
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::Read(busty_mir::Place { local: Local(*from), projections }),
+                ));
+            }
+            busty_resolve::ImportedOp::BorrowPath { to, from, place } => {
+                let mut projections = Vec::new();
+                if place != "-" {
+                    for part in place.split('.') {
+                        if part == "d" {
+                            projections.push(busty_mir::Projection::Deref);
+                        } else if let Some(index) = part.strip_prefix('f').and_then(|text| text.parse::<u32>().ok()) {
+                            projections.push(busty_mir::Projection::Field(index));
+                        } else {
+                            return Err(format!("a carried place names an unknown projection `{part}`"));
+                        }
+                    }
+                }
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::Borrow(busty_mir::Place { local: Local(*from), projections }),
                 ));
             }
             busty_resolve::ImportedOp::ClosureCall { to, callee, args } => {
@@ -1815,6 +2073,31 @@ fn held_after(imported: &ImportedBody, at: usize, entering: &[bool]) -> Vec<bool
                     if let busty_resolve::ImportedOperand::Local(local) = arg {
                         give(&mut held, *local);
                     }
+                }
+            }
+            busty_resolve::ImportedOp::Len { to, .. } => took(&mut held, *to),
+            busty_resolve::ImportedOp::Index { to, .. } => took(&mut held, *to),
+            busty_resolve::ImportedOp::Store { value, .. } => {
+                if let busty_resolve::ImportedOperand::Local(local) = value {
+                    give(&mut held, *local);
+                }
+            }
+            busty_resolve::ImportedOp::ClosureEnv { to, env, .. } => {
+                took(&mut held, *to);
+                give(&mut held, *env);
+            }
+            busty_resolve::ImportedOp::Aggregate { to, fields, .. } => {
+                took(&mut held, *to);
+                for field in fields {
+                    if let busty_resolve::ImportedOperand::Local(local) = field {
+                        give(&mut held, *local);
+                    }
+                }
+            }
+            busty_resolve::ImportedOp::BorrowPath { to, .. } | busty_resolve::ImportedOp::ReadPath { to, .. } => took(&mut held, *to),
+            busty_resolve::ImportedOp::PushPath { value, .. } => {
+                if let busty_resolve::ImportedOperand::Local(local) = value {
+                    give(&mut held, *local);
                 }
             }
             // A release of the whole local is the last thing that local was holding.

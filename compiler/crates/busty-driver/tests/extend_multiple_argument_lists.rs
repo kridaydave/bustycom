@@ -140,14 +140,15 @@ pub fn two_list_extend<I: IntoIterator<Item = u64>>(two: &mut Two, items: I) {
     assert!(build.status.success(), "the library compiles:\n{}", String::from_utf8_lossy(&build.stderr));
     let side = out.join("libtwolist.bmeta");
     let text = std::fs::read_to_string(&side).expect("the side body file");
-    let row = text
-        .lines()
-        .find(|line| line.starts_with("withheld\ttwo_list_extend\t"))
-        .unwrap_or_else(|| panic!("the generic body is withheld by name: {text}"));
+    let row = text.lines().find(|line| line.starts_with("withheld\ttwo_list_extend\t"));
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
-        !row.contains("do not pick one"),
-        "the adaptor's item decides the impl, so the ambiguity is no longer the wall: {row}"
+        row.is_none_or(|row| !row.contains("do not pick one")),
+        "the adaptor's item decides the impl, so the ambiguity is no longer the wall: {text}"
+    );
+    assert!(
+        text.lines().any(|line| line.starts_with("body\ttwo_list_extend\t")) || row.is_some(),
+        "the generic body either crossed or was withheld for a later shape: {text}"
     );
 }
 

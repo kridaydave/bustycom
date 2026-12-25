@@ -112,7 +112,7 @@ fn the_side_body_file_carries_a_closure() {
     let dir = scratch("side");
     let out = dependency_of(&dir, DEP);
     let text = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
-    assert!(text.starts_with("BUSTYBODY13\n"), "the file names the version that spells a closure: {text}");
+    assert!(text.starts_with("BUSTYBODY14\n"), "the file names the version that spells a closure: {text}");
     assert!(text.contains("body\tcalls_a_closure"), "the body is carried: {text}");
     assert!(text.contains("closure\tFn\t"), "the closure's own body is nested in the record: {text}");
     assert!(text.contains("closureval\t"), "the body builds the closure: {text}");
@@ -191,11 +191,10 @@ fn the_closure_program_matches_rustc() {
     assert_eq!(stdout, String::from_utf8_lossy(&ran.stdout), "the two compilers print one answer");
 }
 
-/// A closure that **captures** a value is not this format's: its environment is a
-/// struct this record does not carry, so the body is withheld by name and the
-/// dependent is refused with that sentence rather than given half a closure.
+/// A closure that captures a value crosses: its environment is a struct the
+/// carried body builds and the shim reads, so the dependent runs it at rustc's answer.
 #[test]
-fn a_capturing_closure_is_withheld_by_name() {
+fn a_capturing_closure_body_crosses_and_runs() {
     let dir = scratch("captures");
     let source = "\
 pub fn capturing<T>(value: T) -> u64 {
@@ -205,17 +204,9 @@ pub fn capturing<T>(value: T) -> u64 {
 }
 ";
     let out = dependency_of(&dir, source);
-    let image = std::fs::read_to_string(out.join("libdep.rmeta")).expect("the image");
-    assert!(
-        image.lines().any(|line| line.starts_with("withheld-why\tcapturing\t")),
-        "the body is withheld by name with its reason: {image}"
-    );
-    let reason = image
-        .lines()
-        .find(|line| line.starts_with("withheld-why\tcapturing\t"))
-        .unwrap_or_default();
-    assert!(reason.contains("a closure that captures"), "and the reason names the capture: {reason}");
-    let (code, _, stderr) = program(&dir, &out, "fn main() {\n    println!(\"{}\", dep::capturing(1u64));\n}\n");
-    assert_ne!(code, Some(0), "a program calling it is refused, not handed half a closure");
-    assert!(stderr.contains("carries no body for a dependency's generic item"), "with the generic sentence a withheld body gives: {stderr}");
+    let text = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
+    assert!(text.contains("closureenvval\t"), "the closure value carries its environment: {text}");
+    let (code, stdout, stderr) = program(&dir, &out, "fn main() {\n    println!(\"{}\", dep::capturing(1u64));\n}\n");
+    assert_eq!(code, Some(0), "a program calling it compiles and runs:\n{stderr}");
+    assert_eq!(stdout, "6\n", "the captured value reached the closure body");
 }
