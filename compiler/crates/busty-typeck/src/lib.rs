@@ -1152,6 +1152,10 @@ pub enum TExprKind {
     /// `o.get()` / `o.get_mut()` on an `OccupiedEntry`: the stored value's
     /// address, with the entry — and the probe key it still owns — left alive.
     BTreeEntryValue { entry: Box<TExpr>, mutable: bool },
+    /// `o.insert(v)` on an `OccupiedEntry`: the value the slot held before, with
+    /// `v` written in its place. The entry is borrowed mutably, not consumed, so
+    /// the probe key it still owns stays the entry's until that goes.
+    BTreeEntryInsert { entry: Box<TExpr>, value: Box<TExpr> },
     /// `m.iter()`: a borrow of the map, which a `for` loop walks in key order.
     /// `next` is the running index local the loop owns.
     BTreeIter { map: TPlace, map_ty: Ty, index: LocalId },
@@ -3739,6 +3743,10 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(value);
         }
         TExprKind::BTreeEntryIntoMut { entry } | TExprKind::BTreeEntryValue { entry, .. } => shift_expr(entry),
+        TExprKind::BTreeEntryInsert { entry, value } => {
+            shift_expr(entry);
+            shift_expr(value);
+        }
         TExprKind::BTreeIter { map, .. } => shift_place(map),
         TExprKind::BTreeSetInsert { set, elem, .. } | TExprKind::BTreeSetContains { set, elem, .. } | TExprKind::BTreeSetRemove { set, elem, .. } => {
             shift_place(set);
@@ -50370,6 +50378,10 @@ self.is_place(base)
             // `get`/`get_mut` read the same slot without consuming the entry,
             // so the probe key stays the entry's until it goes.
             ("OccupiedEntry", "get" | "get_mut") => self.check_btree_occupied_read(receiver, value, name == "get_mut", args, span),
+            // `insert` writes the slot the entry names and answers the value it
+            // replaced; the entry is `&mut self`, so its probe key is still the
+            // entry's to release when it goes.
+            ("OccupiedEntry", "insert") => self.check_btree_occupied_insert(receiver, value, args, span),
             _ => {
                 refusal(self.diags, span, &format!("a `btree_map::{kind}` method this build does not implement (`{name}`)"));
                 Err(())
@@ -50420,6 +50432,33 @@ self.is_place(base)
             return Err(());
         };
         Ok(TExpr { ty, span, kind: TExprKind::BTreeEntryValue { entry: Box::new(receiver), mutable } })
+    }
+
+    /// `occupied.insert(v)`: `v` takes the slot's place and the old value is
+    /// answered. `insert` is `&mut self`, so the entry is borrowed rather than
+    /// consumed: the probe key stays the entry's and is released once when the
+    /// entry goes. The old value leaves the table for the caller's binding, so
+    /// it is released once by the caller, and the slot now owns `v`.
+    fn check_btree_occupied_insert(&mut self, receiver: TExpr, value: Ty, args: &[ExprTree], span: Span) -> Result<TExpr, ()> {
+        if args.len() != 1 {
+            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 1 argument but {} were supplied", args.len()));
+            return Err(());
+        }
+        let place = match &receiver.kind {
+            TExprKind::Local(local) => Some(TPlace { local: *local, projections: Vec::new() }),
+            TExprKind::Read { place } => Some(place.clone()),
+            _ => None,
+        };
+        match place {
+            Some(place) => self.check_place_can_write(&place, span, false)?,
+            None => {
+                refusal(self.diags, span, "an `insert` on an entry that is not a place (the borrow would outlive the entry)");
+                return Err(());
+            }
+        }
+        let inserted = self.check_expr(&args[0], Some(value))?;
+        let inserted = self.coerce(span, value, inserted)?;
+        Ok(TExpr { ty: value, span, kind: TExprKind::BTreeEntryInsert { entry: Box::new(receiver), value: Box::new(inserted) } })
     }
 
     /// `entry.key()` on a vacant or occupied entry: a borrow of the probe key
@@ -57788,6 +57827,10 @@ impl Finalize<'_> {
             }
             TExprKind::BTreeEntryIntoMut { entry } | TExprKind::BTreeEntryValue { entry, .. } => {
                 self.expr(entry, false);
+            }
+            TExprKind::BTreeEntryInsert { entry, value } => {
+                self.expr(entry, false);
+                self.expr(value, false);
             }
             TExprKind::BTreeIter { map_ty, .. } => *map_ty = self.settle_map_ty(*map_ty),
             TExprKind::BTreeSetInsert { elem, .. } | TExprKind::BTreeSetContains { elem, .. } | TExprKind::BTreeSetRemove { elem, .. } => {

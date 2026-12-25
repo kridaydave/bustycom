@@ -585,6 +585,8 @@ pub enum Rvalue {
     BTreeEntryIntoMut { entry: Operand },
     /// `o.get()` / `o.get_mut()`: the stored value's address, entry left alive.
     BTreeEntryValue { entry: Operand, mutable: bool },
+    /// `o.insert(v)`: `v` written into the occupied slot, and the old value.
+    BTreeEntryInsert { entry: Operand, value: Operand },
     /// `m.iter()`'s running index: the `i`th entry in key order.
     BTreeNext { map: Operand, index: Local },
     /// `s.insert(v)`: 1 when the value was already in the table, which is the
@@ -790,6 +792,7 @@ pub fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::BTreeClear(_) | Rvalue::BTreeAppend { .. } => Vec::new(),
         Rvalue::BTreeOrInsert { entry, value } => vec![entry, value],
         Rvalue::BTreeEntryPresent { entry } | Rvalue::BTreeEntryIntoMut { entry } | Rvalue::BTreeEntryValue { entry, .. } => vec![entry],
+        Rvalue::BTreeEntryInsert { entry, value } => vec![entry, value],
         Rvalue::BTreeNext { map, .. } => vec![map],
         Rvalue::ListStep { .. } | Rvalue::ListPop { .. } | Rvalue::ListClear { .. } => Vec::new(),
         Rvalue::CatchUnwind { callee, .. } => vec![callee],
@@ -6181,6 +6184,18 @@ impl Builder<'_> {
                 self.assign(dest, Rvalue::BTreeEntryValue { entry, mutable: *mutable });
                 Ok(Operand::Copy(dest))
             }
+            TExprKind::BTreeEntryInsert { entry, value } => {
+                // `insert` borrows the entry mutably, so the local keeps its drop
+                // flag and the probe key it owns is released when the entry goes.
+                let entry = match &entry.kind {
+                    TExprKind::Local(local) => Operand::Copy(Local(*local)),
+                    _ => self.lower_expr(entry)?,
+                };
+                let value = self.lower_expr(value)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::BTreeEntryInsert { entry, value });
+                Ok(Operand::Copy(dest))
+            }
             TExprKind::BTreeIter { map, map_ty, .. }
             | TExprKind::BTreeSetIter { set: map, set_ty: map_ty }
             | TExprKind::BTreeSetRange { set: map, set_ty: map_ty, .. } => Ok(self.map_block(map, *map_ty)),
@@ -10657,6 +10672,10 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         }
                         Rvalue::BTreeEntryPresent { entry } | Rvalue::BTreeEntryIntoMut { entry } | Rvalue::BTreeEntryValue { entry, .. } => {
                             read.extend(operand_local(entry));
+                        }
+                        Rvalue::BTreeEntryInsert { entry, value } => {
+                            read.extend(operand_local(entry));
+                            read.extend(operand_local(value));
                         }
                         Rvalue::BTreeNext { map, index } => {
                             read.extend(operand_local(map));

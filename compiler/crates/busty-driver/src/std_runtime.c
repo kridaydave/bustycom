@@ -2126,6 +2126,22 @@ void busty_btree_entry_missing(void) {
     abort();
 }
 
+/* `OccupiedEntry::insert`: the value at the occupied slot is moved out to `old`
+ * and `value` takes its place. An occupied entry whose map lost the key — a
+ * `remove` between the `entry` and this call, which rustc refuses at checkout
+ * because the entry borrows the map — ends at the same loud abort. */
+void busty_btree_entry_insert(void *mp, const void *key, const void *value, void *old) {
+    busty_btree *m = (busty_btree *)mp;
+    int found = 0;
+    size_t at = busty_btree_at(m, key, &found);
+    if (!found) {
+        busty_btree_entry_missing();
+        return;
+    }
+    memcpy(old, m->vals + at * m->vsize, m->vsize);
+    memcpy(m->vals + at * m->vsize, value, m->vsize);
+}
+
 /* The value's address for `key`, or NULL. */
 void *busty_btree_get(void *mp, const void *key) {
     busty_btree *m = (busty_btree *)mp;

@@ -475,6 +475,7 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::BTreeGet { key, .. } | Rvalue::BTreeContains { key, .. } | Rvalue::BTreeRemove { key, .. } | Rvalue::BTreeEntryNew { key, .. } => vec![key],
                     Rvalue::BTreeOrInsert { entry, value } => vec![entry, value],
                     Rvalue::BTreeEntryPresent { entry } | Rvalue::BTreeEntryIntoMut { entry } | Rvalue::BTreeEntryValue { entry, .. } => vec![entry],
+                    Rvalue::BTreeEntryInsert { entry, value } => vec![entry, value],
                     Rvalue::BTreeSetInsert { elem, .. }
                     | Rvalue::BTreeSetContains { elem, .. }
                     | Rvalue::BTreeSetRemove { elem, .. } => vec![elem],
@@ -1874,6 +1875,7 @@ impl LlvmBackend {
                             | Rvalue::BTreeEntryPresent { .. }
                             | Rvalue::BTreeEntryIntoMut { .. }
                             | Rvalue::BTreeEntryValue { .. }
+                            | Rvalue::BTreeEntryInsert { .. }
                             | Rvalue::BTreeNext { .. }
                             | Rvalue::BTreeSetInsert { .. }
                             | Rvalue::BTreeSetContains { .. }
@@ -3880,6 +3882,9 @@ impl LlvmBackend {
                         let _ = mutable;
                         emit_btree_entry_slot(item, *dest, entry, false, &mut temps, &mut ir)?;
                     }
+                    Rvalue::BTreeEntryInsert { entry, value } => {
+                        emit_btree_entry_insert(item, *dest, entry, value, &mut temps, &mut ir)?;
+                    }
                     Rvalue::BTreeNext { map, index } => {
                         let _ = (map, index);
                         return Err("a `BTreeMap` iteration step reached codegen outside its loop".to_owned());
@@ -5869,6 +5874,10 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
         }
         Rvalue::BTreeEntryPresent { entry } | Rvalue::BTreeEntryIntoMut { entry } | Rvalue::BTreeEntryValue { entry, .. } => {
             note(entry, site, uses);
+        }
+        Rvalue::BTreeEntryInsert { entry, value } => {
+            note(entry, site, uses);
+            note(value, site, uses);
         }
         Rvalue::BTreeNext { map, index } => {
             note(map, site, uses);
@@ -12011,6 +12020,33 @@ fn emit_btree_entry_slot(
     let missing = temps.next();
     { crate::text::w(format_args!("  %{gone} = icmp eq ptr %{at}, null\n  br i1 %{gone}, label %{missing}, label %{ok}\n{missing}:\n  call void @busty_btree_entry_missing()\n  unreachable\n{ok}:\n"), ir); };
     { crate::text::w(format_args!("  store ptr %{}, ptr %l{}\n", at, dest.0), ir); };
+    Ok(())
+}
+
+/// `o.insert(v)`: `v` takes the occupied slot's place and the value it replaced
+/// is answered. The entry is borrowed, so its probe key stays alive; the old
+/// value is copied out to the destination and the slot now owns the new value.
+fn emit_btree_entry_insert(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    entry: &Operand,
+    value: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (entry_value, entry_ty) = value_of(item, entry, temps, ir)?;
+    let (key_ty, value_ty) = btree_entry_types(item, entry_ty)?;
+    let (block, key_value) = entry_block_and_key(item, &entry_value, entry_ty, temps, ir)?;
+    let key_address = temps.slot(&item.llvm(key_ty));
+    { crate::text::w(format_args!("  store {} {}, ptr %{}, align {}\n", item.llvm(key_ty), key_value, key_address, align_of(item, key_ty)), ir); };
+    let (new_value, _) = value_of(item, value, temps, ir)?;
+    let new_address = temps.slot(&item.llvm(value_ty));
+    { crate::text::w(format_args!("  store {} {}, ptr %{}, align {}\n", item.llvm(value_ty), new_value, new_address, align_of(item, value_ty)), ir); };
+    let old_address = temps.slot(&item.llvm(value_ty));
+    { crate::text::w(format_args!("  call void @busty_btree_entry_insert(ptr noundef {}, ptr noundef %{}, ptr noundef %{}, ptr noundef %{})\n", block, key_address, new_address, old_address), ir); };
+    let old_value = temps.next();
+    { crate::text::w(format_args!("  %{} = load {}, ptr %{}\n", old_value, item.llvm(value_ty), old_address), ir); };
+    { crate::text::w(format_args!("  store {} %{}, ptr %l{}\n", item.llvm(value_ty), old_value, dest.0), ir); };
     Ok(())
 }
 
