@@ -1156,6 +1156,10 @@ pub enum TExprKind {
     /// `v` written in its place. The entry is borrowed mutably, not consumed, so
     /// the probe key it still owns stays the entry's until that goes.
     BTreeEntryInsert { entry: Box<TExpr>, value: Box<TExpr> },
+    /// `o.remove()` on an `OccupiedEntry`: the value taken out of the table,
+    /// with the entry consumed — its probe key given back once and the slot
+    /// the table held released.
+    BTreeEntryRemove { entry: Box<TExpr> },
     /// `m.iter()`: a borrow of the map, which a `for` loop walks in key order.
     /// `next` is the running index local the loop owns.
     BTreeIter { map: TPlace, map_ty: Ty, index: LocalId },
@@ -3747,6 +3751,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(entry);
             shift_expr(value);
         }
+        TExprKind::BTreeEntryRemove { entry } => shift_expr(entry),
         TExprKind::BTreeIter { map, .. } => shift_place(map),
         TExprKind::BTreeSetInsert { set, elem, .. } | TExprKind::BTreeSetContains { set, elem, .. } | TExprKind::BTreeSetRemove { set, elem, .. } => {
             shift_place(set);
@@ -50406,6 +50411,9 @@ self.is_place(base)
             // replaced; the entry is `&mut self`, so its probe key is still the
             // entry's to release when it goes.
             ("OccupiedEntry", "insert") => self.check_btree_occupied_insert(receiver, value, args, span),
+            // `remove(self)` consumes the entry: the taken value leaves the
+            // table owning its buffer and the probe key is given back once.
+            ("OccupiedEntry", "remove") => self.check_btree_occupied_remove(receiver, value, args, span),
             _ => {
                 refusal(self.diags, span, &format!("a `btree_map::{kind}` method this build does not implement (`{name}`)"));
                 Err(())
@@ -50483,6 +50491,20 @@ self.is_place(base)
         let inserted = self.check_expr(&args[0], Some(value))?;
         let inserted = self.coerce(span, value, inserted)?;
         Ok(TExpr { ty: value, span, kind: TExprKind::BTreeEntryInsert { entry: Box::new(receiver), value: Box::new(inserted) } })
+    }
+
+    /// `occupied.remove()`: the value is taken out of the table and answered,
+    /// with the entry consumed. The binding is emptied exactly as `into_mut`
+    /// empties it — the probe key the entry still owns is given back once, the
+    /// key the table kept is released with its slot, and the taken value leaves
+    /// owning its buffer for the caller's binding to release.
+    fn check_btree_occupied_remove(&mut self, receiver: TExpr, value: Ty, args: &[ExprTree], span: Span) -> Result<TExpr, ()> {
+        if !args.is_empty() {
+            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
+            return Err(());
+        }
+        let receiver = self.consume_entry_receiver(receiver, "remove", span)?;
+        Ok(TExpr { ty: value, span, kind: TExprKind::BTreeEntryRemove { entry: Box::new(receiver) } })
     }
 
     /// `entry.key()` on a vacant or occupied entry: a borrow of the probe key
@@ -57855,6 +57877,9 @@ impl Finalize<'_> {
             TExprKind::BTreeEntryInsert { entry, value } => {
                 self.expr(entry, false);
                 self.expr(value, false);
+            }
+            TExprKind::BTreeEntryRemove { entry } => {
+                self.expr(entry, false);
             }
             TExprKind::BTreeIter { map_ty, .. } => *map_ty = self.settle_map_ty(*map_ty),
             TExprKind::BTreeSetInsert { elem, .. } | TExprKind::BTreeSetContains { elem, .. } | TExprKind::BTreeSetRemove { elem, .. } => {
