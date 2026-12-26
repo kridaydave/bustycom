@@ -17574,7 +17574,7 @@ self.is_place(base)
             // three — a refusal turned into a silent accept, which is the direction no
             // corpus row can see and the one that ships wrong programs.
             let written = written_receiver(&args[0]);
-            if !receiver_shape_fits(written, receiver) {
+            if !receiver_shape_fits(written, receiver) && !self.path_receiver_fits(&args[0], receiver) {
                 self.refuse_written_receiver(name, receiver, written, args[0].span);
                 return Err(());
             }
@@ -17608,6 +17608,35 @@ self.is_place(base)
     /// paths that read a receiver out of a first argument — the type's own method
     /// and the associated-item lookup's fallback — so they cannot disagree about
     /// what a path call requires.
+    fn path_receiver_fits(&mut self, arg: &ExprTree, declared: busty_syntax::ReceiverKind) -> bool {
+        if written_receiver(arg).is_some() {
+            return false;
+        }
+        use busty_syntax::ReceiverKind::{MutRef, Ref, Value};
+        self.probe_rolled_back(|checker| {
+            checker.check_expr(arg, None).ok().is_some_and(|found| {
+                let ty = checker.representative(found.ty);
+                match declared {
+                    Ref => matches!(
+                        ty,
+                        Ty::Ref { mutable: false, .. }
+                            | Ty::AppRef { mutable: false, .. }
+                            | Ty::PrimRef { mutable: false, .. }
+                            | Ty::RefTo { mutable: false, .. }
+                    ),
+                    MutRef => matches!(
+                        ty,
+                        Ty::Ref { mutable: true, .. }
+                            | Ty::AppRef { mutable: true, .. }
+                            | Ty::PrimRef { mutable: true, .. }
+                            | Ty::RefTo { mutable: true, .. }
+                    ),
+                    Value => false,
+                }
+            })
+        })
+    }
+
     fn refuse_written_receiver(
         &mut self,
         name: &str,
@@ -22705,8 +22734,15 @@ self.is_place(base)
                 if matches!(self.representative(self_ty), Ty::Adt(def) if def == prelude.os_str) {
                     let borrowed = Ty::Ref { def: prelude.os_str, mutable: false };
                     let ty = self.expect(span, borrowed, hint)?;
-                    let text = self.check_expr(&args[0], Some(Ty::Str))?;
-                    let text = self.coerce(span, Ty::Str, text)?;
+                    let found = self.check_expr(&args[0], None)?;
+                    let text = match self.text_view(span, found.clone()) {
+                        Some(text) => text,
+                        None => {
+                            let kind = found.kind.clone();
+                            let fallback = TExpr { ty: found.ty, span: found.span, kind };
+                            self.coerce(span, Ty::Str, fallback)?
+                        }
+                    };
                     return Ok(TExpr { ty, span, kind: TExprKind::TextView(Box::new(text)) });
                 }
             }
@@ -22972,7 +23008,7 @@ self.is_place(base)
             if let Some((receiver, rest)) = args.split_first() {
                 let written = written_receiver(receiver);
                 if let Some(declared) = self.declared_receiver(self_ty, item) {
-                    if !receiver_shape_fits(written, declared) {
+                    if !receiver_shape_fits(written, declared) && !self.path_receiver_fits(receiver, declared) {
                         self.refuse_written_receiver(item, declared, written, receiver.span);
                         return Err(());
                     }
@@ -26861,22 +26897,35 @@ self.is_place(base)
         // half's default is the one value no source body can write.
         if name == "to_string_lossy" && args.is_empty() {
             if let Some(prelude) = self.store.prelude {
+                let mut view_expr = receiver_expr.clone();
+                let mut view_base = base_ty;
+                let is_text = |ty: Ty| matches!(ty, Ty::Adt(def) if def == prelude.os_str || def == prelude.os_string || def == prelude.path || def == prelude.path_buf);
+                if let Ty::Adt(def) = self.representative(view_base) {
+                    if !is_text(Ty::Adt(def))
+                        && self.res.deref_impl(Ty::Adt(def), false).is_some_and(|row| is_text(row.target))
+                    {
+                        if let Some((call, target)) = self.deref_call(view_expr.clone(), Ty::Adt(def), span, false) {
+                            view_expr = call;
+                            view_base = target;
+                        }
+                    }
+                }
                 // `rustc`'s method is the four text types' own, so a receiver
                 // written `&OsStr`, `&OsString`, `&Path` or `&PathBuf` answers it
                 // too: the reference's pointee is the type the arm reads, and the
                 // place walk below already steps through the borrow.
-                let text_receiver = match self.representative(base_ty) {
+                let text_receiver = match self.representative(view_base) {
                     Ty::Ref { def, .. } => Ty::Adt(def),
                     other => other,
                 };
                 if matches!(text_receiver, Ty::Adt(def) if def == prelude.os_str || def == prelude.os_string || def == prelude.path || def == prelude.path_buf) {
                     if let Some(cow) = self.res.builtins.cow {
-                        let view_place = self.first_field_place(&receiver_expr);
+                        let view_place = self.first_field_place(&view_expr);
                         // An `&OsStr` or `&Path` receiver is the pair already, so
                         // its text is the value retyped; the two owning types are
                         // the `String` field behind their own dereference.
                         let text = if matches!(text_receiver, Ty::Adt(def) if def == prelude.os_str || def == prelude.path) {
-                            Some(TExpr { ty: Ty::Str, span, kind: TExprKind::TextView(Box::new(receiver_expr.clone())) })
+                            Some(TExpr { ty: Ty::Str, span, kind: TExprKind::TextView(Box::new(view_expr.clone())) })
                         } else {
                             view_place.map(|base| TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base, bytes: false } })
                         };
