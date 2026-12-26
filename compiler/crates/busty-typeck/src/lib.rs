@@ -3036,7 +3036,7 @@ fn resolve_ty(
         // body's own walk re-interns it, and the environment has to name the same
         // def or the two layouts are two struct types downstream.
         Ty::Adt(def) => match res.instance(def).map(|row| (row.template, row.args.to_vec())) {
-            Some((template, args)) if args.iter().any(|arg| mentions_open(*arg, store, 0)) => {
+            Some((template, args)) if args.iter().any(|arg| mentions_open(*arg, store, 0) || mentions_application(*arg, store, res, 0)) => {
                 let settled: Vec<Ty> = args.into_iter().map(|arg| resolve_ty(store, res, arg, vars, generic)).collect();
                 match res.instantiate(store, template, &settled) {
                     Some(clone) if clone != def => Ty::Adt(clone),
@@ -3074,7 +3074,7 @@ fn resolve_elem_ty(
             }
         }
         ElemTy::Adt(def) => match res.instance(def).map(|row| (row.template, row.args.to_vec())) {
-            Some((template, args)) if args.iter().any(|arg| mentions_open(*arg, store, 0)) => {
+            Some((template, args)) if args.iter().any(|arg| mentions_open(*arg, store, 0) || mentions_application(*arg, store, res, 0)) => {
                 let settled: Vec<Ty> = args.into_iter().map(|arg| resolve_ty(store, res, arg, vars, generic)).collect();
                 match res.instantiate(store, template, &settled) {
                     Some(clone) => ElemTy::Adt(clone),
@@ -3143,18 +3143,20 @@ fn mentions_open(ty: Ty, store: &Store, depth: usize) -> bool {
 /// "not settled": [`mentions_open`] answers for an inference variable, and an
 /// application is a type the checker has named but not yet turned into the
 /// instance it denotes.
-fn mentions_application(ty: Ty, store: &Store, depth: usize) -> bool {
+fn mentions_application(ty: Ty, store: &Store, res: &Resolution, depth: usize) -> bool {
     if depth > 16 {
         return false;
     }
     match ty {
         Ty::App(_) | Ty::AppRef { .. } => true,
-        Ty::Option { elem } | Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::BoxSlice { elem } => mentions_application(elem.ty(store), store, depth + 1),
-        Ty::PrimRef { elem, .. } | Ty::OptRef { elem, .. } | Ty::RawPtr { elem, .. } => mentions_application(elem.ty(store), store, depth + 1),
+        Ty::Adt(def) => res.instance(def).is_some_and(|row| row.args.iter().any(|arg| mentions_application(*arg, store, res, depth + 1))),
+        Ty::Ref { def, .. } => res.instance(def).is_some_and(|row| row.args.iter().any(|arg| mentions_application(*arg, store, res, depth + 1))),
+        Ty::Option { elem } | Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::BoxSlice { elem } => mentions_application(elem.ty(store), store, res, depth + 1),
+        Ty::PrimRef { elem, .. } | Ty::OptRef { elem, .. } | Ty::RawPtr { elem, .. } => mentions_application(elem.ty(store), store, res, depth + 1),
         Ty::Ptr(pointee) | Ty::Box(pointee) | Ty::BoxUnsized(pointee) | Ty::RefTo { pointee, .. } => {
-            store.pointees.get(pointee as usize).is_some_and(|target| mentions_application(*target, store, depth + 1))
+            store.pointees.get(pointee as usize).is_some_and(|target| mentions_application(*target, store, res, depth + 1))
         }
-        Ty::Tuple(index) => store.tuple_of(index).is_some_and(|elements| elements.iter().any(|element| mentions_application(*element, store, depth + 1))),
+        Ty::Tuple(index) => store.tuple_of(index).is_some_and(|elements| elements.iter().any(|element| mentions_application(*element, store, res, depth + 1))),
         _ => false,
     }
 }
@@ -8118,6 +8120,7 @@ impl<'a> Checker<'a> {
                 // the pair was called two settled types and this refused a
                 // signature master answers.
                 let store = &*self.store;
+                let res = &*self.res;
                 // An argument that is still open, or still an *application*, is the
                 // argument that has to agree: `ErrorImpl<ManuallyDrop<E>>` is the
                 // instance a generic body's own substitution built and
@@ -8131,7 +8134,7 @@ impl<'a> Checker<'a> {
                 let unsettled = left_args
                     .iter()
                     .chain(right_args.iter())
-                    .any(|arg| mentions_open(*arg, store, 0) || mentions_application(*arg, store, 0));
+                    .any(|arg| mentions_open(*arg, store, 0) || mentions_application(*arg, store, res, 0));
                 if !unsettled {
                     return None;
                 }
@@ -56359,7 +56362,7 @@ impl Finalize<'_> {
             Some(row) => (row.template, row.args.to_vec()),
             None => return None,
         };
-        if !args.iter().any(|arg| self.mentions_var(*arg, 0)) {
+        if !args.iter().any(|arg| self.mentions_var(*arg, 0) || mentions_application(*arg, &*self.store, self.res, 0)) {
             return None;
         }
         let args: Vec<Ty> = args.iter().map(|arg| self.resolve(*arg)).collect();
