@@ -343,3 +343,55 @@ impl Outer {
         "and it is not withheld: {body}"
     );
 }
+
+/// A **generic** private type named by a carried body is one type with one braced
+/// path, though its template and each instantiation are distinct defs in the
+/// declaring crate. Publishing a record per def leaves two records under one name:
+/// the dependent resolves a body's type at one and hangs its method rows off the
+/// other, and the carried call finds no method — `proc-macro2`'s `RcVec::make_mut`
+/// was the wall.
+const GENERIC_DEP: &str = "\
+pub struct Token { pub n: u64 }
+
+mod private {
+    pub struct Store<T> { pub items: Vec<T> }
+    impl<T> Store<T> {
+        pub fn add(&mut self, v: T) { self.items.push(v); }
+        pub fn count(&self) -> usize { self.items.len() }
+    }
+}
+
+pub struct Holder { inner: private::Store<Token> }
+
+impl Holder {
+    pub fn empty() -> Holder { Holder { inner: private::Store { items: Vec::new() } } }
+    pub fn add<I: IntoIterator<Item = Token>>(&mut self, items: I) {
+        for item in items { self.inner.add(item); }
+    }
+    pub fn count(&self) -> usize { self.inner.count() }
+}
+
+pub fn concrete() -> usize {
+    let mut h = Holder::empty();
+    h.add(vec![Token { n: 1 }, Token { n: 2 }]);
+    h.count()
+}
+";
+
+#[test]
+fn a_generic_private_type_has_one_record_and_its_methods_resolve() {
+    let dir = scratch("generic");
+    let out = dependency(&dir, GENERIC_DEP);
+    let image = std::fs::read_to_string(out.join("libdep.rmeta")).expect("the image");
+    assert_eq!(image.lines().filter(|line| line.starts_with("struct\t{Store}\t")).count(), 1, "one record per braced path: {image}");
+    let source = "fn main() {\n\
+             let mut h = dep::Holder::empty();\n\
+             h.add(vec![dep::Token { n: 1 }, dep::Token { n: 2 }, dep::Token { n: 3 }]);\n\
+             println!(\"{} {}\", h.count(), dep::concrete());\n\
+         }\n";
+    let (code, stdout, stderr) = program(&dir, &out, source);
+    assert_eq!(code, Some(0), "the dependent instantiates the carried body:\n{stderr}");
+    assert_eq!(stdout, "3 2\n");
+    let reference = rustc_dependency(&dir);
+    assert_eq!(stdout, rustc_program(&dir, &reference, source));
+}

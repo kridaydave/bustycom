@@ -9770,7 +9770,17 @@ fn metadata_image(
     // resolves the same record the writer meant. Nothing about the type becomes
     // writable in a dependent — braces cannot appear in an identifier — and a
     // dependent that never instantiates such a body never reads the record.
+    // A braced path is the one identity a dependent can resolve, and a generic
+    // private type's template and each of its instantiations are distinct defs that
+    // spell the same one. Publishing both leaves two records under one name: the
+    // dependent resolves a body's type at one and hangs its method rows off the
+    // other, so a carried method call finds no method. One record per path, the
+    // first (the template) that a body named.
+    let mut private_published: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for (def, path) in carried_private {
+        if !private_published.insert(path.as_str()) {
+            continue;
+        }
         if let Some(mut structure) = meta_struct_beneath(res, *def, path, &published_name, &*store, true) {
             structure.symbol = busty_codegen::item_symbol(&prefix, *def);
             index.structs.push(structure);
@@ -10859,7 +10869,11 @@ fn publish_methods(
             .or_else(|| template_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
             .or_else(|| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
     };
+    let mut method_type_paths: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for (def, type_path) in types {
+        if !method_type_paths.insert(type_path.as_str()) {
+            continue;
+        }
         let self_ty = Ty::Adt(*def);
         let private_type = type_path.contains('{');
         // Collected before they are spelled: a signature's spelling borrows the
