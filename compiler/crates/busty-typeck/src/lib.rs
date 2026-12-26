@@ -49441,13 +49441,35 @@ self.is_place(base)
             refusal(self.diags, span, &format!("a `btree_map::` walk of `{}` keys and `{}` values (this build has no item for that pair)", self.shown(key), self.shown(value)));
             return Err(());
         };
-        if !matches!(name, "next" | "next_back" | "len" | "size_hint") {
+        if !matches!(name, "next" | "next_back" | "len" | "size_hint" | "clone") {
             refusal(self.diags, span, &format!("a `btree_map::` walk method this build does not implement (`{name}`)"));
             return Err(());
         }
         if !args.is_empty() {
             self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
             return Err(());
+        }
+        if name == "clone" {
+            // `walker.clone()`: the walk's three words — the table's block and
+            // the two cursors — in a fresh value, so a walk can be handed on
+            // beside its original. The borrow is a value the caller owns, so the
+            // copy owns nothing and a second step of either walk is its own.
+            let Some((template, inst)) = self.res.shape_of(self.representative(receiver.ty)) else {
+                refusal(self.diags, span, "a `btree_map::` walk this build cannot name");
+                return Err(());
+            };
+            let Some(variant) = self.res.adt(template).and_then(|adt| adt.variants.first()).cloned() else {
+                refusal(self.diags, span, "a `btree_map::` walk this build cannot name");
+                return Err(());
+            };
+            let mut fields = Vec::with_capacity(variant.fields.len());
+            for (index, field) in variant.fields.iter().enumerate() {
+                let ty = self.res.subst_shape(&mut *self.store, field.ty, &inst);
+                let mut at = place.clone();
+                at.projections.push(TProjection::Field(index as u32));
+                fields.push(TExpr { ty, span, kind: TExprKind::Read { place: at } });
+            }
+            return Ok(TExpr { ty: self.res.app(template, inst.clone()), span, kind: TExprKind::Struct { def: template, inst, variant: None, fields } });
         }
         let usize_ty = Ty::Int(IntTy::Usize);
         let field = |index: u32| {
