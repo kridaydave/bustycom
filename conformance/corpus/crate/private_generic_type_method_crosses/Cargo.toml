@@ -1,0 +1,13 @@
+[package]
+name = "private_generic_type_method_crosses"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "private_generic_type_method_crosses"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]
