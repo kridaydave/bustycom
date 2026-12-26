@@ -192,6 +192,11 @@ pub struct Builtins {
     /// template: nothing in `templates()` lowers it by name, so the checker
     /// instantiates it at the caller's element itself.
     pub vec_into_iter: Option<DefId>,
+    /// `core::option::IntoIter<T>`: the by-value walk of an `Option`, declared in
+    /// the prelude source's `std::option` and re-exported at `core::option`,
+    /// which the checker builds where an `Option`'s `.into_iter()` sits in a
+    /// position that names it (`typeck`'s `option_into_iter_value`).
+    pub option_into_iter: Option<DefId>,
     /// `alloc::string::{from_utf8, from_utf8_unchecked}` and the failure
     /// `from_utf8` reports: the two byte-buffer constructors a `String` answers
     /// with. `String` is a builtin with no `impl` to look a method up in, so the

@@ -1103,6 +1103,35 @@ impl<'a> Checker<'a> {
     /// emptying anything. Every other shape has no binding to empty, exactly as
     /// the materialising path's `into_iter` says: the walk would free a buffer the
     /// field or the element still names.
+    /// `o.into_iter()` where the position names `core::option::IntoIter<T>`: the
+    /// declared walk holding the one option. `syn` writes the type as the `last`
+    /// field of every punctuated iterator and steps it with `next`, counts it with
+    /// `len` and clones it, so a position that names it gets the struct rather than
+    /// the one-item vector the option otherwise materialises into.
+    pub(crate) fn option_into_iter_value(&mut self, receiver: &TExpr, expected: Option<Ty>, span: Span) -> Result<Option<TExpr>, ()> {
+        let Some(def) = self.res.builtins.option_into_iter else { return Ok(None) };
+        let want = expected.map(|ty| self.representative(ty)).and_then(|ty| {
+            let (template, args) = self.res.decompose(ty)?;
+            (template == def && args.len() == 1).then(|| args[0])
+        });
+        let Some(want) = want else { return Ok(None) };
+        let Ty::Option { elem } = self.representative(receiver.ty) else { return Ok(None) };
+        let elem_ty = elem.ty(self.store);
+        let want = self.representative(want);
+        if elem_ty != want && self.unify(elem_ty, want).is_none() {
+            return self.mismatch(span, want, elem_ty);
+        }
+        let Some(inst) = self.res.instantiate(&mut *self.store, def, &[elem_ty]) else {
+            refusal(self.diags, span, "an `option::IntoIter` whose instantiation does not settle");
+            return Err(());
+        };
+        Ok(Some(TExpr {
+            ty: Ty::Adt(inst),
+            span,
+            kind: TExprKind::Struct { def, inst: vec![elem_ty], variant: None, fields: vec![receiver.clone()] },
+        }))
+    }
+
     fn vec_into_iter_value(&mut self, receiver: TExpr, expected: Option<Ty>, span: Span) -> Result<Option<TExpr>, ()> {
         let Some(def) = self.res.builtins.vec_into_iter else { return Ok(None) };
         let demanded = expected.map(|ty| self.representative(ty));
