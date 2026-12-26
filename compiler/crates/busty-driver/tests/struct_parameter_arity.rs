@@ -181,3 +181,98 @@ fn main() {
         "the arity refusal is rustc's own code and this declaration's count:\n{stderr}"
     );
 }
+
+/// A type named above the declaration it names: `syn`'s `punctuated.rs` writes
+/// `Pair<T, P>` in a `where` bound 450 lines above `enum Pair`, and pass 2 reads
+/// the bound before the declaration's turn registers its parameter row — so the
+/// type read as taking none (`expected 0, found 2`). The arity is the list the
+/// declaration wrote; the row answers when it lands, and the wrong count is
+/// still `E0107`.
+#[test]
+fn a_type_above_its_declaration_reads_the_arity_it_declared() {
+    let dir = scratch("above-declaration");
+    let file = dir.join("main.rs");
+    std::fs::write(
+        &file,
+        r#"
+trait Feed {
+    type Item;
+}
+
+fn count<I>(_it: I) -> usize
+where
+    I: Feed<Item = Pair<u8, u16>>,
+{
+    1
+}
+
+enum Pair<T, P> {
+    Both(T, P),
+    Neither,
+}
+
+fn main() {
+    let x: Pair<u8, u16> = Pair::Both(1, 2);
+    match x {
+        Pair::Both(a, b) => println!("{} {}", a, b),
+        Pair::Neither => {}
+    }
+}
+"#,
+    )
+    .expect("the program");
+    let built = Command::new(bustc())
+        .args(["--edition=2021", "--crate-name", "probe", "--crate-type", "bin", "--emit=link"])
+        .arg("--out-dir")
+        .arg(&dir)
+        .arg(&file)
+        .output()
+        .expect("bustc runs");
+    assert!(
+        built.status.success(),
+        "a program rustc accepts was refused: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let ran = Command::new(dir.join("probe")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "1 2\n");
+    let _ = std::fs::remove_dir_all(&dir);
+    let bad = scratch("above-declaration-short");
+    let file = bad.join("main.rs");
+    std::fs::write(
+        &file,
+        r#"
+trait Feed {
+    type Item;
+}
+
+fn count<I>(_it: I) -> usize
+where
+    I: Feed<Item = Pair<u8>>,
+{
+    1
+}
+
+enum Pair<T, P> {
+    Both(T, P),
+    Neither,
+}
+
+fn main() {}
+"#,
+    )
+    .expect("the program");
+    let built = Command::new(bustc())
+        .args(["--edition=2021", "--crate-name", "probe", "--crate-type", "bin", "--emit=link"])
+        .arg("--out-dir")
+        .arg(&bad)
+        .arg(&file)
+        .output()
+        .expect("bustc runs");
+    let stderr = String::from_utf8_lossy(&built.stderr).into_owned();
+    assert!(!built.status.success(), "a program rustc refuses compiled");
+    assert!(
+        stderr.contains("E0107") && stderr.contains("expected 2, found 1"),
+        "the arity refusal is rustc's own code and this declaration's count:\n{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&bad);
+}
