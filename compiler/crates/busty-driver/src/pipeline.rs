@@ -9770,10 +9770,19 @@ fn metadata_image(
     // resolves the same record the writer meant. Nothing about the type becomes
     // writable in a dependent — braces cannot appear in an identifier — and a
     // dependent that never instantiates such a body never reads the record.
+    let mut published_private: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for (def, path) in carried_private {
+        // A generic type's template and its instantiation are two defs that spell
+        // one braced path. Two records under one name leave the dependent's method
+        // table attached to one def and its call resolving against the other; the
+        // first def's record is the one every reader sees.
+        if published_private.contains(path.as_str()) {
+            continue;
+        }
         if let Some(mut structure) = meta_struct_beneath(res, *def, path, &published_name, &*store, true) {
             structure.symbol = busty_codegen::item_symbol(&prefix, *def);
             index.structs.push(structure);
+            published_private.insert(path.as_str());
         }
     }
     // The functions and constants a module publishes, by def and path. Collected
@@ -10859,7 +10868,14 @@ fn publish_methods(
             .or_else(|| template_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
             .or_else(|| shipped_paths.iter().find(|(id, _)| *id == def).map(|(_, path)| path.clone()))
     };
+    let mut published_types: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for (def, type_path) in types {
+        // One method table per braced path: a template and its instantiation are
+        // two defs spelling the same unnameable path, and repeating its rows under
+        // both names the wrong def on the dependent's side.
+        if !published_types.insert(type_path.as_str()) {
+            continue;
+        }
         let self_ty = Ty::Adt(*def);
         let private_type = type_path.contains('{');
         // Collected before they are spelled: a signature's spelling borrows the
