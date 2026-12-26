@@ -2128,6 +2128,34 @@ fn from(err: E) -> Box<dyn crate::core::error::Error + Send + Sync + 'a> {
 Box::new(err)
 }
 }
+/// `impl From<&str> for Box<dyn Error + Send + Sync>`: rustc's own row, and the
+/// one clap_builder's `"value was not a boolean".into()` reaches when a payload
+/// is text rather than an error type. The box holds a small copy of the text.
+pub struct StrError {
+text: String,
+}
+impl crate::core::fmt::Display for StrError {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str(self.text.as_str());
+crate::core::fmt::Result::Ok(())
+}
+}
+impl crate::core::fmt::Debug for StrError {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+crate::core::fmt::Debug::fmt(self.text.as_str(), f)
+}
+}
+impl crate::core::error::Error for StrError {}
+impl From<&str> for Box<dyn crate::core::error::Error + Send + Sync> {
+fn from(err: &str) -> Box<dyn crate::core::error::Error + Send + Sync> {
+Box::new(StrError { text: String::from(err) })
+}
+}
+impl From<String> for Box<dyn crate::core::error::Error + Send + Sync> {
+fn from(err: String) -> Box<dyn crate::core::error::Error + Send + Sync> {
+Box::new(StrError { text: err })
+}
+}
 "#;
 
 /// `core::str`'s module: the `FromStr` impls, the scalar iterators and `ParseError`.
@@ -4671,13 +4699,18 @@ IntoIter { inner: self.inner.clone() }
 
 const CORE_PRELUDE_AFTER_ALLOC_VEC: &str = r#"pub mod string {
 use crate::std::result::Result;
-/// `alloc::string::ToString`: declared so the import resolves; the
-/// blanket `Display` impl rustc gives it is not written here, because
-/// a `&self` receiver on a type parameter is refused at resolve in
-/// this build — a `.to_string()` call on a `Display` value is the
-/// remaining gap (heck's wrappers convert through it).
+/// `alloc::string::ToString`: declared with the blanket `Display` impl
+/// rustc gives it, so passing `ToString::to_string` as a function value
+/// (`arg.map(ToString::to_string)` in clap_builder) has a row to check
+/// against. The `&self` receiver on a type parameter is written here with
+/// the formatter's own sink, the same text a `.to_string()` call builds.
 pub trait ToString {
 fn to_string(&self) -> String;
+}
+impl<T: crate::core::fmt::Display + ?Sized> ToString for T {
+fn to_string(&self) -> String {
+crate::__busty_alloc_crate::fmt::format(format_args!("{}", self))
+}
 }
 /// The failure `String::from_utf8` answers with, declared in `core` so the type
 /// exists for every crate and reached here under the path rustc gives it.
@@ -14121,7 +14154,7 @@ fn hoist_nested_items(s: &mut Session, items: &mut Vec<ItemTree>) {
     fn mentions_item(slice: &str) -> bool {
         slice
             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .any(|word| matches!(word, "enum" | "struct" | "fn" | "static" | "impl" | "trait" | "mod" | "type" | "union" | "extern"))
+            .any(|word| matches!(word, "enum" | "struct" | "fn" | "static" | "const" | "impl" | "trait" | "mod" | "type" | "union" | "extern"))
     }
     /// One body's own items, re-read from its span when the front end stripped
     /// it. `None` when the body does not re-read here: the item pass reports it.

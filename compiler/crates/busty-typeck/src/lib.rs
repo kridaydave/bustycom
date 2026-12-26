@@ -19053,6 +19053,10 @@ self.is_place(base)
     /// call-trait bound of its own.
     fn call_hints(&mut self, params: &[busty_resolve::GenericParam], sig: &FnSig, inst: &[Ty]) -> Vec<Option<FnSig>> {
         let mut hints = Vec::with_capacity(sig.params.len());
+        // A method's instantiation opens with the receiver's own type and the
+        // impl's parameters, which `params` does not carry: align the two lists
+        // from their tails.
+        let offset = inst.len().saturating_sub(params.len());
         for param in &sig.params {
             let hint = match self.res.subst_shape(&mut *self.store, *param, inst) {
                 // The generic argument is found by the position it has in `inst`,
@@ -19062,9 +19066,11 @@ self.is_place(base)
                 Ty::GenVar(g) => inst
                     .iter()
                     .position(|ty| matches!(ty, Ty::GenVar(other) if *other == g))
+                    .and_then(|position| position.checked_sub(offset))
                     .and_then(|index| params.get(index))
                     .and_then(|param| param.call.as_ref())
-                    .map(|bound| FnSig { unsafety: bound.sig.unsafety,
+                    .map(|bound| FnSig {
+                        unsafety: bound.sig.unsafety,
                         params: bound.sig.params.iter().map(|ty| self.res.subst_shape(&mut *self.store, *ty, inst)).collect(),
                         ret: self.res.subst_shape(&mut *self.store, bound.sig.ret, inst),
                     }),
@@ -19509,7 +19515,35 @@ self.is_place(base)
     /// what the value is held to, so unifying it settles a return type the closure's
     /// tail left open rather than leaving it at the fallback width.
     fn apply_call_hint(&mut self, ty: Ty, hint: &FnSig) {
-        let Ty::Closure(id) = self.representative(ty) else { return };
+        let ty = self.representative(ty);
+        // A named function or method used as a function item, or the pointer it
+        // coerced to, carries its own signature; unifying it with the bound's
+        // `Fn(..) -> _` hint settles the bound's open parameters —
+        // `String::into_boxed_str` given to a method bounded
+        // `F: Fn(Self::Value) -> T` binds `T` to `Box<str>`.
+        if let Ty::FnItem(def) = ty {
+            if let Some(have) = self.res.sig(def).cloned() {
+                if have.params.len() == hint.params.len() {
+                    for (found, want) in have.params.iter().zip(hint.params.iter()) {
+                        let _ = self.unify(*found, *want);
+                    }
+                    let _ = self.unify(have.ret, hint.ret);
+                }
+            }
+            return;
+        }
+        if let Ty::FnPtr(row) = ty {
+            if let Some(have) = self.store.fn_ptrs.get(row as usize).cloned() {
+                if have.params.len() == hint.params.len() {
+                    for (found, want) in have.params.iter().zip(hint.params.iter()) {
+                        let _ = self.unify(*found, *want);
+                    }
+                    let _ = self.unify(have.ret, hint.ret);
+                }
+            }
+            return;
+        }
+        let Ty::Closure(id) = ty else { return };
         let Some(have) = self.store.closures.get(id as usize).map(|row| row.sig.clone()) else { return };
         if have.params.len() != hint.params.len() {
             return;
@@ -25922,7 +25956,11 @@ self.is_place(base)
             // move recorded here and be refused at the next line, and the ordinary
             // lookup below reads it anyway.
             let text_receiver = self.probe_rolled_back(|c| {
-                c.check_borrowed(receiver, None).ok().map(|left| matches!(c.representative(left.ty), Ty::Str | Ty::StrMut))
+                c.check_borrowed(receiver, None).ok().map(|left| {
+                    let rep = c.representative(left.ty);
+                    matches!(rep, Ty::Str | Ty::StrMut | Ty::String)
+                        || matches!(rep, Ty::RefTo { pointee, .. } if c.store.pointee_of(pointee).is_some_and(|p| matches!(c.representative(p), Ty::String)))
+                })
             });
             match text_receiver {
                 Some(false) | None => {}
@@ -25942,6 +25980,8 @@ self.is_place(base)
                         _ => &args[0],
                     };
                     let right = self.check_borrowed(inner, Some(Ty::Str))?;
+                    let left = self.coerce(span, Ty::Str, left)?;
+                    let right = self.coerce(span, Ty::Str, right)?;
                     if let Some(call) = self.text_cmp_answer(name, left, right, span)? {
                         return Ok(call);
                     }
@@ -31143,6 +31183,9 @@ self.is_place(base)
         // call's argument list never names it: this is the signature the written
         // arguments are checked against.
         let args_sig = FnSig { unsafety: shape.unsafety, params: shape.params.iter().skip(1).copied().collect(), ret: shape.ret };
+        if let Some(want) = expected {
+            let _ = self.unify(args_sig.ret, want);
+        }
         let callee = method.def;
         // `impl<const N: usize, T> Trait for [T; N]` writes `fn f(&self)`, and
         // registration spells that receiver as the slice view: `&[T; N]` is the two
@@ -41559,6 +41602,28 @@ self.is_place(base)
             );
             return Err(());
         }
+        // A trait method an impl declares through parameters of its own
+        // (`impl<T: Display> ToString for T`): the implementing type settled
+        // `Self`, so the impl's own arguments are the ones that instantiation
+        // names. `method_item_value` refuses an instantiation still open, and
+        // here this position closed it: `arg.map(ToString::to_string)` is the
+        // address of the blanket impl's body at `Arg`.
+        let generic_impl = self
+            .res
+            .candidates(self_ty, name)
+            .into_iter()
+            .any(|method| method.trait_def == Some(trait_def) && !method.impl_params().is_empty() && self.res.method_visible(&method, self.module));
+        if generic_impl {
+            if let Some((method_def, inst)) = self.res.impl_method_args(self.store, self_ty, trait_def, name) {
+                let mut callee = method_def;
+                let mut inst: Vec<Ty> = inst.iter().map(|arg| self.settled(*arg)).collect();
+                if !instantiate_item(self.store, self.res, self.diags, &mut callee, &mut inst, span) {
+                    return Err(());
+                }
+                let item = TExpr { ty: Ty::FnItem(callee), span, kind: TExprKind::FnItem(callee) };
+                return Ok(Some(self.item_value_at(item, span, expected)?));
+            }
+        }
         if let Some(item) = self.method_item_value(self_ty, Some(trait_def), name, written, span)? {
             return Ok(Some(self.item_value_at(item, span, expected)?));
         }
@@ -43549,6 +43614,24 @@ self.is_place(base)
         }
         let Some(def) = self.lookup_value(name) else { return };
         if !self.res.value_item(def).is_some_and(|item| item.is_static) {
+            return;
+        }
+        let scope = self.scopes.last().copied().unwrap_or(0);
+        self.preset_const(name, scope);
+    }
+
+    /// A `const` written inside a block is a place too when `&name` borrows it:
+    /// the borrow takes the value's promoted storage rather than a temporary.
+    /// Materialised before `is_place` is asked, so `&CONST` mints the const local
+    /// that `promoted_const_place` then places in read-only data.
+    fn materialise_block_const(&mut self, expr: &ExprTree) {
+        let ExprKind::Path(payload) = &expr.kind else { return };
+        let [name] = payload.segments.as_slice() else { return };
+        if !payload.type_args.is_empty() || self.lookup_local(name).is_some() {
+            return;
+        }
+        let Some(def) = self.lookup_value(name) else { return };
+        if self.res.value_item(def).is_none() {
             return;
         }
         let scope = self.scopes.last().copied().unwrap_or(0);
@@ -50908,6 +50991,13 @@ self.is_place(base)
                     self.dyn_branch = saved;
                     checked?
                 }
+                // `x.into()` at a boxed trait object: the target is the whole
+                // answer — `"value was not a boolean".into()` into
+                // `Box<dyn Error + Send + Sync>` is a `From` row the expected
+                // type selects, and dropping it leaves `.into()` with no target.
+                ExprKind::MethodCall(call) if call.name == "into" && call.args.is_empty() => {
+                    self.check_expr_inner(expr, Some(want))?
+                }
                 _ => self.check_expr_inner(expr, None)?,
             };
             return self.coerce(expr.span, want, value);
@@ -52874,6 +52964,7 @@ self.function_item_of(segments)
                 // open — the operand is made a local before anything asks whether
                 // it is one.
                 self.materialise_block_static(inner);
+                self.materialise_block_const(inner);
                 // `&v` where `v`'s own type is a literal still waiting for its
                 // fallback (`let v = 7; f(&v)`, and `(1..=3).contains(&2)`): the
                 // reference's expected type settles it here, which is the same

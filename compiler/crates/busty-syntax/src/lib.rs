@@ -8293,24 +8293,17 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
             span,
             form: StmtForm::Use(use_tree(u, Attrs::default(), lines, file).leaves),
         },
-        // A `const` declared in a block is a name with one typed value, which is a
-        // `let` with an annotation: rustc folds it at compile time and this build
-        // reads it where it is written. The two differ only in when the value is
-        // computed, and a constant expression has nothing to compute twice.
-        syn::Stmt::Item(syn::Item::Const(c)) if c.attrs.is_empty() => StmtTree {
-            span,
-            form: StmtForm::Let(Box::new(LetStmt {
-                name: c.ident.to_string(),
-                name_span: lines.span_of(c.ident.span(), file),
-                mutable: false,
-                ty: Some(ty_src(&c.ty, cfg)),
-                init: Some(expr_tree(&c.expr, lines, file)),
-            })),
-        },
-        // An attributed `use` and a `macro_rules!` definition keep the refusal
-        // they had: a block's `use` is block-scoped by construction and a
-        // definition's reach is textual, so hoisting either to the module
-        // would widen it past what the source wrote.
+        // A `macro_rules!` written in a block is a definition like an item, and
+        // carries its tokens as one; it is registered for the block's own walk.
+        syn::Stmt::Item(item @ syn::Item::Macro(m)) if m.mac.path.is_ident("macro_rules") => {
+            let cfg = lines.cfg_set().cloned().unwrap_or_default();
+            match item_tree_spans(item, lines, file, &cfg) {
+                Some(tree) => StmtTree { span, form: StmtForm::Item(Box::new(tree)) },
+                None => StmtTree { span, form: StmtForm::Unsupported("a nested item".to_owned()) },
+            }
+        }
+        // An attributed `use` and a macro invocation keep the refusal they had:
+        // a block's `use` is block-scoped by construction.
         syn::Stmt::Item(syn::Item::Use(_)) | syn::Stmt::Item(syn::Item::Macro(_)) => {
             StmtTree { span, form: StmtForm::Unsupported("a nested item".to_owned()) }
         }
@@ -12194,8 +12187,12 @@ impl BuiltinExpansion {
         // A `use` written in this block is in scope for the whole block and for
         // nothing outside it, so its bindings are pushed for this walk only.
         let block_imports = self.bind_block_imports(body);
+        let block_macros = self.definitions.len();
         let walked = self.block_statements(body, diags, failed, depth);
         self.unbind_block_imports(block_imports);
+        self.definitions.truncate(block_macros);
+        self.definition_scopes.truncate(block_macros);
+        self.definition_imported.truncate(block_macros);
         walked
     }
 
@@ -12243,6 +12240,13 @@ impl BuiltinExpansion {
                 // that copy's body there, so this statement's own copy is
                 // carried without expansion — nothing downstream of the
                 // checker reads it.
+                //
+                // A `macro_rules!` written in a block is the exception: its
+                // scope is textual from the definition to the end of the block,
+                // so it is registered here and not hoisted.
+                StmtForm::Item(item) if item.kind == ItemKind::MacroDef => {
+                    self.define(item, diags);
+                }
                 StmtForm::Item(item) => {
                     stmts.push(StmtTree { span: stmt.span, form: StmtForm::Item(item.clone()) })
                 }
@@ -13147,7 +13151,12 @@ fn expand_macro(
     // expression exists. `serde` writes `stringify!($primitive)` and
     // `stringify!($name)` this way; the tokens are JS-adjacent-printed by the same
     // joint/spacing rule rustc's `stringify!` uses.
-    if !leading_colon && path.len() == 1 && path[0] == "stringify" {
+    let stringify_name = match path {
+        [name] if name == "stringify" => true,
+        [root, name] if (root == "std" || root == "core") && name == "stringify" => true,
+        _ => false,
+    };
+    if stringify_name {
         return Some(ExprKind::Str(stringify_text(tokens)));
     }
     // `ptr::addr_of!(place)` / `addr_of_mut!(place)`: the address of a place as a
@@ -14235,13 +14244,22 @@ fn builtin_prelude_macro(
             match parse_arguments() {
                 Ok(list) if list.is_empty() => Some(ExprKind::Panic { message: default.to_owned() }),
                 Ok(list) => match (list.len(), list.first()) {
+                    // A `panic!` whose literal carries a brace is a format string
+                    // with arguments or captured names, which the formatter below
+                    // expands; the other diverging macros only carry static panic
+                    // text here.
                     (1, Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. })))
-                        if brace_in_static_message(&text.value()) =>
+                        if brace_in_static_message(&text.value()) && name != "panic" =>
                     {
                         refuse(
                             diags,
                             format!("`{name}!` with a message that carries a brace: rustc reads the message as a format string, and this build's static message has no escapes"),
                         );
+                        None
+                    }
+                    (1, Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. })))
+                        if brace_in_static_message(&text.value()) =>
+                    {
                         None
                     }
                     (1, Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(text), .. }))) => {
