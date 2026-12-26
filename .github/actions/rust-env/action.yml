@@ -153,6 +153,35 @@ runs:
         }
         rustup toolchain list
 
+    - name: Install the rustc the conformance record names as the reference
+      # The gate re-derives every recorded row against the `rustc` on PATH and refuses
+      # when that compiler is not the one `conformance/scoreboard.json` names — a row it
+      # passes would otherwise be a claim about a compiler the record does not describe.
+      # On 25 Dec `stable` moved 1.100.1 -> 1.101.0 and the hosted `selftest` went red on
+      # that drift alone: 2,880 cases, 2,793 passed, 87 refused, **0 failed**, and each
+      # shard exiting 2 (BUST-227). A reference that follows a moving channel is not a
+      # reference, so the release the record names is installed and made the default.
+      # Read out of the record and not a literal here, so the two cannot disagree, and
+      # `compiler/rust-toolchain.toml` still wins inside `compiler/` — the compiler
+      # workspace keeps the 1.96.1 its proc-macro host speaks.
+      shell: bash
+      run: |
+        cd "${GITHUB_WORKSPACE:-$PWD}"
+        reference=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["compilers"]["rustc"].split()[1])' conformance/scoreboard.json)
+        if [ -z "$reference" ]; then
+          echo '::error::conformance/scoreboard.json names no reference rustc, so this job has nothing to pin'
+          exit 2
+        fi
+        echo "reference rustc: $reference"
+        if rustup toolchain list | grep -q "^$reference-"; then
+          echo "from cache: $reference"
+        else
+          rustup toolchain install "$reference" --profile minimal
+        fi
+        rustup default "$reference"
+        rustc --version
+        rustup toolchain list
+
     # The key `Swatinem/rust-cache` builds is `<prefix>-<shared key>-<os>-<rustc pins>-
     # <hash of the lockfiles and the toolchain pin>`, and the restore prefix it falls back
     # to drops everything after the rustc pins. Nothing in either names the source tree.
