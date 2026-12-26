@@ -35958,7 +35958,41 @@ self.is_place(base)
         // is what rustc's `impl Display for u32` and its kin are, so `42.to_string()`
         // is the same sink `format!("{}", 42)` fills.
         let scalar = matches!(base_ty, Ty::Int(_) | Ty::IntVar(_) | Ty::Float(_) | Ty::FloatVar(_) | Ty::Bool | Ty::Char);
-        if !scalar && self.res.impl_method(base_ty, display_def, "fmt").is_none() {
+        // The type behind any chain of references: a wrapper's `Deref` row is
+        // filed under the wrapper, not the address of it.
+        let mut peeled = self.representative(base_ty);
+        for _ in 0..16 {
+            peeled = match peeled {
+                Ty::Ref { def, .. } => Ty::Adt(def),
+                Ty::AppRef { app, .. } => Ty::App(app),
+                Ty::PrimRef { elem, .. } => elem.ty(self.store),
+                Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
+                    Some(target) => self.representative(target),
+                    None => break,
+                },
+                other => break,
+            };
+        }
+        if !scalar && self.res.impl_method(peeled, display_def, "fmt").is_none() {
+            // A wrapper whose `Deref` target is `str` answers `to_string` with
+            // the text it borrows: `rr.to_string()` through `&&S` is `str`'s own
+            // row, and the blanket `ToString` must not shadow it with a Display
+            // bound the wrapper does not hold.
+            if self.res.deref_impl(peeled, false).is_some_and(|row| row.target == Ty::Str) {
+                if let Some((call, target)) = self.deref_call(receiver_expr.clone(), peeled, span, false) {
+                    if target == Ty::Str || self.representative(call.ty) == Ty::Str {
+                        let parts = self.fmt_parts(call, Ty::Str, FmtKind::Display, span)?;
+                        return Ok(Some(TExpr {
+                            ty: Ty::String,
+                            span,
+                            kind: TExprKind::Fmt {
+                                target: TFmtTarget::Sink { kind: 0, formatter: Ty::Adt(formatter), panic: false },
+                                parts,
+                            },
+                        }));
+                    }
+                }
+            }
             return Ok(None);
         }
         let parts = self.fmt_parts(receiver_expr, recv_ty, FmtKind::Display, span)?;
@@ -48456,6 +48490,15 @@ self.is_place(base)
     /// `to_mut` are the checker's own lowerings and have no declared row, so they
     /// are answered here by name.
     fn answers_before_deref(&mut self, ty: Ty, name: &str, span: Span) -> bool {
+        // The blanket `ToString` would otherwise stop a wrapper that derefs to
+        // `str` before the text's own `to_string`: a type with no `Display` impl
+        // of its own has no `ToString` row, and the deref is where its text is.
+        if name == "to_string" {
+            let display = self.res.builtins.display;
+            if !display.is_some_and(|display| self.res.impl_method(ty, display, "fmt").is_some()) {
+                return false;
+            }
+        }
         (self.cow_text(ty) && matches!(name, "as_ref" | "into_owned" | "to_mut"))
             // A shared reference answers `clone` by copying the word, whichever
             // type it points at: rustc's blanket `impl<T: ?Sized> Clone for &T`
