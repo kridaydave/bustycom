@@ -1585,6 +1585,12 @@ pub enum TFmtPart {
     /// key and value through its own `Debug`. `key_ref` and `value_ref` are the
     /// shapes a borrowed walk reads an entry at.
     BTreeMapDbg { expr: Box<TExpr>, key_ref: Ty, value_ref: Ty },
+    /// `{:?}` on a `BTreeMap` walk: `[a, b]` over the entries between its two
+    /// cursors, each through its own `Debug` — rustc's `Debug` for the seven
+    /// walks. `walk` says what one entry prints: a pair for the map's three
+    /// entry walks, a key or a value for the column walks. `map_ty` is the
+    /// table the walk's block names.
+    BTreeWalkDbg { expr: Box<TExpr>, walk: BTreeWalk, map_ty: Ty, key_ref: Ty, value_ref: Ty },
     /// `{:?}` on a raw pointer: `0x` and the address in lowercase hex, which
     /// is rustc's `Ptr` debug shape — the leaf a derived `Debug` over a
     /// `*const T` field writes through.
@@ -3328,6 +3334,7 @@ fn shift_expr(expr: &mut TExpr) {
                     | TFmtPart::OptionDbg { expr, .. } | TFmtPart::VecDbg { expr, .. }
                     | TFmtPart::SliceDbg { expr, .. }
                     | TFmtPart::BTreeMapDbg { expr, .. }
+                    | TFmtPart::BTreeWalkDbg { expr, .. }
                     | TFmtPart::Call { expr, .. } | TFmtPart::Ptr(expr) => shift_expr(expr),
                     TFmtPart::Char { expr, .. } => shift_expr(expr),
                     TFmtPart::Spec { inner, .. } => match &mut **inner {
@@ -15311,6 +15318,38 @@ self.is_place(base)
         Ok(vec![TFmtPart::BTreeMapDbg { expr: Box::new(arg), key_ref, value_ref }])
     }
 
+    /// A `BTreeMap` walk's `{:?}` parts: the entries left between the two
+    /// cursors, in key order, each printed through the key's or the value's own
+    /// `Debug`. The columns the walk hands out are checked here, before
+    /// lowering, so a value with no `Debug` is rustc's E0277 at the format
+    /// rather than a MIR lowering with no arm.
+    fn btree_walk_debug_parts(&mut self, arg: TExpr, span: Span) -> Result<Vec<TFmtPart>, ()> {
+        let Some((walk, key, value)) = self.btree_walk_of(arg.ty) else { return Err(()) };
+        let columns: Vec<Ty> = match walk {
+            BTreeWalk::Keys | BTreeWalk::SetIter => vec![key],
+            BTreeWalk::Values | BTreeWalk::ValuesMut | BTreeWalk::IntoValues => vec![value],
+            _ => vec![key, value],
+        };
+        for subject in columns {
+            let Some(elem) = ElemTy::of(self.store, self.representative(subject)) else { return Err(()) };
+            self.debug_element(elem, arg.ty, span)?;
+        }
+        let Some(map_ty) = self.btree_table_of(walk, key, value, span) else { return Err(()) };
+        let entry_ref = |checker: &mut Self, ty: Ty| -> Ty {
+            match checker.representative(ty) {
+                Ty::Str | Ty::String => Ty::Str,
+                Ty::Adt(def) => Ty::Ref { def, mutable: false },
+                other => match ElemTy::of(checker.store, other) {
+                    Some(elem) => Ty::PrimRef { elem, mutable: false },
+                    None => Ty::Str,
+                },
+            }
+        };
+        let key_ref = entry_ref(self, key);
+        let value_ref = entry_ref(self, value);
+        Ok(vec![TFmtPart::BTreeWalkDbg { expr: Box::new(arg), walk, map_ty, key_ref, value_ref }])
+    }
+
     /// Whether MIR's element printer has a shape for this element, so a
     /// container's `{:?}` is answered here rather than reaching a lowering that
     /// has no arm for it — an internal error is the one failure a green build can
@@ -15914,6 +15953,11 @@ self.is_place(base)
             if debug && matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::BTreeMap, _))) =>
         {
             return self.btree_map_debug_parts(arg, span);
+        }
+        // `{:?}` on a `BTreeMap` walk: a list of the entries between its two
+        // cursors, each through the key's or the value's own `Debug`.
+        Ty::Adt(def) if debug && self.btree_walk_of(Ty::Adt(def)).is_some() => {
+            return self.btree_walk_debug_parts(arg, span);
         }
         Ty::Adt(def) => {
             let trait_def = match debug {
@@ -58227,6 +58271,12 @@ impl Finalize<'_> {
                             self.expr(expr, false);
                         }
                         TFmtPart::BTreeMapDbg { expr, key_ref, value_ref } => {
+                            *key_ref = self.resolve(*key_ref);
+                            *value_ref = self.resolve(*value_ref);
+                            self.expr(expr, false);
+                        }
+                        TFmtPart::BTreeWalkDbg { expr, map_ty, key_ref, value_ref, .. } => {
+                            *map_ty = self.resolve(*map_ty);
                             *key_ref = self.resolve(*key_ref);
                             *value_ref = self.resolve(*value_ref);
                             self.expr(expr, false);
