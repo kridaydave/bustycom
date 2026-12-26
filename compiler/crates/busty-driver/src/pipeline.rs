@@ -3350,6 +3350,7 @@ const CORE_SLICE: &str = r#"    pub mod slice {
         pub struct Iter<'a, T> {
             data: &'a [T],
             at: usize,
+            end: usize,
         }
 
         /// `core::slice::IterMut`: the name rustc gives a mutable slice walk. This
@@ -3364,12 +3365,21 @@ const CORE_SLICE: &str = r#"    pub mod slice {
         impl<'a, T> Iter<'a, T> {
             /// The rest of the slice: what `as_str` is to `Chars`.
             pub fn as_slice(&self) -> &'a [T] {
-                &self.data[self.at..]
+                &self.data[self.at..self.end]
             }
 
             /// How many elements are left.
             pub fn len(&self) -> usize {
-                self.data.len() - self.at
+                self.end - self.at
+            }
+
+            pub fn next_back(&mut self) -> Option<&'a T> {
+                if self.at >= self.end {
+                    return None;
+                }
+                self.end -= 1;
+                let item = &self.data[self.end];
+                Some(item)
             }
         }
 
@@ -3379,7 +3389,7 @@ const CORE_SLICE: &str = r#"    pub mod slice {
             type Item = &'a T;
 
             fn next(&mut self) -> Option<&'a T> {
-                if self.at >= self.data.len() {
+                if self.at >= self.end {
                     return None;
                 }
                 let item = &self.data[self.at];
