@@ -508,6 +508,7 @@ impl Tree {
                 let span = self.span(*node);
                 let form = match self.node(*node) {
                     Node::Let { name, mutable, name_span, init } => StmtForm::Let(Box::new(LetStmt {
+    is_const: false,
                         name: name.to_owned(),
                         name_span,
                         mutable,

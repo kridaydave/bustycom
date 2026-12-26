@@ -1873,6 +1873,7 @@ pub struct LetStmt {
     pub mutable: bool,
     pub ty: Option<TySrc>,
     pub init: Option<ExprTree>,
+    pub is_const: bool,
 }
 
 /// [`StmtForm::LetPat`]: a `let` whose binding is a pattern rather than one name.
@@ -8253,7 +8254,7 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
                 (None, Some((name, name_span, mutable)), ty) => {
                     StmtTree {
                         span,
-                        form: StmtForm::Let(Box::new(LetStmt { name, name_span, mutable, ty, init: None })),
+                        form: StmtForm::Let(Box::new(LetStmt { is_const: false, name, name_span, mutable, ty, init: None })),
                     }
                 }
                 // A pattern with no initializer has no place to store into, so it
@@ -8265,6 +8266,7 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
                 (Some(init), Some((name, name_span, mutable)), ty) if init.diverge.is_none() => StmtTree {
                     span,
                     form: StmtForm::Let(Box::new(LetStmt {
+    is_const: false,
                         name,
                         name_span,
                         mutable,
@@ -8300,6 +8302,7 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
         syn::Stmt::Item(syn::Item::Const(c)) if c.attrs.is_empty() => StmtTree {
             span,
             form: StmtForm::Let(Box::new(LetStmt {
+    is_const: true,
                 name: c.ident.to_string(),
                 name_span: lines.span_of(c.ident.span(), file),
                 mutable: false,
@@ -12217,6 +12220,7 @@ impl BuiltinExpansion {
                 StmtForm::Let(payload) => stmts.push(StmtTree {
                     span: stmt.span,
                     form: StmtForm::Let(Box::new(LetStmt {
+    is_const: payload.is_const,
                         name: payload.name.clone(),
                         name_span: payload.name_span,
                         mutable: payload.mutable,
@@ -14601,7 +14605,7 @@ fn bind_reference(name: &str, value: ExprTree, span: Span) -> StmtTree {
     let reference = ExprTree { span, kind: ExprKind::Ref { mutable: false, inner: Box::new(value) } };
     StmtTree {
         span,
-        form: StmtForm::Let(Box::new(LetStmt { name: name.to_owned(), name_span: span, mutable: false, ty: None, init: Some(reference) })),
+        form: StmtForm::Let(Box::new(LetStmt { is_const: false, name: name.to_owned(), name_span: span, mutable: false, ty: None, init: Some(reference) })),
     }
 }
 
@@ -16985,7 +16989,7 @@ pub(crate) fn indexed_compound_assign(base: ExprTree, index: ExprTree, op: BinOp
         kind: ExprKind::Block(Box::new(BodyTree {
             stmts: vec![StmtTree {
                 span,
-                form: StmtForm::Let(Box::new(LetStmt { name, name_span: span, mutable: false, ty: None, init: Some(index) })),
+                form: StmtForm::Let(Box::new(LetStmt { is_const: false, name, name_span: span, mutable: false, ty: None, init: Some(index) })),
             }],
             tail: Some(Box::new(assign)),
         })),

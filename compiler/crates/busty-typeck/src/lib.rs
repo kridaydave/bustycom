@@ -5610,6 +5610,9 @@ struct Checker<'a> {
     /// Each module-level constant this body reads, and the local that holds its
     /// value: a constant is a value with a place, so `TABLE[1]` indexes it.
     const_locals: Vec<(DefId, LocalId)>,
+    /// Locals declared by a block `const` item, which is a `let` here: borrowing
+    /// one is promoted like a module constant, or leaked when it cannot fold.
+    const_bindings: Vec<LocalId>,
     /// Constants this body borrowed, and the read-only storage each borrow names:
     /// one placement per constant per body, since a second borrow of the same
     /// constant is the same promotion.
@@ -6477,6 +6480,7 @@ impl<'a> Checker<'a> {
             expanding_consts: Vec::new(),
             expanding_assoc_consts: Vec::new(),
             const_locals: Vec::new(),
+            const_bindings: Vec::new(),
             promoted_consts: Vec::new(),
             statics: Vec::new(),
             preset: Vec::new(),
@@ -8490,7 +8494,7 @@ impl<'a> Checker<'a> {
         let uint = |n: i128| ExprTree { span, kind: ExprKind::Int { value: n.into(), suffix: Some(IntTy::Usize) } };
         let bind = |name: &str, mutable: bool, ty: Option<TySrc>, init: ExprTree| StmtTree {
             span,
-            form: StmtForm::Let(Box::new(LetStmt { name: name.to_owned(), name_span: span, mutable, ty, init: Some(init) })),
+            form: StmtForm::Let(Box::new(LetStmt { is_const: false, name: name.to_owned(), name_span: span, mutable, ty, init: Some(init) })),
         };
         // A receiver this build already holds as a byte slice — a place, or the
         // range a place was cut with — is bound bare. One held as a reference to an
@@ -11977,7 +11981,7 @@ self.is_place(base)
             // hoisted it before lowering); the statement binds nothing.
             StmtForm::Item(_) => Ok(TStmt::Item),
             StmtForm::Let(payload) => {
-                let LetStmt { name, name_span, mutable, ty, init, .. } = &**payload;
+                let LetStmt { name, name_span, mutable, ty, init, is_const } = &**payload;
 {
                 // A bare name is a binding until resolution says otherwise, and a
                 // name that resolves to a unit variant or a struct makes the whole
@@ -12205,6 +12209,9 @@ self.is_place(base)
                     assigned: true,
                     untyped: false,
                 });
+                if *is_const {
+                    self.const_bindings.push(local);
+                }
                 // A `let` that wrote no type holds its initialiser's, which is
                 // the `Vec` this build materialises a chain into where the
                 // initialiser *is* that chain — the chain's type under another
@@ -27902,6 +27909,7 @@ self.is_place(base)
                         let bind = |name: &str, init: ExprTree| StmtTree {
                             span,
                             form: StmtForm::Let(Box::new(LetStmt {
+    is_const: false,
                                 name: name.to_owned(),
                                 name_span: span,
                                 mutable: false,
@@ -28698,7 +28706,7 @@ self.is_place(base)
                 };
                 let bind = |name: &str, init: ExprTree| StmtTree {
                     span,
-                    form: StmtForm::Let(Box::new(LetStmt { name: name.to_owned(), name_span: span, mutable: false, ty: None, init: Some(init) })),
+                    form: StmtForm::Let(Box::new(LetStmt { is_const: false, name: name.to_owned(), name_span: span, mutable: false, ty: None, init: Some(init) })),
                 };
                 let tree = ExprTree {
                     span,
@@ -38016,6 +38024,7 @@ self.is_place(base)
                 stmts: vec![StmtTree {
                     span,
                     form: StmtForm::Let(Box::new(LetStmt {
+    is_const: false,
                         name: iter_name.to_owned(),
                         name_span: iter_span,
                         // The iterator is stepped to the next turn, so the binding
@@ -38106,7 +38115,7 @@ self.is_place(base)
         };
         let bind = |name: &str, at: Span, mutable: bool, init: ExprTree| StmtTree {
             span: at,
-            form: StmtForm::Let(Box::new(LetStmt { name: name.to_owned(), name_span: at, mutable, ty: None, init: Some(init) })),
+            form: StmtForm::Let(Box::new(LetStmt { is_const: false, name: name.to_owned(), name_span: at, mutable, ty: None, init: Some(init) })),
         };
         let mut stmts = Vec::new();
         match second {
@@ -38348,6 +38357,7 @@ self.is_place(base)
                     StmtTree {
                         span,
                         form: StmtForm::Let(Box::new(LetStmt {
+    is_const: false,
                             name: out.to_owned(),
                             name_span: span,
                             mutable: true,
@@ -39692,6 +39702,7 @@ self.is_place(base)
         let hoisted = StmtTree {
             span,
             form: StmtForm::Let(Box::new(LetStmt {
+    is_const: false,
                 name: name.to_owned(),
                 name_span: span,
                 mutable: true,
@@ -41092,6 +41103,7 @@ self.is_place(base)
             expanding_consts: Vec::new(),
             expanding_assoc_consts: Vec::new(),
             const_locals: Vec::new(),
+            const_bindings: Vec::new(),
             promoted_consts: Vec::new(),
             statics: Vec::new(),
             preset: Vec::new(),
@@ -49206,7 +49218,7 @@ self.is_place(base)
                         stmts: vec![
                             StmtTree {
                                 span,
-                                form: StmtForm::Let(Box::new(LetStmt { name: out.to_owned(), name_span: span, mutable: true, ty: None, init: Some(empty) })),
+                                form: StmtForm::Let(Box::new(LetStmt { is_const: false, name: out.to_owned(), name_span: span, mutable: true, ty: None, init: Some(empty) })),
                             },
                             StmtTree { span, form: StmtForm::Expr(walk) },
                         ],
@@ -49330,6 +49342,7 @@ self.is_place(base)
                             StmtTree {
                                 span,
                                 form: StmtForm::Let(Box::new(LetStmt {
+    is_const: false,
                                     name: out.to_owned(),
                                     name_span: span,
                                     mutable: true,
@@ -50873,6 +50886,7 @@ self.is_place(base)
                         stmts: vec![StmtTree {
                             span,
                             form: StmtForm::Let(Box::new(LetStmt {
+    is_const: false,
                                 name: held.to_owned(),
                                 name_span: span,
                                 mutable: false,
@@ -53756,6 +53770,21 @@ self.function_item_of(segments)
                 // `&C` for a `const` item: the borrow names the value's promoted
                 // storage, not the frame slot this build materialised for it.
                 let place = self.promoted_const_place(&place, ty, *mutable, span).unwrap_or(place);
+                // A block `const` is a local here: when its value is one the
+                // reader could not fold into read-only data, leak the value so the
+                // reference does not point into a frame that is gone.
+                if !*mutable && place.projections.is_empty() && self.const_bindings.contains(&place.local) {
+                    let ty = self.representative(ty);
+                    if let Ty::Adt(def) = ty {
+                        let value = TExpr { ty, span, kind: TExprKind::Local(place.local) };
+                        let boxed = TExpr { ty: self.store.intern_box(ty), span, kind: TExprKind::BoxNew(Box::new(value)) };
+                        let leaked = TExpr { ty: Ty::Ref { def, mutable: false }, span, kind: TExprKind::BoxRetype(Box::new(boxed)) };
+                        return Ok(match expected {
+                            Some(want) => self.coerce(span, want, leaked)?,
+                            None => leaked,
+                        });
+                    }
+                }
                 // A place whose written type is an open variable is borrowed as a
                 // reference *to that variable*, `GenVar` arm below included: reading
                 // the representative here gave the settled shape instead, so a
