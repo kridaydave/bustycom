@@ -3364,22 +3364,12 @@ const CORE_SLICE: &str = r#"    pub mod slice {
         impl<'a, T> Iter<'a, T> {
             /// The rest of the slice: what `as_str` is to `Chars`.
             pub fn as_slice(&self) -> &'a [T] {
-                self.data
+                &self.data[self.at..]
             }
 
             /// How many elements are left.
             pub fn len(&self) -> usize {
-                self.data.len()
-            }
-
-            pub fn next_back(&mut self) -> Option<&'a T> {
-                let len = self.data.len();
-                if len == 0 {
-                    return None;
-                }
-                let item = &self.data[len - 1];
-                self.data = &self.data[..len - 1];
-                Some(item)
+                self.data.len() - self.at
             }
         }
 
@@ -3389,12 +3379,11 @@ const CORE_SLICE: &str = r#"    pub mod slice {
             type Item = &'a T;
 
             fn next(&mut self) -> Option<&'a T> {
-                let len = self.data.len();
-                if len == 0 {
+                if self.at >= self.data.len() {
                     return None;
                 }
-                let item = &self.data[0];
-                self.data = &self.data[1..];
+                let item = &self.data[self.at];
+                self.at += 1;
                 Some(item)
             }
         }
