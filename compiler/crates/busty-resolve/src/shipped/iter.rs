@@ -123,6 +123,7 @@ pub fn adaptor_ty(store: &mut Store, res: &mut Resolution, kind: Adaptor, args: 
         Adaptor::Peekable | Adaptor::Filter => walk_item(store, res, source)?,
         Adaptor::Flatten => {
             let inner = walk_item(store, res, source)?;
+            let borrowed = inner.is_reference();
             let inner_ty = match inner {
                 ElemTy::Ref { def, .. } => Ty::Adt(def),
                 other => match other.pointee(store) {
@@ -131,8 +132,9 @@ pub fn adaptor_ty(store: &mut Store, res: &mut Resolution, kind: Adaptor, args: 
                 },
             };
             match inner_ty {
-                // An owned inner sequence hands its elements as values.
-                Ty::Vec { elem } => elem,
+                // An owned inner sequence hands its elements as values; a
+                // borrowed one — `&Vec<T>` from `slice::Iter<Vec<T>>` — hands `&T`.
+                Ty::Vec { elem } => if borrowed { reference_elem(store, elem, false)? } else { elem },
                 // A borrowed one hands them as addresses, exactly as
                 // `slice::Iter<T>` hands `&T`, so the flattened item is `&T`.
                 Ty::PrimRef { elem, mutable } | Ty::Slice { elem, mutable, raw: false } => {
