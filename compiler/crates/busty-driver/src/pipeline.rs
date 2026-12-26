@@ -4704,7 +4704,7 @@ fn to_string(&self) -> String;
 }
 impl<T: crate::core::fmt::Display + ?Sized> ToString for T {
 fn to_string(&self) -> String {
-crate::__busty_alloc_crate::fmt::format(format_args!("{}", self))
+super::fmt::format(format_args!("{}", self))
 }
 }
 /// The failure `String::from_utf8` answers with, declared in `core` so the type
@@ -14149,7 +14149,7 @@ fn hoist_nested_items(s: &mut Session, items: &mut Vec<ItemTree>) {
     fn mentions_item(slice: &str) -> bool {
         slice
             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .any(|word| matches!(word, "enum" | "struct" | "fn" | "static" | "const" | "impl" | "trait" | "mod" | "type" | "union" | "extern"))
+            .any(|word| matches!(word, "enum" | "struct" | "fn" | "static" | "impl" | "trait" | "mod" | "type" | "union" | "extern"))
     }
     /// One body's own items, re-read from its span when the front end stripped
     /// it. `None` when the body does not re-read here: the item pass reports it.

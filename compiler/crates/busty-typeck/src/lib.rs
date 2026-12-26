@@ -35945,8 +35945,8 @@ self.is_place(base)
         // stands: `words[0].to_string()` is rustc's `&words[0]`, and a read that
         // moves would be `E0507` on a program rustc compiles. The move spelling
         // (`let a = words[0];`) is the plain `check_expr` and still refuses.
-        let receiver_expr = self.check_receiver_borrowed(receiver, None)?;
-        let recv_ty = self.representative(receiver_expr.ty);
+        let mut receiver_expr = self.check_receiver_borrowed(receiver, None)?;
+        let mut recv_ty = self.representative(receiver_expr.ty);
         let base_ty = match recv_ty {
             Ty::Ref { def, .. } => Ty::Adt(def),
             Ty::AppRef { app, .. } => Ty::App(app),
@@ -35966,22 +35966,18 @@ self.is_place(base)
             // the text it borrows: `rr.to_string()` through `&&S` is `str`'s own
             // row, and the blanket `ToString` must not shadow it with a Display
             // bound the wrapper does not hold.
-            if self.res.deref_impl(peeled, false).is_some_and(|row| row.target == Ty::Str) {
-                if let Some((call, target)) = self.deref_call(receiver_expr.clone(), peeled, span, false) {
-                    if target == Ty::Str || self.representative(call.ty) == Ty::Str {
-                        let parts = self.fmt_parts(call, Ty::Str, FmtKind::Display, span)?;
-                        return Ok(Some(TExpr {
-                            ty: Ty::String,
-                            span,
-                            kind: TExprKind::Fmt {
-                                target: TFmtTarget::Sink { kind: 0, formatter: Ty::Adt(formatter), panic: false },
-                                parts,
-                            },
-                        }));
-                    }
-                }
+            let view = self
+                .res
+                .deref_impl(peeled, false)
+                .is_some_and(|row| row.target == Ty::Str)
+                .then(|| self.deref_call(receiver_expr.clone(), peeled, span, false))
+                .flatten();
+            let Some((call, target)) = view else { return Ok(None) };
+            if target != Ty::Str && self.representative(call.ty) != Ty::Str {
+                return Ok(None);
             }
-            return Ok(None);
+            receiver_expr = call;
+            recv_ty = Ty::Str;
         }
         let parts = self.fmt_parts(receiver_expr, recv_ty, FmtKind::Display, span)?;
         Ok(Some(TExpr {
@@ -41630,13 +41626,8 @@ self.is_place(base)
         // names. `method_item_value` refuses an instantiation still open, and
         // here this position closed it: `arg.map(ToString::to_string)` is the
         // address of the blanket impl's body at `Arg`.
-        let generic_impl = self
-            .res
-            .candidates(self_ty, name)
-            .into_iter()
-            .any(|method| method.trait_def == Some(trait_def) && !method.impl_params().is_empty() && self.res.method_visible(&method, self.module));
-        if generic_impl {
-            if let Some((method_def, inst)) = self.res.impl_method_args(self.store, self_ty, trait_def, name) {
+        if let Some((method_def, inst)) = self.res.impl_method_args(self.store, self_ty, trait_def, name) {
+            if !inst.is_empty() {
                 let mut callee = method_def;
                 let mut inst: Vec<Ty> = inst.iter().map(|arg| self.settled(*arg)).collect();
                 if !instantiate_item(self.store, self.res, self.diags, &mut callee, &mut inst, span) {
@@ -43636,24 +43627,6 @@ self.is_place(base)
         }
         let Some(def) = self.lookup_value(name) else { return };
         if !self.res.value_item(def).is_some_and(|item| item.is_static) {
-            return;
-        }
-        let scope = self.scopes.last().copied().unwrap_or(0);
-        self.preset_const(name, scope);
-    }
-
-    /// A `const` written inside a block is a place too when `&name` borrows it:
-    /// the borrow takes the value's promoted storage rather than a temporary.
-    /// Materialised before `is_place` is asked, so `&CONST` mints the const local
-    /// that `promoted_const_place` then places in read-only data.
-    fn materialise_block_const(&mut self, expr: &ExprTree) {
-        let ExprKind::Path(payload) = &expr.kind else { return };
-        let [name] = payload.segments.as_slice() else { return };
-        if !payload.type_args.is_empty() || self.lookup_local(name).is_some() {
-            return;
-        }
-        let Some(def) = self.lookup_value(name) else { return };
-        if self.res.value_item(def).is_none() {
             return;
         }
         let scope = self.scopes.last().copied().unwrap_or(0);
@@ -52995,7 +52968,6 @@ self.function_item_of(segments)
                 // open — the operand is made a local before anything asks whether
                 // it is one.
                 self.materialise_block_static(inner);
-                self.materialise_block_const(inner);
                 // `&v` where `v`'s own type is a literal still waiting for its
                 // fallback (`let v = 7; f(&v)`, and `(1..=3).contains(&2)`): the
                 // reference's expected type settles it here, which is the same

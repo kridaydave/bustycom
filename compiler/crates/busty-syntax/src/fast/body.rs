@@ -487,6 +487,9 @@ impl<'a> Parser<'a> {
         if self.at_kw("use") {
             return self.use_stmt(start);
         }
+        if self.at_kw("const") {
+            return self.const_stmt(start);
+        }
         // Every other nested item is delegated whole to the `syn` item mapper
         // over its own bytes: this parser has no item grammar (signatures,
         // generics and derives are the file front end's), and the mapper over

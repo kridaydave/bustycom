@@ -8293,6 +8293,20 @@ fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> Stm
             span,
             form: StmtForm::Use(use_tree(u, Attrs::default(), lines, file).leaves),
         },
+        // A `const` declared in a block is a name with one typed value, which is a
+        // `let` with an annotation: rustc folds it at compile time and this build
+        // reads it where it is written. The two differ only in when the value is
+        // computed, and a constant expression has nothing to compute twice.
+        syn::Stmt::Item(syn::Item::Const(c)) if c.attrs.is_empty() => StmtTree {
+            span,
+            form: StmtForm::Let(Box::new(LetStmt {
+                name: c.ident.to_string(),
+                name_span: lines.span_of(c.ident.span(), file),
+                mutable: false,
+                ty: Some(ty_src(&c.ty, cfg)),
+                init: Some(expr_tree(&c.expr, lines, file)),
+            })),
+        },
         // A `macro_rules!` written in a block is a definition like an item, and
         // carries its tokens as one; it is registered for the block's own walk.
         syn::Stmt::Item(item @ syn::Item::Macro(m)) if m.mac.path.is_ident("macro_rules") => {
