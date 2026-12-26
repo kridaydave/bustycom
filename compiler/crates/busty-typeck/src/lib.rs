@@ -23472,15 +23472,15 @@ self.is_place(base)
         // candidate ambiguous — while two names imported here are E0034.
         if applies.len() > 1 {
             if let Some(owner) = self.owner_trait {
-                if let Some(own) = applies.iter().find(|method| method.trait_def == Some(owner)).cloned() {
-                    let here_imports = &self.res.modules.modules[self.module as usize].types;
-                    let other = applies.iter().any(|method| match method.trait_def {
-                        Some(def) if def != owner => here_imports.iter().any(|name| name.def == def),
-                        _ => false,
-                    });
-                    if !other {
-                        applies = vec![own];
-                    }
+                let here_imports = &self.res.modules.modules[self.module as usize].types;
+                let same_trait = applies.iter().any(|method| method.trait_def == Some(owner));
+                let other_trait = applies.iter().any(|method| method.trait_def.is_some_and(|def| def != owner));
+                let other_in_scope = applies.iter().any(|method| match method.trait_def {
+                    Some(def) if def != owner => here_imports.iter().any(|name| name.def == def),
+                    _ => false,
+                });
+                if same_trait && other_trait && !other_in_scope {
+                    applies.retain(|method| method.trait_def == Some(owner));
                 }
             }
         }
