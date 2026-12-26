@@ -17431,7 +17431,7 @@ pub fn register(
             for (name, wanted) in &supertrait.bindings {
                 let answered = res
                     .assoc_binding_for(store, header.self_ty, supertrait.def, args, name)
-                    .or_else(|| header_binding(&header, supertrait.def, args, name));
+                    .or_else(|| header_binding(&res, &header, supertrait.def, args, name));
                 match answered {
                     Some(binding) if binding == *wanted => {}
                     Some(binding) => diags.error(
@@ -17542,7 +17542,7 @@ pub fn register(
                     }
                     let answered = res
                         .assoc_binding_for(store, *binding, bound.def, &args, assoc_name)
-                        .or_else(|| header_binding(&header, bound.def, &args, assoc_name));
+                        .or_else(|| header_binding(&res, &header, bound.def, &args, assoc_name));
                     match (answered, wanted) {
                         (Some(answer), Some(wanted)) if answer == wanted => {}
                         (Some(_), Some(wanted)) => diags.error(
@@ -26261,19 +26261,29 @@ fn owns_projection(store: &Store, res: &Resolution, subject: Ty, trait_def: DefI
 /// T` says `T: Add2<i64, Output = i64>` itself, so no impl row has to answer the
 /// supertrait's binding. A header bound at another instantiation
 /// (`T: Add2<u8, Output = u8>`) says nothing about this one.
-fn header_binding(header: &ImplHeader, trait_def: DefId, args: &[Ty], name: &str) -> Option<Ty> {
+fn header_binding(res: &Resolution, header: &ImplHeader, trait_def: DefId, args: &[Ty], name: &str) -> Option<Ty> {
     let Ty::Param(index) = header.self_ty else { return None };
     let mine = header.params().get(index as usize)?;
-    let wrote = mine
-        .applied
-        .iter()
-        .any(|(def, at)| *def == trait_def && at.len() == args.len() && at.iter().zip(args).all(|(mine, asked)| mine == asked));
-    if !wrote {
-        return None;
-    }
+    let wrote = |def: DefId| {
+        mine.applied
+            .iter()
+            .any(|(other, at)| *other == def && at.len() == args.len() && at.iter().zip(args).all(|(mine, asked)| mine == asked))
+    };
+    // A bound written on a subtrait carries its supertraits' bindings with it:
+    // `I: DoubleEndedIterator<Item = &'a T>` promises `I: Iterator<Item = &'a T>`
+    // too, because rustc's `DoubleEndedIterator: Iterator` inherits the binding.
+    // `syn`'s blanket `impl<'a, T, I> IterTrait<'a, T> for I` writes its two
+    // `Item` bindings on the subtraits and owes this trait's `Iterator` bound.
     mine.assoc
         .iter()
-        .find(|bound| bound.trait_def == trait_def && bound.name == name)
+        .find(|bound| {
+            bound.name == name
+                && if bound.trait_def == trait_def {
+                    args.is_empty() || wrote(trait_def)
+                } else {
+                    res.implies(bound.trait_def, trait_def)
+                }
+        })
         .map(|bound| bound.ty)
 }
 
