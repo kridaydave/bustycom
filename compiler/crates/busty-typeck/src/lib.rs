@@ -35803,6 +35803,63 @@ self.is_place(base)
         self.locals.get(place.local as usize).map(|decl| decl.name.clone()).unwrap_or_default()
     }
 
+    /// `b.as_ref()` through rustc's `impl<T: ?Sized> AsRef<T> for Box<T>`.
+    ///
+    /// The view is the pointee the box owns, borrowed rather than copied, and
+    /// the receiver may stand behind references: `&Box<T>` points at the box and
+    /// `&Box<dyn Trait>` at the object's two words. `Box<str>` is the text view
+    /// its `Deref<Target = str>` names, and `Box<[T]>` is the slice pair the box
+    /// holds inline.
+    fn box_as_ref_view(&mut self, receiver: &TExpr, recv_ty: Ty, want: Option<Ty>, span: Span) -> Option<TExpr> {
+        let mut steps = 0u32;
+        let mut base = self.representative(recv_ty);
+        while let Ty::RefTo { pointee, mutable: false } = base {
+            let inner = self.store.pointee_of(pointee)?;
+            base = self.representative(inner);
+            steps += 1;
+        }
+        let (object, inline) = match base {
+            Ty::Box(id) | Ty::BoxUnsized(id) => (self.store.pointee_of(id)?, false),
+            Ty::BoxStr => (Ty::Str, false),
+            Ty::BoxSlice { elem } => (Ty::Slice { elem, mutable: false, raw: false }, true),
+            Ty::Dyn { def, markers, owned: true, .. } => (Ty::Dyn { def, mutable: false, owned: false, markers }, false),
+            _ => return None,
+        };
+        // The box's own impl names the target when the position does not:
+        // `b.as_ref()` on a `Box<T>` is `AsRef<T>` and nothing else, so rustc
+        // settles it from the impl rather than from an expected type.
+        let want = match want {
+            Some(want) => want,
+            None => match self.representative(object) {
+                object @ Ty::Dyn { owned: false, .. } => object,
+                other => self.reference_to_value(other, false)?,
+            },
+        };
+        let want_ty = self.representative(want);
+        let target = match want_ty {
+            Ty::Ref { def, mutable: false } => Ty::Adt(def),
+            Ty::RefTo { pointee, mutable: false } => self.store.pointee_of(pointee)?,
+            Ty::AppRef { app, mutable: false } => Ty::App(app),
+            Ty::PrimRef { elem, mutable: false } => elem.ty(self.store),
+            other => other,
+        };
+        if self.representative(target) != self.representative(object) {
+            return None;
+        }
+        let mut place = self.receiver_place(receiver)?;
+        for _ in 0..steps {
+            place.projections.push(TProjection::Deref);
+        }
+        if matches!(base, Ty::BoxStr) {
+            return self.text_view(span, receiver.clone());
+        }
+        if inline {
+            return Some(TExpr { ty: want, span, kind: TExprKind::Read { place } });
+        }
+        place.projections.push(TProjection::Deref);
+        Some(TExpr { ty: want, span, kind: TExprKind::Borrow { place, mutable: false } })
+    }
+
     fn as_ref_call(
         &mut self,
         receiver: &ExprTree,
@@ -35857,7 +35914,14 @@ self.is_place(base)
                 },
             },
         };
-        let Some(want) = wanted else { return Ok(None) };
+        let Some(want) = wanted else {
+            // `Box<T>`'s own `AsRef<T>` settles the target when the position
+            // names none — a match arm or a call argument has no expected type.
+            if let Some(view) = self.box_as_ref_view(&receiver_expr, recv_ty, None, span) {
+                return Ok(Some(view));
+            }
+            return Ok(None);
+        };
         if recv_ty == want {
             return Ok(Some(receiver_expr));
         }
@@ -35873,6 +35937,11 @@ self.is_place(base)
             if def == want_def && (!want_mut || mutable) {
                 return Ok(Some(TExpr { ty: Ty::Dyn { def, mutable: want_mut, owned: false, markers }, ..receiver_expr }));
             }
+        }
+        // The rest of `impl<T: ?Sized> AsRef<T> for Box<T>`: the sized, text and
+        // slice pointees, and a box standing behind a reference.
+        if let Some(view) = self.box_as_ref_view(&receiver_expr, recv_ty, Some(want), span) {
+            return Ok(Some(view));
         }
         if recv_ty == Ty::String && want == Ty::Str {
             let view = self.check_method_call(receiver, "as_str", span, &[], &[], span, Some(Ty::Str))?;
