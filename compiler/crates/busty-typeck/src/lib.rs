@@ -35767,16 +35767,40 @@ self.is_place(base)
         // the reference to it, the inverse of `pointee_head`.
         let wanted = match expected.map(|ty| self.representative(ty)) {
             Some(want) => Some(want),
-            None => self
+            None => match self
                 .res
                 .builtin_trait_def("AsRef")
                 .and_then(|asref_def| self.bound_trait_args(recv_ty, asref_def))
                 .and_then(|args| args.first().copied())
-                .map(|arg| self.view_of(arg)),
+                .map(|arg| self.view_of(arg))
+            {
+                Some(want) => Some(want),
+                // `impl<T: ?Sized> AsRef<T> for Box<T>` is the one `AsRef` a boxed
+                // trait object answers, so the borrowed object is its target even at
+                // a position that names no type (`o.as_ref()` is the tail of a match
+                // arm, as in `clap_builder`'s `any_value_parser`).
+                None => match recv_ty {
+                    Ty::Dyn { def, markers, .. } => Some(Ty::Dyn { def, mutable: false, owned: false, markers }),
+                    _ => None,
+                },
+            },
         };
         let Some(want) = wanted else { return Ok(None) };
         if recv_ty == want {
             return Ok(Some(receiver_expr));
+        }
+        // `impl<T: ?Sized> AsRef<T> for Box<T>`: a boxed trait object views its
+        // own two words — data beside table — as the borrowed object. The value
+        // is not moved: the box still owns the block, and the view is the same
+        // pair retyped, exactly as `clap_builder`'s `o.as_ref()` asks.
+        if let (
+            Ty::Dyn { def, mutable, owned: true, markers },
+            Ty::Dyn { def: want_def, mutable: want_mut, owned: false, .. },
+        ) = (recv_ty, want)
+        {
+            if def == want_def && (!want_mut || mutable) {
+                return Ok(Some(TExpr { ty: Ty::Dyn { def, mutable: want_mut, owned: false, markers }, ..receiver_expr }));
+            }
         }
         if recv_ty == Ty::String && want == Ty::Str {
             let view = self.check_method_call(receiver, "as_str", span, &[], &[], span, Some(Ty::Str))?;
