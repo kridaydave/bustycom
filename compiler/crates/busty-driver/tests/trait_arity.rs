@@ -172,3 +172,52 @@ fn main() {
     );
     assert_eq!(stdout, "7\n9\n11\n");
 }
+
+/// A bound written above the trait it names is folded in pass 2 before that
+/// trait's parameter row exists, so the arity has to come from the declaration
+/// itself: `syn`'s `token.rs` writes `S: IntoSpans<Span>` and `span.rs`, later
+/// in the crate, declares `trait IntoSpans<S>`. The declaration is still held
+/// to its own arity — a bare `S: IntoSpans` above the trait is `E0107`.
+#[test]
+fn a_bound_above_the_trait_it_names_reads_the_arity_it_declared() {
+    let stdout = accept(
+        r#"
+mod token {
+    use crate::span::IntoSpans;
+    use crate::span::Span;
+
+    pub struct Group {
+        pub span: Span,
+    }
+
+    pub fn group<S: IntoSpans<Span>>(span: S) -> Group {
+        Group { span: span.into_spans() }
+    }
+}
+
+mod span {
+    #[derive(Clone, Copy)]
+    pub struct Span;
+
+    pub trait IntoSpans<S> {
+        fn into_spans(self) -> S;
+    }
+
+    impl IntoSpans<Span> for Span {
+        fn into_spans(self) -> Span {
+            self
+        }
+    }
+}
+
+fn main() {
+    let _ = token::group(span::Span);
+    println!("ok");
+}
+"#,
+        "bound-above-trait",
+    );
+    assert_eq!(stdout, "ok\n");
+    let stderr = refuse("mod token {\n    pub fn group<S: crate::span::IntoSpans>(_span: S) {}\n}\nmod span {\n    pub trait IntoSpans<S> {}\n}\nfn main() {}\n", "bound-above-trait-bare");
+    assert!(stderr.contains(&missing_generics("IntoSpans")), "{stderr}");
+}

@@ -3142,6 +3142,12 @@ pub mod isize {
 pub const MIN: isize = isize::MIN;
 pub const MAX: isize = isize::MAX;
 }
+/// `core::primitive`: the module rustc re-exports the primitive types in (`syn`'s
+/// `export.rs` writes `pub type bool = core::primitive::bool;`). Its members are
+/// answered by `busty-resolve`'s `primitive_module_type` before any walk looks for
+/// an item row there, so the module itself carries no declaration.
+pub mod primitive {
+}
 "#;
 
 /// `core::u8` … `core::f64`: the primitive modules rustc's `int_module!` and
@@ -3710,6 +3716,12 @@ pub struct Flatten<I> {
 /// a reference to an associated type, which is the machinery this build does not
 /// have. A materialised sequence needs no cache: `peek` is the sequence's `first`.
 pub struct Peekable<I> {
+}
+/// `core::iter::Filter`: rustc's `filter` adapter, a walk and the predicate it
+/// keeps items by. The value this build builds for the name is the sequence the
+/// chain produces; `syn` names the type as an associated type's value
+/// (`type Ret = iter::Filter<slice::Iter<'a, Attribute>, fn(&&Attribute) -> bool>`).
+pub struct Filter<I, P> {
 }
 "#;
 
@@ -4564,6 +4576,7 @@ pub use crate::std::result::Result;
 // option_same_type.rs` holds.
 pub mod option {
 pub use crate::std::option::Option;
+pub use crate::std::option::IntoIter;
 }
 "#;
 

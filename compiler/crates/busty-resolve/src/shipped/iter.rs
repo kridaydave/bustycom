@@ -77,6 +77,7 @@ pub enum Adaptor {
     Copied,
     Flatten,
     Peekable,
+    Filter,
 }
 
 /// Which adaptor type `def` is, when it is one of them. A def this build does not
@@ -88,6 +89,7 @@ pub fn adaptor(store: &Store, res: &Resolution, def: DefId) -> Option<Adaptor> {
         ("Copied", Adaptor::Copied),
         ("Flatten", Adaptor::Flatten),
         ("Peekable", Adaptor::Peekable),
+        ("Filter", Adaptor::Filter),
     ] {
         if item(store, res, &["core", "iter", name]) == Some(def) {
             return Some(kind);
@@ -118,7 +120,7 @@ pub fn adaptor_ty(store: &mut Store, res: &mut Resolution, kind: Adaptor, args: 
             ElemTy::of(store, ret)?
         }
         Adaptor::Cloned | Adaptor::Copied => walk_item(store, res, source)?.pointee(store)?,
-        Adaptor::Peekable => walk_item(store, res, source)?,
+        Adaptor::Peekable | Adaptor::Filter => walk_item(store, res, source)?,
         Adaptor::Flatten => {
             let inner = walk_item(store, res, source)?;
             let inner_ty = match inner {

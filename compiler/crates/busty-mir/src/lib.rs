@@ -587,6 +587,12 @@ pub enum Rvalue {
     BTreeEntryValue { entry: Operand, mutable: bool },
     /// `o.insert(v)`: `v` written into the occupied slot, and the old value.
     BTreeEntryInsert { entry: Operand, value: Operand },
+    /// `o.remove()`: the value taken out of the occupied slot, the entry
+    /// consumed and the slot released.
+    BTreeEntryRemove { entry: Operand },
+    /// `o.remove_entry()`: the key the table kept and the value from its slot,
+    /// both taken out with the entry consumed.
+    BTreeEntryRemoveEntry { entry: Operand },
     /// `m.iter()`'s running index: the `i`th entry in key order.
     BTreeNext { map: Operand, index: Local },
     /// `s.insert(v)`: 1 when the value was already in the table, which is the
@@ -793,6 +799,7 @@ pub fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::BTreeOrInsert { entry, value } => vec![entry, value],
         Rvalue::BTreeEntryPresent { entry } | Rvalue::BTreeEntryIntoMut { entry } | Rvalue::BTreeEntryValue { entry, .. } => vec![entry],
         Rvalue::BTreeEntryInsert { entry, value } => vec![entry, value],
+        Rvalue::BTreeEntryRemove { entry } | Rvalue::BTreeEntryRemoveEntry { entry } => vec![entry],
         Rvalue::BTreeNext { map, .. } => vec![map],
         Rvalue::ListStep { .. } | Rvalue::ListPop { .. } | Rvalue::ListClear { .. } => Vec::new(),
         Rvalue::CatchUnwind { callee, .. } => vec![callee],
@@ -1844,6 +1851,12 @@ impl Builder<'_> {
                     let held = self.fmt_argument(value, pending)?;
                     self.write_btree_map_debug(formatter, held, *key_ref, *value_ref)?;
                 }
+                // `{:?}` on a `BTreeMap` walk: the entries between its two
+                // cursors, as a plain `[a, b]` list.
+                TFmtPart::BTreeWalkDbg { expr: value, walk, map_ty, key_ref, value_ref } => {
+                    let held = self.fmt_argument(value, pending)?;
+                    self.write_btree_walk_debug(formatter, held, *walk, *map_ty, *key_ref, *value_ref)?;
+                }
                 // A tuple's `{:?}` in the alternate form: `(`, then one member per
                 // indented line and a comma after each, which for a one-element
                 // tuple is the comma the plain form writes too.
@@ -2672,6 +2685,81 @@ impl Builder<'_> {
         self.switch_to(close_bb);
         self.append_lit(formatter, "}");
         Ok(())
+    }
+
+    /// `{:?}` of a `BTreeMap` walk: rustc's `Debug` for the seven walks is a
+    /// list of what the walk would still hand out — a pair for the map's three
+    /// entry walks, the key or the value for the column walks. The walk's three
+    /// words are its block and the two cursors, so the range is `at..end`.
+    fn write_btree_walk_debug(
+        &mut self,
+        formatter: Operand,
+        held: Local,
+        walk: busty_typeck::BTreeWalk,
+        map_ty: Ty,
+        key_ref: Ty,
+        value_ref: Ty,
+    ) -> Result<(), ()> {
+        use busty_typeck::BTreeWalk;
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let block = self.temp(map_ty);
+        self.assign(block, Rvalue::Read(Place { local: held, projections: vec![Projection::Field(0)] }));
+        let block = Operand::Copy(block);
+        let at = self.temp(usize_ty);
+        self.assign(at, Rvalue::Read(Place { local: held, projections: vec![Projection::Field(1)] }));
+        let end = self.temp(usize_ty);
+        self.assign(end, Rvalue::Read(Place { local: held, projections: vec![Projection::Field(2)] }));
+        self.append_lit(formatter, "[");
+        let idx = self.temp(usize_ty);
+        self.assign(idx, Rvalue::Use(Operand::Copy(at)));
+        let head = self.new_block();
+        let body = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(head);
+        let more = self.temp(Ty::Bool);
+        self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(idx), Operand::Copy(end)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body, else_bb: done });
+        self.switch_to(body);
+        let sep = self.new_block();
+        let write = self.new_block();
+        let nonfirst = self.temp(Ty::Bool);
+        self.assign(nonfirst, Rvalue::Binary(BinOp::Gt, Operand::Copy(idx), Operand::Copy(at)));
+        self.terminate(Terminator::Switch { cond: Operand::Copy(nonfirst), then_bb: sep, else_bb: write });
+        self.switch_to(sep);
+        self.append_lit(formatter, ", ");
+        self.terminate(Terminator::Goto(write));
+        self.switch_to(write);
+        let index = Operand::Copy(idx);
+        match walk {
+            BTreeWalk::Keys | BTreeWalk::SetIter => {
+                self.write_btree_walk_column(formatter, &block, &index, Intrinsic::BTreeKeyAt, key_ref)?;
+            }
+            BTreeWalk::Values | BTreeWalk::ValuesMut | BTreeWalk::IntoValues => {
+                self.write_btree_walk_column(formatter, &block, &index, Intrinsic::BTreeValAt, value_ref)?;
+            }
+            _ => {
+                self.append_lit(formatter, "(");
+                self.write_btree_walk_column(formatter, &block, &index, Intrinsic::BTreeKeyAt, key_ref)?;
+                self.append_lit(formatter, ", ");
+                self.write_btree_walk_column(formatter, &block, &index, Intrinsic::BTreeValAt, value_ref)?;
+                self.append_lit(formatter, ")");
+            }
+        }
+        let next = self.temp(usize_ty);
+        self.assign(next, Rvalue::Binary(BinOp::Add, Operand::Copy(idx), Operand::Int(1, usize_ty)));
+        self.assign(idx, Rvalue::Use(Operand::Copy(next)));
+        self.terminate(Terminator::Goto(head));
+        self.switch_to(done);
+        self.append_lit(formatter, "]");
+        Ok(())
+    }
+
+    /// One column of a walk's entry at `index`, written through its own `Debug`.
+    fn write_btree_walk_column(&mut self, formatter: Operand, block: &Operand, index: &Operand, which: Intrinsic, ty: Ty) -> Result<(), ()> {
+        let item = self.temp(ty);
+        self.assign(item, Rvalue::Call { callee: Callee::Intrinsic(which), args: vec![block.clone(), index.clone()] });
+        self.write_debug_payload(formatter, Operand::Copy(item), ty)
     }
 
     /// One `key: value` of a map's `{:?}`, read at the entry's index.
@@ -6194,6 +6282,18 @@ impl Builder<'_> {
                 let value = self.lower_expr(value)?;
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::BTreeEntryInsert { entry, value });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::BTreeEntryRemove { entry } => {
+                let entry = self.lower_expr(entry)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::BTreeEntryRemove { entry });
+                Ok(Operand::Copy(dest))
+            }
+            TExprKind::BTreeEntryRemoveEntry { entry } => {
+                let entry = self.lower_expr(entry)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::BTreeEntryRemoveEntry { entry });
                 Ok(Operand::Copy(dest))
             }
             TExprKind::BTreeIter { map, map_ty, .. }
@@ -10677,6 +10777,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(entry));
                             read.extend(operand_local(value));
                         }
+                        Rvalue::BTreeEntryRemove { entry } | Rvalue::BTreeEntryRemoveEntry { entry } => read.extend(operand_local(entry)),
                         Rvalue::BTreeNext { map, index } => {
                             read.extend(operand_local(map));
                             read.push(*index);

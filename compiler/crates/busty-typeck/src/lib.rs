@@ -1156,6 +1156,14 @@ pub enum TExprKind {
     /// `v` written in its place. The entry is borrowed mutably, not consumed, so
     /// the probe key it still owns stays the entry's until that goes.
     BTreeEntryInsert { entry: Box<TExpr>, value: Box<TExpr> },
+    /// `o.remove()` on an `OccupiedEntry`: the value taken out of the table,
+    /// with the entry consumed — its probe key given back once and the slot
+    /// the table held released.
+    BTreeEntryRemove { entry: Box<TExpr> },
+    /// `o.remove_entry()` on an `OccupiedEntry`: the key the table kept and the
+    /// value from its slot, as a pair. The entry is consumed the same way
+    /// `remove` consumes it, and the pair leaves owning both buffers.
+    BTreeEntryRemoveEntry { entry: Box<TExpr> },
     /// `m.iter()`: a borrow of the map, which a `for` loop walks in key order.
     /// `next` is the running index local the loop owns.
     BTreeIter { map: TPlace, map_ty: Ty, index: LocalId },
@@ -1577,6 +1585,12 @@ pub enum TFmtPart {
     /// key and value through its own `Debug`. `key_ref` and `value_ref` are the
     /// shapes a borrowed walk reads an entry at.
     BTreeMapDbg { expr: Box<TExpr>, key_ref: Ty, value_ref: Ty },
+    /// `{:?}` on a `BTreeMap` walk: `[a, b]` over the entries between its two
+    /// cursors, each through its own `Debug` — rustc's `Debug` for the seven
+    /// walks. `walk` says what one entry prints: a pair for the map's three
+    /// entry walks, a key or a value for the column walks. `map_ty` is the
+    /// table the walk's block names.
+    BTreeWalkDbg { expr: Box<TExpr>, walk: BTreeWalk, map_ty: Ty, key_ref: Ty, value_ref: Ty },
     /// `{:?}` on a raw pointer: `0x` and the address in lowercase hex, which
     /// is rustc's `Ptr` debug shape — the leaf a derived `Debug` over a
     /// `*const T` field writes through.
@@ -3320,6 +3334,7 @@ fn shift_expr(expr: &mut TExpr) {
                     | TFmtPart::OptionDbg { expr, .. } | TFmtPart::VecDbg { expr, .. }
                     | TFmtPart::SliceDbg { expr, .. }
                     | TFmtPart::BTreeMapDbg { expr, .. }
+                    | TFmtPart::BTreeWalkDbg { expr, .. }
                     | TFmtPart::Call { expr, .. } | TFmtPart::Ptr(expr) => shift_expr(expr),
                     TFmtPart::Char { expr, .. } => shift_expr(expr),
                     TFmtPart::Spec { inner, .. } => match &mut **inner {
@@ -3749,6 +3764,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(entry);
             shift_expr(value);
         }
+        TExprKind::BTreeEntryRemove { entry } | TExprKind::BTreeEntryRemoveEntry { entry } => shift_expr(entry),
         TExprKind::BTreeIter { map, .. } => shift_place(map),
         TExprKind::BTreeSetInsert { set, elem, .. } | TExprKind::BTreeSetContains { set, elem, .. } | TExprKind::BTreeSetRemove { set, elem, .. } => {
             shift_place(set);
@@ -15302,6 +15318,38 @@ self.is_place(base)
         Ok(vec![TFmtPart::BTreeMapDbg { expr: Box::new(arg), key_ref, value_ref }])
     }
 
+    /// A `BTreeMap` walk's `{:?}` parts: the entries left between the two
+    /// cursors, in key order, each printed through the key's or the value's own
+    /// `Debug`. The columns the walk hands out are checked here, before
+    /// lowering, so a value with no `Debug` is rustc's E0277 at the format
+    /// rather than a MIR lowering with no arm.
+    fn btree_walk_debug_parts(&mut self, arg: TExpr, span: Span) -> Result<Vec<TFmtPart>, ()> {
+        let Some((walk, key, value)) = self.btree_walk_of(arg.ty) else { return Err(()) };
+        let columns: Vec<Ty> = match walk {
+            BTreeWalk::Keys | BTreeWalk::SetIter => vec![key],
+            BTreeWalk::Values | BTreeWalk::ValuesMut | BTreeWalk::IntoValues => vec![value],
+            _ => vec![key, value],
+        };
+        for subject in columns {
+            let Some(elem) = ElemTy::of(self.store, self.representative(subject)) else { return Err(()) };
+            self.debug_element(elem, arg.ty, span)?;
+        }
+        let Some(map_ty) = self.btree_table_of(walk, key, value, span) else { return Err(()) };
+        let entry_ref = |checker: &mut Self, ty: Ty| -> Ty {
+            match checker.representative(ty) {
+                Ty::Str | Ty::String => Ty::Str,
+                Ty::Adt(def) => Ty::Ref { def, mutable: false },
+                other => match ElemTy::of(checker.store, other) {
+                    Some(elem) => Ty::PrimRef { elem, mutable: false },
+                    None => Ty::Str,
+                },
+            }
+        };
+        let key_ref = entry_ref(self, key);
+        let value_ref = entry_ref(self, value);
+        Ok(vec![TFmtPart::BTreeWalkDbg { expr: Box::new(arg), walk, map_ty, key_ref, value_ref }])
+    }
+
     /// Whether MIR's element printer has a shape for this element, so a
     /// container's `{:?}` is answered here rather than reaching a lowering that
     /// has no arm for it — an internal error is the one failure a green build can
@@ -15905,6 +15953,11 @@ self.is_place(base)
             if debug && matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::BTreeMap, _))) =>
         {
             return self.btree_map_debug_parts(arg, span);
+        }
+        // `{:?}` on a `BTreeMap` walk: a list of the entries between its two
+        // cursors, each through the key's or the value's own `Debug`.
+        Ty::Adt(def) if debug && self.btree_walk_of(Ty::Adt(def)).is_some() => {
+            return self.btree_walk_debug_parts(arg, span);
         }
         Ty::Adt(def) => {
             let trait_def = match debug {
@@ -18180,6 +18233,15 @@ self.is_place(base)
                 // `TokenStream::new()` is `proc_macro2::TokenStream::new()`.
                 let def = match self.alias_denoted(def) {
                     Ty::Adt(inner) => inner,
+                    _ => def,
+                };
+                // `fmt::Result` is this build's nominal enum and rustc's is the
+                // generic `Result`: a constructor written through the generic
+                // path — `core::result::Result::Err(err)`, the return a `tri!`
+                // macro writes — in a position whose type is the nominal one
+                // builds the nominal enum's variant.
+                let def = match hint.map(|ty| self.representative(ty)) {
+                    Some(Ty::Adt(want)) if Some(want) == self.res.builtins.result && Some(def) == self.res.builtins.std_result => want,
                     _ => def,
                 };
                 if let Some(variant) = self.variant_of(def, item) {
@@ -29673,6 +29735,13 @@ self.is_place(base)
                 // done, like every other element this build materialises.
                 if let ("into_iter", 0) = (name, args.len()) {
                     self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
+                    // A position that names `option::IntoIter<T>` gets the
+                    // declared walk over the one option (`syn` writes it as the
+                    // `last` field of every punctuated iterator); anywhere else
+                    // the option stays the one-item vector it materialises into.
+                    if let Some(walk) = self.option_into_iter_value(&receiver_expr, expected, span)? {
+                        return Ok(walk);
+                    }
                     if let Some(Ty::Vec { elem: want }) = expected.map(|ty| self.representative(ty)) {
                         let _ = self.unify(elem.ty(self.store), want.ty(self.store));
                     }
@@ -35777,6 +35846,63 @@ self.is_place(base)
         self.locals.get(place.local as usize).map(|decl| decl.name.clone()).unwrap_or_default()
     }
 
+    /// `b.as_ref()` through rustc's `impl<T: ?Sized> AsRef<T> for Box<T>`.
+    ///
+    /// The view is the pointee the box owns, borrowed rather than copied, and
+    /// the receiver may stand behind references: `&Box<T>` points at the box and
+    /// `&Box<dyn Trait>` at the object's two words. `Box<str>` is the text view
+    /// its `Deref<Target = str>` names, and `Box<[T]>` is the slice pair the box
+    /// holds inline.
+    fn box_as_ref_view(&mut self, receiver: &TExpr, recv_ty: Ty, want: Option<Ty>, span: Span) -> Option<TExpr> {
+        let mut steps = 0u32;
+        let mut base = self.representative(recv_ty);
+        while let Ty::RefTo { pointee, mutable: false } = base {
+            let inner = self.store.pointee_of(pointee)?;
+            base = self.representative(inner);
+            steps += 1;
+        }
+        let (object, inline) = match base {
+            Ty::Box(id) | Ty::BoxUnsized(id) => (self.store.pointee_of(id)?, false),
+            Ty::BoxStr => (Ty::Str, false),
+            Ty::BoxSlice { elem } => (Ty::Slice { elem, mutable: false, raw: false }, true),
+            Ty::Dyn { def, markers, owned: true, .. } => (Ty::Dyn { def, mutable: false, owned: false, markers }, false),
+            _ => return None,
+        };
+        // The box's own impl names the target when the position does not:
+        // `b.as_ref()` on a `Box<T>` is `AsRef<T>` and nothing else, so rustc
+        // settles it from the impl rather than from an expected type.
+        let want = match want {
+            Some(want) => want,
+            None => match self.representative(object) {
+                object @ Ty::Dyn { owned: false, .. } => object,
+                other => self.reference_to_value(other, false)?,
+            },
+        };
+        let want_ty = self.representative(want);
+        let target = match want_ty {
+            Ty::Ref { def, mutable: false } => Ty::Adt(def),
+            Ty::RefTo { pointee, mutable: false } => self.store.pointee_of(pointee)?,
+            Ty::AppRef { app, mutable: false } => Ty::App(app),
+            Ty::PrimRef { elem, mutable: false } => elem.ty(self.store),
+            other => other,
+        };
+        if self.representative(target) != self.representative(object) {
+            return None;
+        }
+        let mut place = self.receiver_place(receiver)?;
+        for _ in 0..steps {
+            place.projections.push(TProjection::Deref);
+        }
+        if matches!(base, Ty::BoxStr) {
+            return self.text_view(span, receiver.clone());
+        }
+        if inline {
+            return Some(TExpr { ty: want, span, kind: TExprKind::Read { place } });
+        }
+        place.projections.push(TProjection::Deref);
+        Some(TExpr { ty: want, span, kind: TExprKind::Borrow { place, mutable: false } })
+    }
+
     fn as_ref_call(
         &mut self,
         receiver: &ExprTree,
@@ -35831,7 +35957,14 @@ self.is_place(base)
                 },
             },
         };
-        let Some(want) = wanted else { return Ok(None) };
+        let Some(want) = wanted else {
+            // `Box<T>`'s own `AsRef<T>` settles the target when the position
+            // names none — a match arm or a call argument has no expected type.
+            if let Some(view) = self.box_as_ref_view(&receiver_expr, recv_ty, None, span) {
+                return Ok(Some(view));
+            }
+            return Ok(None);
+        };
         if recv_ty == want {
             return Ok(Some(receiver_expr));
         }
@@ -35847,6 +35980,11 @@ self.is_place(base)
             if def == want_def && (!want_mut || mutable) {
                 return Ok(Some(TExpr { ty: Ty::Dyn { def, mutable: want_mut, owned: false, markers }, ..receiver_expr }));
             }
+        }
+        // The rest of `impl<T: ?Sized> AsRef<T> for Box<T>`: the sized, text and
+        // slice pointees, and a box standing behind a reference.
+        if let Some(view) = self.box_as_ref_view(&receiver_expr, recv_ty, Some(want), span) {
+            return Ok(Some(view));
         }
         if recv_ty == Ty::String && want == Ty::Str {
             let view = self.check_method_call(receiver, "as_str", span, &[], &[], span, Some(Ty::Str))?;
@@ -46288,8 +46426,19 @@ self.is_place(base)
                     }
                 } else if path.len() > 1 {
                     let qualifier = &path[..path.len() - 1];
-                    match self.try_type_path(qualifier, *path_span).map(|named| self.alias_head(named)) {
-                        Some(named) if named != def => {
+                    let named = self.try_type_path(qualifier, *path_span).map(|named| self.alias_head(named));
+                    // `fmt::Result` is this build's nominal enum, but rustc's is
+                    // `Result<(), fmt::Error>`: a pattern that spells the generic
+                    // `Result`'s path — `core::result::Result::Ok`, which is the
+                    // shape a `tri!` macro writes — matches a `fmt::Result` value
+                    // there, so it does here too. The variants it reads are the
+                    // nominal enum's own, `Ok(())` and `Err(Error)`.
+                    let generic_result = matches!(named, Some(named)
+                        if named != def
+                            && self.res.builtins.result == Some(def)
+                            && self.res.builtins.std_result == Some(named));
+                    match named {
+                        Some(named) if named != def && !generic_result => {
                             self.diags.error(
                                 Code::TYPE_MISMATCH,
                                 *path_span,
@@ -49512,13 +49661,35 @@ self.is_place(base)
             refusal(self.diags, span, &format!("a `btree_map::` walk of `{}` keys and `{}` values (this build has no item for that pair)", self.shown(key), self.shown(value)));
             return Err(());
         };
-        if !matches!(name, "next" | "next_back" | "len" | "size_hint") {
+        if !matches!(name, "next" | "next_back" | "len" | "size_hint" | "clone") {
             refusal(self.diags, span, &format!("a `btree_map::` walk method this build does not implement (`{name}`)"));
             return Err(());
         }
         if !args.is_empty() {
             self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
             return Err(());
+        }
+        if name == "clone" {
+            // `walker.clone()`: the walk's three words — the table's block and
+            // the two cursors — in a fresh value, so a walk can be handed on
+            // beside its original. The borrow is a value the caller owns, so the
+            // copy owns nothing and a second step of either walk is its own.
+            let Some((template, inst)) = self.res.shape_of(self.representative(receiver.ty)) else {
+                refusal(self.diags, span, "a `btree_map::` walk this build cannot name");
+                return Err(());
+            };
+            let Some(variant) = self.res.adt(template).and_then(|adt| adt.variants.first()).cloned() else {
+                refusal(self.diags, span, "a `btree_map::` walk this build cannot name");
+                return Err(());
+            };
+            let mut fields = Vec::with_capacity(variant.fields.len());
+            for (index, field) in variant.fields.iter().enumerate() {
+                let ty = self.res.subst_shape(&mut *self.store, field.ty, &inst);
+                let mut at = place.clone();
+                at.projections.push(TProjection::Field(index as u32));
+                fields.push(TExpr { ty, span, kind: TExprKind::Read { place: at } });
+            }
+            return Ok(TExpr { ty: self.res.app(template, inst.clone()), span, kind: TExprKind::Struct { def: template, inst, variant: None, fields } });
         }
         let usize_ty = Ty::Int(IntTy::Usize);
         let field = |index: u32| {
@@ -50496,6 +50667,12 @@ self.is_place(base)
             // replaced; the entry is `&mut self`, so its probe key is still the
             // entry's to release when it goes.
             ("OccupiedEntry", "insert") => self.check_btree_occupied_insert(receiver, value, args, span),
+            // `remove(self)` consumes the entry: the taken value leaves the
+            // table owning its buffer and the probe key is given back once.
+            ("OccupiedEntry", "remove") => self.check_btree_occupied_remove(receiver, value, args, span),
+            // `remove_entry(self)` is the same removal answering the key the
+            // table kept beside the value.
+            ("OccupiedEntry", "remove_entry") => self.check_btree_occupied_remove_entry(receiver, key, value, args, span),
             _ => {
                 refusal(self.diags, span, &format!("a `btree_map::{kind}` method this build does not implement (`{name}`)"));
                 Err(())
@@ -50573,6 +50750,34 @@ self.is_place(base)
         let inserted = self.check_expr(&args[0], Some(value))?;
         let inserted = self.coerce(span, value, inserted)?;
         Ok(TExpr { ty: value, span, kind: TExprKind::BTreeEntryInsert { entry: Box::new(receiver), value: Box::new(inserted) } })
+    }
+
+    /// `occupied.remove_entry()`: `remove`'s removal, answering the key the
+    /// table kept beside the value it held. `remove_entry(self)` consumes the
+    /// entry, so the probe key is given back once; the pair leaves owning both
+    /// buffers, so neither is released here.
+    fn check_btree_occupied_remove_entry(&mut self, receiver: TExpr, key: Ty, value: Ty, args: &[ExprTree], span: Span) -> Result<TExpr, ()> {
+        if !args.is_empty() {
+            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
+            return Err(());
+        }
+        let receiver = self.consume_entry_receiver(receiver, "remove_entry", span)?;
+        let pair = Ty::Tuple(self.store.intern_tuple(&[key, value]));
+        Ok(TExpr { ty: pair, span, kind: TExprKind::BTreeEntryRemoveEntry { entry: Box::new(receiver) } })
+    }
+
+    /// `occupied.remove()`: the value is taken out of the table and answered,
+    /// with the entry consumed. The binding is emptied exactly as `into_mut`
+    /// empties it — the probe key the entry still owns is given back once, the
+    /// key the table kept is released with its slot, and the taken value leaves
+    /// owning its buffer for the caller's binding to release.
+    fn check_btree_occupied_remove(&mut self, receiver: TExpr, value: Ty, args: &[ExprTree], span: Span) -> Result<TExpr, ()> {
+        if !args.is_empty() {
+            self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
+            return Err(());
+        }
+        let receiver = self.consume_entry_receiver(receiver, "remove", span)?;
+        Ok(TExpr { ty: value, span, kind: TExprKind::BTreeEntryRemove { entry: Box::new(receiver) } })
     }
 
     /// `entry.key()` on a vacant or occupied entry: a borrow of the probe key
@@ -57953,6 +58158,9 @@ impl Finalize<'_> {
                 self.expr(entry, false);
                 self.expr(value, false);
             }
+            TExprKind::BTreeEntryRemove { entry } | TExprKind::BTreeEntryRemoveEntry { entry } => {
+                self.expr(entry, false);
+            }
             TExprKind::BTreeIter { map_ty, .. } => *map_ty = self.settle_map_ty(*map_ty),
             TExprKind::BTreeSetInsert { elem, .. } | TExprKind::BTreeSetContains { elem, .. } | TExprKind::BTreeSetRemove { elem, .. } => {
                 self.expr(elem, false);
@@ -58246,6 +58454,12 @@ impl Finalize<'_> {
                             self.expr(expr, false);
                         }
                         TFmtPart::BTreeMapDbg { expr, key_ref, value_ref } => {
+                            *key_ref = self.resolve(*key_ref);
+                            *value_ref = self.resolve(*value_ref);
+                            self.expr(expr, false);
+                        }
+                        TFmtPart::BTreeWalkDbg { expr, map_ty, key_ref, value_ref, .. } => {
+                            *map_ty = self.resolve(*map_ty);
                             *key_ref = self.resolve(*key_ref);
                             *value_ref = self.resolve(*value_ref);
                             self.expr(expr, false);

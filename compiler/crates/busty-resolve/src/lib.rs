@@ -1824,6 +1824,19 @@ pub struct Reexport {
     pub target_path: Vec<String>,
 }
 
+/// The parameter list a generic item's declaration wrote, recorded when its item
+/// is read and before pass 2 folds a bound that names it.
+#[derive(Clone, Debug)]
+pub struct DeclaredGenerics {
+    /// The written parameters, in declaration order, with the name, the const
+    /// slot and the span the declaration gave each one. A trait's `Self` is not
+    /// in the list: it is the row's parameter 0, not one the declaration wrote.
+    pub slots: Vec<GenericParam>,
+    /// How many leading positions a use has to write: the positions before the
+    /// first that declares a default.
+    pub required: usize,
+}
+
 /// The crate's tables, empty. `Default` is here for the tests below and for any
 /// caller that has nothing to register yet: a row is added by the pass that reads
 /// it, so an empty bag is a state the type already had — it just had no name.
@@ -2107,6 +2120,16 @@ pub struct Resolution {
     /// Every def's generic parameters: a function's own, an ADT's, a trait's
     /// (`Self` first), or an impl's followed by a method's.
     pub generics: Table<Vec<GenericParam>>,
+    /// Every generic item's declared parameter list, recorded before pass 2
+    /// folds a bound that names it.
+    ///
+    /// A bound or a type written above the item it names is read before that
+    /// item's own parameter row exists — `syn`'s `token.rs` writes
+    /// `S: IntoSpans<Span>` against `trait IntoSpans<S>` in `span.rs`, and
+    /// `punctuated.rs` names `Pair<T, P>` 450 lines above `enum Pair` — so the
+    /// row cannot be the only record of the arity. The declaration's own list
+    /// answers until the row lands.
+    pub declared_generics: Table<DeclaredGenerics>,
     /// Every type alias's right-hand side, keyed by def: the type it names with
     /// its parameters held as `Ty::Param` slots. A use site substitutes its
     /// arguments into this template and interns the result.
@@ -6769,6 +6792,15 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         if let Some(output) = self.primitive_operator_output(self_ty, trait_def, name) {
             return Some(output);
         }
+        // The sequence a chain materialised is this build's `Iterator`, and its
+        // item is the element it holds: `syn` writes `type Ret: Iterator<Item =
+        // &'a Attribute>` over `type Ret = iter::Filter<slice::Iter<'a, Attribute>,
+        // …>`, and the type the name resolves to is that vector.
+        if name == "Item" && self.trait_of(trait_def).is_some_and(|decl| decl.name == "Iterator") {
+            if let Ty::Vec { elem } | Ty::ChainSeq { elem } = self_ty {
+                return Some(elem.ty(store));
+            }
+        }
         // The row that answers is the one whose subject *and* arguments match, so
         // a row that matches the trait but not the instantiation is passed over
         // rather than ending the search.
@@ -7021,6 +7053,17 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             if let Ty::Vec { elem } = ty {
                 return self.implements_args(store, elem.ty(store), trait_def, args, own, subst);
             }
+        }
+        // A chain's answer is the sequence it materialised in this build, so an
+        // obligation that names `Iterator` over that answer holds: `syn` writes
+        // `type Ret: Iterator<Item = &'a Attribute>` with `type Ret =
+        // iter::Filter<slice::Iter<'a, Attribute>, …>`, and the type the name
+        // resolves to is that vector.
+        if args.is_empty()
+            && matches!(ty, Ty::Vec { .. } | Ty::ChainSeq { .. })
+            && self.trait_of(trait_def).is_some_and(|decl| decl.name == "Iterator")
+        {
+            return true;
         }
         let ty = ty_matched(self, ty);
         // An object type implements its own trait and every supertrait it
@@ -7310,12 +7353,22 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     });
                     // rustc's `impl<T: ?Sized> AsRef<T> for Box<T>`: the boxed
                     // value views the pointee it owns. `clap_builder`'s
-                    // `Box<dyn AnyValueParser>::as_ref` is the shape that asks.
+                    // `Box<dyn AnyValueParser>::as_ref` is the shape that asks;
+                    // the inline pair of `Box<str>` and `Box<[T]>` is the same row.
                     let as_box = match ty {
                         Ty::Box(id) | Ty::BoxUnsized(id) => store.pointee_of(id) == Some(target),
-                        Ty::Dyn { def, owned: true, .. } => {
-                            matches!(target, Ty::Dyn { def: want, owned: false, .. } if want == def)
-                        }
+                        Ty::BoxStr => matches!(target, Ty::Str | Ty::StrPointee),
+                        Ty::BoxSlice { elem } => matches!(
+                            target,
+                            Ty::Slice { elem: asked, mutable: false, raw: false } | Ty::SlicePointee { elem: asked } if elem == asked
+                        ),
+                        Ty::Dyn { def, markers, owned: true, .. } => match target {
+                            Ty::Dyn { def: want, owned: false, markers: want_markers, .. } => {
+                                want == def && want_markers == markers
+                            }
+                            Ty::DynPointee { def: want, markers: want_markers } => want == def && want_markers == markers,
+                            _ => false,
+                        },
                         _ => false,
                     };
                     if as_bytes || as_slice || as_str || as_os_str || as_box {
@@ -10315,6 +10368,12 @@ impl Footprint for Resolution {
             + busty_span::vec_capacity_bytes(&self.consts)
             + busty_span::vec_capacity_bytes(&self.statics)
             + self.generics.capacity_bytes()
+            + self.declared_generics.capacity_bytes()
+            + self
+                .declared_generics
+                .iter()
+                .map(|(_, declared)| busty_span::vec_capacity_bytes(&declared.slots))
+                .sum::<u64>()
             + self.instances.capacity_bytes()
             + self.instantiated_from.capacity() as u64
                 * (std::mem::size_of::<(DefId, DefId)>() as u64 + 1)
@@ -14907,6 +14966,32 @@ pub fn builtin_type_path(res: &Resolution, store: &Store, from: ModuleId, segmen
 /// The builtin collection type a written *type* names, in any spelling: the
 /// absolute path ([`builtin_path_name`]) or one reached through a crate's module
 /// alias ([`builtin_type_path`]).
+/// The primitive a written path names when it reaches it through the shipped
+/// `core::primitive` (or `std::primitive`) module: `core::primitive::bool` is
+/// `bool`, and so on for the integer and float primitives, `char` and `str`.
+///
+/// rustc's module holds the primitives as re-exports; this build has no item row
+/// for a primitive, so the path is answered here before the walk would report the
+/// name missing in a module that really carries it.
+fn primitive_module_type(res: &Resolution, store: &Store, from: ModuleId, segments: &[String]) -> Option<Ty> {
+    if segments.len() < 2 {
+        return None;
+    }
+    let (start, consumed) = res.start(store, from, segments, false, Span::DUMMY).ok()?;
+    let (last, prefix) = segments[consumed.min(segments.len())..].split_last()?;
+    let module = res.walk_modules(store, start, prefix, from).ok()?;
+    let name = res.module_name(module);
+    if name != "core::primitive" && name != "std::primitive" {
+        return None;
+    }
+    match last.as_str() {
+        "bool" => Some(Ty::Bool),
+        "char" => Some(Ty::Char),
+        "str" => Some(Ty::Str),
+        other => IntTy::from_name(other).map(Ty::Int).or_else(|| FloatTy::from_name(other).map(Ty::Float)),
+    }
+}
+
 pub fn builtin_type_spelling(res: &Resolution, store: &Store, from: ModuleId, name: &str) -> Option<&'static str> {
     if let Some(bare) = builtin_path_name(name) {
         return Some(bare);
@@ -16201,6 +16286,7 @@ pub fn register(
         statics: Vec::new(),
         reported_attr_reasons: std::collections::BTreeSet::new(),
         generics: Table::new(),
+        declared_generics: Table::new(),
         aliases: Table::new(),
         instances: Instances::new(),
         instance_params: HashMap::new(),
@@ -16324,6 +16410,21 @@ pub fn register(
     {
         let segments = ["std", "option", "Option"].map(str::to_owned);
         res.builtins.option = res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY).ok();
+    }
+
+    // The parameter list each generic declaration wrote, before pass 2 folds any
+    // bound: a bound or a type naming an item declared below the one it is
+    // written in is read in this pass before that item's own row exists.
+    for (def, item, _module) in &pending {
+        let generics = match item {
+            PendingItem::Fn(f) => &f.generics,
+            PendingItem::Struct(s) | PendingItem::Union(s) => &s.generics,
+            PendingItem::Enum(e) => &e.generics,
+            PendingItem::Trait(t) => &t.generics,
+            PendingItem::TypeAlias(a) => &a.generics,
+            PendingItem::Const(_) => continue,
+        };
+        res.declared_generics.push(*def, declared_generics(generics));
     }
 
     // 2. Every generic item's parameters, so a field, a signature or an impl
@@ -18134,7 +18235,16 @@ fn push_resolved_bound(res: &Resolution, def: DefId, bounds: &mut Vec<DefId>, ma
 /// How many type parameters a trait declares, `Self` not counted: `trait Show`
 /// takes none and `trait Carrier<K>` takes one. `Self` is registered at position 0
 /// of every trait's parameter list, so the count is one less than the list's.
+///
+/// A trait whose parameter row has not been registered yet — a bound written
+/// above the declaration it names is folded before that declaration's turn in
+/// pass 2 — answers from the list the declaration wrote.
 fn trait_param_count(res: &Resolution, def: DefId) -> usize {
+    if res.generics.get(def).is_none() {
+        if let Some(declared) = res.declared_generics.get(def) {
+            return declared.slots.len();
+        }
+    }
     res.params(def).len().saturating_sub(1)
 }
 
@@ -18144,7 +18254,15 @@ fn trait_param_count(res: &Resolution, def: DefId) -> usize {
 /// `trait Foo<A, B = u8>` has to write `A` while `B` may be left out — so a rule
 /// that counted parameters would refuse `impl Add for S` and one that asked for a
 /// default in every omitted position would accept `T: Foo`.
+///
+/// The declaration recorded these when it was read, and that answer is taken
+/// before the row lands, as in [`trait_param_count`].
 fn trait_required(res: &Resolution, def: DefId) -> usize {
+    if res.generics.get(def).is_none() {
+        if let Some(declared) = res.declared_generics.get(def) {
+            return declared.required;
+        }
+    }
     let params = res.params(def);
     params
         .iter()
@@ -18358,6 +18476,40 @@ fn fill_trait_args(res: &mut Resolution, store: &mut Store, def: DefId, written:
         filled.push(res.subst_shape(store, default, &subst));
     }
     Some(filled)
+}
+
+/// The parameter list a declaration wrote, read before any bound in it is
+/// resolved: its names, const slots, spans and how many leading positions a use
+/// has to write. This is what an arity question is answered from while the
+/// resolved row does not exist yet.
+fn declared_generics(generics: &busty_syntax::GenericsTree) -> DeclaredGenerics {
+    let required = generics.params.iter().position(|param| param.default.is_some()).unwrap_or(generics.params.len());
+    DeclaredGenerics {
+        slots: generics
+            .params
+            .iter()
+            .map(|param| GenericParam {
+                name: param.name.clone(),
+                bounds: Vec::new(),
+                markers: Vec::new(),
+                call: None,
+                assoc: Vec::new(),
+                applied: Vec::new(),
+                higher_ranked: Vec::new(),
+                subject: Vec::new(),
+                is_const: param.is_const,
+                const_ty: param.const_ty.as_ref().and_then(|written| match written {
+                    busty_syntax::TySrc::Int(int) => Some(Ty::Int(*int)),
+                    busty_syntax::TySrc::Bool => Some(Ty::Bool),
+                    busty_syntax::TySrc::Char => Some(Ty::Char),
+                    _ => None,
+                }),
+                default: None,
+                span: param.span,
+            })
+            .collect(),
+        required,
+    }
 }
 
 fn generic_params(
@@ -19392,6 +19544,20 @@ fn assoc_type_of(
             return None;
         };
         let Some(declaring) = res.assoc_declaring(trait_def, name) else {
+            // `DerefMut` inherits `Target` from `Deref` in rustc, and the prelude's
+            // two traits name that one binding in their impl rows rather than in a
+            // declaration list, so `Self::Target` inside `impl DerefMut` is read
+            // from the type's own `impl Deref` row: `fn deref_mut(&mut self) ->
+            // &mut Self::Target` is how `syn`'s `NoDrop` writes it.
+            if name == "Target"
+                && res
+                    .trait_of(trait_def)
+                    .is_some_and(|decl| decl.prelude && matches!(decl.name.as_str(), "Deref" | "DerefMut"))
+            {
+                if let Some(row) = res.derefs.iter().find(|row| !row.mutable && res.head(row.self_ty) == res.head(self_ty)) {
+                    return Some(row.target);
+                }
+            }
             diags.error(
                 Code::ASSOC_TYPE_NOT_FOUND,
                 span,
@@ -20942,6 +21108,12 @@ fn ty_of(
             if segments.len() > 1 && builtin_type_path(res, store, module, segments) == Some("String") {
                 return Some(Ty::String);
             }
+            // `core::primitive::bool` and its siblings: the module rustc re-exports
+            // the primitives in, which `syn`'s `export.rs` names in type aliases
+            // (`pub type bool = core::primitive::bool;`).
+            if let Some(prim) = primitive_module_type(res, store, module, segments) {
+                return Some(prim);
+            }
             // A name the enclosing body declares answers first: `fn mk() -> P`
             // written beside `struct P` inside one function names that `P`, and no
             // other item's signature may.
@@ -21243,13 +21415,25 @@ fn ty_of(
                 refusal(diags, span, &format!("`{name}` applied to type arguments (it is not a struct, a union or an enum)"));
                 return None;
             }
-            let expected = res.params(def).len();
+            // The parameter row is the answer once the declaration has had its
+            // turn in pass 2; a type written above the declaration it names —
+            // `Pair<T, P>` in a bound above `enum Pair` — reads the list the
+            // declaration wrote instead.
+            let (expected, slots, defaulted) = match res.generics.get(def) {
+                Some(_) => {
+                    let row = res.params(def).to_vec();
+                    let defaulted = res.defaulted_slots(def);
+                    (row.len(), row, defaulted)
+                }
+                None => match res.declared_generics.get(def) {
+                    Some(declared) => (declared.slots.len(), declared.slots.clone(), declared.slots.len() - declared.required),
+                    None => (0, Vec::new(), 0),
+                },
+            };
             // A trailing parameter the declaration gives a default may be omitted:
             // `Set<u8>` names the `Set<u8, Mark>` the declaration's `S = Mark` does.
             // A position with no default is still `E0107`, so a type that declares
             // its parameters without one keeps refusing the short spelling.
-            let slots = res.params(def).to_vec();
-            let defaulted = res.defaulted_slots(def);
             if args.len() > expected || args.len() + defaulted < expected {
                 diags.error(
                     Code::GENERIC_ARGS,
