@@ -1824,6 +1824,19 @@ pub struct Reexport {
     pub target_path: Vec<String>,
 }
 
+/// The parameter list a generic item's declaration wrote, recorded when its item
+/// is read and before pass 2 folds a bound that names it.
+#[derive(Clone, Debug)]
+pub struct DeclaredGenerics {
+    /// The written parameters, in declaration order, with the name, the const
+    /// slot and the span the declaration gave each one. A trait's `Self` is not
+    /// in the list: it is the row's parameter 0, not one the declaration wrote.
+    pub slots: Vec<GenericParam>,
+    /// How many leading positions a use has to write: the positions before the
+    /// first that declares a default.
+    pub required: usize,
+}
+
 /// The crate's tables, empty. `Default` is here for the tests below and for any
 /// caller that has nothing to register yet: a row is added by the pass that reads
 /// it, so an empty bag is a state the type already had — it just had no name.
@@ -2107,15 +2120,16 @@ pub struct Resolution {
     /// Every def's generic parameters: a function's own, an ADT's, a trait's
     /// (`Self` first), or an impl's followed by a method's.
     pub generics: Table<Vec<GenericParam>>,
-    /// Each crate-declared trait's declared parameter count and how many of
-    /// them a use has to write: `(total, required)`.
+    /// Every generic item's declared parameter list, recorded before pass 2
+    /// folds a bound that names it.
     ///
-    /// A bound written above the trait it names is folded in pass 2 before that
-    /// trait's own parameter row exists — `syn`'s `token.rs` writes
-    /// `S: IntoSpans<Span>` and the `trait IntoSpans<S>` is declared in
-    /// `span.rs`, later in the crate — so the row cannot be the only record of
-    /// the arity. The count the declaration wrote answers until the row lands.
-    pub declared_trait_arities: Table<(usize, usize)>,
+    /// A bound or a type written above the item it names is read before that
+    /// item's own parameter row exists — `syn`'s `token.rs` writes
+    /// `S: IntoSpans<Span>` against `trait IntoSpans<S>` in `span.rs`, and
+    /// `punctuated.rs` names `Pair<T, P>` 450 lines above `enum Pair` — so the
+    /// row cannot be the only record of the arity. The declaration's own list
+    /// answers until the row lands.
+    pub declared_generics: Table<DeclaredGenerics>,
     /// Every type alias's right-hand side, keyed by def: the type it names with
     /// its parameters held as `Ty::Param` slots. A use site substitutes its
     /// arguments into this template and interns the result.
@@ -10324,7 +10338,12 @@ impl Footprint for Resolution {
             + busty_span::vec_capacity_bytes(&self.consts)
             + busty_span::vec_capacity_bytes(&self.statics)
             + self.generics.capacity_bytes()
-            + self.declared_trait_arities.capacity_bytes()
+            + self.declared_generics.capacity_bytes()
+            + self
+                .declared_generics
+                .iter()
+                .map(|(_, declared)| busty_span::vec_capacity_bytes(&declared.slots))
+                .sum::<u64>()
             + self.instances.capacity_bytes()
             + self.instantiated_from.capacity() as u64
                 * (std::mem::size_of::<(DefId, DefId)>() as u64 + 1)
@@ -10951,14 +10970,6 @@ fn register_items<'a>(
                             span: assoc.name_span,
                         })
                         .collect();
-                    // The arity the declaration wrote, recorded here because a
-                    // bound above this line in the crate is folded before the
-                    // trait's parameter row exists: `trait IntoSpans<S>` in
-                    // `span.rs` is named by `token.rs`, which comes first and
-                    // would otherwise read it as taking none.
-                    let total = t.generics.params.len();
-                    let required = t.generics.params.iter().position(|param| param.default.is_some()).unwrap_or(total);
-                    res.declared_trait_arities.push(def, (total, required));
                     res.traits.push(TraitDef {
                         def: def,
                         name: t.name.clone(),
@@ -16219,7 +16230,7 @@ pub fn register(
         statics: Vec::new(),
         reported_attr_reasons: std::collections::BTreeSet::new(),
         generics: Table::new(),
-        declared_trait_arities: Table::new(),
+        declared_generics: Table::new(),
         aliases: Table::new(),
         instances: Instances::new(),
         instance_params: HashMap::new(),
@@ -16343,6 +16354,21 @@ pub fn register(
     {
         let segments = ["std", "option", "Option"].map(str::to_owned);
         res.builtins.option = res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY).ok();
+    }
+
+    // The parameter list each generic declaration wrote, before pass 2 folds any
+    // bound: a bound or a type naming an item declared below the one it is
+    // written in is read in this pass before that item's own row exists.
+    for (def, item, _module) in &pending {
+        let generics = match item {
+            PendingItem::Fn(f) => &f.generics,
+            PendingItem::Struct(s) | PendingItem::Union(s) => &s.generics,
+            PendingItem::Enum(e) => &e.generics,
+            PendingItem::Trait(t) => &t.generics,
+            PendingItem::TypeAlias(a) => &a.generics,
+            PendingItem::Const(_) => continue,
+        };
+        res.declared_generics.push(*def, declared_generics(generics));
     }
 
     // 2. Every generic item's parameters, so a field, a signature or an impl
@@ -18156,11 +18182,11 @@ fn push_resolved_bound(res: &Resolution, def: DefId, bounds: &mut Vec<DefId>, ma
 ///
 /// A trait whose parameter row has not been registered yet — a bound written
 /// above the declaration it names is folded before that declaration's turn in
-/// pass 2 — answers from the arity recorded when the declaration was read.
+/// pass 2 — answers from the list the declaration wrote.
 fn trait_param_count(res: &Resolution, def: DefId) -> usize {
     if res.generics.get(def).is_none() {
-        if let Some((total, _)) = res.declared_trait_arities.get(def) {
-            return *total;
+        if let Some(declared) = res.declared_generics.get(def) {
+            return declared.slots.len();
         }
     }
     res.params(def).len().saturating_sub(1)
@@ -18177,8 +18203,8 @@ fn trait_param_count(res: &Resolution, def: DefId) -> usize {
 /// before the row lands, as in [`trait_param_count`].
 fn trait_required(res: &Resolution, def: DefId) -> usize {
     if res.generics.get(def).is_none() {
-        if let Some((_, required)) = res.declared_trait_arities.get(def) {
-            return *required;
+        if let Some(declared) = res.declared_generics.get(def) {
+            return declared.required;
         }
     }
     let params = res.params(def);
@@ -18394,6 +18420,40 @@ fn fill_trait_args(res: &mut Resolution, store: &mut Store, def: DefId, written:
         filled.push(res.subst_shape(store, default, &subst));
     }
     Some(filled)
+}
+
+/// The parameter list a declaration wrote, read before any bound in it is
+/// resolved: its names, const slots, spans and how many leading positions a use
+/// has to write. This is what an arity question is answered from while the
+/// resolved row does not exist yet.
+fn declared_generics(generics: &busty_syntax::GenericsTree) -> DeclaredGenerics {
+    let required = generics.params.iter().position(|param| param.default.is_some()).unwrap_or(generics.params.len());
+    DeclaredGenerics {
+        slots: generics
+            .params
+            .iter()
+            .map(|param| GenericParam {
+                name: param.name.clone(),
+                bounds: Vec::new(),
+                markers: Vec::new(),
+                call: None,
+                assoc: Vec::new(),
+                applied: Vec::new(),
+                higher_ranked: Vec::new(),
+                subject: Vec::new(),
+                is_const: param.is_const,
+                const_ty: param.const_ty.as_ref().and_then(|written| match written {
+                    busty_syntax::TySrc::Int(int) => Some(Ty::Int(*int)),
+                    busty_syntax::TySrc::Bool => Some(Ty::Bool),
+                    busty_syntax::TySrc::Char => Some(Ty::Char),
+                    _ => None,
+                }),
+                default: None,
+                span: param.span,
+            })
+            .collect(),
+        required,
+    }
 }
 
 fn generic_params(
@@ -21279,13 +21339,25 @@ fn ty_of(
                 refusal(diags, span, &format!("`{name}` applied to type arguments (it is not a struct, a union or an enum)"));
                 return None;
             }
-            let expected = res.params(def).len();
+            // The parameter row is the answer once the declaration has had its
+            // turn in pass 2; a type written above the declaration it names —
+            // `Pair<T, P>` in a bound above `enum Pair` — reads the list the
+            // declaration wrote instead.
+            let (expected, slots, defaulted) = match res.generics.get(def) {
+                Some(_) => {
+                    let row = res.params(def).to_vec();
+                    let defaulted = res.defaulted_slots(def);
+                    (row.len(), row, defaulted)
+                }
+                None => match res.declared_generics.get(def) {
+                    Some(declared) => (declared.slots.len(), declared.slots.clone(), declared.slots.len() - declared.required),
+                    None => (0, Vec::new(), 0),
+                },
+            };
             // A trailing parameter the declaration gives a default may be omitted:
             // `Set<u8>` names the `Set<u8, Mark>` the declaration's `S = Mark` does.
             // A position with no default is still `E0107`, so a type that declares
             // its parameters without one keeps refusing the short spelling.
-            let slots = res.params(def).to_vec();
-            let defaulted = res.defaulted_slots(def);
             if args.len() > expected || args.len() + defaulted < expected {
                 diags.error(
                     Code::GENERIC_ARGS,
