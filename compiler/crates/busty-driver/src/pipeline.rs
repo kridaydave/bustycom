@@ -3383,6 +3383,19 @@ const CORE_SLICE: &str = r#"    pub mod slice {
             }
         }
 
+impl<'a, T> Clone for Iter<'a, T> {
+            fn clone(&self) -> Iter<'a, T> {
+                Iter { data: self.data, at: self.at, end: self.end }
+            }
+        }
+        impl<'a, T: core::fmt::Debug> core::fmt::Debug for Iter<'a, T> {
+            fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+                f.write_str("Iter(");
+                f.debug_list().entries(self.as_slice()).finish();
+                f.write_str(")")
+            }
+        }
+
         /// The walk a `for` loop drives: each turn is one `next`, and the item is
         /// the element where it sits rather than a copy.
         impl<'a, T> core::iter::Iterator for Iter<'a, T> {

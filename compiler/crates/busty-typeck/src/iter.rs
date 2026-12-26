@@ -3075,8 +3075,9 @@ match name.as_str() {
                     if let Some(bound) = chain.bound.clone() {
                         let elem = chain.elem();
                         self.check_place_can_write(&bound, span, false)?;
+                        let ty = self.option_of_element(elem);
                         return Ok(TExpr {
-                            ty: Ty::Option { elem },
+                            ty,
                             span,
                             kind: TExprKind::Block(self.take_first(bound, elem, span)),
                         });
