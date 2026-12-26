@@ -18235,6 +18235,15 @@ self.is_place(base)
                     Ty::Adt(inner) => inner,
                     _ => def,
                 };
+                // `fmt::Result` is this build's nominal enum and rustc's is the
+                // generic `Result`: a constructor written through the generic
+                // path — `core::result::Result::Err(err)`, the return a `tri!`
+                // macro writes — in a position whose type is the nominal one
+                // builds the nominal enum's variant.
+                let def = match hint.map(|ty| self.representative(ty)) {
+                    Some(Ty::Adt(want)) if Some(want) == self.res.builtins.result && Some(def) == self.res.builtins.std_result => want,
+                    _ => def,
+                };
                 if let Some(variant) = self.variant_of(def, item) {
                     // A written list on the enum's path is the enum's own:
                     // `E::<u8>::V(1)` is `<E<u8>>::V`, a program rustc accepts and
@@ -46270,8 +46279,19 @@ self.is_place(base)
                     }
                 } else if path.len() > 1 {
                     let qualifier = &path[..path.len() - 1];
-                    match self.try_type_path(qualifier, *path_span).map(|named| self.alias_head(named)) {
-                        Some(named) if named != def => {
+                    let named = self.try_type_path(qualifier, *path_span).map(|named| self.alias_head(named));
+                    // `fmt::Result` is this build's nominal enum, but rustc's is
+                    // `Result<(), fmt::Error>`: a pattern that spells the generic
+                    // `Result`'s path — `core::result::Result::Ok`, which is the
+                    // shape a `tri!` macro writes — matches a `fmt::Result` value
+                    // there, so it does here too. The variants it reads are the
+                    // nominal enum's own, `Ok(())` and `Err(Error)`.
+                    let generic_result = matches!(named, Some(named)
+                        if named != def
+                            && self.res.builtins.result == Some(def)
+                            && self.res.builtins.std_result == Some(named));
+                    match named {
+                        Some(named) if named != def && !generic_result => {
                             self.diags.error(
                                 Code::TYPE_MISMATCH,
                                 *path_span,
