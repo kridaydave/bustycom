@@ -23466,17 +23466,27 @@ self.is_place(base)
                 }
             }
         }
-        // An inherent method wins over a trait method of the same name; inside an
-        // impl of a trait, that trait's method wins over another trait's.
-        let chosen = applies
-            .iter()
-            .find(|method| method.trait_def.is_none())
-            .or_else(|| {
-                applies
-                    .iter()
-                    .find(|method| method.trait_def.is_some() && method.trait_def == self.owner_trait && applies.len() > 1)
-            });
-        let chosen = match chosen {
+        // Inside an impl of a trait, that trait is in scope for its own body. Other
+        // traits are in scope only by a name in this module: a parent module's
+        // `use` is not inherited into the child, so it must not make a second
+        // candidate ambiguous — while two names imported here are E0034.
+        if applies.len() > 1 {
+            if let Some(owner) = self.owner_trait {
+                if let Some(own) = applies.iter().find(|method| method.trait_def == Some(owner)).cloned() {
+                    let here_imports = &self.res.modules.modules[self.module as usize].types;
+                    let other = applies.iter().any(|method| match method.trait_def {
+                        Some(def) if def != owner => here_imports.iter().any(|name| name.def == def),
+                        _ => false,
+                    });
+                    if !other {
+                        applies = vec![own];
+                    }
+                }
+            }
+        }
+        // An inherent method wins over a trait method of the same name. Two trait
+        // methods of different traits on one type are rustc's E0034, not a choice.
+        let chosen = match applies.iter().find(|method| method.trait_def.is_none()) {
             Some(method) => method.clone(),
             None => match applies.len() {
                 0 => return Lookup::Missing,
