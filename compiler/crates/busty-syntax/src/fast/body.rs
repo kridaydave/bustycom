@@ -490,12 +490,6 @@ impl<'a> Parser<'a> {
         if self.at_kw("const") {
             return self.const_stmt(start);
         }
-        // A `macro_rules!` definition written in a block keeps the refusal it
-        // had: hoisting it to the module would widen a textual reach.
-        if self.at_kw("macro_rules") {
-            self.skip_item();
-            return Ok(StmtTree { span: self.span_from(start), form: StmtForm::Unsupported("a nested item".to_owned()) });
-        }
         // Every other nested item is delegated whole to the `syn` item mapper
         // over its own bytes: this parser has no item grammar (signatures,
         // generics and derives are the file front end's), and the mapper over

@@ -3362,6 +3362,12 @@ pub fn clone(&self) -> OsString {
 OsString { s: String::from(self.s.as_str()) }
 }
 }
+impl Clone for Box<OsStr> {
+pub fn clone(&self) -> Box<OsStr> {
+let text: &OsStr = self;
+OsString::from(text).into_boxed_os_str()
+}
+}
 impl PartialEq for OsStr {
 pub fn eq(&self, other: &OsStr) -> bool {
 eq(self.__busty_text(), other.__busty_text())
@@ -3960,6 +3966,12 @@ pub fn from(value: OsString) -> PathBuf {
 impl Clone for PathBuf {
 pub fn clone(&self) -> PathBuf {
 PathBuf { s: String::from(self.s.as_str()) }
+}
+}
+impl Clone for Box<Path> {
+pub fn clone(&self) -> Box<Path> {
+let path: &Path = self;
+PathBuf::from(path.__busty_text()).into_boxed_path()
 }
 }
 /// The path `a` with `b` appended, as `PathBuf::push` appends it: `b`
