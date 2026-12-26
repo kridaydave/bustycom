@@ -4140,6 +4140,7 @@ impl LlvmBackend {
                         // two. A tagged option's payload address is a field's, which
                         // is one word whatever the payload is.
                         if busty_store::elem_niche(elem, item.layouts).is_some()
+                            && !matches!(elem, busty_store::ElemTy::Dyn { owned: true, .. })
                             && elem.inline().is_some_and(|pointee| irwrite::ty_is_pair(item, pointee))
                         {
                             return Err(format!(
