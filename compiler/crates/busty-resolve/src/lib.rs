@@ -2107,6 +2107,15 @@ pub struct Resolution {
     /// Every def's generic parameters: a function's own, an ADT's, a trait's
     /// (`Self` first), or an impl's followed by a method's.
     pub generics: Table<Vec<GenericParam>>,
+    /// Each crate-declared trait's declared parameter count and how many of
+    /// them a use has to write: `(total, required)`.
+    ///
+    /// A bound written above the trait it names is folded in pass 2 before that
+    /// trait's own parameter row exists — `syn`'s `token.rs` writes
+    /// `S: IntoSpans<Span>` and the `trait IntoSpans<S>` is declared in
+    /// `span.rs`, later in the crate — so the row cannot be the only record of
+    /// the arity. The count the declaration wrote answers until the row lands.
+    pub declared_trait_arities: Table<(usize, usize)>,
     /// Every type alias's right-hand side, keyed by def: the type it names with
     /// its parameters held as `Ty::Param` slots. A use site substitutes its
     /// arguments into this template and interns the result.
@@ -10315,6 +10324,7 @@ impl Footprint for Resolution {
             + busty_span::vec_capacity_bytes(&self.consts)
             + busty_span::vec_capacity_bytes(&self.statics)
             + self.generics.capacity_bytes()
+            + self.declared_trait_arities.capacity_bytes()
             + self.instances.capacity_bytes()
             + self.instantiated_from.capacity() as u64
                 * (std::mem::size_of::<(DefId, DefId)>() as u64 + 1)
@@ -10941,6 +10951,14 @@ fn register_items<'a>(
                             span: assoc.name_span,
                         })
                         .collect();
+                    // The arity the declaration wrote, recorded here because a
+                    // bound above this line in the crate is folded before the
+                    // trait's parameter row exists: `trait IntoSpans<S>` in
+                    // `span.rs` is named by `token.rs`, which comes first and
+                    // would otherwise read it as taking none.
+                    let total = t.generics.params.len();
+                    let required = t.generics.params.iter().position(|param| param.default.is_some()).unwrap_or(total);
+                    res.declared_trait_arities.push(def, (total, required));
                     res.traits.push(TraitDef {
                         def: def,
                         name: t.name.clone(),
@@ -16201,6 +16219,7 @@ pub fn register(
         statics: Vec::new(),
         reported_attr_reasons: std::collections::BTreeSet::new(),
         generics: Table::new(),
+        declared_trait_arities: Table::new(),
         aliases: Table::new(),
         instances: Instances::new(),
         instance_params: HashMap::new(),
@@ -18134,7 +18153,16 @@ fn push_resolved_bound(res: &Resolution, def: DefId, bounds: &mut Vec<DefId>, ma
 /// How many type parameters a trait declares, `Self` not counted: `trait Show`
 /// takes none and `trait Carrier<K>` takes one. `Self` is registered at position 0
 /// of every trait's parameter list, so the count is one less than the list's.
+///
+/// A trait whose parameter row has not been registered yet — a bound written
+/// above the declaration it names is folded before that declaration's turn in
+/// pass 2 — answers from the arity recorded when the declaration was read.
 fn trait_param_count(res: &Resolution, def: DefId) -> usize {
+    if res.generics.get(def).is_none() {
+        if let Some((total, _)) = res.declared_trait_arities.get(def) {
+            return *total;
+        }
+    }
     res.params(def).len().saturating_sub(1)
 }
 
@@ -18144,7 +18172,15 @@ fn trait_param_count(res: &Resolution, def: DefId) -> usize {
 /// `trait Foo<A, B = u8>` has to write `A` while `B` may be left out — so a rule
 /// that counted parameters would refuse `impl Add for S` and one that asked for a
 /// default in every omitted position would accept `T: Foo`.
+///
+/// The declaration recorded these when it was read, and that answer is taken
+/// before the row lands, as in [`trait_param_count`].
 fn trait_required(res: &Resolution, def: DefId) -> usize {
+    if res.generics.get(def).is_none() {
+        if let Some((_, required)) = res.declared_trait_arities.get(def) {
+            return *required;
+        }
+    }
     let params = res.params(def);
     params
         .iter()
