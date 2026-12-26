@@ -14966,6 +14966,32 @@ pub fn builtin_type_path(res: &Resolution, store: &Store, from: ModuleId, segmen
 /// The builtin collection type a written *type* names, in any spelling: the
 /// absolute path ([`builtin_path_name`]) or one reached through a crate's module
 /// alias ([`builtin_type_path`]).
+/// The primitive a written path names when it reaches it through the shipped
+/// `core::primitive` (or `std::primitive`) module: `core::primitive::bool` is
+/// `bool`, and so on for the integer and float primitives, `char` and `str`.
+///
+/// rustc's module holds the primitives as re-exports; this build has no item row
+/// for a primitive, so the path is answered here before the walk would report the
+/// name missing in a module that really carries it.
+fn primitive_module_type(res: &Resolution, store: &Store, from: ModuleId, segments: &[String]) -> Option<Ty> {
+    if segments.len() < 2 {
+        return None;
+    }
+    let (start, consumed) = res.start(store, from, segments, false, Span::DUMMY).ok()?;
+    let (last, prefix) = segments[consumed.min(segments.len())..].split_last()?;
+    let module = res.walk_modules(store, start, prefix, from).ok()?;
+    let name = res.module_name(module);
+    if name != "core::primitive" && name != "std::primitive" {
+        return None;
+    }
+    match last.as_str() {
+        "bool" => Some(Ty::Bool),
+        "char" => Some(Ty::Char),
+        "str" => Some(Ty::Str),
+        other => IntTy::from_name(other).map(Ty::Int).or_else(|| FloatTy::from_name(other).map(Ty::Float)),
+    }
+}
+
 pub fn builtin_type_spelling(res: &Resolution, store: &Store, from: ModuleId, name: &str) -> Option<&'static str> {
     if let Some(bare) = builtin_path_name(name) {
         return Some(bare);
@@ -19518,6 +19544,20 @@ fn assoc_type_of(
             return None;
         };
         let Some(declaring) = res.assoc_declaring(trait_def, name) else {
+            // `DerefMut` inherits `Target` from `Deref` in rustc, and the prelude's
+            // two traits name that one binding in their impl rows rather than in a
+            // declaration list, so `Self::Target` inside `impl DerefMut` is read
+            // from the type's own `impl Deref` row: `fn deref_mut(&mut self) ->
+            // &mut Self::Target` is how `syn`'s `NoDrop` writes it.
+            if name == "Target"
+                && res
+                    .trait_of(trait_def)
+                    .is_some_and(|decl| decl.prelude && matches!(decl.name.as_str(), "Deref" | "DerefMut"))
+            {
+                if let Some(row) = res.derefs.iter().find(|row| !row.mutable && res.head(row.self_ty) == res.head(self_ty)) {
+                    return Some(row.target);
+                }
+            }
             diags.error(
                 Code::ASSOC_TYPE_NOT_FOUND,
                 span,
@@ -21067,6 +21107,12 @@ fn ty_of(
             // reader, which is serde_json's `impl Sealed for alloc::string::String`.
             if segments.len() > 1 && builtin_type_path(res, store, module, segments) == Some("String") {
                 return Some(Ty::String);
+            }
+            // `core::primitive::bool` and its siblings: the module rustc re-exports
+            // the primitives in, which `syn`'s `export.rs` names in type aliases
+            // (`pub type bool = core::primitive::bool;`).
+            if let Some(prim) = primitive_module_type(res, store, module, segments) {
+                return Some(prim);
             }
             // A name the enclosing body declares answers first: `fn mk() -> P`
             // written beside `struct P` inside one function names that `P`, and no
