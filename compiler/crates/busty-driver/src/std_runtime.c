@@ -2186,6 +2186,19 @@ int busty_btree_remove(void *mp, const void *key, void *old) {
     return 1;
 }
 
+/* `OccupiedEntry::remove`: the value at the occupied slot is moved out to `old`
+ * and the slot goes, the key the table kept released with it. The entry's own
+ * probe key is the caller's to give back, exactly as `into_mut`'s is. An
+ * occupied entry whose map lost the key — a `remove` between the `entry` and
+ * this call, which rustc refuses at checkout because the entry borrows the map
+ * — ends at the loud abort rather than taking whatever sits at a stale index. */
+void busty_btree_entry_remove(void *mp, const void *key, void *old) {
+    busty_btree *m = (busty_btree *)mp;
+    if (!busty_btree_remove(m, key, old)) {
+        busty_btree_entry_missing();
+    }
+}
+
 
 /* A range's bound key, once the walk that took it has ended: a `String` bound
  * was moved into the range, so the key's buffer is the range's to give back and

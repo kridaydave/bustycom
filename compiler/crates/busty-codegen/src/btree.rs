@@ -25,7 +25,7 @@ use crate::{align_of, size_of, value_of, CodegenItem, TempCounter};
 
 /// The runtime functions a module that names a `BTreeMap` or a `BTreeSet`
 /// declares.
-pub const DECLARATIONS: [&'static str; 20] = [
+pub const DECLARATIONS: [&'static str; 21] = [
     "declare ptr @busty_btree_new(i64 noundef, i64 noundef, i64 noundef, i64 noundef)",
     "declare ptr @busty_btree_new_with_cmp(i64 noundef, i64 noundef, i64 noundef, i64 noundef, ptr noundef)",
     "declare i32 @busty_btree_insert(ptr noundef, ptr noundef, ptr noundef, ptr noundef)",
@@ -46,6 +46,7 @@ pub const DECLARATIONS: [&'static str; 20] = [
     "declare void @busty_btree_append(ptr noundef, ptr noundef)",
     "declare void @busty_btree_entry_missing()",
     "declare void @busty_btree_entry_insert(ptr noundef, ptr noundef, ptr noundef, ptr noundef)",
+    "declare void @busty_btree_entry_remove(ptr noundef, ptr noundef, ptr noundef)",
 ];
 
 pub fn is_btree(intrinsic: Intrinsic) -> bool {
