@@ -35960,19 +35960,7 @@ self.is_place(base)
         let scalar = matches!(base_ty, Ty::Int(_) | Ty::IntVar(_) | Ty::Float(_) | Ty::FloatVar(_) | Ty::Bool | Ty::Char);
         // The type behind any chain of references: a wrapper's `Deref` row is
         // filed under the wrapper, not the address of it.
-        let mut peeled = self.representative(base_ty);
-        for _ in 0..16 {
-            peeled = match peeled {
-                Ty::Ref { def, .. } => Ty::Adt(def),
-                Ty::AppRef { app, .. } => Ty::App(app),
-                Ty::PrimRef { elem, .. } => elem.ty(self.store),
-                Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee) {
-                    Some(target) => self.representative(target),
-                    None => break,
-                },
-                other => break,
-            };
-        }
+        let peeled = peel_reference(self.res, self.store, base_ty);
         if !scalar && self.res.impl_method(peeled, display_def, "fmt").is_none() {
             // A wrapper whose `Deref` target is `str` answers `to_string` with
             // the text it borrows: `rr.to_string()` through `&&S` is `str`'s own
