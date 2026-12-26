@@ -11563,9 +11563,6 @@ self.is_place(base)
     /// refusal. Only a value that owns its own storage is the temporary rustc's
     /// rule extends.
     fn extension_reference(&mut self, value: &TExpr, referent: Ty, mutable: bool) -> Option<Ty> {
-        if is_reference(self.representative(value.ty)) {
-            return None;
-        }
         self.reference_to_value(referent, mutable)
     }
 
