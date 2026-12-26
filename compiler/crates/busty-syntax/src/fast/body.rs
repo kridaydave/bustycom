@@ -540,7 +540,7 @@ impl<'a> Parser<'a> {
                 let (name, name_span, mutable) = single.unwrap();
                 return Ok(StmtTree {
                     span,
-                    form: StmtForm::Let(Box::new(LetStmt { name, name_span, mutable, ty: annotated, init: Some(init) })),
+                    form: StmtForm::Let(Box::new(LetStmt { is_const: false, name, name_span, mutable, ty: annotated, init: Some(init) })),
                 });
             }
             // A pattern keeps the type written after it: the annotation is the
@@ -555,7 +555,7 @@ impl<'a> Parser<'a> {
             match single {
                 Some((name, name_span, mutable)) if !pat_is_pattern(&pat) => Ok(StmtTree {
                     span,
-                    form: StmtForm::Let(Box::new(LetStmt { name, name_span, mutable, ty: annotated, init: None })),
+                    form: StmtForm::Let(Box::new(LetStmt { is_const: false, name, name_span, mutable, ty: annotated, init: None })),
                 }),
                 _ => Ok(StmtTree { span, form: StmtForm::Unsupported("a binding pattern".to_owned()) }),
             }
@@ -586,7 +586,7 @@ impl<'a> Parser<'a> {
         let span = self.span_from(start);
         Ok(StmtTree {
             span,
-            form: StmtForm::Let(Box::new(LetStmt { name, name_span, mutable: false, ty, init: Some(init) })),
+            form: StmtForm::Let(Box::new(LetStmt { is_const: true, name, name_span, mutable: false, ty, init: Some(init) })),
         })
     }
 
