@@ -477,6 +477,7 @@ impl<'a> CodegenItem<'a> {
                     Rvalue::BTreeEntryPresent { entry } | Rvalue::BTreeEntryIntoMut { entry } | Rvalue::BTreeEntryValue { entry, .. } => vec![entry],
                     Rvalue::BTreeEntryInsert { entry, value } => vec![entry, value],
                     Rvalue::BTreeEntryRemove { entry } => vec![entry],
+                    Rvalue::BTreeEntryRemoveEntry { entry } => vec![entry],
                     Rvalue::BTreeSetInsert { elem, .. }
                     | Rvalue::BTreeSetContains { elem, .. }
                     | Rvalue::BTreeSetRemove { elem, .. } => vec![elem],
@@ -1878,6 +1879,7 @@ impl LlvmBackend {
                             | Rvalue::BTreeEntryValue { .. }
                             | Rvalue::BTreeEntryInsert { .. }
                             | Rvalue::BTreeEntryRemove { .. }
+                            | Rvalue::BTreeEntryRemoveEntry { .. }
                             | Rvalue::BTreeNext { .. }
                             | Rvalue::BTreeSetInsert { .. }
                             | Rvalue::BTreeSetContains { .. }
@@ -3890,6 +3892,9 @@ impl LlvmBackend {
                     Rvalue::BTreeEntryRemove { entry } => {
                         emit_btree_entry_remove(item, *dest, entry, &mut temps, &mut ir)?;
                     }
+                    Rvalue::BTreeEntryRemoveEntry { entry } => {
+                        emit_btree_entry_remove_entry(item, *dest, entry, &mut temps, &mut ir)?;
+                    }
                     Rvalue::BTreeNext { map, index } => {
                         let _ = (map, index);
                         return Err("a `BTreeMap` iteration step reached codegen outside its loop".to_owned());
@@ -5884,7 +5889,7 @@ fn scan_rvalue_uses(rvalue: &Rvalue, site: u32, uses: &mut Vec<Vec<u32>>) -> boo
             note(entry, site, uses);
             note(value, site, uses);
         }
-        Rvalue::BTreeEntryRemove { entry } => {
+        Rvalue::BTreeEntryRemove { entry } | Rvalue::BTreeEntryRemoveEntry { entry } => {
             note(entry, site, uses);
         }
         Rvalue::BTreeNext { map, index } => {
@@ -12081,6 +12086,45 @@ fn emit_btree_entry_remove(
     let old_value = temps.next();
     { crate::text::w(format_args!("  %{} = load {}, ptr %{}\n", old_value, item.llvm(value_ty), old_address), ir); };
     { crate::text::w(format_args!("  store {} %{}, ptr %l{}\n", item.llvm(value_ty), old_value, dest.0), ir); };
+    Ok(())
+}
+
+/// `o.remove_entry()`: the key the table kept and the value from its slot,
+/// taken out together and answered as a pair, with the entry consumed. The
+/// table's key moves into the caller's pair (it is not released), the value
+/// leaves the slot owning its buffer, and the probe key the entry still owns
+/// goes back once — the same release `into_mut` and `remove` use.
+fn emit_btree_entry_remove_entry(
+    item: &CodegenItem<'_>,
+    dest: Local,
+    entry: &Operand,
+    temps: &mut TempCounter,
+    ir: &mut String,
+) -> Result<(), String> {
+    let (entry_value, entry_ty) = value_of(item, entry, temps, ir)?;
+    let (key_ty, value_ty) = btree_entry_types(item, entry_ty)?;
+    let (block, key_value) = entry_block_and_key(item, &entry_value, entry_ty, temps, ir)?;
+    let key_address = temps.slot(&item.llvm(key_ty));
+    { crate::text::w(format_args!("  store {} {}, ptr %{}, align {}\n", item.llvm(key_ty), key_value, key_address, align_of(item, key_ty)), ir); };
+    let key_out = temps.slot(&item.llvm(key_ty));
+    let value_out = temps.slot(&item.llvm(value_ty));
+    { crate::text::w(format_args!("  call void @busty_btree_entry_remove_entry(ptr noundef {}, ptr noundef %{}, ptr noundef %{}, ptr noundef %{})\n", block, key_address, key_out, value_out), ir); };
+    { crate::text::w(format_args!("  call void @busty_btree_release_unstored_key(ptr noundef {}, ptr noundef %{})\n", block, key_address), ir); };
+    let key_taken = temps.next();
+    { crate::text::w(format_args!("  %{} = load {}, ptr %{}\n", key_taken, item.llvm(key_ty), key_out), ir); };
+    let value_taken = temps.next();
+    { crate::text::w(format_args!("  %{} = load {}, ptr %{}\n", value_taken, item.llvm(value_ty), value_out), ir); };
+    let dest_ty = item.mir.locals.get(dest.0 as usize).copied().unwrap_or(Ty::Unit);
+    let Ty::Tuple(_) = dest_ty else {
+        return Err(format!("a `remove_entry` pair built into a `{}`", dest_ty.name()));
+    };
+    let pair_ty = item.llvm(dest_ty);
+    let key_slot = temps.next();
+    { crate::text::w(format_args!("  %{} = getelementptr {}, ptr %l{}, i64 0, i32 0\n", key_slot, pair_ty, dest.0), ir); };
+    { crate::text::w(format_args!("  store {} %{}, ptr %{}\n", item.llvm(key_ty), key_taken, key_slot), ir); };
+    let value_slot = temps.next();
+    { crate::text::w(format_args!("  %{} = getelementptr {}, ptr %l{}, i64 0, i32 1\n", value_slot, pair_ty, dest.0), ir); };
+    { crate::text::w(format_args!("  store {} %{}, ptr %{}\n", item.llvm(value_ty), value_taken, value_slot), ir); };
     Ok(())
 }
 
