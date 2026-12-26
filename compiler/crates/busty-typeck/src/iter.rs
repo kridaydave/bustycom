@@ -803,11 +803,12 @@ impl<'a> Checker<'a> {
         let mut prelude = Vec::new();
         let chain = match name {
             "iter" | "into_iter" | "iter_mut" => {
-                if name == "iter_mut" {
-                    self.iter_mut_receiver_writable(&receiver, span)?;
-                }
+                let writable_check = (name == "iter_mut").then(|| receiver.clone());
                 match self.sequence_source(&mut prelude, receiver, name == "into_iter", name == "iter_mut", span)? {
                     Some(source) => {
+                        if let Some(receiver) = writable_check {
+                            self.iter_mut_receiver_writable(&receiver, span)?;
+                        }
                         let item = self.item_of(&source, span)?;
                         Chain { source, item, steps: Vec::new(), prelude, bound: None }
                     }
