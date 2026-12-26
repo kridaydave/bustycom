@@ -217,7 +217,7 @@ const UNIMPLEMENTED_OPTION_METHODS: [&str; 10] = [
     "inspect",
 ];
 
-const UNIMPLEMENTED_VEC_METHODS: [&str; 6] = [
+const UNIMPLEMENTED_VEC_METHODS: [&str; 5] = [
     "get_mut",
     "as_mut_slice",
     "sort_by",
@@ -227,9 +227,6 @@ const UNIMPLEMENTED_VEC_METHODS: [&str; 6] = [
     // transfer of ownership. It is a unit of its own; a `Box<[T]>` here is built
     // from a borrowed slice.
     "into_boxed_slice",
-    // `last_mut` is `[T]`'s `&mut` tail read, reached through a `Vec`'s deref; the
-    // distance tree's `clap_builder` calls it on its `Vec` of matched values.
-    "last_mut",
     // Of the names that are `[T]`'s own, `get`, `first`, `last`, `as_slice` and
     // `to_vec` are answered on the sequence path and are absent here on purpose:
     // they reach a `Vec` through that same call.
@@ -27234,6 +27231,34 @@ self.is_place(base)
                 // constraining use settled answers its methods with that element,
                 // and one nothing has settled yet answers with the open slot.
                 let elem = self.generic_elem(elem);
+                if name == "push" && args.len() == 1 && type_args.is_empty() {
+                    let rt = self.representative(receiver_expr.ty);
+                    let through_mut_vec = match rt {
+                        Ty::PrimRef { elem, mutable: true } => matches!(elem.ty(self.store), Ty::Vec { .. }),
+                        Ty::RefTo { pointee, mutable: true } => self
+                            .store
+                            .pointee_of(pointee)
+                            .is_some_and(|inner| matches!(self.representative(inner), Ty::Vec { .. })),
+                        _ => false,
+                    };
+                    if through_mut_vec {
+                        let local = self.mint(rt, false, span);
+                        let place = TPlace { local, projections: vec![TProjection::Deref] };
+                        let value = self.check_expr(&args[0], Some(elem.ty(self.store)))?;
+                        let value = self.coerce(span, elem.ty(self.store), value)?;
+                        let push = TExpr { ty: Ty::Unit, span, kind: TExprKind::VecPush { base: place, value: Box::new(value) } };
+                        return Ok(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::Block(TBlock {
+                                stmts: vec![TStmt::Let { local, init: Some(receiver_expr) }],
+                                tail: Some(Box::new(push)),
+                                ty: Ty::Unit,
+                                diverges: false,
+                            }),
+                        });
+                    }
+                }
                 // `v.copy_from_slice(src)`: rustc reaches the slice's own copy
                 // through the same deref `get` and `first` take, so the vector's
                 // buffer is written where it is.
@@ -27865,7 +27890,7 @@ self.is_place(base)
                     // `first`, `last`, `as_slice` and `to_vec` are `[T]`'s own
                     // methods, which a `Vec` reaches by deref: the three words it
                     // holds are the pair these read plus a capacity they do not.
-                    "first" | "last" | "as_slice" | "to_vec" | "as_mut" => {
+                    "first" | "last" | "last_mut" | "as_slice" | "to_vec" | "as_mut" => {
                         if !args.is_empty() {
                             self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
                             return Err(());
@@ -28285,7 +28310,7 @@ self.is_place(base)
             // `first`, `last`, `as_slice` and `to_vec` read that pair whichever
             // element type it holds.
             Ty::Slice { elem, .. } | Ty::Array { elem, .. } => {
-                if matches!(name, "first" | "last" | "as_slice" | "to_vec") {
+                if matches!(name, "first" | "last" | "last_mut" | "as_slice" | "to_vec") {
                     if !args.is_empty() || !type_args.is_empty() {
                         self.diags.error(
                             Code::WRONG_ARG_COUNT,
@@ -37406,7 +37431,7 @@ self.is_place(base)
     /// the base with the absolute index, exactly as `strip_prefix` composes them.
     fn slice_sequence_call(&mut self, name: &str, receiver_expr: TExpr, span: Span) -> Result<Option<TExpr>, ()> {
         let sequence = self.representative(receiver_expr.ty);
-        if !matches!(name, "first" | "last" | "as_slice" | "to_vec") {
+        if !matches!(name, "first" | "last" | "last_mut" | "as_slice" | "to_vec") {
             return Ok(None);
         }
         // `as_slice` is a `Vec`'s and an array's: `[T]::as_slice` is unstable
@@ -37561,6 +37586,10 @@ self.is_place(base)
         span: Span,
     ) -> Result<TExpr, ()> {
         let usize_ty = Ty::Int(IntTy::Usize);
+        let mutable = name == "last_mut";
+        if mutable {
+            self.check_place_can_write(&place, span, false)?;
+        }
         self.referenceable_element(name, elem, span)?;
         let one = || TExpr { ty: usize_ty, span, kind: TExprKind::Int(1) };
         let bounded = start.is_some() || end.is_some();
@@ -37588,7 +37617,7 @@ self.is_place(base)
             },
         };
         let answer = TExpr {
-            ty: Ty::OptRef { elem, mutable: false, raw: false },
+            ty: Ty::OptRef { elem, mutable, raw: false },
             span,
             kind: TExprKind::SliceGet { base: place.clone(), index, elem, checked: true },
         };
@@ -37640,7 +37669,7 @@ self.is_place(base)
     fn referenceable_element(&mut self, name: &str, elem: ElemTy, span: Span) -> Result<(), ()> {
         let held = self.representative(elem.ty(self.store));
         let referenceable = match held {
-            Ty::Adt(def) => self.res.layout(def).is_some_and(|layout| !layout.is_zst()),
+            Ty::Adt(def) => self.res.layout(def).is_none_or(|layout| !layout.is_zst()),
             Ty::App(_) => true,
             // An element the checker has not settled is a hole, not a shape it can
             // judge: the answer is `Option<&?0>`, the pointer to a slot whose width
@@ -37648,6 +37677,7 @@ self.is_place(base)
             // settles it is E0282 at the vector. Refusing here would name the
             // reference before the element exists.
             _ if elem.is_open() => true,
+            Ty::Vec { .. } | Ty::String => true,
             other => match ElemTy::of(self.store, other) {
                 Some(elem) => !elem.is_open() && !elem.owns_a_block(),
                 None => false,
