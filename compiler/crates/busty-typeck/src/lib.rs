@@ -29642,6 +29642,13 @@ self.is_place(base)
                 // done, like every other element this build materialises.
                 if let ("into_iter", 0) = (name, args.len()) {
                     self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
+                    // A position that names `option::IntoIter<T>` gets the
+                    // declared walk over the one option (`syn` writes it as the
+                    // `last` field of every punctuated iterator); anywhere else
+                    // the option stays the one-item vector it materialises into.
+                    if let Some(walk) = self.option_into_iter_value(&receiver_expr, expected, span)? {
+                        return Ok(walk);
+                    }
                     if let Some(Ty::Vec { elem: want }) = expected.map(|ty| self.representative(ty)) {
                         let _ = self.unify(elem.ty(self.store), want.ty(self.store));
                     }

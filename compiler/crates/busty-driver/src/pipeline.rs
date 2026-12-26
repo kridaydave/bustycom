@@ -4541,6 +4541,7 @@ pub use crate::std::result::Result;
 // option_same_type.rs` holds.
 pub mod option {
 pub use crate::std::option::Option;
+pub use crate::std::option::IntoIter;
 }
 "#;
 

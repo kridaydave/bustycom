@@ -1577,6 +1577,39 @@ pub enum Option<T> {
 Some(T),
 None,
 }
+// `std::option::IntoIter<T>`: rustc's by-value walk over an `Option`, holding
+// the option it was made from. `syn` writes it as the field of every punctuated
+// walk (`Pairs::last: option::IntoIter<&T>`) and steps it with `next`, counts it
+// with `len`, and clones it, so the type is one a program binds and calls rather
+// than only mentions. Its `into_iter()` answers this type where the position
+// names it (`typeck`'s `option_into_iter_value`); an open position keeps the
+// materialised vector it always had.
+pub struct IntoIter<T> {
+inner: Option<T>,
+}
+impl<T> IntoIter<T> {
+// How many elements are left: the option holds at most one.
+pub fn len(&self) -> usize {
+if self.inner.is_some() {
+1
+} else {
+0
+}
+}
+}
+impl<T> core::iter::Iterator for IntoIter<T> {
+type Item = T;
+fn next(&mut self) -> Option<T> {
+self.inner.take()
+}
+}
+impl<T: Clone> Clone for IntoIter<T> {
+fn clone(&self) -> IntoIter<T> {
+IntoIter {
+inner: self.inner.clone(),
+}
+}
+}
 }
 // `main` returning `Result<(), E>`: rustc ends such a program through
 // `impl<E: Debug> Termination for Result<(), E>`, which prints `Error: {e:?}`

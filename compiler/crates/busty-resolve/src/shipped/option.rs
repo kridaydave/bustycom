@@ -9,4 +9,6 @@ pub(super) const AREA: Area = Area::names(&[], locate);
 
 fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
     out.option = item(store, res, &["std", "option", "Option"]);
+    out.option_into_iter = item(store, res, &["core", "option", "IntoIter"])
+        .or_else(|| item(store, res, &["std", "option", "IntoIter"]));
 }
