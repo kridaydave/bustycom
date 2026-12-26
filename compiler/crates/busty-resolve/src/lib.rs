@@ -7333,12 +7333,22 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     });
                     // rustc's `impl<T: ?Sized> AsRef<T> for Box<T>`: the boxed
                     // value views the pointee it owns. `clap_builder`'s
-                    // `Box<dyn AnyValueParser>::as_ref` is the shape that asks.
+                    // `Box<dyn AnyValueParser>::as_ref` is the shape that asks;
+                    // the inline pair of `Box<str>` and `Box<[T]>` is the same row.
                     let as_box = match ty {
                         Ty::Box(id) | Ty::BoxUnsized(id) => store.pointee_of(id) == Some(target),
-                        Ty::Dyn { def, owned: true, .. } => {
-                            matches!(target, Ty::Dyn { def: want, owned: false, .. } if want == def)
-                        }
+                        Ty::BoxStr => matches!(target, Ty::Str | Ty::StrPointee),
+                        Ty::BoxSlice { elem } => matches!(
+                            target,
+                            Ty::Slice { elem: asked, mutable: false, raw: false } | Ty::SlicePointee { elem: asked } if elem == asked
+                        ),
+                        Ty::Dyn { def, markers, owned: true, .. } => match target {
+                            Ty::Dyn { def: want, owned: false, markers: want_markers, .. } => {
+                                want == def && want_markers == markers
+                            }
+                            Ty::DynPointee { def: want, markers: want_markers } => want == def && want_markers == markers,
+                            _ => false,
+                        },
                         _ => false,
                     };
                     if as_bytes || as_slice || as_str || as_os_str || as_box {
