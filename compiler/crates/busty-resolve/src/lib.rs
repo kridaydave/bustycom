@@ -6792,6 +6792,15 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         if let Some(output) = self.primitive_operator_output(self_ty, trait_def, name) {
             return Some(output);
         }
+        // The sequence a chain materialised is this build's `Iterator`, and its
+        // item is the element it holds: `syn` writes `type Ret: Iterator<Item =
+        // &'a Attribute>` over `type Ret = iter::Filter<slice::Iter<'a, Attribute>,
+        // …>`, and the type the name resolves to is that vector.
+        if name == "Item" && self.trait_of(trait_def).is_some_and(|decl| decl.name == "Iterator") {
+            if let Ty::Vec { elem } | Ty::ChainSeq { elem } = self_ty {
+                return Some(elem.ty(store));
+            }
+        }
         // The row that answers is the one whose subject *and* arguments match, so
         // a row that matches the trait but not the instantiation is passed over
         // rather than ending the search.
@@ -7044,6 +7053,17 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             if let Ty::Vec { elem } = ty {
                 return self.implements_args(store, elem.ty(store), trait_def, args, own, subst);
             }
+        }
+        // A chain's answer is the sequence it materialised in this build, so an
+        // obligation that names `Iterator` over that answer holds: `syn` writes
+        // `type Ret: Iterator<Item = &'a Attribute>` with `type Ret =
+        // iter::Filter<slice::Iter<'a, Attribute>, …>`, and the type the name
+        // resolves to is that vector.
+        if args.is_empty()
+            && matches!(ty, Ty::Vec { .. } | Ty::ChainSeq { .. })
+            && self.trait_of(trait_def).is_some_and(|decl| decl.name == "Iterator")
+        {
+            return true;
         }
         let ty = ty_matched(self, ty);
         // An object type implements its own trait and every supertrait it

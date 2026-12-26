@@ -3688,6 +3688,12 @@ pub struct Flatten<I> {
 /// have. A materialised sequence needs no cache: `peek` is the sequence's `first`.
 pub struct Peekable<I> {
 }
+/// `core::iter::Filter`: rustc's `filter` adapter, a walk and the predicate it
+/// keeps items by. The value this build builds for the name is the sequence the
+/// chain produces; `syn` names the type as an associated type's value
+/// (`type Ret = iter::Filter<slice::Iter<'a, Attribute>, fn(&&Attribute) -> bool>`).
+pub struct Filter<I, P> {
+}
 "#;
 
 /// `core::iter::ExactSizeIterator`, spliced only for a crate that names it.

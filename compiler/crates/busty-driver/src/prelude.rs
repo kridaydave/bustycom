@@ -7731,6 +7731,8 @@ pub fn names_iter_adaptors<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
             || code_names(text, "Copied")
             || code_names(text, "Flatten")
             || code_names(text, "Peekable")
+            || code_names(text, "Empty")
+            || code_names(text, "Filter")
     })
 }
 
