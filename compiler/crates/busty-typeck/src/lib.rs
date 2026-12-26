@@ -23466,6 +23466,24 @@ self.is_place(base)
                 }
             }
         }
+        // Inside an impl of a trait, that trait is in scope for its own body. Other
+        // traits are in scope only by a name in this module: a parent module's
+        // `use` is not inherited into the child, so it must not make a second
+        // candidate ambiguous — while two names imported here are E0034.
+        if applies.len() > 1 {
+            if let Some(owner) = self.owner_trait {
+                if let Some(own) = applies.iter().find(|method| method.trait_def == Some(owner)).cloned() {
+                    let here_imports = &self.res.modules.modules[self.module as usize].types;
+                    let other = applies.iter().any(|method| match method.trait_def {
+                        Some(def) if def != owner => here_imports.iter().any(|name| name.def == def),
+                        _ => false,
+                    });
+                    if !other {
+                        applies = vec![own];
+                    }
+                }
+            }
+        }
         // An inherent method wins over a trait method of the same name. Two trait
         // methods of different traits on one type are rustc's E0034, not a choice.
         let chosen = match applies.iter().find(|method| method.trait_def.is_none()) {
@@ -29435,13 +29453,35 @@ self.is_place(base)
                 // exactly as `as_ref`'s must.
                 if let ("as_deref", 0) | ("as_deref_mut", 0) = (name, args.len()) {
                     let mutable = name == "as_deref_mut";
-                    let Some(place) = option_ref_place(&receiver_expr) else {
-                        refusal(
-                            self.diags,
-                            span,
-                            &format!("`{name}` on an `Option` that is not a place (the borrow would outlive the option)"),
-                        );
-                        return Err(());
+                    let mut temporary = None;
+                    let place = match option_ref_place(&receiver_expr) {
+                        Some(place) => place,
+                        None if self.temp_ref_ok && !mutable => {
+                            let local = self.locals.len() as LocalId;
+                            self.locals.push(LocalDecl {
+                                name: String::new(),
+                                ty: Ty::Option { elem },
+                                mutable: false,
+                                param: false,
+                                span,
+                                scope: *self.scopes.last().unwrap_or(&0),
+                                moved: false,
+                                moved_paths: Vec::new(),
+                                init: true,
+                                assigned: true,
+                                untyped: false,
+                            });
+                            temporary = Some(local);
+                            TPlace { local, projections: Vec::new() }
+                        }
+                        None => {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("`{name}` on an `Option` that is not a place (the borrow would outlive the option)"),
+                            );
+                            return Err(());
+                        }
                     };
                     if mutable {
                         self.check_place_can_write(&place, span, false)?;
@@ -29477,7 +29517,20 @@ self.is_place(base)
                         );
                         return Err(());
                     };
-                    return Ok(TExpr { ty, span, kind: TExprKind::OptionAsDeref { place, deref: Box::new(deref) } });
+                    let call = TExpr { ty, span, kind: TExprKind::OptionAsDeref { place, deref: Box::new(deref) } };
+                    if let Some(local) = temporary {
+                        return Ok(TExpr {
+                            ty,
+                            span,
+                            kind: TExprKind::Block(TBlock {
+                                stmts: vec![TStmt::Let { local, init: Some(receiver_expr) }],
+                                tail: Some(Box::new(call)),
+                                ty,
+                                diverges: false,
+                            }),
+                        });
+                    }
+                    return Ok(call);
                 }
                 // `o.expect("…")`: `unwrap` with the text rustc prints in front of
                 // the payload it could not hand over. The message folds into the
