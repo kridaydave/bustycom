@@ -3119,6 +3119,12 @@ pub mod isize {
 pub const MIN: isize = isize::MIN;
 pub const MAX: isize = isize::MAX;
 }
+/// `core::primitive`: the module rustc re-exports the primitive types in (`syn`'s
+/// `export.rs` writes `pub type bool = core::primitive::bool;`). Its members are
+/// answered by `busty-resolve`'s `primitive_module_type` before any walk looks for
+/// an item row there, so the module itself carries no declaration.
+pub mod primitive {
+}
 "#;
 
 /// `core::u8` … `core::f64`: the primitive modules rustc's `int_module!` and
