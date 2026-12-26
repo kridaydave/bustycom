@@ -29348,6 +29348,20 @@ self.is_place(base)
                     _ => {}
                 }
             }
+            Ty::OptRef { elem, mutable, raw } if name == "unwrap_or_else" && args.len() == 1 => {
+                let elem_ty = Ty::optref_payload(elem, mutable, raw);
+                let hint = FnSig { unsafety: false, params: Vec::new(), ret: elem_ty };
+                let closure = self.callable_argument(&args[0], &hint, true)?;
+                let sig = self.callable_sig_with_args(&closure, span, 0)?;
+                if !self.expr_diverges(&closure) {
+                    self.expect(span, elem_ty, Some(sig.ret))?;
+                }
+                return Ok(TExpr {
+                    ty: elem_ty,
+                    span,
+                    kind: TExprKind::OptionUnwrapOrElse { option: Box::new(receiver_expr), closure: Box::new(closure) },
+                });
+            }
             Ty::Option { elem } => {
                 // A binding that gave its `Option` away — `o.unwrap()` earlier in
                 // the body — holds no tag to read and no payload to borrow: rustc's
