@@ -13315,8 +13315,12 @@ fn compact_ty(ty: &mut busty_syntax::TySrc) {
             }
             name.shrink_to_fit();
         }
-        TySrc::Dyn { path, bounds, bindings } => {
+        TySrc::Dyn { path, args, bounds, bindings } => {
             path.shrink_to_fit();
+            args.shrink_to_fit();
+            for arg in args.iter_mut() {
+                compact_ty(arg);
+            }
             bindings.shrink_to_fit();
             for (name, ty) in bindings.iter_mut() {
                 name.shrink_to_fit();
