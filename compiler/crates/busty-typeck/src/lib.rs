@@ -24858,9 +24858,11 @@ self.is_place(base)
         // that does not fit it.
         if self.res.builtins.cow == Some(def) && self.variant_name(def, variant).as_deref() == Some("Owned") {
             if let [arg] = inst {
-                if matches!(self.representative(*arg), Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. }) {
-                    return Some(vec![Ty::Vec { elem: ElemTy::Int(IntTy::U8) }]);
-                }
+                return Some(vec![match self.representative(*arg) {
+                    Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. } => Ty::Vec { elem: ElemTy::Int(IntTy::U8) },
+                    Ty::Str | Ty::StrPointee => Ty::String,
+                    other => other,
+                }]);
             }
         }
         Some(fields)

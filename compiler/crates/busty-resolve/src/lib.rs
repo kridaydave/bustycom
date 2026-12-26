@@ -10020,14 +10020,24 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             def_kind::STRUCT | def_kind::UNION | def_kind::ENUM => {
                 let adt = self.adt(template)?.clone();
                 let mut variants = Vec::with_capacity(adt.variants.len());
+                let cow_owned = (self.builtins.cow == Some(template) && args.len() == 1).then(|| match args[0] {
+                    Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. } => Ty::Vec { elem: ElemTy::Int(IntTy::U8) },
+                    Ty::Str | Ty::StrPointee => Ty::String,
+                    other => other,
+                });
                 for variant in &adt.variants {
                     let mut fields = Vec::with_capacity(variant.fields.len());
                     for field in &variant.fields {
-                        let Some(ty) = self.subst_ty(store, field.ty, args) else {
+                        let Some(mut ty) = self.subst_ty(store, field.ty, args) else {
                             let which = field.name.clone().unwrap_or_else(|| "0".to_owned());
                             self.unlaid_field = Some((template, which));
                             return None;
                         };
+                        if let Some(owned) = cow_owned {
+                            if adt.kind == AdtKind::Enum && variant.name == "Owned" {
+                                ty = owned;
+                            }
+                        }
                         fields.push(FieldDef { ty, ..field.clone() });
                     }
                     variants.push(VariantDef { fields, ..variant.clone() });
