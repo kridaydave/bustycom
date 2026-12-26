@@ -590,6 +590,9 @@ pub enum Rvalue {
     /// `o.remove()`: the value taken out of the occupied slot, the entry
     /// consumed and the slot released.
     BTreeEntryRemove { entry: Operand },
+    /// `o.remove_entry()`: the key the table kept and the value from its slot,
+    /// both taken out with the entry consumed.
+    BTreeEntryRemoveEntry { entry: Operand },
     /// `m.iter()`'s running index: the `i`th entry in key order.
     BTreeNext { map: Operand, index: Local },
     /// `s.insert(v)`: 1 when the value was already in the table, which is the
@@ -796,7 +799,7 @@ pub fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         Rvalue::BTreeOrInsert { entry, value } => vec![entry, value],
         Rvalue::BTreeEntryPresent { entry } | Rvalue::BTreeEntryIntoMut { entry } | Rvalue::BTreeEntryValue { entry, .. } => vec![entry],
         Rvalue::BTreeEntryInsert { entry, value } => vec![entry, value],
-        Rvalue::BTreeEntryRemove { entry } => vec![entry],
+        Rvalue::BTreeEntryRemove { entry } | Rvalue::BTreeEntryRemoveEntry { entry } => vec![entry],
         Rvalue::BTreeNext { map, .. } => vec![map],
         Rvalue::ListStep { .. } | Rvalue::ListPop { .. } | Rvalue::ListClear { .. } => Vec::new(),
         Rvalue::CatchUnwind { callee, .. } => vec![callee],
@@ -6206,6 +6209,12 @@ impl Builder<'_> {
                 self.assign(dest, Rvalue::BTreeEntryRemove { entry });
                 Ok(Operand::Copy(dest))
             }
+            TExprKind::BTreeEntryRemoveEntry { entry } => {
+                let entry = self.lower_expr(entry)?;
+                let dest = self.temp(expr.ty);
+                self.assign(dest, Rvalue::BTreeEntryRemoveEntry { entry });
+                Ok(Operand::Copy(dest))
+            }
             TExprKind::BTreeIter { map, map_ty, .. }
             | TExprKind::BTreeSetIter { set: map, set_ty: map_ty }
             | TExprKind::BTreeSetRange { set: map, set_ty: map_ty, .. } => Ok(self.map_block(map, *map_ty)),
@@ -10687,7 +10696,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                             read.extend(operand_local(entry));
                             read.extend(operand_local(value));
                         }
-                        Rvalue::BTreeEntryRemove { entry } => read.extend(operand_local(entry)),
+                        Rvalue::BTreeEntryRemove { entry } | Rvalue::BTreeEntryRemoveEntry { entry } => read.extend(operand_local(entry)),
                         Rvalue::BTreeNext { map, index } => {
                             read.extend(operand_local(map));
                             read.push(*index);
