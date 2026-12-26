@@ -26630,6 +26630,17 @@ self.is_place(base)
             Ty::PrimRef { elem, .. } => elem.ty(self.store),
             other => other,
         };
+        if name == "size_hint" && args.is_empty() && type_args.is_empty()
+            && matches!(self.representative(base_ty), Ty::Vec { .. } | Ty::ChainSeq { .. } | Ty::Slice { .. } | Ty::Array { .. })
+        {
+            let usize_ty = Ty::Int(IntTy::Usize);
+            let left = self.check_method_call(receiver, "len", name_span, &[], &[], span, Some(usize_ty))?;
+            let some_ty = Ty::Option { elem: ElemTy::Int(IntTy::Usize) };
+            let some = TExpr { ty: some_ty, span, kind: TExprKind::Some(Box::new(left.clone())) };
+            let row = self.store.intern_tuple(&[usize_ty, some_ty]);
+            let ty = Ty::Tuple(row);
+            return Ok(TExpr { ty, span, kind: TExprKind::Tuple(vec![left, some]) });
+        }
         // `get` and `get_unchecked` on an array, a slice or a vector: the address
         // of an element, without the panic a plain index makes. `get` reports an
         // absent element as an empty option; `get_unchecked` is the caller's

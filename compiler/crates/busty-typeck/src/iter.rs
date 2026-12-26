@@ -629,10 +629,11 @@ impl<'a> Checker<'a> {
             }
         }
         let at = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
+        let end = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(Box::new(view.clone())) };
         Ok(Some(TExpr {
             ty: Ty::Adt(inst),
             span,
-            kind: TExprKind::Struct { def, inst: vec![elem_ty], variant: None, fields: vec![view, at] },
+            kind: TExprKind::Struct { def, inst: vec![elem_ty], variant: None, fields: vec![view, at, end] },
         }))
     }
 
