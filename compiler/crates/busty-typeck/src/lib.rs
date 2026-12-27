@@ -2380,6 +2380,31 @@ fn uncovered_value(
     if covered.iter().any(|cover| matches!(cover, Cover::All)) {
         return None;
     }
+    if let Ty::Int(int) = ty {
+        let (min, max) = (int.min(), int.max());
+        let mut spans: Vec<(i128, i128)> = Vec::new();
+        for cover in covered {
+            match *cover {
+                Cover::Int(value) => spans.push((value, value)),
+                Cover::IntRange { lo, hi, inclusive } => spans.push((lo, if inclusive { hi } else { hi - 1 })),
+                _ => {}
+            }
+        }
+        spans.sort_unstable();
+        let mut cursor = min;
+        for (lo, hi) in spans {
+            if hi < cursor {
+                continue;
+            }
+            if lo > cursor {
+                break;
+            }
+            if hi >= cursor {
+                cursor = hi.saturating_add(1);
+            }
+        }
+        return (cursor <= max).then(|| "_".to_owned());
+    }
     match ty {
         Ty::Adt(_) | Ty::App(_) => {
             let Some((def, instantiation)) = res.decompose(ty) else { return Some("_".to_owned()) };
@@ -2877,16 +2902,16 @@ fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
         // A tuple pattern binds every element, so it matches every value of
         // its type. A tuple pattern holding a literal in a slot is refused by
         // name below, which is what keeps this true.
-        // An integer literal on an integer scrutinee covers one value, and
-        // this build cannot enumerate an integer's range: the `_` arm is what
-        // makes such a match exhaustive.
-        TPat::Int { .. } => {}
+        // An integer literal on an integer scrutinee covers one value.
+        TPat::Int { value, .. } => covered.push(Cover::Int(*value)),
         // A `&str` literal covers one text out of the values a `&str` can hold, and
         // those cannot be enumerated: `_` is what makes such a match exhaustive.
         TPat::Str(_) => {}
-        // A range covers a span of an integer or a `char`, and neither range can
-        // be enumerated: `_` is what makes such a match exhaustive.
-        TPat::IntRange { .. } => {}
+        // A range covers a span of an integer or a `char`; its union of spans
+        // against the scrutinee's own bounds decides exhaustiveness.
+        TPat::IntRange { lo, hi, inclusive, .. } => {
+            covered.push(Cover::IntRange { lo: *lo, hi: *hi, inclusive: *inclusive })
+        }
         TPat::Or(alternatives) => {
             for alternative in alternatives {
                 note_cover(covered, alternative);
@@ -4592,6 +4617,8 @@ fn clone_cover(cover: &Cover) -> Cover {
                 .collect(),
         ),
         Cover::Slice { least, more } => Cover::Slice { least: *least, more: *more },
+        Cover::Int(value) => Cover::Int(*value),
+        Cover::IntRange { lo, hi, inclusive } => Cover::IntRange { lo: *lo, hi: *hi, inclusive: *inclusive },
     }
 }
 
@@ -4601,6 +4628,8 @@ enum Cover {
     All,
     Variant(u32),
     Bool(bool),
+    Int(i128),
+    IntRange { lo: i128, hi: i128, inclusive: bool },
     /// One arm naming a variant with a pattern inside it: the variant is covered
     /// only when the arms taken together cover the field's own type — `Ok((a, b))`
     /// beside `Ok((c, 0))` covers `Ok(_)` when the two union to it. This is the
