@@ -21066,13 +21066,21 @@ self.is_place(base)
                 // position asks (`let x = Some(parse())` written into an
                 // `Option<Box<Expr>>` field). Answering the value unchanged left
                 // the field's type unchecked and the variable open into codegen.
-                None => match self.unify(expected, found.ty) {
-                    Some(joined) => Ok(TExpr { ty: joined, ..found }),
+                None => {
                     // A shape this seam does not coerce keeps the value it was
-                    // handed; refusing it here would be a new mismatch on
-                    // programs this build already compiles (`&Box<Type>` for
-                    // `&Type` in a return arm through `Some`).
-                    None => Ok(found),
+                    // handed; only an `Option` whose payload is still an open
+                    // variable is settled here, which is what lets
+                    // `S { expr }` at `Option<Box<Expr>>` pin the `Some` payload.
+                    let open_option = matches!(
+                        self.representative(found.ty),
+                        Ty::Option { elem: ElemTy::GenVar(_) }
+                    );
+                    if open_option {
+                        if let Some(joined) = self.unify(expected, found.ty) {
+                            return Ok(TExpr { ty: joined, ..found });
+                        }
+                    }
+                    Ok(found)
                 },
             },
         }
@@ -42931,19 +42939,22 @@ self.is_place(base)
             params: sig.params.iter().map(|param| self.res.subst_shape(&mut *self.store, *param, &inst)).collect(),
             ret: self.res.subst_shape(&mut *self.store, sig.ret, &inst),
         };
-        let Some(pin) = expected.and_then(|ty| self.expected_sig(ty)).or_else(|| self.fn_item_hint.clone()) else {
-            // Nothing in the position pins the item's parameters: a declaration
-            // that gives every parameter a default takes them, which is what
-            // makes `Token![..=]` a value passed to `peek` (syn's `DotDotEq<S>`
-            // defaults `S`).
-            if params.iter().all(|param| param.default.is_some()) {
-                let settled: Vec<Ty> = params.iter().filter_map(|param| param.default).collect();
-                return match self.instantiate_checked(def, &settled, span) {
-                    Some(clone) => Ok(Some(clone)),
-                    None => Err(()),
-                };
-            }
-            return Ok(None);
+        let no_pin = expected.and_then(|ty| self.expected_sig(ty)).or_else(|| self.fn_item_hint.clone());
+        let Some(pin) = no_pin else {
+            // Nothing in the position pins the item's parameters. A declaration
+            // that gives every parameter a default takes them; otherwise the
+            // instantiation keeps one open variable per parameter, which the
+            // callee's bound settles (`Token![..=]` passed to `peek` gets
+            // `S = TokenMarker` from `F: FnOnce(TokenMarker) -> T`).
+            let settled: Vec<Ty> = if params.iter().all(|param| param.default.is_some()) {
+                params.iter().filter_map(|param| param.default).collect()
+            } else {
+                params.iter().map(|_| self.fresh_generic(span)).collect()
+            };
+            return match self.instantiate_checked(def, &settled, span) {
+                Some(clone) => Ok(Some(clone)),
+                None => Err(()),
+            };
         };
         let same = pin.params.len() == shape.params.len()
             && shape.params.iter().zip(pin.params.iter()).all(|(got, want)| self.unify(*got, *want).is_some())
