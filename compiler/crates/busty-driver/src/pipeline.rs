@@ -3530,6 +3530,7 @@ fn open_projection_in(res: &busty_resolve::Resolution, store: &busty_store::Stor
 
         let codegen_item = CodegenItem {
             def: job.instance,
+            def_name: s.store.def_name(job.instance).unwrap_or("?"),
             symbol: &symbol,
             mir: &mir,
             instances: &item_instances,
@@ -3581,6 +3582,7 @@ fn open_projection_in(res: &busty_resolve::Resolution, store: &busty_store::Stor
             let symbol = busty_codegen::item_symbol(&prefix, *closure_owner);
             let codegen_item = CodegenItem {
                 def: *closure_owner,
+                def_name: s.store.def_name(*closure_owner).unwrap_or("?"),
                 symbol: &symbol,
                 mir: &closure_mir,
                 instances: &[],
