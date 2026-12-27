@@ -28363,7 +28363,7 @@ self.is_place(base)
                 let arity = match name {
                     "push" => 1,
                     "len" | "capacity" | "pop" | "next_back" | "clear" | "is_empty" | "dedup" => 0,
-                    "reserve" | "truncate" | "remove" | "retain" | "drain" => 1,
+                    "extend_from_slice" | "reserve" | "truncate" | "remove" | "retain" | "drain" => 1,
                     "swap" | "insert" | "resize" | "splice" => 2,
                     _ => usize::MAX,
                 };
@@ -28453,6 +28453,21 @@ self.is_place(base)
                             return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecExtend { base: place, other: Box::new(other) } });
                         }
                         return self.absorb_walk(receiver, &args[0], "push", span);
+                    }
+                    // `v.extend_from_slice(&[T])`: the slice's elements copied on
+                    // the end. The copy is `to_vec`'s own block, absorbed by the
+                    // same append `extend` uses.
+                    "extend_from_slice" => {
+                        writer(self)?;
+                        let slice_ty = Ty::Slice { elem, mutable: false, raw: false };
+                        let arg = self.check_expr(&args[0], Some(slice_ty))?;
+                        let arg = self.coerce(span, slice_ty, arg)?;
+                        let Some(other) = self.slice_sequence_call("to_vec", arg, span)? else {
+                            refusal(self.diags, span, "an `extend_from_slice` argument whose slice this build cannot copy");
+                            return Err(());
+                        };
+                        let other = self.coerce(span, Ty::Vec { elem }, other)?;
+                        return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecExtend { base: place, other: Box::new(other) } });
                     }
                     // `v.append(other)`: rustc's `pub fn append(&mut self, other:
                     // &mut Vec<T>)` moves every element of `other` onto the back of
