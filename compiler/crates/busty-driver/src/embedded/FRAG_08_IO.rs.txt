@@ -1,0 +1,577 @@
+pub mod io {
+/// `std::io::Result<T>`: the `Result` this module's functions return, with
+/// the io `Error` fixed as its error type. rustc models it as a public type
+/// alias exactly here, so a signature writes `std::io::Result<()>` and names
+/// this module's `Error` without importing the prelude enum.
+pub type Result<T> = crate::std::result::Result<T, Error>;
+pub enum ErrorKind {
+NotFound,
+PermissionDenied,
+AlreadyExists,
+IsADirectory,
+NotADirectory,
+InvalidInput,
+Other,
+/// `ENOTEMPTY`: `rmdir` on a directory that still holds entries.
+DirectoryNotEmpty,
+/// `WriteZero`: `Write::write_all` answered by a writer that takes no
+/// bytes, which is rustc's own error for one that cannot progress.
+WriteZero,
+/// `InvalidData`: bytes that are not the text they claim to be —
+/// `fs::read_to_string` on a file that is not UTF-8.
+InvalidData,
+/// `Interrupted`: `EINTR`, a call the signal handler cut short.
+Interrupted,
+/// `TimedOut`: a pipe or descriptor that answered nothing in time.
+TimedOut,
+/// `BrokenPipe`: `EPIPE`, a write to a reader that has gone.
+BrokenPipe,
+/// `WouldBlock`: a non-blocking call with nothing ready.
+WouldBlock,
+/// `UnexpectedEof`: the input ended inside what it said it would carry —
+/// serde_json's `io::Error::new(ErrorKind::UnexpectedEof, …)`. Appended at
+/// the end rather than slotted into rustc's order, because the enum's variant
+/// index is the code an `Error` carries and every code below one would move.
+UnexpectedEof,
+}
+impl PartialEq for ErrorKind {
+pub fn eq(&self, other: &ErrorKind) -> bool {
+self.code() == other.code()
+}
+}
+impl Eq for ErrorKind {}
+impl ErrorKind {
+/// The variant's own tag, which is what equality and the `error` code
+/// in an [`Error`] both carry.
+fn code(&self) -> u8 {
+match self {
+ErrorKind::NotFound => 0,
+ErrorKind::PermissionDenied => 1,
+ErrorKind::AlreadyExists => 2,
+ErrorKind::IsADirectory => 3,
+ErrorKind::NotADirectory => 4,
+ErrorKind::InvalidInput => 5,
+ErrorKind::Other => 6,
+ErrorKind::DirectoryNotEmpty => 7,
+ErrorKind::WriteZero => 8,
+ErrorKind::InvalidData => 9,
+ErrorKind::Interrupted => 10,
+ErrorKind::TimedOut => 11,
+ErrorKind::BrokenPipe => 12,
+ErrorKind::WouldBlock => 13,
+ErrorKind::UnexpectedEof => 14,
+}
+}
+}
+pub struct Error {
+/// The kind's own code, which is `ErrorKind`'s tag.
+code: u8,
+/// The `errno` the failing call left, or `0` for an error this build
+/// makes itself (a failed `parse`, which has no OS call behind it).
+raw: i32,
+/// The text a payload carried — `io::Error::new(kind, e)`'s `e`, rendered —
+/// and empty for an error the kernel made or the kind alone names. rustc
+/// keeps the payload in a `Box<dyn Error + Send + Sync>` and renders it where
+/// the error is printed; this build keeps its rendering, which is the whole of
+/// what `Display` asks of it.
+message: String,
+}
+/// `Error::new`'s payload, standing in for rustc's `Into<Box<dyn Error + Send +
+/// Sync>>`: this build has no object box to put a payload in, so it keeps the
+/// payload's rendering instead — the whole use `Display` makes of one.
+///
+/// The set is rustc's, as far as it can be checked: `&str` and `String` are the
+/// two `From` impls std ships for the box, and the blanket over `Error` is every
+/// other error type. A payload outside it — `io::Error::new(kind, 7)` — is
+/// `E0277` here as in rustc, which is why the bound is this trait and not
+/// `Display`: a `Display` bound accepted a number that rustc refuses.
+pub trait ErrorPayload {
+fn message(&self) -> String;
+}
+impl ErrorPayload for &str {
+fn message(&self) -> String {
+String::from(*self)
+}
+}
+impl ErrorPayload for String {
+fn message(&self) -> String {
+self.clone()
+}
+}
+impl<E: crate::core::error::Error> ErrorPayload for E {
+fn message(&self) -> String {
+format!("{}", self)
+}
+}
+impl Error {
+/// The error a writer that accepts no bytes answers: rustc's
+/// `ErrorKind::WriteZero`, with no `errno` behind it.
+pub fn write_zero() -> Error {
+Error { code: ErrorKind::WriteZero.code(), raw: 0, message: String::new() }
+}
+/// rustc's `Error::new`: an error of this kind carrying a payload, which
+/// `Display` prints instead of the kind's own sentence.
+pub fn new<E: ErrorPayload>(kind: ErrorKind, error: E) -> Error {
+Error { code: kind.code(), raw: 0, message: error.message() }
+}
+/// rustc's `Error::other`: `new(ErrorKind::Other, error)`.
+pub fn other<E: ErrorPayload>(error: E) -> Error {
+Error { code: ErrorKind::Other.code(), raw: 0, message: error.message() }
+}
+pub fn kind(&self) -> ErrorKind {
+loop {}
+}
+/// rustc's `raw_os_error`: the `errno` for an error a kernel call
+/// produced, and `None` for one this build synthesised.
+pub fn raw_os_error(&self) -> Option<i32> {
+match self.raw == 0 {
+true => None,
+false => Some(self.raw),
+}
+}
+}
+/// rustc derives `Debug` for `ErrorKind`, and a program that prints a kind —
+/// `assert_eq!(err.kind(), ErrorKind::InvalidData)`'s message, a
+/// `Debug`-formatted error — needs the variant's own name.
+impl Debug for ErrorKind {
+pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+match self {
+ErrorKind::NotFound => f.write_str("NotFound"),
+ErrorKind::PermissionDenied => f.write_str("PermissionDenied"),
+ErrorKind::AlreadyExists => f.write_str("AlreadyExists"),
+ErrorKind::IsADirectory => f.write_str("IsADirectory"),
+ErrorKind::NotADirectory => f.write_str("NotADirectory"),
+ErrorKind::InvalidInput => f.write_str("InvalidInput"),
+ErrorKind::Other => f.write_str("Other"),
+ErrorKind::DirectoryNotEmpty => f.write_str("DirectoryNotEmpty"),
+ErrorKind::WriteZero => f.write_str("WriteZero"),
+ErrorKind::InvalidData => f.write_str("InvalidData"),
+ErrorKind::Interrupted => f.write_str("Interrupted"),
+ErrorKind::TimedOut => f.write_str("TimedOut"),
+ErrorKind::BrokenPipe => f.write_str("BrokenPipe"),
+ErrorKind::WouldBlock => f.write_str("WouldBlock"),
+ErrorKind::UnexpectedEof => f.write_str("UnexpectedEof"),
+}
+}
+}
+/// rustc derives `Debug` for `io::Error`, and its two shapes are what a program
+/// that prints one reads: `Custom { kind: InvalidData, error: "boom" }` for an
+/// error a payload made, and `Os { code: 2, kind: NotFound, message: "…" }` for
+/// one the kernel made.
+impl Debug for Error {
+pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+if self.raw != 0 {
+f.write_str("Os { code: ");
+f.write_int(self.raw as i64);
+f.write_str(", kind: ");
+crate::core::fmt::Debug::fmt(&self.kind(), f);
+f.write_str(", message: ");
+crate::core::fmt::Debug::fmt(&__busty_strerror(self.raw), f);
+f.write_str(" }");
+} else if self.message.is_empty() {
+f.write_str("Kind(");
+crate::core::fmt::Debug::fmt(&self.kind(), f);
+f.write_str(")");
+} else {
+f.write_str("Custom { kind: ");
+crate::core::fmt::Debug::fmt(&self.kind(), f);
+f.write_str(", error: ");
+crate::core::fmt::Debug::fmt(&self.message.as_str(), f);
+f.write_str(" }");
+}
+crate::core::fmt::Result::Ok(())
+}
+}
+/// `impl std::error::Error for io::Error`: the trait serde_json forwards
+/// `source` through. rustc keeps the payload in a box and answers the payload's
+/// own `source`; this build keeps the payload's *rendering*, so there is no
+/// object left to ask and the answer is `None`.
+impl crate::core::error::Error for Error {
+fn source(&self) -> Option<&dyn crate::core::error::Error> {
+None
+}
+}
+/// rustc's rendering: the C library's text for the `errno`, then the
+/// number — `No such file or directory (os error 2)`. An error this build
+/// synthesised has no `errno` (a failed `parse`), and prints the kind's
+/// name where rustc prints that operation's own message.
+impl Display for Error {
+pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+match self.raw == 0 {
+// A payload is what rustc prints, and the kind's own name is only the
+// answer when there is none: `io::Error::new(ErrorKind::InvalidData,
+// "boom")` prints `boom`, and `io::Error::from(ErrorKind::InvalidData)`
+// prints `invalid data`.
+true => {
+if self.message.is_empty() {
+f.write_str(kind_name(self.kind()));
+} else {
+f.write_str(self.message.as_str());
+}
+}
+false => {
+f.write_str(__busty_strerror(self.raw));
+f.write_str(" (os error ");
+f.write_int(self.raw as i64);
+f.write_str(")");
+}
+}
+crate::core::fmt::Result::Ok(())
+}
+}
+fn kind_name(kind: ErrorKind) -> &'static str {
+match kind {
+ErrorKind::NotFound => "entity not found",
+ErrorKind::PermissionDenied => "permission denied",
+ErrorKind::AlreadyExists => "entity already exists",
+ErrorKind::IsADirectory => "is a directory",
+ErrorKind::NotADirectory => "not a directory",
+ErrorKind::InvalidInput => "invalid input parameter",
+ErrorKind::Other => "uncategorized error",
+ErrorKind::DirectoryNotEmpty => "directory not empty",
+ErrorKind::WriteZero => "failed to write whole buffer",
+ErrorKind::InvalidData => "invalid data",
+ErrorKind::Interrupted => "interrupted function call",
+ErrorKind::TimedOut => "timed out",
+ErrorKind::BrokenPipe => "broken pipe",
+ErrorKind::WouldBlock => "operation would block",
+ErrorKind::UnexpectedEof => "unexpected end of file",
+}
+}
+fn __busty_strerror(raw: i32) -> &'static str {
+loop {}
+}
+pub enum SeekFrom {
+Start(u64),
+End(i64),
+Current(i64),
+}
+/// Where a byte string stopped being text, and how much of it the
+/// offending sequence claimed: rustc's `valid_up_to` is the offset of the
+/// first byte that starts nothing, and `error_len` is `None` when the
+/// input ended inside a sequence that was well-formed so far and
+/// `Some(n)` when the sequence's `n`th byte is the first that cannot
+/// belong to it.
+///
+/// The two numbers travel as the one word the validator answers —
+/// `((valid_up_to + 1) << 3) | error_len`, `busty-codegen`'s
+/// `utf8_prefix` — so the error the checker builds and both accessors read
+/// the same slot: `valid_up_to` unpacks it in the backend, `error_len`
+/// here, and a zero `error_len` is the `None`.
+pub struct Utf8Error {
+packed: usize,
+}
+impl Utf8Error {
+pub fn valid_up_to(&self) -> usize {
+loop {}
+}
+/// The value `from_utf8` answers with: the offset the text stopped at.
+/// `alloc::string::FromUtf8Error` carries that offset rather than the value — its
+/// type exists for every crate while this one is demand-gated — so the error is
+/// rebuilt from it where this type is spliced.
+pub fn from_offset(valid_up_to: usize) -> Utf8Error {
+Utf8Error { packed: valid_up_to }
+}
+pub fn error_len(&self) -> Option<usize> {
+let claimed = self.packed & 7;
+if claimed == 0 {
+None
+} else {
+Some(claimed)
+}
+}
+}
+/// rustc's two sentences, byte for byte, because a program that prints a failed
+/// conversion compares them: a sequence that cannot be text names the bytes it
+/// claimed and where it began, and an input that ended inside one names the
+/// index it ended at. `Some(n)` is the first sentence, `None` the second — the
+/// same two numbers `from_utf8_lossy` substitutes by.
+impl Display for Utf8Error {
+pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+match self.error_len() {
+Some(claimed) => {
+write!(f, "invalid utf-8 sequence of {} bytes from index {}", claimed, self.valid_up_to());
+}
+None => {
+write!(f, "incomplete utf-8 byte sequence from index {}", self.valid_up_to());
+}
+}
+crate::core::fmt::Result::Ok(())
+}
+}
+/// rustc derives `Debug` for this struct over its two fields — `Utf8Error {
+/// valid_up_to: 0, error_len: Some(1) }` — and the `error_len` half prints
+/// through `Option`'s own `Debug`, which is what makes it write `None` rather
+/// than the number zero.
+impl Debug for Utf8Error {
+pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str("Utf8Error { valid_up_to: ");
+write!(f, "{}", self.valid_up_to());
+f.write_str(", error_len: ");
+write!(f, "{:?}", self.error_len());
+f.write_str(" }");
+crate::core::fmt::Result::Ok(())
+}
+}
+/// rustc's `Utf8Error` is `Copy`, `Clone`, `PartialEq` and `Eq` by derive, and a
+/// crate that carries one inside its own error enum carries those bounds with it —
+/// `csv` derives `Clone, Debug, Eq, PartialEq` over `DeserializeErrorKind`, whose
+/// `InvalidUtf8` arm holds this type. The pair compared is the one rustc's derive
+/// compares, `(valid_up_to, error_len)`, not the packed word: `from_offset` writes
+/// the offset alone, so two words that differ need not be two errors that differ.
+impl Clone for Utf8Error {
+pub fn clone(&self) -> Utf8Error {
+*self
+}
+}
+impl Copy for Utf8Error {}
+impl PartialEq for Utf8Error {
+pub fn eq(&self, other: &Utf8Error) -> bool {
+if self.valid_up_to() != other.valid_up_to() {
+return false;
+}
+match self.error_len() {
+Some(mine) => match other.error_len() {
+Some(theirs) => mine == theirs,
+None => false,
+},
+None => match other.error_len() {
+Some(_) => false,
+None => true,
+},
+}
+}
+}
+impl Eq for Utf8Error {}
+/// `Utf8Error` is an error type in rustc, and the two methods a `dyn Error` is
+/// asked for are the trait's provided ones: `source` is `None` (the error names
+/// where the text stopped; there is no cause behind it) and `description` is the
+/// deprecation sentence rustc answers for every impl that does not write one.
+impl crate::core::error::Error for Utf8Error {}
+pub trait Read {
+fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
+}
+/// `std::io::Bytes`: the adaptor `Read::bytes` hands back, one byte a turn,
+/// with `Ok(0)` from `read` being the end of the stream.
+///
+/// rustc's `Read::bytes` is a *provided* method — a trait method with a body
+/// rustc writes — and this build writes no trait method body, so
+/// `reader.bytes()` is the checker calling the constructor below. The field is
+/// private because nothing but that constructor may build one, and both the
+/// constructor and the walk are real source this build compiles.
+pub struct Bytes<R> {
+inner: R,
+}
+/// What `Read::bytes` forwards to: rustc's `Bytes { inner: reader }`, as the
+/// one function that may name the private field.
+pub fn bytes_of<R: Read>(reader: R) -> Bytes<R> {
+Bytes { inner: reader }
+}
+impl<R: Read> crate::core::iter::Iterator for Bytes<R> {
+type Item = Result<u8>;
+fn next(&mut self) -> Option<Result<u8>> {
+let mut buf = [0u8; 1];
+match self.inner.read(&mut buf) {
+Ok(0) => None,
+Ok(_) => Some(Ok(buf[0])),
+Err(error) => Some(Err(error)),
+}
+}
+}
+pub trait Write {
+fn write(&mut self, buf: &[u8]) -> Result<usize>;
+/// rustc's trait declares `flush` and every impl must answer it; the
+/// build's `write_all`, which rustc provides from `write`, is the
+/// method this trait carries beyond them.
+fn flush(&mut self) -> Result<()>;
+}
+/// `Write::write_all`, which rustc provides from `write`: the buffer is
+/// taken a run at a time until it is empty, and a writer that accepts
+/// nothing is `WriteZero`. This build has no provided methods, so the
+/// checker lowers `write_all` on a `dyn Write` receiver to this call.
+pub fn write_all(w: &mut dyn Write, buf: &[u8]) -> Result<()> {
+let mut rest: &[u8] = buf;
+let mut out = Ok(());
+loop {
+if rest.len() == 0 {
+break;
+}
+match w.write(rest) {
+Ok(n) => {
+if n == 0 {
+out = Err(Error::write_zero());
+break;
+}
+rest = &rest[n..];
+}
+Err(error) => {
+out = Err(error);
+break;
+}
+}
+}
+out
+}
+/// The same walk for a concrete writer: `write_all` on a type with its own
+/// `impl Write`, where the call is the impl's own `write` and no table is
+/// built.
+pub fn write_all_of<W: Write>(w: &mut W, buf: &[u8]) -> Result<()> {
+let mut rest: &[u8] = buf;
+let mut out = Ok(());
+loop {
+if rest.len() == 0 {
+break;
+}
+match w.write(rest) {
+Ok(n) => {
+if n == 0 {
+out = Err(Error::write_zero());
+break;
+}
+rest = &rest[n..];
+}
+Err(error) => {
+out = Err(error);
+break;
+}
+}
+}
+out
+}
+pub trait Seek {
+fn seek(&mut self, pos: SeekFrom) -> Result<u64>;
+}
+/// `impl From<ErrorKind> for Error`: rustc's own conversion, and the one way
+/// this build's `fs` names an error it makes itself. The `errno` field is
+/// zero, which is what makes `raw_os_error` answer `None` — no kernel call
+/// produced it.
+impl From<ErrorKind> for Error {
+pub fn from(kind: ErrorKind) -> Error {
+Error { code: kind.code(), raw: 0, message: String::new() }
+}
+}
+/// `std::io::BufRead`: a reader that hands out the bytes it has buffered, and the
+/// one thing a caller may then say about them, how many it has used.
+///
+/// rustc's trait is `BufRead: Read` and provides `read_until`, `read_line`,
+/// `lines` and `split` on top of the two below; this build writes no provided
+/// method body, so the supertrait and the two required methods are the surface,
+/// and a call to a provided one is refused by name rather than answered.
+pub trait BufRead: Read {
+fn fill_buf(&mut self) -> Result<&[u8]>;
+fn consume(&mut self, amt: usize);
+}
+/// `std::io::BufReader<R>`: rustc's buffered reader over a `Read`, with the same
+/// fields — the reader, the buffer, and the two cursors that say which part of
+/// the buffer a `fill_buf` hands out.
+///
+/// rustc allocates the buffer at the capacity it was built with on the first
+/// read; this one allocates that length up front, because the first read is the
+/// only one that needs it and a buffer that grows would have to be resized while
+/// the caller holds the slice it handed out.
+pub struct BufReader<R> {
+inner: R,
+buf: Vec<u8>,
+pos: usize,
+cap: usize,
+}
+impl<R: Read> BufReader<R> {
+/// rustc's `DEFAULT_BUF_SIZE`, which `new` asks for.
+pub fn new(inner: R) -> BufReader<R> {
+BufReader::with_capacity(8192, inner)
+}
+pub fn with_capacity(capacity: usize, inner: R) -> BufReader<R> {
+let mut buf: Vec<u8> = Vec::new();
+let mut i = 0;
+while i < capacity {
+buf.push(0u8);
+i += 1;
+}
+BufReader { inner, buf, pos: 0, cap: 0 }
+}
+pub fn get_ref(&self) -> &R {
+&self.inner
+}
+pub fn get_mut(&mut self) -> &mut R {
+&mut self.inner
+}
+pub fn into_inner(self) -> R {
+self.inner
+}
+pub fn capacity(&self) -> usize {
+self.buf.len()
+}
+/// The bytes the buffer holds and has not handed out: rustc's `buffer`.
+pub fn buffer(&self) -> &[u8] {
+&self.buf[self.pos..self.cap]
+}
+/// Refill an empty buffer, and answer how many bytes are buffered after it. A
+/// read of zero is the end of the stream and leaves the buffer empty, so the
+/// next caller sees the same zero.
+fn fill(&mut self) -> Result<usize> {
+if self.pos < self.cap {
+return Ok(self.cap - self.pos);
+}
+let n = match self.inner.read(&mut self.buf[..]) {
+Ok(n) => n,
+Err(error) => return Err(error),
+};
+self.pos = 0;
+self.cap = n;
+Ok(n)
+}
+}
+impl<R: Read> Read for BufReader<R> {
+fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+// A caller's buffer at least as large as ours reads straight through, which is
+// rustc's own shortcut: buffering a full-size read only copies it once more.
+if self.pos == self.cap && buf.len() >= self.buf.len() {
+return self.inner.read(buf);
+}
+let filled = match self.fill() {
+Ok(n) => n,
+Err(error) => return Err(error),
+};
+let mut n = filled;
+if n > buf.len() {
+n = buf.len();
+}
+let mut i = 0;
+while i < n {
+buf[i] = self.buf[self.pos + i];
+i += 1;
+}
+self.pos += n;
+Ok(n)
+}
+}
+impl<R: Read> BufRead for BufReader<R> {
+fn fill_buf(&mut self) -> Result<&[u8]> {
+match self.fill() {
+Ok(_) => Ok(&self.buf[self.pos..self.cap]),
+Err(error) => Err(error),
+}
+}
+fn consume(&mut self, amt: usize) {
+let mut n = amt;
+if n > self.cap - self.pos {
+n = self.cap - self.pos;
+}
+self.pos += n;
+}
+}
+impl<R: Read + Seek> Seek for BufReader<R> {
+fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+// The bytes already buffered are the ones a relative seek must give back, which
+// is why rustc discards the buffer and corrects a `Current` by its length.
+let buffered = self.cap - self.pos;
+self.pos = 0;
+self.cap = 0;
+let asked = match pos {
+SeekFrom::Current(n) => SeekFrom::Current(n - (buffered as i64)),
+other => other,
+};
+self.inner.seek(asked)
+}
+}
+}

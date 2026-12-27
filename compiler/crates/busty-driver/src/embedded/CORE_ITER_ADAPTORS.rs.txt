@@ -1,0 +1,36 @@
+/// `core::iter::Map`: rustc's `map` adapter, a source iterator and the function
+/// applied to each item. The value this build builds for the name is the sequence
+/// the chain produces.
+pub struct Map<I, F> {
+}
+/// `core::iter::Cloned`: rustc's `cloned` adapter, a walk over `&T` items that
+/// hands `T`.
+pub struct Cloned<I> {
+}
+/// `core::iter::Empty`: rustc's `empty()`, a walk that yields nothing. A name a
+/// crate holds in a signature or a marker `impl` (`syn`'s `impl TrivialDrop for
+/// iter::Empty<T>`); the value itself is `core::iter::empty()`, which answers the
+/// sequence model's empty vector.
+pub struct Empty<T> {
+}
+/// `core::iter::Copied`: rustc's `copied` adapter, a walk over `&T` items that
+/// hands `T` where the element is copyable rather than cloneable.
+pub struct Copied<I> {
+}
+/// `core::iter::Flatten`: rustc's `flatten` adapter, a walk whose item is itself a
+/// sequence, handing that sequence's elements.
+pub struct Flatten<I> {
+}
+/// `core::iter::Peekable`: rustc's lookahead — a walk that can read its next item
+/// without taking it. `csv` holds one in a record iterator's field and calls
+/// `next` and `peek` on it, and a field of rustc's own `Option<I::Item>` cache is
+/// a reference to an associated type, which is the machinery this build does not
+/// have. A materialised sequence needs no cache: `peek` is the sequence's `first`.
+pub struct Peekable<I> {
+}
+/// `core::iter::Filter`: rustc's `filter` adapter, a walk and the predicate it
+/// keeps items by. The value this build builds for the name is the sequence the
+/// chain produces; `syn` names the type as an associated type's value
+/// (`type Ret = iter::Filter<slice::Iter<'a, Attribute>, fn(&&Attribute) -> bool>`).
+pub struct Filter<I, P> {
+}

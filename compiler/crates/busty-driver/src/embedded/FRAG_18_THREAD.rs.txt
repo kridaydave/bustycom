@@ -1,0 +1,127 @@
+/// `std::thread`: one OS thread, started on a closure's own environment.
+///
+/// `spawn` copies the closure — its shim's address, and the captures it was
+/// built over — onto the heap, because the frame it was built in is gone by
+/// the time `pthread_create`'s thread runs. The thread calls the shim with
+/// that copy and stores the value it answered where [`JoinHandle::join`]
+/// reads it, so a thread's result crosses back the way rustc's does.
+///
+/// **What this build does not have, stated rather than implied.**
+/// - **No `Send`/`Sync` bound.** rustc refuses `spawn` a closure that captures a
+///   value which is not `Send`, and this checker has no such bound to apply:
+///   nothing here stops a program from sharing an `Rc` between two threads,
+///   which is a data race rustc rejects at compile time. A program that only
+///   shares plain data — integers, `String`s it cloned, a `Command` — behaves
+///   as rustc's does.
+/// - **`Fn`, not `FnOnce`.** The thread body is called through a shared
+///   reference to the copied environment, so a closure that moves a capture out
+///   is refused by the ordinary `E0277` (`F: Fn() -> T` is not satisfied) where
+///   rustc accepts it.
+/// - **A panic in a thread ends the process.** This build does not unwind, so
+///   there is nothing for `join` to catch: the panic path calls `exit`, and
+///   `join`'s error arm is unreachable. rustc resumes the panic in the joining
+///   thread.
+/// - **`join`'s error type is [`JoinError`], not `Box<dyn Any + Send>`**, which
+///   carries no payload for the same reason: there is no `Any` here to hold one.
+pub mod thread {
+use crate::core::fmt;
+use crate::core::fmt::Debug;
+use crate::core::fmt::Display;
+use crate::core::time::Duration;
+use crate::std::io::Error;
+use crate::std::num::NonZeroUsize;
+use crate::std::result::Result;
+/// Why a thread did not answer a value: rustc's is `Box<dyn Any + Send>`
+/// carrying the panic, and this build cannot receive one — a panicking
+/// thread ends the process — so it is an empty type, and `is_panic` is
+/// unreachable in both.
+pub struct JoinError;
+impl JoinError {
+pub fn is_panic(&self) -> bool {
+false
+}
+}
+impl Debug for JoinError {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("JoinError")
+}
+}
+impl Display for JoinError {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("a thread failed to join")
+}
+}
+/// One running thread: the kernel's handle, the block its environment lives
+/// in, and the block its answer is written to.
+pub struct JoinHandle<T> {
+tid: usize,
+job: __ptr<u8>,
+slot: __ptr<T>,
+}
+impl<T> JoinHandle<T> {
+/// Wait for the thread and answer what it answered. `self` is consumed,
+/// as rustc's is: the two blocks are given back here, and the value is
+/// moved out of the slot before it is.
+pub fn join(self) -> Result<T, JoinError> {
+Result::Ok(__busty_thread_join(&self))
+}
+}
+fn __busty_thread_join<T>(handle: &JoinHandle<T>) -> T {
+loop {}
+}
+/// Run `f` on a thread of its own and answer the handle that waits for it.
+/// The bounds are this build's, not rustc's: see the module.
+pub fn spawn<F, T>(f: F) -> JoinHandle<T>
+where
+F: Fn() -> T,
+{
+__busty_thread_start(f)
+}
+fn __busty_thread_start<F, T>(f: F) -> JoinHandle<T>
+where
+F: Fn() -> T,
+{
+loop {}
+}
+/// Sleep for `dur`: one `nanosleep`, and a wake that came early is retried
+/// by the kernel's own remainder, as `std`'s does.
+pub fn sleep(dur: Duration) {
+loop {}
+}
+/// How many threads can run at once — rustc's `io::Result<NonZeroUsize>`,
+/// answered from `sysconf(_SC_NPROCESSORS_ONLN)`, which is the count of
+/// processors `std` asks for on Linux.
+pub fn available_parallelism() -> Result<NonZeroUsize, Error> {
+loop {}
+}
+/// One thread's identity — rustc's opaque `ThreadId`. This build's threads are
+/// the kernel's (`spawn` is a `pthread_create`), so the identity is the
+/// `pthread_t` the thread runs on, which is what equality compares. rustc's
+/// derives are `Clone`, `Copy`, `PartialEq`, `Eq`, `Hash` and the two ordering
+/// ones; the four here are the ones its `thread.rs`-shaped code reaches
+/// (`syn`'s `ThreadBound` compares two and copies one).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ThreadId {
+id: usize,
+}
+/// The thread a call is running on, of which `id` is the only part this build
+/// answers. rustc's `Thread` also carries a name and unparks the thread; both
+/// are refused by name rather than answered with something rustc never gives.
+#[derive(Clone, Copy)]
+pub struct Thread {
+id: ThreadId,
+}
+impl Thread {
+pub fn id(&self) -> ThreadId {
+self.id
+}
+}
+/// The calling thread: `pthread_self`, which is the identity a comparison of
+/// two ids is about.
+pub fn current() -> Thread {
+Thread { id: ThreadId { id: __busty_thread_current() } }
+}
+fn __busty_thread_current() -> usize {
+loop {}
+}
+}

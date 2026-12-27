@@ -1,0 +1,12 @@
+pub use crate::core::u8;
+pub use crate::core::u16;
+pub use crate::core::u32;
+pub use crate::core::u64;
+pub use crate::core::u128;
+pub use crate::core::i8;
+pub use crate::core::i16;
+pub use crate::core::i32;
+pub use crate::core::i64;
+pub use crate::core::i128;
+pub use crate::core::f32;
+pub use crate::core::f64;

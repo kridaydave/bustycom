@@ -1,0 +1,71 @@
+    pub mod slice {
+        /// `core::slice::from_raw_parts`: the pair a pointer and a length make.
+        pub unsafe fn from_raw_parts<T>(data: *const T, len: usize) -> &'static [T] {
+            loop {}
+        }
+
+        /// `core::slice::Iter`: a slice and the offset the next `&T` sits at.
+        pub struct Iter<'a, T> {
+            data: &'a [T],
+            at: usize,
+            end: usize,
+        }
+
+        /// `core::slice::IterMut`: the name rustc gives a mutable slice walk. This
+        /// build writes a mutable walk as a `for` loop over `&mut v` rather than as
+        /// a value, so the type exists for the positions that *name* it — a
+        /// signature, a marker `impl` — and `syn`'s `impl TrivialDrop for
+        /// slice::IterMut<'_, T>` is exactly such a position.
+        pub struct IterMut<'a, T> {
+            at: usize,
+        }
+
+        impl<'a, T> Iter<'a, T> {
+            /// The rest of the slice: what `as_str` is to `Chars`.
+            pub fn as_slice(&self) -> &'a [T] {
+                &self.data[self.at..self.end]
+            }
+
+            /// How many elements are left.
+            pub fn len(&self) -> usize {
+                self.end - self.at
+            }
+
+            pub fn next_back(&mut self) -> Option<&'a T> {
+                if self.at >= self.end {
+                    return None;
+                }
+                self.end -= 1;
+                let item = &self.data[self.end];
+                Some(item)
+            }
+        }
+
+impl<'a, T> Clone for Iter<'a, T> {
+            fn clone(&self) -> Iter<'a, T> {
+                Iter { data: self.data, at: self.at, end: self.end }
+            }
+        }
+        impl<'a, T: core::fmt::Debug> core::fmt::Debug for Iter<'a, T> {
+            fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+                f.write_str("Iter(");
+                f.debug_list().entries(self.as_slice()).finish();
+                f.write_str(")")
+            }
+        }
+
+        /// The walk a `for` loop drives: each turn is one `next`, and the item is
+        /// the element where it sits rather than a copy.
+        impl<'a, T> core::iter::Iterator for Iter<'a, T> {
+            type Item = &'a T;
+
+            fn next(&mut self) -> Option<&'a T> {
+                if self.at >= self.end {
+                    return None;
+                }
+                let item = &self.data[self.at];
+                self.at += 1;
+                Some(item)
+            }
+        }
+    }

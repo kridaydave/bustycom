@@ -22,6 +22,7 @@
 
 pub mod accounting;
 pub mod carry;
+pub mod embedded;
 pub mod cli;
 pub mod derive;
 pub mod doctest;
