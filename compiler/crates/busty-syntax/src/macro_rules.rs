@@ -1551,6 +1551,7 @@ impl Renamer {
         &mut self,
         items: &[Transcriber],
         field_list: bool,
+        match_pattern: bool,
         out: &mut Vec<Transcriber>,
         binds: &mut Vec<(String, String)>,
     ) {
@@ -1569,6 +1570,14 @@ impl Renamer {
                         continue;
                     }
                     let next = items.get(at + 1);
+                    // A unit variant (`None`, `Break`) is a path, not a binding:
+                    // in a match pattern the capitalised spelling names the
+                    // declaration, and the resolver decides it later.
+                    if match_pattern && written.chars().next().is_some_and(|c| c.is_uppercase()) {
+                        out.push(items[at].clone());
+                        at += 1;
+                        continue;
+                    }
                     // `::` is a path's separator and its first colon is Joint.
                     let followed_by_path = matches!(
                         next,
@@ -1625,7 +1634,7 @@ impl Renamer {
                 }
                 Transcriber::Group { delim, items: inside } => {
                     let mut rewritten = Vec::with_capacity(inside.len());
-                    self.rename_bindings(inside, *delim == Delimiter::Brace, &mut rewritten, binds);
+                    self.rename_bindings(inside, *delim == Delimiter::Brace, match_pattern, &mut rewritten, binds);
                     out.push(Transcriber::Group { delim: *delim, items: rewritten });
                     field_position = false;
                     at += 1;
@@ -1695,7 +1704,7 @@ impl Renamer {
                     };
                     let mut pattern = Vec::new();
                     let mut binds = Vec::new();
-                    self.rename_bindings(&items[at + 1..equal], false, &mut pattern, &mut binds);
+                    self.rename_bindings(&items[at + 1..equal], false, false, &mut pattern, &mut binds);
                     // `_` binds no name, so nothing is renamed for it: rewriting it
                     // into a named binding would turn a discard into a move, move a
                     // temporary's drop to the end of the block, and capture every
@@ -2113,7 +2122,7 @@ impl Renamer {
         let pattern_end = guard.unwrap_or(arrow);
         let mut pattern = Vec::new();
         let mut binds = Vec::new();
-        self.rename_bindings(&arm[..pattern_end], false, &mut pattern, &mut binds);
+        self.rename_bindings(&arm[..pattern_end], false, true, &mut pattern, &mut binds);
         out.extend(pattern);
         let mut inner = scope.to_vec();
         inner.extend(binds);
@@ -2494,6 +2503,13 @@ mod tests {
         assert!(out.contains("Ok (val__macro0_1) => val__macro0_1"), "{out}");
         assert!(out.contains("f (val)"), "the caller's token keeps its spelling: {out}");
         assert!(out.contains("Err (err__macro0_2) => return Err (err__macro0_2)"), "{out}");
+        let some = expand(
+            "macro_rules! some { ($e:expr) => { match $e { Some(val) => val, None => { return None; } } } }",
+            "f(val)",
+        )
+        .unwrap();
+        assert!(some.contains("Some (val__macro0_1) => val__macro0_1"), "{some}");
+        assert!(some.contains("None =>"), "a unit variant is a path, not a binding: {some}");
     }
 
     #[test]
