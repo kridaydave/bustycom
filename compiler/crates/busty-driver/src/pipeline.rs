@@ -10358,7 +10358,7 @@ fn metadata_image(
             filed_traits.push((trait_def, path.clone()));
         }
         let Some(self_name) = self_token(header.self_ty) else { continue };
-        let spell = |ty: Ty| ty_to_meta(ty, &published_name, store);
+        let spell = |ty: Ty| stored_ty_to_meta(res, store, ty, &published_name);
         let record = header
             .trait_args()
             .iter()
