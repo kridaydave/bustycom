@@ -1463,6 +1463,15 @@ pub struct MetaReexportCrate {
     pub krate: String,
 }
 
+/// A generic impl whose self type is its single parameter: `impl<T: ?Sized + B>
+/// Tr for T`. A dependent satisfies `X: Tr` from `X: B` through this record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaBlanket {
+    pub trait_path: String,
+    pub trait_args: Vec<MetaTy>,
+    pub bounds: Vec<MetaBound>,
+}
+
 /// One dependency's decoded index: the items, types and impls a crate may refer
 /// to, resolved lazily by name path.
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -1483,6 +1492,8 @@ pub struct MetaIndex {
     /// Types whose crate carries a blanket `PartialEq<T: ?Sized + AsRef<str>>` impl:
     /// comparing the value with text is comparing its `Display` text.
     pub text_eq: Vec<String>,
+    /// Generic impls whose self type is their single parameter, by trait and bound.
+    pub blanket_impls: Vec<MetaBlanket>,
     /// The associated constants of the types this image carries, inherent and
     /// through a carried trait, with the scalar each folded to.
     pub assoc_consts: Vec<MetaAssocConst>,
@@ -1764,6 +1775,16 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(self_ty);
         out.push('\n');
     }
+    for blanket in &index.blanket_impls {
+        out.push_str("blanket\t");
+        out.push_str(&blanket.trait_path);
+        out.push('\t');
+        out.push_str(&blanket.trait_args.iter().map(MetaTy::encode).collect::<Vec<_>>().join("|"));
+        out.push('\t');
+        out.push_str(&blanket.bounds.iter().map(MetaBound::encode).collect::<Vec<_>>().join("|"));
+        out.push('\n');
+    }
+
     for method in &index.trait_methods {
         out.push_str("trait-method\t");
         // The impl record this method belongs to, by index. `-` is a method whose
@@ -2138,6 +2159,24 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
             Some("text-eq") => {
                 let self_ty = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 index.text_eq.push(self_ty.to_owned());
+            }
+            Some("blanket") => {
+                let trait_path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let trait_args = match parts.next().unwrap_or("") {
+                    "" => Vec::new(),
+                    text => text
+                        .split('|')
+                        .map(|arg| MetaTy::decode(arg).ok_or_else(|| MetaError::Record(line.to_owned())))
+                        .collect::<Result<Vec<_>, _>>()?,
+                };
+                let bounds = match parts.next().unwrap_or("") {
+                    "" => Vec::new(),
+                    text => text
+                        .split('|')
+                        .map(|bound| MetaBound::decode(bound).ok_or_else(|| MetaError::Record(line.to_owned())))
+                        .collect::<Result<Vec<_>, _>>()?,
+                };
+                index.blanket_impls.push(MetaBlanket { trait_path: trait_path.to_owned(), trait_args, bounds });
             }
             Some("trait-method") => {
                 let impl_ix = match parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))? {

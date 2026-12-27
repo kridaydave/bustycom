@@ -480,7 +480,9 @@ dependent's instantiation would have to be produced from, which this image does 
 so such an impl is not written at all. One generic impl leaves a marker instead: a
 blanket `PartialEq<T: ?Sized + AsRef<str>>` for a type writes `text-eq	<self>`, so a
 dependent can compare the value with text through its `Display` text (`proc-macro2`'s
-`Ident` compared with `&str`). A `trait-impl` row whose self type or trait the
+`Ident` compared with `&str`). And a generic impl whose self type is its single parameter
+writes `blanket	<trait>	<args>	<bounds>`: a dependent satisfies `X: Trait` from the
+listed bounds (`impl<T: ?Sized + ToTokens> Spanned for T` lets `syn`'s `Type` be `Spanned`). A `trait-impl` row whose self type or trait the
 image does not name is likewise absent — a retained method row is still answerable by
 trait and self type, and an obligation through it is refused rather than answered with
 a body this crate cannot run.

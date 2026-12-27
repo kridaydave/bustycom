@@ -5165,6 +5165,44 @@ fn metadata_image(
                     }
                 }
             }
+            // A generic impl whose self type is its single parameter is a
+            // blanket promise: `impl<T: ?Sized + ToTokens> Spanned for T` gives a
+            // dependent `X: Spanned` from `X: ToTokens`.
+            if res.params(header.def).len() == 1
+                && matches!(header.self_ty, Ty::Param(0))
+                && !shipped_def(store, preludes, header.def)
+            {
+                if let Some(trait_def) = header.trait_def {
+                    let trait_path = match shipped_def(store, preludes, trait_def) {
+                        true => shipped_trait_path(trait_def),
+                        false => public_path(trait_def).or_else(|| res.publishable_path(store, trait_def)),
+                    };
+                    if let Some(trait_path) = trait_path {
+                        let spell = |ty: Ty| stored_ty_to_meta(res, store, ty, &published_name);
+                        let trait_args = header.trait_args().iter().map(|ty| spell(*ty)).collect::<Option<Vec<_>>>();
+                        let param = &res.params(header.def)[0];
+                        let bounds = res
+                            .param_bounds(param)
+                            .iter()
+                            .map(|(bound, args)| {
+                                let path = match shipped_def(store, preludes, *bound) {
+                                    true => shipped_trait_path(*bound),
+                                    false => public_path(*bound).or_else(|| res.publishable_path(store, *bound)),
+                                }?;
+                                let args = if args.is_empty() {
+                                    Some(Vec::new())
+                                } else {
+                                    args.iter().map(|ty| spell(*ty)).collect::<Option<Vec<_>>>()
+                                };
+                                Some(busty_meta::MetaBound { path, args, bindings: Vec::new() })
+                            })
+                            .collect::<Option<Vec<_>>>();
+                        if let (Some(trait_args), Some(bounds)) = (trait_args, bounds) {
+                            index.blanket_impls.push(busty_meta::MetaBlanket { trait_path, trait_args, bounds });
+                        }
+                    }
+                }
+            }
             continue;
         }
         if shipped_def(store, preludes, header.def) {

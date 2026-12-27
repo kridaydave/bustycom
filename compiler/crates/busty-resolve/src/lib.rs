@@ -12850,6 +12850,51 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 }
             }
         }
+        for blanket in &krate.blanket_impls {
+            let Some((_, trait_def)) = extern_trait_def(store, res, root, &blanket.trait_path) else { continue };
+            let mut trait_args = Vec::new();
+            let mut ok = true;
+            for arg in &blanket.trait_args {
+                match resolve_meta_ty(store, res, arg, &adts, &mut opaques) {
+                    Some(ty) => trait_args.push(ty),
+                    None => ok = false,
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let mut bounds = Vec::new();
+            for bound in &blanket.bounds {
+                if let Some((_, def)) = extern_trait_def(store, res, root, &bound.path) {
+                    bounds.push(def);
+                }
+            }
+            let param = GenericParam {
+                name: "T".to_owned(),
+                bounds,
+                markers: Vec::new(),
+                call: None,
+                assoc: Vec::new(),
+                applied: Vec::new(),
+                higher_ranked: Vec::new(),
+                subject: Vec::new(),
+                is_const: false,
+                const_ty: None,
+                default: None,
+                span: Span::DUMMY,
+            };
+            let def = push_extern_def(store, &format!("blanket#{}", blanket.trait_path), def_kind::IMPL);
+            res.push_impl(ImplHeader {
+                def,
+                trait_def: Some(trait_def),
+                trait_lifetime_specific: None,
+                self_ty: Ty::Param(0),
+                span: Span::DUMMY,
+                unsized_self: None,
+                lists: impl_lists(vec![param], trait_args, Vec::new(), Vec::new()),
+                derived: false,
+            });
+        }
         for method in &krate.trait_methods {
             // A **declaration's own** method: `impl_ix` `-` and the self type written
             // `Self`. The image writes these in the declaration's order, which is the

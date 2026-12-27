@@ -11689,10 +11689,14 @@ impl BuiltinExpansion {
             )),
             ExprKind::Call(payload) => {
                 let CallExpr { callee, callee_span, type_args, args } = &**payload;
+                let mut written = type_args.clone();
+                for ty in written.iter_mut() {
+                    self.expand_one_type(ty, *callee_span, diags, depth);
+                }
                 keep(ExprKind::Call(Box::new(CallExpr {
                 callee: callee.clone(),
                 callee_span: *callee_span,
-                type_args: type_args.clone(),
+                type_args: written,
                 args: args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect(),
             })))
             }
@@ -11778,10 +11782,14 @@ impl BuiltinExpansion {
             }
             ExprKind::MethodCall(payload) => {
                 let MethodCallExpr { receiver, name, name_span, type_args, args } = &**payload;
+                let mut written = type_args.clone();
+                for ty in written.iter_mut() {
+                    self.expand_one_type(ty, *name_span, diags, depth);
+                }
                 keep(ExprKind::MethodCall(Box::new(MethodCallExpr {
                 receiver: Box::new(self.expr(receiver, diags, failed, depth)),
                 name: name.clone(),
-                type_args: type_args.clone(),
+                type_args: written,
                 name_span: *name_span,
                 args: args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect(),
             })))
@@ -11836,9 +11844,11 @@ impl BuiltinExpansion {
             ExprKind::Unsafe(inner) => keep(ExprKind::Unsafe(Box::new(self.expr(inner, diags, failed, depth)))),
             ExprKind::Cast(payload) => {
                 let CastExpr { value, ty } = &**payload;
+                let mut written = ty.clone();
+                self.expand_one_type(&mut written, expr.span, diags, depth);
                 keep(ExprKind::Cast(Box::new(CastExpr {
                 value: Box::new(self.expr(value, diags, failed, depth)),
-                ty: ty.clone(),
+                ty: written,
             })))
             }
             ExprKind::Range { start, end, inclusive } => keep(ExprKind::Range {
