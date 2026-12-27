@@ -25549,7 +25549,8 @@ self.is_place(base)
                 | Ty::Vec { .. }
                 | Ty::Slice { .. }
                 | Ty::String
-                | Ty::Int(_) => true,
+                | Ty::Int(_)
+                | Ty::RawPtr { .. } => true,
                 // A float is `PartialOrd` and not `Ord`, so `partial_cmp` is the
                 // only one of the two it has — `f64::cmp` is rustc's `E0599`, and
                 // answering it here would accept a program rustc refuses.
@@ -25650,7 +25651,8 @@ self.is_place(base)
         // names the borrowed spellings and not the owned `String`, so asking it
         // here would report `Ident::cmp` missing on a type rustc has it for.
         let text = matches!(self.representative(receiver_ty), Ty::String);
-        if !text {
+        let raw = matches!(self.representative(receiver_ty), Ty::RawPtr { .. });
+        if !text && !raw {
             let wanted = if partial { "PartialOrd" } else { "Ord" };
             let Some(order) = self.res.builtin_trait_def(wanted) else { return Ok(None) };
             if !self.res.bound_holds_in_with(self.store, receiver_ty, order, &[], &[]) {
@@ -25704,6 +25706,14 @@ self.is_place(base)
     /// that operator, so the method and the operator cannot come apart.
     fn ordering_question(&mut self, op: BinOp, left: &TPlace, right: &TPlace, ty: Ty, span: Span) -> Option<TExprKind> {
         let read = |place: &TPlace| TExpr { ty, span, kind: TExprKind::Read { place: place.clone() } };
+        if matches!(self.representative(ty), Ty::RawPtr { .. }) {
+            let address = |value: TExpr| TExpr {
+                ty: Ty::Int(IntTy::Usize),
+                span,
+                kind: TExprKind::Cast { value: Box::new(value), to: Ty::Int(IntTy::Usize) },
+            };
+            return Some(TExprKind::Binary(op, Box::new(address(read(left))), Box::new(address(read(right)))));
+        }
         if matches!(self.representative(ty), Ty::Int(_) | Ty::Float(_)) {
             return Some(TExprKind::Binary(op, Box::new(read(left)), Box::new(read(right))));
         }
@@ -35684,7 +35694,19 @@ self.is_place(base)
                 Some(target) => target,
                 None => match settled {
                     Some(target) => target,
-                    None => return Ok(None),
+                    None => {
+                        // No position names the target: the one `From` impl the
+                        // crate wrote for the receiver's type names it
+                        // (`Group::into()` into `TokenTree` inside a tuple).
+                        let source = self
+                            .probe_rolled_back(|c| c.check_expr(receiver, None))
+                            .ok()
+                            .map(|checked| self.representative(checked.ty));
+                        match source.and_then(|ty| self.sole_conversion_target(ty)) {
+                            Some(target) => target,
+                            None => return Ok(None),
+                        }
+                    }
                 },
             },
         };
@@ -37449,6 +37471,16 @@ self.is_place(base)
                         return Ok(Some(TExpr { ty, span, kind: TExprKind::Cast { value: Box::new(borrowed), to } }));
                     }
                     Ty::Slice { elem, .. } => {
+                        let read = TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } };
+                        let to = Ty::RawPtr { elem, mutable };
+                        let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(read) } };
+                        let ty = self.expect(span, to, expected)?;
+                        return Ok(Some(TExpr { ty, ..data }));
+                    }
+                    Ty::BoxSlice { elem } => {
+                        if mutable {
+                            self.check_place_can_write(&place, span, false)?;
+                        }
                         let read = TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } };
                         let to = Ty::RawPtr { elem, mutable };
                         let data = TExpr { ty: to, span, kind: TExprKind::SliceDataPtr { value: Box::new(read) } };
