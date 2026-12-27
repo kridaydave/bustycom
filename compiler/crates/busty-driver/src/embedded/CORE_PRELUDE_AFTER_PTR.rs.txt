@@ -1,0 +1,19 @@
+/// `core::usize` and `core::isize`: the modules rustc re-exports the
+/// primitives' constants under, so `use core::usize;` names one. Each carries the
+/// type's own `MIN` and `MAX`, which is the whole of what rustc's `int_module!`
+/// generates — `BITS` is an associated constant of the type and not a name in the
+/// module, which is why `core::usize::BITS` is rustc's `E0425`.
+pub mod usize {
+pub const MIN: usize = usize::MIN;
+pub const MAX: usize = usize::MAX;
+}
+pub mod isize {
+pub const MIN: isize = isize::MIN;
+pub const MAX: isize = isize::MAX;
+}
+/// `core::primitive`: the module rustc re-exports the primitive types in (`syn`'s
+/// `export.rs` writes `pub type bool = core::primitive::bool;`). Its members are
+/// answered by `busty-resolve`'s `primitive_module_type` before any walk looks for
+/// an item row there, so the module itself carries no declaration.
+pub mod primitive {
+}

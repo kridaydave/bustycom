@@ -1,0 +1,48 @@
+pub mod u8 {
+pub const MIN: u8 = u8::MIN;
+pub const MAX: u8 = u8::MAX;
+}
+pub mod u16 {
+pub const MIN: u16 = u16::MIN;
+pub const MAX: u16 = u16::MAX;
+}
+pub mod u32 {
+pub const MIN: u32 = u32::MIN;
+pub const MAX: u32 = u32::MAX;
+}
+pub mod u64 {
+pub const MIN: u64 = u64::MIN;
+pub const MAX: u64 = u64::MAX;
+}
+pub mod u128 {
+pub const MIN: u128 = u128::MIN;
+pub const MAX: u128 = u128::MAX;
+}
+pub mod i8 {
+pub const MIN: i8 = i8::MIN;
+pub const MAX: i8 = i8::MAX;
+}
+pub mod i16 {
+pub const MIN: i16 = i16::MIN;
+pub const MAX: i16 = i16::MAX;
+}
+pub mod i32 {
+pub const MIN: i32 = i32::MIN;
+pub const MAX: i32 = i32::MAX;
+}
+pub mod i64 {
+pub const MIN: i64 = i64::MIN;
+pub const MAX: i64 = i64::MAX;
+}
+pub mod i128 {
+pub const MIN: i128 = i128::MIN;
+pub const MAX: i128 = i128::MAX;
+}
+pub mod f32 {
+pub const MIN: f32 = f32::MIN;
+pub const MAX: f32 = f32::MAX;
+}
+pub mod f64 {
+pub const MIN: f64 = f64::MIN;
+pub const MAX: f64 = f64::MAX;
+}

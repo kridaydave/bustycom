@@ -1,0 +1,1054 @@
+pub mod sync {
+/// The shipped `Option`, under a name that is not the word `Option`, for
+/// the reason `std::rc`'s `UpgradeResult` is: `Weak::upgrade`'s signature
+/// has to name the same type the `Some`/`None` arms build, and the bare
+/// name in a type position resolves to the builtin reading.
+pub use crate::std::option::Option as UpgradeResult;
+pub mod atomic {
+pub use crate::std::result::Result;
+pub enum Ordering {
+Relaxed,
+Acquire,
+Release,
+AcqRel,
+SeqCst,
+}
+pub struct AtomicBool {
+v: bool,
+}
+impl AtomicBool {
+pub const fn new(value: bool) -> AtomicBool {
+AtomicBool { v: value }
+}
+pub fn load(&self, order: Ordering) -> bool {
+__busty_atomic_load_bool(self, order)
+}
+pub fn store(&self, value: bool, order: Ordering) {
+__busty_atomic_store_bool(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: bool,
+new: bool,
+success: Ordering,
+failure: Ordering,
+) -> Result<bool, bool> {
+let observed = __busty_atomic_compare_exchange_bool(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+pub struct AtomicUsize {
+v: usize,
+}
+impl AtomicUsize {
+pub const fn new(value: usize) -> AtomicUsize {
+AtomicUsize { v: value }
+}
+pub fn load(&self, order: Ordering) -> usize {
+__busty_atomic_load_usize(self, order)
+}
+pub fn store(&self, value: usize, order: Ordering) {
+__busty_atomic_store_usize(self, value, order)
+}
+pub fn fetch_add(&self, value: usize, order: Ordering) -> usize {
+__busty_atomic_add_usize(self, value, order)
+}
+pub fn fetch_sub(&self, value: usize, order: Ordering) -> usize {
+__busty_atomic_sub_usize(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: usize,
+new: usize,
+success: Ordering,
+failure: Ordering,
+) -> Result<usize, usize> {
+let observed = __busty_atomic_compare_exchange_usize(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+pub struct AtomicU64 {
+v: u64,
+}
+impl AtomicU64 {
+pub const fn new(value: u64) -> AtomicU64 {
+AtomicU64 { v: value }
+}
+pub fn load(&self, order: Ordering) -> u64 {
+__busty_atomic_load_u64(self, order)
+}
+pub fn store(&self, value: u64, order: Ordering) {
+__busty_atomic_store_u64(self, value, order)
+}
+pub fn fetch_add(&self, value: u64, order: Ordering) -> u64 {
+__busty_atomic_add_u64(self, value, order)
+}
+pub fn fetch_sub(&self, value: u64, order: Ordering) -> u64 {
+__busty_atomic_sub_u64(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: u64,
+new: u64,
+success: Ordering,
+failure: Ordering,
+) -> Result<u64, u64> {
+let observed = __busty_atomic_compare_exchange_u64(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+/// `AtomicU8`: one `u8`, which is what rustc's is — width 1 bytes,
+/// alignment 1. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+/// `compare_exchange` are built; `swap` is not declared, which is the same
+/// gap every other width here has and reads as `no method named swap`.
+pub struct AtomicU8 {
+v: u8,
+}
+impl AtomicU8 {
+pub const fn new(value: u8) -> AtomicU8 {
+AtomicU8 { v: value }
+}
+pub fn load(&self, order: Ordering) -> u8 {
+__busty_atomic_load_u8(self, order)
+}
+pub fn store(&self, value: u8, order: Ordering) {
+__busty_atomic_store_u8(self, value, order)
+}
+pub fn fetch_add(&self, value: u8, order: Ordering) -> u8 {
+__busty_atomic_add_u8(self, value, order)
+}
+pub fn fetch_sub(&self, value: u8, order: Ordering) -> u8 {
+__busty_atomic_sub_u8(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: u8,
+new: u8,
+success: Ordering,
+failure: Ordering,
+) -> Result<u8, u8> {
+let observed = __busty_atomic_compare_exchange_u8(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+/// `AtomicI8`: one `i8`, which is what rustc's is — width 1 bytes,
+/// alignment 1. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+/// `compare_exchange` are built; `swap` is not declared, which is the same
+/// gap every other width here has and reads as `no method named swap`.
+pub struct AtomicI8 {
+v: i8,
+}
+impl AtomicI8 {
+pub const fn new(value: i8) -> AtomicI8 {
+AtomicI8 { v: value }
+}
+pub fn load(&self, order: Ordering) -> i8 {
+__busty_atomic_load_i8(self, order)
+}
+pub fn store(&self, value: i8, order: Ordering) {
+__busty_atomic_store_i8(self, value, order)
+}
+pub fn fetch_add(&self, value: i8, order: Ordering) -> i8 {
+__busty_atomic_add_i8(self, value, order)
+}
+pub fn fetch_sub(&self, value: i8, order: Ordering) -> i8 {
+__busty_atomic_sub_i8(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: i8,
+new: i8,
+success: Ordering,
+failure: Ordering,
+) -> Result<i8, i8> {
+let observed = __busty_atomic_compare_exchange_i8(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+/// `AtomicU16`: one `u16`, which is what rustc's is — width 2 bytes,
+/// alignment 2. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+/// `compare_exchange` are built; `swap` is not declared, which is the same
+/// gap every other width here has and reads as `no method named swap`.
+pub struct AtomicU16 {
+v: u16,
+}
+impl AtomicU16 {
+pub const fn new(value: u16) -> AtomicU16 {
+AtomicU16 { v: value }
+}
+pub fn load(&self, order: Ordering) -> u16 {
+__busty_atomic_load_u16(self, order)
+}
+pub fn store(&self, value: u16, order: Ordering) {
+__busty_atomic_store_u16(self, value, order)
+}
+pub fn fetch_add(&self, value: u16, order: Ordering) -> u16 {
+__busty_atomic_add_u16(self, value, order)
+}
+pub fn fetch_sub(&self, value: u16, order: Ordering) -> u16 {
+__busty_atomic_sub_u16(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: u16,
+new: u16,
+success: Ordering,
+failure: Ordering,
+) -> Result<u16, u16> {
+let observed = __busty_atomic_compare_exchange_u16(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+/// `AtomicI16`: one `i16`, which is what rustc's is — width 2 bytes,
+/// alignment 2. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+/// `compare_exchange` are built; `swap` is not declared, which is the same
+/// gap every other width here has and reads as `no method named swap`.
+pub struct AtomicI16 {
+v: i16,
+}
+impl AtomicI16 {
+pub const fn new(value: i16) -> AtomicI16 {
+AtomicI16 { v: value }
+}
+pub fn load(&self, order: Ordering) -> i16 {
+__busty_atomic_load_i16(self, order)
+}
+pub fn store(&self, value: i16, order: Ordering) {
+__busty_atomic_store_i16(self, value, order)
+}
+pub fn fetch_add(&self, value: i16, order: Ordering) -> i16 {
+__busty_atomic_add_i16(self, value, order)
+}
+pub fn fetch_sub(&self, value: i16, order: Ordering) -> i16 {
+__busty_atomic_sub_i16(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: i16,
+new: i16,
+success: Ordering,
+failure: Ordering,
+) -> Result<i16, i16> {
+let observed = __busty_atomic_compare_exchange_i16(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+/// `AtomicU32`: one `u32`, which is what rustc's is — width 4 bytes,
+/// alignment 4. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+/// `compare_exchange` are built; `swap` is not declared, which is the same
+/// gap every other width here has and reads as `no method named swap`.
+pub struct AtomicU32 {
+v: u32,
+}
+impl AtomicU32 {
+pub const fn new(value: u32) -> AtomicU32 {
+AtomicU32 { v: value }
+}
+pub fn load(&self, order: Ordering) -> u32 {
+__busty_atomic_load_u32(self, order)
+}
+pub fn store(&self, value: u32, order: Ordering) {
+__busty_atomic_store_u32(self, value, order)
+}
+pub fn fetch_add(&self, value: u32, order: Ordering) -> u32 {
+__busty_atomic_add_u32(self, value, order)
+}
+pub fn fetch_sub(&self, value: u32, order: Ordering) -> u32 {
+__busty_atomic_sub_u32(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: u32,
+new: u32,
+success: Ordering,
+failure: Ordering,
+) -> Result<u32, u32> {
+let observed = __busty_atomic_compare_exchange_u32(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+/// `AtomicI32`: one `i32`, which is what rustc's is — width 4 bytes,
+/// alignment 4. `new`, `load`, `store`, `fetch_add`, `fetch_sub` and
+/// `compare_exchange` are built; `swap` is not declared, which is the same
+/// gap every other width here has and reads as `no method named swap`.
+pub struct AtomicI32 {
+v: i32,
+}
+impl AtomicI32 {
+pub const fn new(value: i32) -> AtomicI32 {
+AtomicI32 { v: value }
+}
+pub fn load(&self, order: Ordering) -> i32 {
+__busty_atomic_load_i32(self, order)
+}
+pub fn store(&self, value: i32, order: Ordering) {
+__busty_atomic_store_i32(self, value, order)
+}
+pub fn fetch_add(&self, value: i32, order: Ordering) -> i32 {
+__busty_atomic_add_i32(self, value, order)
+}
+pub fn fetch_sub(&self, value: i32, order: Ordering) -> i32 {
+__busty_atomic_sub_i32(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: i32,
+new: i32,
+success: Ordering,
+failure: Ordering,
+) -> Result<i32, i32> {
+let observed = __busty_atomic_compare_exchange_i32(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+fn __busty_atomic_load_bool(a: &AtomicBool, order: Ordering) -> bool {
+loop {}
+}
+fn __busty_atomic_store_bool(a: &AtomicBool, value: bool, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_compare_exchange_bool(
+a: &AtomicBool,
+current: bool,
+new: bool,
+order: Ordering,
+) -> bool {
+loop {}
+}
+fn __busty_atomic_load_usize(a: &AtomicUsize, order: Ordering) -> usize {
+loop {}
+}
+fn __busty_atomic_store_usize(a: &AtomicUsize, value: usize, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_add_usize(a: &AtomicUsize, value: usize, order: Ordering) -> usize {
+loop {}
+}
+fn __busty_atomic_sub_usize(a: &AtomicUsize, value: usize, order: Ordering) -> usize {
+loop {}
+}
+fn __busty_atomic_compare_exchange_usize(
+a: &AtomicUsize,
+current: usize,
+new: usize,
+order: Ordering,
+) -> usize {
+loop {}
+}
+fn __busty_atomic_load_u64(a: &AtomicU64, order: Ordering) -> u64 {
+loop {}
+}
+fn __busty_atomic_store_u64(a: &AtomicU64, value: u64, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_add_u64(a: &AtomicU64, value: u64, order: Ordering) -> u64 {
+loop {}
+}
+fn __busty_atomic_sub_u64(a: &AtomicU64, value: u64, order: Ordering) -> u64 {
+loop {}
+}
+fn __busty_atomic_compare_exchange_u64(
+a: &AtomicU64,
+current: u64,
+new: u64,
+order: Ordering,
+) -> u64 {
+loop {}
+}
+pub struct AtomicIsize {
+v: isize,
+}
+impl AtomicIsize {
+pub const fn new(value: isize) -> AtomicIsize {
+AtomicIsize { v: value }
+}
+pub fn load(&self, order: Ordering) -> isize {
+__busty_atomic_load_isize(self, order)
+}
+pub fn store(&self, value: isize, order: Ordering) {
+__busty_atomic_store_isize(self, value, order)
+}
+pub fn fetch_add(&self, value: isize, order: Ordering) -> isize {
+__busty_atomic_add_isize(self, value, order)
+}
+pub fn fetch_sub(&self, value: isize, order: Ordering) -> isize {
+__busty_atomic_sub_isize(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: isize,
+new: isize,
+success: Ordering,
+failure: Ordering,
+) -> Result<isize, isize> {
+let observed = __busty_atomic_compare_exchange_isize(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+pub struct AtomicI64 {
+v: i64,
+}
+impl AtomicI64 {
+pub const fn new(value: i64) -> AtomicI64 {
+AtomicI64 { v: value }
+}
+pub fn load(&self, order: Ordering) -> i64 {
+__busty_atomic_load_i64(self, order)
+}
+pub fn store(&self, value: i64, order: Ordering) {
+__busty_atomic_store_i64(self, value, order)
+}
+pub fn fetch_add(&self, value: i64, order: Ordering) -> i64 {
+__busty_atomic_add_i64(self, value, order)
+}
+pub fn fetch_sub(&self, value: i64, order: Ordering) -> i64 {
+__busty_atomic_sub_i64(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: i64,
+new: i64,
+success: Ordering,
+failure: Ordering,
+) -> Result<i64, i64> {
+let observed = __busty_atomic_compare_exchange_i64(self, current, new, success);
+if observed == current {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+fn __busty_atomic_load_isize(a: &AtomicIsize, order: Ordering) -> isize {
+loop {}
+}
+fn __busty_atomic_store_isize(a: &AtomicIsize, value: isize, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_add_isize(a: &AtomicIsize, value: isize, order: Ordering) -> isize {
+loop {}
+}
+fn __busty_atomic_sub_isize(a: &AtomicIsize, value: isize, order: Ordering) -> isize {
+loop {}
+}
+fn __busty_atomic_compare_exchange_isize(
+a: &AtomicIsize,
+current: isize,
+new: isize,
+order: Ordering,
+) -> isize {
+loop {}
+}
+fn __busty_atomic_load_i64(a: &AtomicI64, order: Ordering) -> i64 {
+loop {}
+}
+fn __busty_atomic_store_i64(a: &AtomicI64, value: i64, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_add_i64(a: &AtomicI64, value: i64, order: Ordering) -> i64 {
+loop {}
+}
+fn __busty_atomic_sub_i64(a: &AtomicI64, value: i64, order: Ordering) -> i64 {
+loop {}
+}
+fn __busty_atomic_compare_exchange_i64(
+a: &AtomicI64,
+current: i64,
+new: i64,
+order: Ordering,
+) -> i64 {
+loop {}
+}
+fn __busty_atomic_load_u8(a: &AtomicU8, order: Ordering) -> u8 {
+loop {}
+}
+fn __busty_atomic_store_u8(a: &AtomicU8, value: u8, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_add_u8(a: &AtomicU8, value: u8, order: Ordering) -> u8 {
+loop {}
+}
+fn __busty_atomic_sub_u8(a: &AtomicU8, value: u8, order: Ordering) -> u8 {
+loop {}
+}
+fn __busty_atomic_compare_exchange_u8(
+a: &AtomicU8,
+current: u8,
+new: u8,
+order: Ordering,
+) -> u8 {
+loop {}
+}
+fn __busty_atomic_load_i8(a: &AtomicI8, order: Ordering) -> i8 {
+loop {}
+}
+fn __busty_atomic_store_i8(a: &AtomicI8, value: i8, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_add_i8(a: &AtomicI8, value: i8, order: Ordering) -> i8 {
+loop {}
+}
+fn __busty_atomic_sub_i8(a: &AtomicI8, value: i8, order: Ordering) -> i8 {
+loop {}
+}
+fn __busty_atomic_compare_exchange_i8(
+a: &AtomicI8,
+current: i8,
+new: i8,
+order: Ordering,
+) -> i8 {
+loop {}
+}
+fn __busty_atomic_load_u16(a: &AtomicU16, order: Ordering) -> u16 {
+loop {}
+}
+fn __busty_atomic_store_u16(a: &AtomicU16, value: u16, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_add_u16(a: &AtomicU16, value: u16, order: Ordering) -> u16 {
+loop {}
+}
+fn __busty_atomic_sub_u16(a: &AtomicU16, value: u16, order: Ordering) -> u16 {
+loop {}
+}
+fn __busty_atomic_compare_exchange_u16(
+a: &AtomicU16,
+current: u16,
+new: u16,
+order: Ordering,
+) -> u16 {
+loop {}
+}
+fn __busty_atomic_load_i16(a: &AtomicI16, order: Ordering) -> i16 {
+loop {}
+}
+fn __busty_atomic_store_i16(a: &AtomicI16, value: i16, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_add_i16(a: &AtomicI16, value: i16, order: Ordering) -> i16 {
+loop {}
+}
+fn __busty_atomic_sub_i16(a: &AtomicI16, value: i16, order: Ordering) -> i16 {
+loop {}
+}
+fn __busty_atomic_compare_exchange_i16(
+a: &AtomicI16,
+current: i16,
+new: i16,
+order: Ordering,
+) -> i16 {
+loop {}
+}
+fn __busty_atomic_load_u32(a: &AtomicU32, order: Ordering) -> u32 {
+loop {}
+}
+fn __busty_atomic_store_u32(a: &AtomicU32, value: u32, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_add_u32(a: &AtomicU32, value: u32, order: Ordering) -> u32 {
+loop {}
+}
+fn __busty_atomic_sub_u32(a: &AtomicU32, value: u32, order: Ordering) -> u32 {
+loop {}
+}
+fn __busty_atomic_compare_exchange_u32(
+a: &AtomicU32,
+current: u32,
+new: u32,
+order: Ordering,
+) -> u32 {
+loop {}
+}
+fn __busty_atomic_load_i32(a: &AtomicI32, order: Ordering) -> i32 {
+loop {}
+}
+fn __busty_atomic_store_i32(a: &AtomicI32, value: i32, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_add_i32(a: &AtomicI32, value: i32, order: Ordering) -> i32 {
+loop {}
+}
+fn __busty_atomic_sub_i32(a: &AtomicI32, value: i32, order: Ordering) -> i32 {
+loop {}
+}
+fn __busty_atomic_compare_exchange_i32(
+a: &AtomicI32,
+current: i32,
+new: i32,
+order: Ordering,
+) -> i32 {
+loop {}
+}
+/// `AtomicPtr<T>`: one raw pointer, which is what rustc's is — width 8,
+/// alignment 8 on this target, so `size_of::<AtomicPtr<u8>>()` is 8 here and
+/// in rustc. `new`, `load`, `store`, `swap`, `compare_exchange` and
+/// `compare_exchange_weak` are built; `get_mut` and `into_inner` are not,
+/// which is the gap every other row in this module has and reads as `no
+/// method named get_mut`. The operations are the eight-byte family's on a
+/// pointer: `load atomic ptr`, a locked exchange for `store` and `swap`, and
+/// `cmpxchg` over `ptr`, so the value the pointer names is never read as a
+/// number here and a program cannot observe a half-written pointer.
+pub struct AtomicPtr<T> {
+v: *mut T,
+}
+impl<T> AtomicPtr<T> {
+pub const fn new(value: *mut T) -> AtomicPtr<T> {
+AtomicPtr { v: value }
+}
+pub fn load(&self, order: Ordering) -> *mut T {
+__busty_atomic_load_ptr(self, order)
+}
+pub fn store(&self, value: *mut T, order: Ordering) {
+__busty_atomic_store_ptr(self, value, order)
+}
+pub fn swap(&self, value: *mut T, order: Ordering) -> *mut T {
+__busty_atomic_swap_ptr(self, value, order)
+}
+pub fn compare_exchange(
+&self,
+current: *mut T,
+new: *mut T,
+success: Ordering,
+failure: Ordering,
+) -> Result<*mut T, *mut T> {
+let observed = __busty_atomic_compare_exchange_ptr(self, current, new, success);
+if observed as usize == current as usize {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+pub fn compare_exchange_weak(
+&self,
+current: *mut T,
+new: *mut T,
+success: Ordering,
+failure: Ordering,
+) -> Result<*mut T, *mut T> {
+let observed = __busty_atomic_compare_exchange_ptr(self, current, new, success);
+if observed as usize == current as usize {
+Result::Ok(observed)
+} else {
+Result::Err(observed)
+}
+}
+}
+fn __busty_atomic_load_ptr<T>(a: &AtomicPtr<T>, order: Ordering) -> *mut T {
+loop {}
+}
+fn __busty_atomic_store_ptr<T>(a: &AtomicPtr<T>, value: *mut T, order: Ordering) {
+loop {}
+}
+fn __busty_atomic_swap_ptr<T>(a: &AtomicPtr<T>, value: *mut T, order: Ordering) -> *mut T {
+loop {}
+}
+fn __busty_atomic_compare_exchange_ptr<T>(
+a: &AtomicPtr<T>,
+current: *mut T,
+new: *mut T,
+order: Ordering,
+) -> *mut T {
+loop {}
+}
+}
+pub use crate::std::option::Option;
+pub use crate::std::result::Result;
+pub struct PoisonError {
+code: i32,
+}
+pub struct Arc<T: ?Sized> {
+p: __ptr<T>,
+}
+// The word is the block's address and the value is that block's first
+// field, so the target of the dereference is the pointer's own pointee.
+// The handle is `?Sized` because the pointee may be a trait object:
+// `Arc<dyn Speak>` holds its block's address beside the table the coercion
+// chose, and the deref reads the value through that pair.
+impl<T: ?Sized> core::ops::Deref for Arc<T> {
+type Target = T;
+fn deref(&self) -> &T {
+&*self.p
+}
+}
+/// `Arc<T>`'s own `Clone`, rustc's impl: the handle a method call answers with.
+/// The associated `Arc::clone(&a)` form answers the same value; the receiver of
+/// `a.clone()` has to find this row, because the deref walk would otherwise hand
+/// the lookup `T` and clone the *value* the handle shares (`String` for an
+/// `Arc<String>`), which prints the same and counts wrong.
+impl<T> Clone for Arc<T> {
+fn clone(&self) -> Arc<T> {
+__busty_arc_clone(self)
+}
+}
+impl<T> Arc<T> {
+pub fn new(value: T) -> Self {
+__busty_arc_new(value)
+}
+pub fn clone(this: &Arc<T>) -> Self {
+__busty_arc_clone(this)
+}
+pub fn strong_count(this: &Arc<T>) -> usize {
+__busty_arc_strong_count(this)
+}
+pub fn ptr_eq(a: &Arc<T>, b: &Arc<T>) -> bool {
+__busty_arc_ptr_eq(a, b)
+}
+pub fn weak_count(this: &Arc<T>) -> usize {
+__busty_arc_weak_count(this)
+}
+/// `Arc`'s side of the same test: one strong handle and no `Weak`
+/// besides the implicit one.
+pub fn get_mut(this: &mut Arc<T>) -> UpgradeResult<&mut T> {
+__busty_arc_get_mut(this)
+}
+pub fn downgrade(this: &Arc<T>) -> Weak<T> {
+__busty_arc_downgrade(this)
+}
+}
+/// `std::sync::Weak`: the non-owning handle to an `Arc`'s block, the same
+/// block `Rc`'s `Weak` counts — one strong count and one weak count, and
+/// the block goes back when the weak count does, after the value's glue
+/// ran at the last strong. The counts here are the atomic ones because an
+/// `Arc` is `Sync`.
+pub struct Weak<T> {
+p: __ptr<T>,
+}
+impl<T> Weak<T> {
+/// A handle to no block: it owns no count and never upgrades.
+pub fn new() -> Self {
+__busty_weak_new()
+}
+pub fn upgrade(&self) -> UpgradeResult<Arc<T>> {
+__busty_weak_upgrade(self)
+}
+pub fn strong_count(&self) -> usize {
+__busty_weak_strong_count(self)
+}
+pub fn weak_count(&self) -> usize {
+__busty_weak_weak_count(self)
+}
+}
+/// A lock's word says whether it is taken. A `Mutex`'s is `0` free and `1` held;
+/// a `RwLock`'s is rustc's one word for both sides, the top bit a writer's and the
+/// bits below it a count of readers. The word is the handle's own second field and
+/// the value is in the block its first field points at, so a guard borrows the word
+/// its lock holds rather than a copy — a copy would be a lock each guard alone could
+/// see, and two guards of one handle would both win it.
+pub enum TryLockError {
+Poisoned(PoisonError),
+WouldBlock,
+}
+pub struct Mutex<T> {
+p: __ptr<T>,
+w: atomic::AtomicUsize,
+}
+impl<T> Mutex<T> {
+pub fn new(value: T) -> Self {
+__busty_mutex_new(value)
+}
+// A spin, because this build has nothing to park a thread on and no second thread
+// to park: the acquire is a compare-and-exchange taken until it wins. The loser in a
+// single-threaded program is a second guard of the same lock, which is where rustc
+// blocks too.
+pub fn lock(&self) -> Result<MutexGuard<T>, PoisonError> {
+while self.w.compare_exchange(0, 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() {
+}
+Result::Ok(MutexGuard { p: self.p, w: &self.w })
+}
+pub fn try_lock(&self) -> Result<MutexGuard<T>, TryLockError> {
+if self.w.compare_exchange(0, 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() {
+Result::Err(TryLockError::WouldBlock)
+} else {
+Result::Ok(MutexGuard { p: self.p, w: &self.w })
+}
+}
+}
+/// A guard's end of scope puts the word back, and the backend reaches it as one arm
+/// per kind in `busty-codegen` — where the word the guard holds is an address it
+/// loads and stores directly — rather than as a `Drop` impl written here.
+pub struct MutexGuard<T> {
+p: __ptr<T>,
+w: &atomic::AtomicUsize,
+}
+pub struct RwLock<T> {
+p: __ptr<T>,
+w: atomic::AtomicUsize,
+}
+/// `usize::MAX`: a word at or above it is a writer's, and no reader may take one.
+const RW_WRITER: usize = 9223372036854775808;
+impl<T> RwLock<T> {
+pub fn new(value: T) -> Self {
+__busty_rwlock_new(value)
+}
+pub fn read(&self) -> Result<RwLockReadGuard<T>, PoisonError> {
+loop {
+let held = self.w.load(atomic::Ordering::Acquire);
+if held < RW_WRITER {
+if self.w.compare_exchange(held, held + 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_ok() {
+break;
+}
+}
+}
+Result::Ok(RwLockReadGuard { p: self.p, w: &self.w })
+}
+pub fn try_read(&self) -> Result<RwLockReadGuard<T>, TryLockError> {
+let held = self.w.load(atomic::Ordering::Acquire);
+if held < RW_WRITER {
+if self.w.compare_exchange(held, held + 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_ok() {
+return Result::Ok(RwLockReadGuard { p: self.p, w: &self.w });
+}
+}
+Result::Err(TryLockError::WouldBlock)
+}
+pub fn write(&self) -> Result<RwLockWriteGuard<T>, PoisonError> {
+while self.w.compare_exchange(0, RW_WRITER, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() {
+}
+Result::Ok(RwLockWriteGuard { p: self.p, w: &self.w })
+}
+pub fn try_write(&self) -> Result<RwLockWriteGuard<T>, TryLockError> {
+if self.w.compare_exchange(0, RW_WRITER, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() {
+Result::Err(TryLockError::WouldBlock)
+} else {
+Result::Ok(RwLockWriteGuard { p: self.p, w: &self.w })
+}
+}
+}
+/// A reader gives one count back and a writer clears the word; both at the end of
+/// the guard's binding, through the release register.
+pub struct RwLockReadGuard<T> {
+p: __ptr<T>,
+w: &atomic::AtomicUsize,
+}
+pub struct RwLockWriteGuard<T> {
+p: __ptr<T>,
+w: &atomic::AtomicUsize,
+}
+pub struct OnceLock<T> {
+p: __ptr<T>,
+ready: bool,
+}
+impl<T> OnceLock<T> {
+pub fn new() -> Self {
+__busty_once_lock_new()
+}
+pub fn get(&self) -> Option<__ptr<T>> {
+if __busty_once_lock_ready(self) {
+Option::Some(__busty_once_lock_ptr(self))
+} else {
+Option::None
+}
+}
+pub fn set(&self, value: T) -> Result<(), T> {
+if __busty_once_lock_ready(self) {
+Result::Err(value)
+} else {
+__busty_once_lock_store(self, value);
+Result::Ok(unit_value())
+}
+}
+// One call returns the address, and it is the same address whether the
+// value was there already or the closure just wrote it: a body whose two
+// arms return two separate allocations would be two pointer types in one
+// template.
+pub fn get_or_init(&self, f: fn() -> T) -> __ptr<T> {
+if !__busty_once_lock_ready(self) {
+__busty_once_lock_store(self, f());
+}
+__busty_once_lock_ptr(self)
+}
+}
+/// `std::sync::Once`: one run of a closure, and a word that remembers it ran.
+///
+/// rustc's `Once` is a four-byte state word — `0` incomplete, `1` running,
+/// `2` complete — and this one is the same word, because the word is the
+/// whole type. The load is acquire and each store release, so the writes a
+/// closure made are visible to the caller that then reads `is_completed`.
+///
+/// Two runs it cannot reproduce, and neither is a program this build can
+/// hold: rustc *blocks* a second thread that arrives at a `Once` in the
+/// running state, where a store this build made is simply seen; and a call
+/// made from inside the closure (`o.call_once` in `o.call_once(…)`) blocks
+/// forever under rustc, where here the running word makes the inner call
+/// skip. A `Once` in the poisoned state — the third word rustc reaches
+/// when a closure unwinds — is likewise a state nothing here writes: a
+/// panic in this build ends the process rather than unwinding a closure.
+pub struct Once {
+state: atomic::AtomicU32,
+}
+/// The state a closure is handed: rustc's `OnceState`, which is what
+/// `call_once_force` is called with. rustc's is a platform handle and this
+/// one is the state word it was read from, which is what `is_poisoned`
+/// answers from — the word nothing here writes (see [`Once`]), so a program
+/// cannot tell a forced call from an ordinary one.
+pub struct OnceState {
+state: u32,
+}
+impl OnceState {
+pub fn is_poisoned(&self) -> bool {
+self.state == 3
+}
+}
+impl Once {
+pub const fn new() -> Once {
+Once { state: atomic::AtomicU32::new(0) }
+}
+/// Whether the closure has run — `state == COMPLETE`, the test rustc's
+/// own `is_completed` makes. `false` inside the closure itself, because
+/// the word there is the running one, and that is the answer rustc gives
+/// at the same point.
+pub fn is_completed(&self) -> bool {
+self.state.load(atomic::Ordering::Acquire) == 2
+}
+pub fn call_once(&self, f: fn()) {
+if self.state.load(atomic::Ordering::Acquire) == 0 {
+self.state.store(1, atomic::Ordering::Release);
+f();
+self.state.store(2, atomic::Ordering::Release);
+}
+}
+/// rustc's forced form: the closure runs even for a poisoned `Once`. Since
+/// nothing here poisons one, this is `call_once` that also hands the
+/// closure the state it started from — the reason `OnceState` exists.
+pub fn call_once_force(&self, f: fn(&OnceState)) {
+if self.state.load(atomic::Ordering::Acquire) != 2 {
+let state = OnceState { state: self.state.load(atomic::Ordering::Acquire) };
+f(&state);
+self.state.store(2, atomic::Ordering::Release);
+}
+}
+}
+fn __busty_arc_new<T>(value: T) -> Arc<T> {
+loop {}
+}
+fn __busty_arc_clone<T>(this: &Arc<T>) -> Arc<T> {
+loop {}
+}
+fn __busty_arc_strong_count<T>(this: &Arc<T>) -> usize {
+loop {}
+}
+fn __busty_arc_ptr_eq<T>(a: &Arc<T>, b: &Arc<T>) -> bool {
+loop {}
+}
+fn __busty_arc_weak_count<T>(this: &Arc<T>) -> usize {
+loop {}
+}
+fn __busty_arc_downgrade<T>(this: &Arc<T>) -> Weak<T> {
+loop {}
+}
+fn __busty_arc_get_mut<T>(this: &mut Arc<T>) -> UpgradeResult<&mut T> {
+loop {}
+}
+// The weak handle's four calls are the ones `std::rc`'s `Weak` stands on:
+// one block shape, so one backend arm answers both modules' stub of the
+// same name.
+fn __busty_weak_new<T>() -> Weak<T> {
+loop {}
+}
+fn __busty_weak_upgrade<T>(this: &Weak<T>) -> UpgradeResult<Arc<T>> {
+loop {}
+}
+fn __busty_weak_strong_count<T>(this: &Weak<T>) -> usize {
+loop {}
+}
+fn __busty_weak_weak_count<T>(this: &Weak<T>) -> usize {
+loop {}
+}
+fn __busty_mutex_new<T>(value: T) -> Mutex<T> {
+loop {}
+}
+fn __busty_rwlock_new<T>(value: T) -> RwLock<T> {
+loop {}
+}
+// `()` is a value this build cannot write as an expression, and
+// `Result<(), T>::Ok` needs one. A call is the one expression whose value
+// can be it.
+fn unit_value() {}
+fn __busty_once_lock_new<T>() -> OnceLock<T> {
+loop {}
+}
+fn __busty_once_lock_ready<T>(this: &OnceLock<T>) -> bool {
+loop {}
+}
+fn __busty_once_lock_ptr<T>(this: &OnceLock<T>) -> __ptr<T> {
+loop {}
+}
+fn __busty_once_lock_store<T>(this: &OnceLock<T>, value: T) {
+loop {}
+}
+fn __busty_once_lock_init<T>(this: &OnceLock<T>, value: T) -> __ptr<T> {
+loop {}
+}
+fn __busty_panic<T>() -> T {
+loop {}
+}
+}
+/// `core::cell`: a place whose contents may change under a shared borrow.
+///
+/// `UnsafeCell<T>` is rustc's layout exactly — the value and nothing else — and
+/// `get` is the one operation in this module a source body cannot write: a
+/// `*mut T` out of a `&self`. The pointer is the value's own address, so a write
+/// through it changes the cell rather than a copy of what it held.
+///
+/// `Cell<T>` is `{ value: UnsafeCell<T> }` in rustc and one field here: `get`
+/// reads it and `set` writes it, both through a shared reference, and the width
+/// stored is the value's rather than a word's. `replace` is the two composed,
+/// which is all rustc's is, and `take` is `replace(T::default())` — rustc's body
+/// — now that this build has a `Default` to call.
+///
+/// `RefCell<T>` carries the borrow counter rustc's does — `{ borrow: Cell<isize>,
+/// value: UnsafeCell<T> }`, the count first — and the count is enforced at run
+/// time rather than argued away: `borrow` increments it (two shared borrows are
+/// legal), `borrow_mut` stores −1 and panics when anything is borrowed, a
+/// `borrow` over an outstanding mutable borrow panics, and every guard gives its
+/// borrow back in `Drop`. `try_borrow` and `try_borrow_mut` run the same checks
+/// and answer `Err` where the others panic, and `replace` takes the mutable
+/// borrow for the duration of its swap.
+///
+/// A guard is `{ borrow: &Cell<isize>, value: &UnsafeCell<T> }`: the counter it
+/// must give back and the place it borrows. `Deref`/`DerefMut` read that place
+/// through the cell's own pointer, so `*guard`, `guard.field` and `guard.method()`
+/// are the value's, as rustc's are.
+///
+/// `BorrowError`/`BorrowMutError` are one byte where rustc's are zero-sized: a
+/// zero-sized payload in a `Result` is a shape this build refuses, and nothing in
+/// a program can observe the difference (both are matched as `Err(_)`).

@@ -1,0 +1,88 @@
+// `std::any` is rustc's re-export of `core::any`, so `std::any::TypeId` and
+// `core::any::TypeId` are one type at two spellings. The module is declared in
+// `core`'s own source; re-exporting it keeps the two paths one def.
+pub use crate::core::any;
+pub use crate::core::hash;
+pub use crate::core::marker;
+pub use crate::core::iter;
+// `std::usize` / `std::isize` are rustc's re-exports of `core`'s two modules, and
+// those two modules are in the always-spliced floor (`CORE_PRELUDE_AFTER_PTR`), so
+// their re-exports are always here. The other twelve primitives' modules are
+// `CORE_PRIM_MODULES`'s, spliced on demand, and so are their re-exports
+// (`"prim_modules"` at the end of this surface).
+pub use crate::core::usize;
+pub use crate::core::isize;
+// `std::ptr`'s re-export goes in the `"ptr"` fragment's decision with the
+// floor's `CORE_PTR`, for the reason `std::arch`'s does: an always-present
+// `pub use crate::core::ptr;` is an import no crate asked for, and it keeps the
+// non-null wrapper and the module's free functions in every crate's parse.
+// `std::arch` is the path a crate spells the vector modules by, and rustc's
+// `std` carries it as a re-export of `core::arch` — one declaration reached by
+// two names, not two copies of it. It is not spliced here: it goes in the
+// `"arch"` fragment at the end of this surface, because an always-present
+// `pub use crate::core::arch;` keeps 266 lines of vector types in every crate's
+// parse, and this re-export and the floor's `CORE_ARCH` are one decision.
+// `std::convert` is rustc's re-export of `core::convert`, and a crate spells
+// `Infallible` through either. The module is declared rather than the item
+// re-exported bare, because a floor module with no items refuses a name the
+// crate spelled correctly (`std::convert::Infallible` was `BUSTY002` while
+// `core::convert::Infallible` worked, the same split `core::sync::atomic`
+// had). `AsRef`/`AsMut` still reach this module through resolve's builtin
+// trait table, which is consulted before an item lookup.
+pub mod convert {
+pub use crate::core::convert::Infallible;
+}
+/// `std::panic::Location`: where a caller stood. rustc fills the fields from
+/// the call site; this build carries the same three parts and never fills them,
+/// because a panic here records no caller — the divergence `#[track_caller]`
+/// already carries ("this build's panics carry no caller location").
+pub mod panic {
+// rustc declares the two unwind markers in `core::panic` and re-exports
+// them here, so one declaration answers both spellings.
+pub use crate::core::panic::{RefUnwindSafe, UnwindSafe};
+// `catch_unwind`'s leaves, in the `__busty_` kernel: the checkpoint is
+// a `setjmp` the backend emits over a record it lays out; the hook is
+// rustc's `panic_any` shape with no payload a caller can read, because
+// this build's panics carry text and not a payload. Neither is called
+// as source: the checker rewrites a `catch_unwind` call into the
+// checkpoint form, and these register the leaves it lowers to.
+pub struct CatchCheckpoint {
+pub env: __ptr<u8>,
+pub active: i64,
+}
+pub fn __busty_catch_set(cp: &mut CatchCheckpoint) -> i64 {
+loop {}
+}
+pub fn __busty_catch_disarm(cp: &mut CatchCheckpoint) {
+loop {}
+}
+pub struct Location<'a> {
+file: &'a str,
+line: u32,
+column: u32,
+}
+// No `caller()` and no accessors: every one of them returns a reference,
+// and a function returning a reference is refused by name in this build. The
+// prelude is spliced into every crate, so declaring one here would refuse
+// every program rather than the one that asked. A crate can name the type
+// and pass one around; calling `Location::caller()` is refused where it is
+// written, which is a wall named at the call rather than a prelude that
+// stops everything.
+}
+// The error trait, reachable where rustc puts it.
+pub mod error {
+pub use crate::core::error::Error;
+}
+pub mod mem {
+/// `drop` releases the value the way a scope's end would: this build emits
+/// that glue where the call is, so the moved argument is not released twice.
+pub fn drop<T>(value: T) {
+__busty_release(value)
+}
+fn __busty_release<T>(value: T) {
+loop {}
+}
+// rustc declares the rest of this module in `core::mem` and re-exports it
+// here, so a crate reaches `std::mem::size_of` and `core::mem::size_of` for
+// the same function. `drop` stays declared above rather than re-exported
+// because its body is this module's own.

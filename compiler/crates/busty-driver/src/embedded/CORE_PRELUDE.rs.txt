@@ -1,0 +1,63 @@
+pub mod core {
+/// `core::mem`: the leaves that read, write and forget a value's bytes.
+///
+/// Three of these are source and two are not. `size_of` and
+/// `size_of_val` answer a question only the instantiation knows — the size of
+/// the `T` it was built with — and `swap`, `replace` and `take` move bytes
+/// with no Rust expression for the move, so those are `loop {}` markers whose
+/// names the backend matches, like every other intrinsic in the prelude.
+/// `forget` is a marker too, and the marker is an empty emission on purpose:
+/// the value left its scope by being passed here.
+/// `core::any`: the two names in this module a crate reaches for, `TypeId` and
+/// the `Any` trait the module is named for.
+///
+/// The type is a number, not a name: it answers "is this the same type" for
+/// two instantiations that may sit in different crates, which is what
+/// `anyhow`'s `downcast` family asks before it reads a payload through a raw
+/// pointer. The identity the number carries is the mangled symbol the def
+/// already has — `busty_<crate>_<def>` here, the dependency's own spelling
+/// for a type read out of another crate's metadata — so two crates that name
+/// one type compute one number for it. A unit struct, or one constant for
+/// every `T`, would make `Error::is::<A>()` answer `true` for every `A`: a
+/// silent wrong value in the one crate whose job is telling error types
+/// apart, so the value is a real function of the type's identity.
+///
+/// `of` is declared `T: 'static` as rustc's is. The bound is recorded and
+/// nothing checks it — this build enforces no lifetime — so
+/// `TypeId::of::<&'a str>()` is accepted where rustc refuses it; that is the
+/// same lifetime divergence every reference in this build carries, stated
+/// rather than hidden.
+pub mod any {
+/// `core::any::TypeId`: one type's identity, as a number.
+///
+/// `PartialEq`/`Eq`/`Hash` are what a crate compares and keys one by; the
+/// derived impls read the one field. `Debug` is rustc's field name and
+/// shape; the number it prints is this build's hash and not rustc's, so a
+/// program that prints one reads a different value here.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct TypeId {
+t: u64,
+}
+impl TypeId {
+pub fn of<T: ?Sized + 'static>() -> TypeId {
+TypeId { t: __busty_type_id::<T>() }
+}
+}
+fn __busty_type_id<T: ?Sized>() -> u64 {
+loop {}
+}
+/// `core::any::type_name`: how rustc spells the type it was built with.
+///
+/// The argument is the whole of the answer and the answer differs per
+/// instantiation — `type_name::<u8>()` is `u8` and `type_name::<u64>()` is
+/// `u64` — so the text is the one the instantiation names, computed where the
+/// substituted type is known rather than where the declaration is read. It is
+/// what `PhantomData<T>`'s `Debug` writes, and rustc's spelling is exact: a
+/// named type carries its crate and module path (`core::option::Option`), a
+/// lifetime is elided, and a tuple is `(u8, u16)` rather than `(u8,u16)`.
+pub fn type_name<T: ?Sized>() -> &'static str {
+__busty_type_name::<T>()
+}
+fn __busty_type_name<T: ?Sized>() -> &'static str {
+loop {}
+}

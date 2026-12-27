@@ -1,0 +1,206 @@
+/// `core::ffi`: the C ABI's types.
+///
+/// `CStr` is a nominal type and resolves, so a signature that names `&CStr`
+/// reads exactly as rustc's does. It is a name and not a value: rustc's is an
+/// unsized slice of bytes behind a reference, and a struct whose last field is
+/// an unsized slice is not a declaration this build can spell, so nothing in it
+/// can hold a `CStr`'s body. Its operations
+/// — `to_bytes`, `from_bytes_with_nul`, `from_ptr` — are absent, and the one
+/// surface that could produce a value, the `c"…"` literal and the pointer
+/// constructor, is absent too, so nothing can reach an operation on one.
+///
+/// The scalar aliases rustc's `core::ffi` carries (`c_char`, `c_int`,
+/// `c_long`, …) are **not** here: each one is a `pub type`, and this build
+/// refuses a type alias by name ("a type alias is not implemented in this
+    /// build"). They are the C ABI's sizes on this target and cannot be spelled
+/// any other way, so `core::ffi::c_int` stays refused until aliases exist.
+pub mod ffi {
+pub struct CStr {
+_opaque: (),
+}
+}
+pub mod fmt {
+// `fmt::Result`: `Ok(())` or `Err(Error)`. A nominal type of its own, not
+// the generic `Result`, so a `std::io::Result` — a differently-declared
+// type with a different `DefId` — can never satisfy it and the reverse
+// holds. They share a shape and not an identity.
+pub enum Result {
+Ok(()),
+Err(Error),
+}
+/// rustc's `fmt::Result` is `Result<(), fmt::Error>` — the language's own
+/// `Result` at one instantiation — so the whole of `Result`'s surface answers on
+/// it. This build's is a *nominal* type of its own (so an `io::Result` can never
+/// satisfy it, which is the point), and the methods below are the part of that
+/// surface a caller reaches without matching: `anyhow`'s `ensure` renders a value
+/// and branches on `fmt::write(…).is_ok()`, and `write!(…).unwrap()` — clap's
+/// usage and help builders, six times — reads the `Ok` payload back out.
+impl Result {
+pub fn is_ok(&self) -> bool {
+match self {
+Result::Ok(()) => true,
+Result::Err(_) => false,
+}
+}
+pub fn is_err(&self) -> bool {
+match self {
+Result::Ok(()) => false,
+Result::Err(_) => true,
+}
+}
+/// `unwrap` on `Result<(), fmt::Error>`: the unit payload, and rustc's panic on
+/// the `Err` side. The message names what `fmt::Error`'s `Debug` prints (`Error`,
+/// the unit struct's own name) rather than formatting the value, because the
+/// `Debug` impls are a floor fragment a crate that never formats does not splice.
+pub fn unwrap(self) -> () {
+match self {
+Result::Ok(()) => (),
+Result::Err(_) => panic!("called `Result::unwrap()` on an `Err` value: Error"),
+}
+}
+/// `map_err` on `Result<(), fmt::Error>`: the error's answer, in this
+/// build's own generic `Result`. rustc's `fmt::Result` *is* the generic
+/// `Result` at `((), Error)`, so `write!(..).map_err(|_| ..)` — how `csv`
+/// and `clap_builder` move a formatting failure into their own error type —
+/// is an ordinary method there. Here it is a nominal type, so the one
+/// method that leaves the nominal shape has to be written, and its answer
+/// is the generic `Result` the caller's binding already names.
+pub fn map_err<U, F: FnOnce(Error) -> U>(self, f: F) -> crate::std::result::Result<(), U> {
+match self {
+Result::Ok(()) => crate::std::result::Result::Ok(()),
+Result::Err(error) => crate::std::result::Result::Err(f(error)),
+}
+}
+}
+/// `core::fmt::Error`: rustc's unit struct, the value `fmt::Result`'s `Err`
+/// carries and the one a program writes as `fmt::Error`. It was declared
+/// here with a `code` field no program and no part of the runtime read,
+/// which left `fmt::Error` unspellable as a value — serde's `custom` for it
+/// returns exactly that.
+pub struct Error;
+pub struct Formatter {
+pub handle: i64,
+}
+/// The formatter's own heap buffer, as `Formatter::take` hands it back: a
+/// handle rustc has no type for. It is named `Buffer` rather than `String`
+/// so that `String` inside `core::fmt` is the language's own type, which is
+/// what `Arguments` holds.
+pub struct Buffer {
+pub handle: i64,
+}
+/// `core::fmt::Arguments`: what `format_args!` produced, already formatted.
+///
+/// rustc's `Arguments` borrows the pieces of the call that built it and
+/// cannot outlive it. This one owns its text, so a program that returns an
+/// `Arguments` from a function compiles here where rustc's borrow checker
+/// refuses it: the divergence is named in `compiler/corpus/README.md`.
+pub struct Arguments<'a> {
+pub text: String,
+/// rustc formats each `Argument` where the sink takes it, so a `Display`
+/// impl that answers `Err` stops the write at that piece. This one is
+/// formatted before it exists, so what it can carry is the *word* that one
+/// did: the text up to the failure, and `true` here. `Write::write_fmt`
+/// hands the text over and answers `Err`, which is the `Result` a crate's
+/// `fmt::write(&mut sink, format_args!(…))` answers when a value refuses
+/// to render.
+pub failed: bool,
+/// Whether the call that built this value substituted no argument at all —
+/// `format_args!("lit")` rather than `format_args!("{}", x)`. rustc's
+/// `Arguments` keeps the pieces of the call and answers `as_str` from them;
+/// this one has already formatted its text, so the one fact `as_str` needs is
+/// carried beside it.
+pub plain: bool,
+/// The format string itself when `plain`, and `""` otherwise. It points into
+/// the program's own read-only text, which is what lets `as_str` answer a
+/// `&'static str` — `text` could only lend a borrow of itself.
+pub literal: &'static str,
+}
+impl<'a> Clone for Arguments<'a> {
+fn clone(&self) -> Arguments<'a> {
+Arguments { text: String::from(self.text.as_str()), failed: self.failed, plain: self.plain, literal: self.literal }
+}
+}
+impl<'a> Arguments<'a> {
+pub fn new(text: String) -> Arguments<'a> {
+Arguments { text, failed: false, plain: false, literal: "" }
+}
+/// rustc's `Arguments::as_str`: the format string when the call substituted no
+/// argument, and `None` when it did. `anyhow!`'s `format_err` reads it to tell
+/// `anyhow!("literal")` — whose message is a `&'static str` — from
+/// `anyhow!("interpolate {var}")`, whose message is a `String`.
+pub fn as_str(&self) -> Option<&'static str> {
+if self.plain {
+Some(self.literal)
+} else {
+None
+}
+}
+}
+impl<'a> Display for Arguments<'a> {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str(self.text.as_str());
+Result::Ok(())
+}
+}
+/// `impl Debug for Arguments`: rustc's, which forwards to `Display` so a
+/// program that hands `format_args!`'s value to a `Debug` field prints the
+/// text it already formatted. proc-macro2's `Ident` does exactly that
+/// (`debug.field(&format_args!("{}", self))`).
+impl<'a> Debug for Arguments<'a> {
+fn fmt(&self, f: &mut Formatter) -> Result {
+Display::fmt(self, f)
+}
+}
+pub trait Display {
+fn fmt(&self, f: &mut Formatter) -> Result;
+}
+/// `impl Display for char`: one scalar, encoded as UTF-8 by the
+/// formatter's own leaf.
+impl Display for char {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_char(*self)
+}
+}
+/// `impl Display for str`: rustc's own, and the one a `Display` body
+/// reaches when it delegates to a `&str` — `anstyle`'s `Style` renders a
+/// reset code by handing the formatter the `&str` the code is. A `&str`
+/// receiver autoderefs to `str`, the same path `Hash for str` already
+/// serves, so the method is found on the pointee and writes the text.
+impl Display for str {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str(self)
+}
+}
+/// `impl Debug for str`: rustc's own, and the row a `Debug` body reaches when
+/// it hands the formatter a `&str` it already holds — clap_builder's
+/// `Escape` writes `Debug::fmt(self.0, f)` with `self.0: &str`, so `Self` is
+/// `str` and the impl is the answer. Its body is `String`'s, because rustc's
+/// `str` impl and `String`'s forwarding one print the same quoted, escaped
+/// text; without the row the call was refused as `str: Debug` not satisfied.
+impl Debug for str {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str_debug(self.as_bytes());
+Result::Ok(())
+}
+}
+// `fmt::Error` is an error type a program carries around: rustc derives
+// `Debug`, writes `Display` and implements `std::error::Error` for it, so a
+// trait whose supertrait is `Error` — every data format's own error trait is
+// one — can be implemented for it. Its `Display` is rustc's sentence.
+impl Debug for Error {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str("Error");
+Result::Ok(())
+}
+}
+impl Display for Error {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str("an error occurred when formatting an argument");
+Result::Ok(())
+}
+}
+impl crate::core::error::Error for Error {
+fn description(&self) -> &str {
+"an error occurred when formatting an argument"
+}
+}

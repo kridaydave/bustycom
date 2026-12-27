@@ -1,0 +1,31 @@
+/// `std::os`: the platform's own surface.
+///
+/// What is here is `unix`'s `OsStrExt`, and it is the one method a slice
+/// return has a source for: `fn as_bytes(&self) -> &[u8]` views the receiver,
+/// which is the shape registration accepts and the body's tail proves — the
+/// `OsStr` this build carries is a `String`, and `as_encoded_bytes` is
+/// already the byte view of it (`clap_lex` writes its own `OsStrExt` over the
+/// same view). `OsStringExt`, `std::os::windows` and the raw-handle surfaces
+/// are absent: each needs a type this build does not have.
+pub mod os {
+pub mod unix {
+pub mod ffi {
+use crate::std::ffi::OsStr;
+/// `std::os::unix::ffi::OsStrExt`: an `OsStr` read as the bytes it
+/// is. rustc's parameter is `&self` and its answer a `&[u8]`; both
+/// are the shapes this build now registers, so the declaration is
+/// source rather than a plate of the checker's by-name rules.
+pub trait OsStrExt {
+fn as_bytes(&self) -> &[u8];
+}
+impl OsStrExt for OsStr {
+fn as_bytes(&self) -> &[u8] {
+self.as_encoded_bytes()
+}
+}
+}
+/// rustc re-exports the trait one module up, and a crate writes
+/// either path.
+pub use crate::std::os::unix::ffi::OsStrExt;
+}
+}

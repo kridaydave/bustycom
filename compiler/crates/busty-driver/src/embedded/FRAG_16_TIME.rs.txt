@@ -1,0 +1,221 @@
+/// `core::time::Duration`: rustc's is `{ secs: u64, nanos: u32 }`, which is 16
+/// bytes because the `u32` is padded out to the `u64`'s alignment — and that
+/// layout is the reason this type is declared at all rather than left to the
+/// floor's refusal, because a surface built on a widened field compiles and
+/// prints a plausible number.
+///
+/// The surface is what a crate actually reaches for: the constructors, the two
+/// reads a serialiser writes out, the sub-second splits, `is_zero`, the two
+/// constants rustc has (`ZERO` and `MAX`, and no `MIN` — 1.99 has none), and
+/// the ordering rustc defines — `(secs, nanos)` lexicographic,
+/// written out here rather than derived so the comparison is in one place.
+///
+/// `Duration`'s arithmetic and its float/milli/micro/nano readings are
+/// **refused by name**: `checked_add` saturates at `MAX` and `saturating_mul`
+/// truncates, and an answer to either that is not rustc's is a program built
+/// from a number this compiler invented. The refusal names the method the
+/// program wrote.
+pub mod time {
+pub struct Duration {
+secs: u64,
+nanos: u32,
+}
+impl Duration {
+pub const ZERO: Duration = Duration { secs: 0, nanos: 0 };
+pub const MAX: Duration = Duration { secs: u64::MAX, nanos: 999_999_999 };
+pub fn new(secs: u64, nanos: u32) -> Duration {
+Duration { secs, nanos }
+}
+pub fn from_secs(secs: u64) -> Duration {
+Duration { secs, nanos: 0 }
+}
+pub fn from_millis(millis: u64) -> Duration {
+Duration { secs: millis / 1000, nanos: ((millis % 1000) * 1_000_000) as u32 }
+}
+pub fn from_micros(micros: u64) -> Duration {
+Duration { secs: micros / 1_000_000, nanos: ((micros % 1_000_000) * 1000) as u32 }
+}
+pub fn from_nanos(nanos: u64) -> Duration {
+Duration { secs: nanos / 1_000_000_000, nanos: (nanos % 1_000_000_000) as u32 }
+}
+pub fn as_secs(&self) -> u64 {
+self.secs
+}
+pub fn subsec_nanos(&self) -> u32 {
+self.nanos
+}
+pub fn subsec_millis(&self) -> u32 {
+self.nanos / 1_000_000
+}
+pub fn subsec_micros(&self) -> u32 {
+self.nanos / 1000
+}
+pub fn is_zero(&self) -> bool {
+self.secs == 0 && self.nanos == 0
+}
+pub fn checked_add(&self, other: Duration) -> Option<Duration> {
+__busty_duration_not_built()
+}
+pub fn checked_sub(&self, other: Duration) -> Option<Duration> {
+__busty_duration_not_built()
+}
+pub fn saturating_add(&self, other: Duration) -> Duration {
+__busty_duration_not_built()
+}
+pub fn saturating_sub(&self, other: Duration) -> Duration {
+__busty_duration_not_built()
+}
+pub fn saturating_mul(&self, n: u32) -> Duration {
+__busty_duration_not_built()
+}
+pub fn as_millis(&self) -> u128 {
+__busty_duration_not_built()
+}
+pub fn as_micros(&self) -> u128 {
+__busty_duration_not_built()
+}
+pub fn as_nanos(&self) -> u128 {
+__busty_duration_not_built()
+}
+pub fn as_secs_f64(&self) -> f64 {
+__busty_duration_not_built()
+}
+pub fn as_secs_f32(&self) -> f32 {
+__busty_duration_not_built()
+}
+}
+impl PartialEq for Duration {
+pub fn eq(&self, other: &Duration) -> bool {
+self.secs == other.secs && self.nanos == other.nanos
+}
+pub fn ne(&self, other: &Duration) -> bool {
+!(self.secs == other.secs && self.nanos == other.nanos)
+}
+}
+impl Eq for Duration {}
+// `(secs, nanos)` lexicographic, which is rustc's order: a `u32` of nanos
+// never reaches a whole second here, so the seconds decide first.
+impl PartialOrd for Duration {
+pub fn lt(&self, other: &Duration) -> bool {
+self.secs < other.secs || (self.secs == other.secs && self.nanos < other.nanos)
+}
+pub fn le(&self, other: &Duration) -> bool {
+self.secs < other.secs || (self.secs == other.secs && self.nanos <= other.nanos)
+}
+pub fn gt(&self, other: &Duration) -> bool {
+self.secs > other.secs || (self.secs == other.secs && self.nanos > other.nanos)
+}
+pub fn ge(&self, other: &Duration) -> bool {
+self.secs > other.secs || (self.secs == other.secs && self.nanos >= other.nanos)
+}
+}
+impl Ord for Duration {
+pub fn cmp(&self, other: &Duration) -> crate::core::cmp::Ordering {
+if self.secs < other.secs || (self.secs == other.secs && self.nanos < other.nanos) {
+crate::core::cmp::Ordering::Less
+} else if self.secs > other.secs || (self.secs == other.secs && self.nanos > other.nanos) {
+crate::core::cmp::Ordering::Greater
+} else {
+crate::core::cmp::Ordering::Equal
+}
+}
+}
+fn __busty_duration_not_built<T>() -> T {
+loop {}
+}
+/// `core::time::SystemTime`: a reading of the machine's clock. rustc's is its
+/// inner `Timespec` — 16 bytes, a `Duration` here — and the surface a crate
+/// reaches is the epoch constant, the distance between two readings, and an
+/// addition that answers `None` rather than wrapping.
+///
+/// **No call here reads the clock.** `now`, `elapsed` and `checked_sub` are
+/// declared and refused by name: a clock this build cannot read is not a number
+/// to invent, and a program that met a made-up reading would be a program built
+/// from an answer rustc never gives.
+pub struct SystemTime {
+dur: Duration,
+}
+pub const UNIX_EPOCH: SystemTime = SystemTime { dur: Duration::ZERO };
+/// What `duration_since` answers when its argument is later than the receiver.
+/// rustc's carries the negative offset; this carries the distance, which is the
+/// only part a program can read back through `duration`.
+pub struct SystemTimeError {
+dur: Duration,
+}
+impl SystemTimeError {
+pub fn duration(&self) -> Duration {
+self.dur
+}
+}
+impl SystemTime {
+/// rustc's `SystemTime::UNIX_EPOCH`, the same value the module-level
+/// `UNIX_EPOCH` re-exports: a crate writes whichever of the two spellings.
+pub const UNIX_EPOCH: SystemTime = SystemTime { dur: Duration::ZERO };
+pub fn duration_since(&self, earlier: SystemTime) -> Result<Duration, SystemTimeError> {
+if self.dur.secs < earlier.dur.secs
+|| (self.dur.secs == earlier.dur.secs && self.dur.nanos < earlier.dur.nanos)
+{
+return Err(SystemTimeError { dur: time_between_below(earlier.dur, self.dur) });
+}
+Ok(time_between_below(self.dur, earlier.dur))
+}
+pub fn checked_add(&self, dur: Duration) -> Option<SystemTime> {
+// The overflow question asked before any add can wrap: `u64::MAX` minus
+// a `u64` cannot underflow, and the carry is the only other way past it.
+if dur.secs > u64::MAX - self.dur.secs {
+return None;
+}
+let secs = self.dur.secs + dur.secs;
+let nanos = self.dur.nanos + dur.nanos;
+if nanos < 1_000_000_000 {
+return Some(SystemTime { dur: Duration { secs, nanos } });
+}
+if secs == u64::MAX {
+return None;
+}
+Some(SystemTime { dur: Duration { secs: secs + 1, nanos: nanos - 1_000_000_000 } })
+}
+pub fn now() -> SystemTime {
+__busty_duration_not_built()
+}
+pub fn elapsed(&self) -> Result<Duration, SystemTimeError> {
+__busty_duration_not_built()
+}
+pub fn checked_sub(&self, dur: Duration) -> Option<SystemTime> {
+__busty_duration_not_built()
+}
+}
+impl PartialEq for SystemTime {
+pub fn eq(&self, other: &SystemTime) -> bool {
+self.dur == other.dur
+}
+pub fn ne(&self, other: &SystemTime) -> bool {
+self.dur != other.dur
+}
+}
+impl Eq for SystemTime {}
+impl PartialOrd for SystemTime {
+pub fn lt(&self, other: &SystemTime) -> bool {
+self.dur < other.dur
+}
+pub fn le(&self, other: &SystemTime) -> bool {
+self.dur <= other.dur
+}
+pub fn gt(&self, other: &SystemTime) -> bool {
+self.dur > other.dur
+}
+pub fn ge(&self, other: &SystemTime) -> bool {
+self.dur >= other.dur
+}
+}
+/// The distance from `earlier` to `later`, which the callers only ask for when
+/// `later` is the later of the two: the borrow is the one a `Duration`
+/// subtraction needs beyond a `u32` of nanos.
+fn time_between_below(later: Duration, earlier: Duration) -> Duration {
+if later.nanos >= earlier.nanos {
+Duration { secs: later.secs - earlier.secs, nanos: later.nanos - earlier.nanos }
+} else {
+Duration { secs: later.secs - earlier.secs - 1, nanos: later.nanos + 1_000_000_000 - earlier.nanos }
+}
+}
+}

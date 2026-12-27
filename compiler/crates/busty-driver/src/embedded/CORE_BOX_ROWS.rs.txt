@@ -1,0 +1,79 @@
+/// `impl PartialEq for Box<T>`: rustc's forwarding comparison, so two boxes are
+/// equal when the values they own are.
+impl<T: PartialEq> PartialEq for Box<T> {
+fn eq(&self, other: &Box<T>) -> bool {
+(**self) == (**other)
+}
+}
+/// `impl Clone for Box<T>`: the pointee is cloned where it lies and the copy is
+/// a block of its own, which is rustc's `Box::new((*self).clone())`.
+impl<T: Clone> Clone for Box<T> {
+fn clone(&self) -> Box<T> {
+Box::new((**self).clone())
+}
+}
+/// `impl Debug for Box<T>`: rustc's forwarding render — a box prints as the
+/// value it owns. `anyhow`'s `BoxedError` delegates its own `Debug` through it
+/// (`Debug::fmt(&self.0, f)` on a `Box<dyn Error + Send + Sync>`), which is a
+/// `Self = Box<dyn …>` no row of this build answered.
+impl<T: crate::core::fmt::Debug> crate::core::fmt::Debug for Box<T> {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+crate::core::fmt::Debug::fmt(&**self, f)
+}
+}
+/// `impl Display for Box<T>`: the same forwarding for the `Display` side, which
+/// is the one `DisplayError`'s `Display::fmt(&self.0, f)` asks.
+impl<T: crate::core::fmt::Display> crate::core::fmt::Display for Box<T> {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+crate::core::fmt::Display::fmt(&**self, f)
+}
+}
+/// `impl Clone for Box<str>`: `str` is not `Clone`, so rustc writes this row by
+/// hand and so does this floor. The copy is a fresh block of the same bytes.
+impl Clone for Box<str> {
+fn clone(&self) -> Box<str> {
+let text: &str = self;
+Box::from(text)
+}
+}
+/// `impl From<E> for Box<dyn Error>`: rustc's blanket conversion, the one `?`
+/// reaches when a body returns `Box<dyn Error>` and the `?` operand's error is a
+/// concrete type — `"42".parse::<i64>()?` in `fn main() -> Result<(),
+/// Box<dyn Error>>`. The body is the unsizing coercion this build already has
+/// (`Box::new(v)` where a `Box<dyn Error>` is wanted), so the conversion adds no
+/// machinery of its own; it is the name `?` asks for.
+impl<'a, E: crate::core::error::Error + 'a> From<E> for Box<dyn crate::core::error::Error + 'a> {
+fn from(err: E) -> Box<dyn crate::core::error::Error + 'a> {
+Box::new(err)
+}
+}
+/// The `+ Send + Sync` sibling every crate that threads an error across a thread
+/// boundary names, and the one anyhow's own payload is written against.
+impl<'a, E: crate::core::error::Error + Send + Sync + 'a> From<E> for Box<dyn crate::core::error::Error + Send + Sync + 'a> {
+fn from(err: E) -> Box<dyn crate::core::error::Error + Send + Sync + 'a> {
+Box::new(err)
+}
+}
+/// `impl From<&str> for Box<dyn Error + Send + Sync>`: rustc's own row, and the
+/// one clap_builder's `"value was not a boolean".into()` reaches when a payload
+/// is text rather than an error type. The box holds a small copy of the text.
+pub struct StrError {
+text: String,
+}
+impl crate::core::fmt::Display for StrError {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str(self.text.as_str());
+crate::core::fmt::Result::Ok(())
+}
+}
+impl crate::core::fmt::Debug for StrError {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+crate::core::fmt::Debug::fmt(self.text.as_str(), f)
+}
+}
+impl crate::core::error::Error for StrError {}
+impl From<&str> for Box<dyn crate::core::error::Error + Send + Sync> {
+fn from(err: &str) -> Box<dyn crate::core::error::Error + Send + Sync> {
+Box::new(StrError { text: String::from(err) })
+}
+}

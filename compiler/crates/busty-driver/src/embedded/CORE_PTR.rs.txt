@@ -1,0 +1,93 @@
+pub mod ptr {
+pub struct NonNull<T> {
+pointer: *mut T,
+}
+// Copy and Clone by hand rather than by derive: the derive adds `T: Copy`
+// to the impl, and the pointer is the only field — a `NonNull<NotCopy>` is
+// still one word that copies.
+impl<T> Copy for NonNull<T> {}
+impl<T> Clone for NonNull<T> {
+fn clone(&self) -> NonNull<T> {
+NonNull { pointer: self.pointer }
+}
+}
+// `NonNull::from(&x)` / `from(&mut x)`: rustc's two `From` impls, which is
+// how anyhow builds every pointer it holds (`NonNull::from(Box::leak(p))`).
+impl<T> From<&T> for NonNull<T> {
+fn from(reference: &T) -> NonNull<T> {
+NonNull { pointer: reference as *const T as *mut T }
+}
+}
+impl<T> From<&mut T> for NonNull<T> {
+fn from(reference: &mut T) -> NonNull<T> {
+NonNull { pointer: reference as *mut T }
+}
+}
+impl<T> NonNull<T> {
+/// The aligned address of a pointer that is never dereferenced: rustc
+/// uses the pointee's alignment as the witness that the pointer is
+/// non-null, and this build keeps that witness the same address.
+pub fn dangling() -> NonNull<T> {
+NonNull { pointer: core::mem::align_of::<T>() as *mut T }
+}
+pub fn new_unchecked(pointer: *mut T) -> NonNull<T> {
+NonNull { pointer }
+}
+pub fn new(pointer: *mut T) -> Option<NonNull<T>> {
+if pointer as usize == 0 {
+None
+} else {
+Some(NonNull { pointer })
+}
+}
+pub fn as_ptr(&self) -> *mut T {
+self.pointer
+}
+pub fn as_mut_ptr(&self) -> *mut T {
+self.pointer
+}
+/// The address, as rustc's `NonZero<usize>`: the wrapper is
+/// non-null by construction, so the answer is the value that says so
+/// rather than a `usize` the caller would have to re-check.
+pub fn addr(&self) -> core::num::NonZeroUsize {
+core::num::NonZeroUsize::new_unchecked(self.pointer.addr())
+}
+/// The pointee, borrowed for as long as the wrapper is: the caller
+/// promises the pointer outlives the borrow and points at a live `T`.
+pub unsafe fn as_ref(&self) -> &T {
+unsafe { &*self.pointer }
+}
+pub unsafe fn as_mut(&mut self) -> &mut T {
+unsafe { &mut *self.pointer }
+}
+/// The same address pointing at a `U`. A pointer here is one word and
+/// carries no pointee type, so the rename moves nothing.
+pub fn cast<U>(self) -> NonNull<U> {
+let address = self.pointer as usize;
+NonNull { pointer: address as *mut U }
+}
+pub unsafe fn add(self, count: usize) -> NonNull<T> {
+unsafe { NonNull { pointer: self.pointer.add(count) } }
+}
+pub unsafe fn sub(self, count: usize) -> NonNull<T> {
+unsafe { NonNull { pointer: self.pointer.sub(count) } }
+}
+pub unsafe fn offset(self, count: isize) -> NonNull<T> {
+unsafe { NonNull { pointer: self.pointer.offset(count) } }
+}
+}
+/// The zero address, as a `*const T`: nothing is stored at it, and the
+/// only thing a caller may do with it here is compare it.
+pub fn null<T>() -> *const T {
+0 as *const T
+}
+pub fn null_mut<T>() -> *mut T {
+0 as *mut T
+}
+/// Two raw pointers for the same address. On a sized `T` that is the whole
+/// of rustc's comparison, which is what a crate means when it asks whether
+/// two of its own pointers name the same place.
+pub fn eq<T>(a: *const T, b: *const T) -> bool {
+a as usize == b as usize
+}
+}

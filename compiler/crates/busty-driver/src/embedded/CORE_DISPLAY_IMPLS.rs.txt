@@ -1,0 +1,45 @@
+
+macro_rules! display_int {
+($($ty:ident),*) => {
+$(
+impl Display for $ty {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_int(*self as i64);
+Result::Ok(())
+}
+}
+)*
+};
+}
+macro_rules! display_uint {
+($($ty:ident),*) => {
+$(
+impl Display for $ty {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_uint(*self as u64);
+Result::Ok(())
+}
+}
+)*
+};
+}
+display_int!(i8, i16, i32, i64, isize);
+display_uint!(u8, u16, u32, u64, usize);
+impl Display for bool {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_bool(*self);
+Result::Ok(())
+}
+}
+impl Display for f32 {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_float(*self as f64);
+Result::Ok(())
+}
+}
+impl Display for f64 {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_float(*self);
+Result::Ok(())
+}
+}

@@ -1,0 +1,371 @@
+/// `core::arch`: the target's intrinsics, one module per architecture.
+///
+/// The module and the vector types are here so an import of one resolves: a
+/// crate that writes `use core::arch::x86_64::__m128i;` at the top of a
+/// vector kernel can name the type in a signature, a field or an associated
+/// type, and stops where it asks to *use* one instead of at its first line.
+///
+/// The **integer** operations below are source, and they are exact. This
+/// backend emits no SIMD, so each one is the lane arithmetic the instruction
+/// performs written over the value's two 64-bit halves: a lane-wise add here
+/// and a lane-wise `paddq` on the hardware answer the same 16 bytes for every
+/// input, because an integer op has no rounding and no lane undefined. That
+/// is the whole difference between these and the float ones, which are
+/// **absent**: a float op's result at a rounding boundary is what the
+/// instruction decides and this backend decides nothing there, so
+/// `_mm_add_ps` and `_mm_mul_pd` have no spelling here and a crate that
+/// imports one is refused at the import with the intrinsic's own name in the
+/// message. The same holds for every integer op outside the set below, sse4.1
+/// ones included (`_mm_shuffle_epi8`, `_mm_insert_epi64`, `_mm_mullo_epi32`,
+/// `_mm_srli_epi32`, `_mm_storeu_si128`).
+///
+/// The set is closed over what two vector kernels call when sse4.1 is not
+/// advertised: the sixteen-op sse2 path `zmij` takes at its
+/// `src/lib.rs:1042..1340`, and the eleven operations `memchr`'s `Vector` and
+/// `CmpEq` traits name — `set1_epi8`, `cmpeq_epi8`, `and_si128` and
+/// `loadu_si128` at sixteen bytes, and `set1_epi8`, `cmpeq_epi8`, `and_si256`,
+/// `or_si256`, `loadu_si256`, `load_si256` and `movemask_epi8` at thirty-two.
+/// Nothing more, so the subset can be read in one screen and checked lane by
+/// lane. `#[target_feature(enable = "sse2")]` is still
+/// refused by name: the attribute promises the *code generator* will use the
+/// feature and this one does not, so a crate that owns an sse2 kernel gate is
+/// a wall at the attribute until the backend does.
+///
+/// Each type is what rustc's `#[repr(simd)]` version is: the same width and
+/// the same alignment, from the same fields, so `size_of` and `align_of` answer
+/// 16, 32, 16 and 16 in both compilers and a struct that holds one is padded
+/// and aligned identically. `__m128i` and `__m256i` are `Copy`, as rustc's are,
+/// because every operation below takes and returns one by value — and because a
+/// wrapper over one is `Copy` only when its argument is: memchr derives `Copy`
+/// on `struct One<V>` and on the sse2/avx2 pairs built from it, so a missing
+/// marker here is `E0204` for a struct that holds the wrapper. Every operation is
+/// declared `unsafe fn` as rustc's is. The signature is the faithful part: this
+/// build's checker enforces `unsafe` at the operation — a raw read, a
+/// `get_unchecked` — and not at the call, so a call written outside an
+/// `unsafe` block is accepted here where rustc answers `E0133`. The corpus
+/// cases wrap every call, which is the spelling both compilers accept.
+pub mod arch {
+pub mod x86_64 {
+/// `is_x86_feature_detected!`'s leaf: `1` when the machine this binary *runs*
+/// on has the CPU feature `feature` names, `0` when it does not. The id is the
+/// one `busty-syntax` attaches to the literal, and the query is one `cpuid` in
+/// the C runtime every binary already links — so the answer belongs to the
+/// running machine and never to the host that compiled the crate, which is the
+/// whole difference between this leaf and a constant.
+pub fn __busty_cpu_feature(feature: u32) -> bool {
+loop {}
+}
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct __m128i {
+lo: i64,
+hi: i64,
+}
+/// Four 64-bit quarters, `a` the lowest: `movemask_epi8` numbers its
+/// thirty-two byte lanes from the same end, and so does `{:?}`.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct __m256i {
+a: i64,
+b: i64,
+c: i64,
+d: i64,
+}
+#[repr(C, align(16))]
+pub struct __m128 {
+a: f32,
+b: f32,
+c: f32,
+d: f32,
+}
+#[repr(C, align(16))]
+pub struct __m128d {
+a: f64,
+b: f64,
+}
+// rustc's `Debug` for a vector writes the type's own name and then
+// its 64-bit lanes, low first: `__m128i(1, 2)`. The same text here,
+// because `Vector`'s supertrait is `core::fmt::Debug` and a crate that
+// bounds a kernel on it (`memchr`'s `trait Vector: Copy + Debug`) is
+// refused at the bound without an impl to satisfy it.
+impl core::fmt::Debug for __m128i {
+fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+write!(f, "__m128i({}, {})", self.lo, self.hi)
+}
+}
+impl core::fmt::Debug for __m256i {
+fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+write!(f, "__m256i({}, {}, {}, {})", self.a, self.b, self.c, self.d)
+}
+}
+impl core::fmt::Debug for __m128 {
+fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+write!(f, "__m128({:?}, {:?}, {:?}, {:?})", self.a, self.b, self.c, self.d)
+}
+}
+impl core::fmt::Debug for __m128d {
+fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+write!(f, "__m128d({:?}, {:?})", self.a, self.b)
+}
+}
+/// One 64-bit half of a value: `which` is 0 for the low half, which
+/// holds lanes 0.. of every narrower width.
+fn half(v: __m128i, which: i32) -> u64 {
+if which == 0 {
+v.lo as u64
+} else {
+v.hi as u64
+}
+}
+fn with_half(v: __m128i, which: i32, bits: u64) -> __m128i {
+if which == 0 {
+__m128i { lo: bits as i64, hi: v.hi }
+} else {
+__m128i { lo: v.lo, hi: bits as i64 }
+}
+}
+/// Lane `index` of `width` bits, zero extended, numbered from the
+/// least significant end of the whole 128-bit value — SSE2's order,
+/// where lane 0 of an `epi32` is the lowest 32 bits.
+fn lane(v: __m128i, index: i32, width: i32) -> u64 {
+let bit = width * index;
+let which = bit / 64;
+let off = (bit - which * 64) as u64;
+let mask = (1u64 << (width as u64)) - 1;
+(half(v, which) >> off) & mask
+}
+/// The same value with lane `index` replaced by the low `width` bits
+/// of `x`; every other bit is left as it was.
+fn with_lane(v: __m128i, index: i32, width: i32, x: u64) -> __m128i {
+let bit = width * index;
+let which = bit / 64;
+let off = (bit - which * 64) as u64;
+let mask = ((1u64 << (width as u64)) - 1) << off;
+let word = (half(v, which) & !mask) | ((x << off) & mask);
+with_half(v, which, word)
+}
+/// A shift count the way an `imm8` op reads it: `0` shifts by
+/// nothing and anything at or past the lane's width zeroes the lane.
+fn count(imm: i32, width: i32) -> u64 {
+if imm <= 0 {
+0
+} else if imm >= width {
+width as u64
+} else {
+imm as u64
+}
+}
+fn shift_lanes(a: __m128i, imm: i32, width: i32, left: bool) -> __m128i {
+let by = count(imm, width);
+let mut out = __m128i { lo: 0, hi: 0 };
+let mut i = 0;
+while i < 128 / width {
+let x = lane(a, i, width);
+let y = if by >= width as u64 {
+0
+} else if left {
+x << by
+} else {
+x >> by
+};
+out = with_lane(out, i, width, y);
+i += 1;
+}
+out
+}
+pub unsafe fn _mm_setzero_si128() -> __m128i {
+__m128i { lo: 0, hi: 0 }
+}
+pub unsafe fn _mm_set_epi64x(e1: i64, e0: i64) -> __m128i {
+__m128i { lo: e0, hi: e1 }
+}
+pub unsafe fn _mm_set1_epi64x(a: i64) -> __m128i {
+__m128i { lo: a, hi: a }
+}
+pub unsafe fn _mm_cvtsi128_si64(a: __m128i) -> i64 {
+a.lo
+}
+pub unsafe fn _mm_add_epi64(a: __m128i, b: __m128i) -> __m128i {
+__m128i { lo: a.lo.wrapping_add(b.lo), hi: a.hi.wrapping_add(b.hi) }
+}
+pub unsafe fn _mm_or_si128(a: __m128i, b: __m128i) -> __m128i {
+__m128i { lo: a.lo | b.lo, hi: a.hi | b.hi }
+}
+pub unsafe fn _mm_srli_epi64(a: __m128i, imm: i32) -> __m128i {
+let by = count(imm, 64);
+let l = if by >= 64 { 0 } else { (a.lo as u64) >> by };
+let h = if by >= 64 { 0 } else { (a.hi as u64) >> by };
+__m128i { lo: l as i64, hi: h as i64 }
+}
+pub unsafe fn _mm_sub_epi16(a: __m128i, b: __m128i) -> __m128i {
+let mut out = __m128i { lo: 0, hi: 0 };
+let mut i = 0;
+while i < 8 {
+out = with_lane(out, i, 16, lane(a, i, 16).wrapping_sub(lane(b, i, 16)));
+i += 1;
+}
+out
+}
+pub unsafe fn _mm_mullo_epi16(a: __m128i, b: __m128i) -> __m128i {
+let mut out = __m128i { lo: 0, hi: 0 };
+let mut i = 0;
+while i < 8 {
+out = with_lane(out, i, 16, lane(a, i, 16) * lane(b, i, 16));
+i += 1;
+}
+out
+}
+pub unsafe fn _mm_mulhi_epu16(a: __m128i, b: __m128i) -> __m128i {
+let mut out = __m128i { lo: 0, hi: 0 };
+let mut i = 0;
+while i < 8 {
+out = with_lane(out, i, 16, (lane(a, i, 16) * lane(b, i, 16)) >> 16);
+i += 1;
+}
+out
+}
+/// The low 32 bits of lanes 0 and 2, multiplied as unsigned into the
+/// full 64-bit lanes 0 and 2: lanes 1 and 3 are the high halves and
+/// answer zero.
+pub unsafe fn _mm_mul_epu32(a: __m128i, b: __m128i) -> __m128i {
+__m128i {
+lo: (lane(a, 0, 32) * lane(b, 0, 32)) as i64,
+hi: (lane(a, 2, 32) * lane(b, 2, 32)) as i64,
+}
+}
+pub unsafe fn _mm_cmpgt_epi8(a: __m128i, b: __m128i) -> __m128i {
+let mut out = __m128i { lo: 0, hi: 0 };
+let mut i = 0;
+while i < 16 {
+if (lane(a, i, 8) as u8 as i8) > (lane(b, i, 8) as u8 as i8) {
+out = with_lane(out, i, 8, 255);
+}
+i += 1;
+}
+out
+}
+/// One bit per byte, bit `i` set when byte `i`'s top bit is.
+pub unsafe fn _mm_movemask_epi8(a: __m128i) -> i32 {
+let mut mask = 0;
+let mut i = 0;
+while i < 16 {
+mask = mask | (((lane(a, i, 8) >> 7) as i32) << i);
+i += 1;
+}
+mask
+}
+/// Result lane `j` is lane `(imm >> 2j) & 3` of `a`, for all four
+/// 32-bit lanes.
+pub unsafe fn _mm_shuffle_epi32(a: __m128i, imm: i32) -> __m128i {
+let mut out = __m128i { lo: 0, hi: 0 };
+let mut j = 0;
+while j < 4 {
+let from = ((imm as u32) >> (2 * j as u32)) as i32 & 3;
+out = with_lane(out, j, 32, lane(a, from, 32));
+j += 1;
+}
+out
+}
+pub unsafe fn _mm_slli_epi16(a: __m128i, imm: i32) -> __m128i {
+shift_lanes(a, imm, 16, true)
+}
+pub unsafe fn _mm_slli_epi32(a: __m128i, imm: i32) -> __m128i {
+shift_lanes(a, imm, 32, true)
+}
+pub unsafe fn _mm_srli_epi16(a: __m128i, imm: i32) -> __m128i {
+shift_lanes(a, imm, 16, false)
+}
+/// A 16-byte aligned load. The pointer is the caller's promise, as in
+/// rustc: this build reads the two halves and checks no alignment.
+pub unsafe fn _mm_load_si128(p: *const __m128i) -> __m128i {
+*p
+}
+// ---- what a 256-bit value is made of -------------------------------
+/// A byte repeated into all sixty-four bits of one 64-bit word.
+fn splat_byte(byte: u8) -> u64 {
+(byte as u64) * 0x0101010101010101
+}
+/// Each byte of one 64-bit word is `0xFF` where the two words' bytes
+/// are equal and `0x00` where they differ: the eight byte lanes
+/// `_mm_cmpeq_epi8` writes for one half of a value.
+fn bytes_cmpeq(x: u64, y: u64) -> u64 {
+let mut out = 0u64;
+let mut k: u64 = 0;
+while k < 8 {
+let shift = 8 * k;
+if ((x >> shift) & 255) == ((y >> shift) & 255) {
+out = out | (255u64 << shift);
+}
+k += 1;
+}
+out
+}
+/// One bit per byte of one 64-bit word, bit `k` set when byte `k`'s top
+/// bit is: the eight bits one half contributes to `movemask_epi8`.
+fn bytes_movemask(word: u64) -> i32 {
+let mut mask = 0i32;
+let mut k: u64 = 0;
+while k < 8 {
+mask = mask | ((((word >> (8 * k + 7)) & 1) as i32) << k);
+k += 1;
+}
+mask
+}
+// ---- the eleven ops memchr's vector trait needs --------------------
+//
+// Each is the instruction's own lane arithmetic over the halves the
+// value is declared with, so the answer is the sixteen or thirty-two
+// bytes the hardware answers: an integer op has no rounding and no lane
+// undefined.
+/// `a`'s low byte repeated into all sixteen: msb of each lane is `a`'s
+/// top bit, and the sign is the caller's — this is a byte, not an `i8`.
+pub unsafe fn _mm_set1_epi8(a: i8) -> __m128i {
+let word = splat_byte(a as u8);
+__m128i { lo: word as i64, hi: word as i64 }
+}
+/// `0xFF` in a byte lane where the two values' bytes are equal.
+pub unsafe fn _mm_cmpeq_epi8(a: __m128i, b: __m128i) -> __m128i {
+__m128i { lo: bytes_cmpeq(a.lo as u64, b.lo as u64) as i64, hi: bytes_cmpeq(a.hi as u64, b.hi as u64) as i64 }
+}
+pub unsafe fn _mm_and_si128(a: __m128i, b: __m128i) -> __m128i {
+__m128i { lo: a.lo & b.lo, hi: a.hi & b.hi }
+}
+/// An unaligned load: the pointer's alignment is the caller's promise,
+/// as in rustc, and a read of the pointee copies its two fields.
+pub unsafe fn _mm_loadu_si128(p: *const __m128i) -> __m128i {
+*p
+}
+pub unsafe fn _mm256_set1_epi8(a: i8) -> __m256i {
+let word = splat_byte(a as u8) as i64;
+__m256i { a: word, b: word, c: word, d: word }
+}
+pub unsafe fn _mm256_cmpeq_epi8(a: __m256i, b: __m256i) -> __m256i {
+__m256i {
+a: bytes_cmpeq(a.a as u64, b.a as u64) as i64,
+b: bytes_cmpeq(a.b as u64, b.b as u64) as i64,
+c: bytes_cmpeq(a.c as u64, b.c as u64) as i64,
+d: bytes_cmpeq(a.d as u64, b.d as u64) as i64,
+}
+}
+pub unsafe fn _mm256_and_si256(a: __m256i, b: __m256i) -> __m256i {
+__m256i { a: a.a & b.a, b: a.b & b.b, c: a.c & b.c, d: a.d & b.d }
+}
+pub unsafe fn _mm256_or_si256(a: __m256i, b: __m256i) -> __m256i {
+__m256i { a: a.a | b.a, b: a.b | b.b, c: a.c | b.c, d: a.d | b.d }
+}
+pub unsafe fn _mm256_loadu_si256(p: *const __m256i) -> __m256i {
+*p
+}
+/// A 32-byte aligned load; the pointer is the caller's promise, as in
+/// rustc, and this build reads the four quarters and checks nothing.
+pub unsafe fn _mm256_load_si256(p: *const __m256i) -> __m256i {
+*p
+}
+/// One bit per byte of all thirty-two, in lane order: bit `8 · q + k` is
+/// the top bit of byte `k` of quarter `q`.
+pub unsafe fn _mm256_movemask_epi8(a: __m256i) -> i32 {
+let low = bytes_movemask(a.a as u64) | (bytes_movemask(a.b as u64) << 8);
+low | (bytes_movemask(a.c as u64) << 16) | (bytes_movemask(a.d as u64) << 24)
+}
+}
+}

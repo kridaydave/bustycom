@@ -8,3 +8,10 @@
 # let a build script set it).
 [env]
 RUSTC_BOOTSTRAP = "busty_macro_host"
+
+# Pack relative relocations: the dynamic loader reads the whole relocation table
+# at startup, and the compiler binary carries thousands of pointers in its static
+# tables. GNU ld's RELR form encodes them 8 bytes per 64 instead of a 16-byte
+# record each, which takes ~100 kB of resident `.rela.dyn` off the image.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-Wl,-z,pack-relative-relocs"]

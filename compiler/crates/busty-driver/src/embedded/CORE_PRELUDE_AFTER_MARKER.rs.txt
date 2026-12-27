@@ -1,0 +1,278 @@
+// `core::iter`: the trait a `for` loop and `Vec::from_iter` name. rustc's
+// `IntoIterator` has an item and an iterator type; this build declares both so a
+// bound like `I: IntoIterator<Item = T>` resolves and an associated-type binding
+// on it can be checked, and answers the impls from the shapes its `for` lowering
+// already walks (`Vec<T>`, `[T; N]`) rather than from `impl` blocks — a `for`
+// loop here is the lowering, not a call through the trait. A `&[T]`'s item is a
+// `&T`, which is not what this build's slice iteration binds, so that impl is
+// not claimed.
+pub mod iter {
+/// `core::iter::Iterator`: the trait `next` walks by. Its return type
+/// is `Option<Self::Item>` — the shape `ElemTy::Assoc` exists for, so
+/// the declaration registers without a `<core>` diagnostic (the
+/// BUST-166 lesson: check the type shapes a declaration mentions
+/// before writing the trait).
+pub trait Iterator {
+type Item;
+fn next(&mut self) -> Option<Self::Item>;
+/// rustc's provided default: a walk that does not override it estimates
+/// nothing.
+fn size_hint(&self) -> (usize, Option<usize>) {
+(0, None)
+}
+/// rustc's provided `count`: the walk, counted. rustc writes it as
+/// `self.fold(0, |count, _| count + 1)`, and this body is that loop with
+/// `fold` written out — a `fold` here would be the same walk through a
+/// closure bound, and the loop is the whole of both.
+fn count(mut self) -> usize
+where
+Self: Sized,
+{
+let mut n: usize = 0;
+loop {
+match self.next() {
+Some(_) => n = n + 1,
+None => return n,
+}
+}
+}
+/// rustc's provided `last`: every item, keeping the final one.
+fn last(mut self) -> Option<Self::Item>
+where
+Self: Sized,
+{
+let mut last = None;
+loop {
+match self.next() {
+Some(x) => last = Some(x),
+None => return last,
+}
+}
+}
+/// rustc's provided `nth`: skip `n` items and answer the one after
+/// them. `nth(0)` is `next()`.
+fn nth(&mut self, n: usize) -> Option<Self::Item> {
+let mut left = n;
+loop {
+if left == 0 {
+return self.next();
+}
+match self.next() {
+Some(_) => left = left - 1,
+None => return None,
+}
+}
+}
+/// rustc's provided `fold`: every item, into an accumulator. rustc
+/// writes it as a `try_fold`, and the loop is what `try_fold` reduces
+/// to for an iterator whose `next` cannot fail.
+fn fold<B, F>(mut self, init: B, mut f: F) -> B
+where
+Self: Sized,
+F: FnMut(B, Self::Item) -> B,
+{
+let mut acc = init;
+loop {
+match self.next() {
+Some(x) => acc = f(acc, x),
+None => return acc,
+}
+}
+}
+/// rustc's provided `reduce`: `fold` over the first item, answering
+/// `None` for an empty walk.
+fn reduce<F>(mut self, mut f: F) -> Option<Self::Item>
+where
+Self: Sized,
+F: FnMut(Self::Item, Self::Item) -> Self::Item,
+{
+let first = match self.next() {
+Some(x) => x,
+None => return None,
+};
+let mut acc = first;
+loop {
+match self.next() {
+Some(x) => acc = f(acc, x),
+None => return Some(acc),
+}
+}
+}
+fn for_each<F>(mut self, mut f: F)
+where
+Self: Sized,
+F: FnMut(Self::Item),
+{
+loop {
+match self.next() {
+Some(x) => f(x),
+None => return,
+}
+}
+}
+fn any<F>(&mut self, mut f: F) -> bool
+where
+Self: Sized,
+F: FnMut(Self::Item) -> bool,
+{
+loop {
+match self.next() {
+Some(x) => {
+if f(x) {
+return true;
+}
+}
+None => return false,
+}
+}
+}
+fn all<F>(&mut self, mut f: F) -> bool
+where
+Self: Sized,
+F: FnMut(Self::Item) -> bool,
+{
+loop {
+match self.next() {
+Some(x) => {
+if !f(x) {
+return false;
+}
+}
+None => return true,
+}
+}
+}
+fn find<P>(&mut self, mut predicate: P) -> Option<Self::Item>
+where
+Self: Sized,
+P: FnMut(&Self::Item) -> bool,
+{
+loop {
+match self.next() {
+Some(x) => {
+if predicate(&x) {
+return Some(x);
+}
+}
+None => return None,
+}
+}
+}
+fn position<P>(&mut self, mut predicate: P) -> Option<usize>
+where
+Self: Sized,
+P: FnMut(Self::Item) -> bool,
+{
+let mut n: usize = 0;
+loop {
+match self.next() {
+Some(x) => {
+if predicate(x) {
+return Some(n);
+}
+n = n + 1;
+}
+None => return None,
+}
+}
+}
+/// rustc's provided `max`: the last of the equally greatest items.
+fn max(mut self) -> Option<Self::Item>
+where
+Self: Sized,
+Self::Item: PartialOrd,
+{
+let mut best = None;
+loop {
+match self.next() {
+Some(x) => {
+best = match best {
+Some(b) => {
+if b > x {
+Some(b)
+} else {
+Some(x)
+}
+}
+None => Some(x),
+}
+}
+None => return best,
+}
+}
+}
+/// rustc's provided `min`: the first of the equally least items, which
+/// is why it keeps the earlier one where `max` keeps the later.
+fn min(mut self) -> Option<Self::Item>
+where
+Self: Sized,
+Self::Item: PartialOrd,
+{
+let mut best = None;
+loop {
+match self.next() {
+Some(x) => {
+best = match best {
+Some(b) => {
+if x < b {
+Some(x)
+} else {
+Some(b)
+}
+}
+None => Some(x),
+}
+}
+None => return best,
+}
+}
+}
+}
+/// rustc's declaration carries a bound on `IntoIter`, and the bound is
+/// what makes a *projection* an iterator: `<Vec<T> as
+/// IntoIterator>::IntoIter: Iterator` has no impl row of this build's to
+/// be found in — the iterator types a `for` loop walks are the lowering's
+/// — so the declaration's promise is the only answer there is.
+pub trait IntoIterator {
+type Item;
+type IntoIter: Iterator<Item = Self::Item>;
+fn into_iter(self) -> Self::IntoIter;
+}
+/// rustc's blanket `impl<I: Iterator> IntoIterator for I`: every iterator is its
+/// own `IntoIterator`, and `into_iter` is the value itself. A `for` loop has the
+/// rule in its lowering, but a crate that *writes* the call — `proc-macro2`'s
+/// `RcVec<T>` is an `Iterator` and hands one to `DebugList::entries` — reaches
+/// the method by name, and without this row the name is `E0599` for a program
+/// rustc runs. `impl IntoIterator for <an iterator>` is rustc's `E0119` beside
+/// it, which coherence reports here too: `param_covers` asks this impl's bound
+/// of the other impl's subject.
+impl<I: Iterator> IntoIterator for I {
+type Item = <I as Iterator>::Item;
+type IntoIter = I;
+fn into_iter(self) -> I {
+self
+}
+}
+/// `core::iter::FromIterator`: how a collection is built from a walk. `A`
+/// is the item and the method is generic over the source iterator, which
+/// is rustc's own shape — so an `impl FromIterator<T> for Local` written
+/// against rustc is the impl this build checks, and the required set is
+/// the single `from_iter`.
+pub trait FromIterator<A> {
+fn from_iter<T: IntoIterator<Item = A>>(iter: T) -> Self;
+}
+/// `core::iter::Extend`: how a collection absorbs a walk in place — the
+/// same generic-over-the-source shape and the single required `extend`.
+/// `proc-macro2` writes six of these on `TokenStream`, one per member
+/// type, and each hands its walk to the container's own `extend`.
+pub trait Extend<A> {
+fn extend<T: IntoIterator<Item = A>>(&mut self, iter: T);
+}
+/// `core::iter::DoubleEndedIterator`: the trait a walk from the end names,
+/// with `next_back` as the required method. `DoubleEndedIterator: Iterator`
+/// as rustc declares it, so `Self::Item` is the iterator's own item and an
+/// `impl DoubleEndedIterator for T` without an `impl Iterator for T` is the
+/// bound failure rustc reports.
+pub trait DoubleEndedIterator: Iterator {
+fn next_back(&mut self) -> Option<Self::Item>;
+}

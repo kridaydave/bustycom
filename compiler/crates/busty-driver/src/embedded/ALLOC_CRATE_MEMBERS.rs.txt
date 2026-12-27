@@ -1,0 +1,142 @@
+/// `alloc::fmt`: the formatter surface re-exported from `core::fmt`, which
+/// is where this build declares it. heck's wrappers write through it.
+pub mod fmt {
+pub use crate::core::fmt::{Display, Formatter, Result};
+/// rustc's `alloc::fmt::format`, the function `format!` itself expands to and
+/// the one `anyhow!`'s `format_err` renders an interpolated message with: an
+/// `Arguments` into a `String` of its own. It is declared here rather than in
+/// `core::fmt` because that is where rustc declares it — `core::fmt::format` is
+/// a path rustc refuses. rustc walks the pieces into a fresh `String`; this
+/// build's `Arguments` has already been formatted, so the render is a copy of
+/// the text it holds, which is also what makes the value outlive the call.
+pub fn format(args: crate::core::fmt::Arguments<'_>) -> String {
+String::from(args.text.as_str())
+}
+}
+/// `alloc::borrow`: what heck's case traits are bounded by. `ToOwned`'s
+/// one owned answer this surface needs is text: a `str` owns a `String`,
+/// and a `String` owns itself by copy.
+pub mod borrow {
+/// `alloc::borrow::Cow`: rustc declares it here and re-exports it in `std`,
+/// and this build declares it in `std`, so the spelling in a crate's
+/// `use alloc::borrow::Cow;` binds the one `Cow` there is.
+pub use crate::std::borrow::Cow;
+pub trait ToOwned {
+type Owned;
+fn to_owned(&self) -> Self::Owned;
+/// rustc's provided body is an assignment into the target through a
+/// `&mut` of an associated type, a shape this build does not lower as a
+/// default, so the two impls below answer it and the trait declares the
+/// name. `shipped/borrow.rs` has listed it in the `ToOwned` row since the
+/// tables were split, and a row that names a method the trait does not
+/// carry is a name that resolves and cannot run.
+fn clone_into(&self, target: &mut Self::Owned);
+}
+impl ToOwned for str {
+type Owned = String;
+fn to_owned(&self) -> String {
+String::from(self)
+}
+fn clone_into(&self, target: &mut String) {
+*target = String::from(self);
+}
+}
+/// `impl<T: Clone> ToOwned for T`: rustc's blanket impl, and the only one for
+/// sized types — `impl ToOwned for String` would overlap it. It is what makes
+/// `x.to_owned()` on any `Clone` value answer the value's own type: a `&u8`
+/// owns a `u8`, a `&String` owns a `String`, and a `&T` in a body bounded by
+/// `T: Clone` owns whatever the instantiation supplied. The body is the clone
+/// this build already lowers for every type it clones.
+impl<T: Clone> ToOwned for T {
+type Owned = T;
+fn to_owned(&self) -> T {
+self.clone()
+}
+fn clone_into(&self, target: &mut T) {
+*target = self.clone();
+}
+}
+/// `alloc::borrow::Borrow`: rustc declares the trait in `core::borrow` and
+/// re-exports it here and at `std::borrow`, so all three spellings are one
+/// trait. Its parameter is `Borrowed: ?Sized` there, which is what makes
+/// the `str` impl below legal; the mirror of the declaration is in
+/// `core::borrow`, and this module is where the impls live so that one
+/// `Borrow` exists rather than three.
+pub trait Borrow<Borrowed: ?Sized> {
+fn borrow(&self) -> &Borrowed;
+}
+/// rustc's blanket `impl<T> Borrow<T> for T`: every value borrows as
+/// itself. This is what a crate reaches when it calls `.borrow()` through
+/// a `Borrow` bound and instantiates it at the value's own type.
+impl<T> Borrow<T> for T {
+fn borrow(&self) -> &T {
+self
+}
+}
+/// `impl Borrow<str> for String`, the pair serde_json's `Map::get<Q>` bound
+/// `String: Borrow<Q>` names at `Q = str`. `as_str` is the same buffer view
+/// the `[u8]` impl below takes.
+impl Borrow<str> for String {
+fn borrow(&self) -> &str {
+self.as_str()
+}
+}
+/// The slice half — rustc's `impl<T> Borrow<[T]> for Vec<T>`, written for
+/// the byte vector: `&self[..]` is the buffer's own view, which is the
+/// source `fn borrow(&self) -> &[u8]` needs and now has. The general
+/// `impl<T>` form is not spellable here because an `impl` header cannot
+/// name a generic element's slice.
+impl Borrow<[u8]> for Vec<u8> {
+fn borrow(&self) -> &[u8] {
+&self[..]
+}
+}
+}
+/// `alloc::alloc`: the raw allocator a crate that manages its own bytes calls.
+/// rustc's module also carries `Global`, `Layout`'s error type and more; what is
+/// here is `Layout` and the three entry points a container's own representation
+/// uses.
+pub mod alloc {
+/// A size and an alignment: the two words an allocation is requested with.
+#[derive(Copy, Clone)]
+pub struct Layout {
+size: usize,
+align: usize,
+}
+impl Layout {
+/// The caller promises `align` is a power of two; rustc does not check it
+/// here either.
+pub fn from_size_align_unchecked(size: usize, align: usize) -> Layout {
+Layout { size, align }
+}
+pub fn size(&self) -> usize {
+self.size
+}
+pub fn align(&self) -> usize {
+self.align
+}
+}
+/// One allocation of `layout.size()` bytes. A null return means the
+/// allocator refused; `handle_alloc_error` is what a caller does next.
+pub fn alloc(layout: Layout) -> *mut u8 {
+__busty_raw_alloc(layout.size())
+}
+/// Release a block `alloc` answered for the same layout.
+pub fn dealloc(ptr: *mut u8, layout: Layout) {
+__busty_raw_dealloc(ptr)
+}
+/// End the process because an allocation failed: rustc aborts; this ends
+/// with the same status a panic leaves (101) and names nothing, which is
+/// what its handler prints to stderr and no rig compares.
+pub fn handle_alloc_error(layout: Layout) {
+__busty_raw_alloc_error(layout.size())
+}
+fn __busty_raw_alloc(size: usize) -> *mut u8 {
+loop {}
+}
+fn __busty_raw_dealloc(ptr: *mut u8) {
+loop {}
+}
+fn __busty_raw_alloc_error(size: usize) {
+loop {}
+}
