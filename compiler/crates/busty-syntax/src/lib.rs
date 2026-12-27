@@ -14488,11 +14488,20 @@ fn builtin_prelude_macro(
             // of a temporary. Both cost a second look at something with no side
             // effect and no move in it, and nothing else.
             let mut stmts: Vec<StmtTree> = Vec::new();
-            let mut operand = |value: ExprTree, binding: &str, stmts: &mut Vec<StmtTree>| match type_is_a_literal(&value)
-                || matches!(value.kind, ExprKind::Ref { .. })
-            {
-                true => (value.clone(), value),
-                false => {
+            let mut operand = |value: ExprTree, binding: &str, stmts: &mut Vec<StmtTree>| {
+                let inline = type_is_a_literal(&value) || matches!(value.kind, ExprKind::Ref { .. });
+                let construction = matches!(value.kind, ExprKind::Call(_)) && type_is_a_literal(&value);
+                if inline && !construction {
+                    (value.clone(), value)
+                } else if construction {
+                    // A constructor such as `Ok(())` may leave its generic argument
+                    // open; binding it by value lets the comparison settle that
+                    // argument for the printed copy too, where two substitutions
+                    // would leave one of them untyped.
+                    stmts.push(bind_value(binding, value, span));
+                    let read = local_path(binding, span);
+                    (read.clone(), read)
+                } else {
                     stmts.push(bind_reference(binding, value, span));
                     let read = local_path(binding, span);
                     (deref_of(read.clone()), read)
@@ -14623,6 +14632,16 @@ fn type_is_a_literal(expr: &ExprTree) -> bool {
                 && call.args.iter().all(type_is_a_literal)
         }
         _ => false,
+    }
+}
+
+/// `let <name> = <value>;`, a pure constructor operand bound once so both the
+/// comparison and the printed copy share its inferred type.
+#[cfg(feature = "syn-frontend")]
+fn bind_value(name: &str, value: ExprTree, span: Span) -> StmtTree {
+    StmtTree {
+        span,
+        form: StmtForm::Let(Box::new(LetStmt { is_const: false, name: name.to_owned(), name_span: span, mutable: false, ty: None, init: Some(value) })),
     }
 }
 

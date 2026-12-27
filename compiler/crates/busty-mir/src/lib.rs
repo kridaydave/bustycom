@@ -6550,6 +6550,7 @@ impl Builder<'_> {
             TExprKind::OptionUnwrapUnchecked { value } => self.lower_option_unwrap_unchecked(expr, value),
             TExprKind::ResultUnwrapUnchecked { value } => self.lower_result_unwrap_unchecked(expr, value),
             TExprKind::OptionEq { left, right, negated } => self.lower_option_eq(expr, left, right, *negated),
+            TExprKind::ResultEq { left, right, negated } => self.lower_result_eq(expr, left, right, *negated),
             TExprKind::OptionOrd { left, right, op } => self.lower_option_ord(expr, left, right, *op),
             TExprKind::FnItem(def) => Ok(Operand::FnAddr(*def)),
             // A closure value is two words: its shim's address and the environment.
@@ -7529,6 +7530,76 @@ impl Builder<'_> {
 
         self.switch_to(join);
         let _ = prelude;
+        if !negated {
+            return Ok(Operand::Copy(dest));
+        }
+        let inverted = self.temp(Ty::Bool);
+        self.assign(inverted, Rvalue::Unary(UnOp::Not, Operand::Copy(dest)));
+        Ok(Operand::Copy(inverted))
+    }
+
+    /// `a == b` / `a != b` on two `Result`s: compare the tags, then only the
+    /// live variant's payload. Both payloads are `Copy` (the type checker only
+    /// admits that shape here), so reading them out of the value is a copy and
+    /// a variant that is not live is never read.
+    fn lower_result_eq(&mut self, expr: &TExpr, left: &TExpr, right: &TExpr, negated: bool) -> Result<Operand, ()> {
+        let prelude = self.store.prelude.ok_or(())?;
+        let left_value = self.lower_expr(left)?;
+        let right_value = self.lower_expr(right)?;
+        let left_local = self.materialise(left_value, left.ty);
+        let right_local = self.materialise(right_value, right.ty);
+        let left_tag = self.temp(Ty::Int(IntTy::I32));
+        self.assign(left_tag, Rvalue::Discriminant(Place::of(left_local)));
+        let right_tag = self.temp(Ty::Int(IntTy::I32));
+        self.assign(right_tag, Rvalue::Discriminant(Place::of(right_local)));
+        let agree = self.temp(Ty::Bool);
+        self.assign(agree, Rvalue::Binary(BinOp::Eq, Operand::Copy(left_tag), Operand::Copy(right_tag)));
+
+        let dest = self.temp(Ty::Bool);
+        let tags_bb = self.new_block();
+        let differ_bb = self.new_block();
+        let ok_bb = self.new_block();
+        let err_bb = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(agree), then_bb: tags_bb, else_bb: differ_bb });
+
+        self.switch_to(differ_bb);
+        self.assign(dest, Rvalue::Use(Operand::Bool(false)));
+        self.terminate(Terminator::Goto(join));
+
+        self.switch_to(tags_bb);
+        let is_ok = self.temp(Ty::Bool);
+        self.assign(
+            is_ok,
+            Rvalue::Binary(
+                BinOp::Eq,
+                Operand::Copy(left_tag),
+                Operand::Int(prelude.ok as i128, Ty::Int(IntTy::I32)),
+            ),
+        );
+        self.terminate(Terminator::Switch { cond: Operand::Copy(is_ok), then_bb: ok_bb, else_bb: err_bb });
+
+        for (variant, block) in [(prelude.ok, ok_bb), (prelude.err, err_bb)] {
+            self.switch_to(block);
+            let slot = self.payload_slot(left.ty, variant)?;
+            let payload_ty = self.result_payload_ty(left.ty, variant)?;
+            if payload_ty == Ty::Unit {
+                // Two unit payloads are equal without reading anything.
+                self.assign(dest, Rvalue::Use(Operand::Bool(true)));
+                self.terminate(Terminator::Goto(join));
+                continue;
+            }
+            let left_payload = self.temp(payload_ty);
+            self.assign(left_payload, Rvalue::Read(Place { local: left_local, projections: vec![Projection::Field(slot)] }));
+            let right_payload = self.temp(payload_ty);
+            self.assign(right_payload, Rvalue::Read(Place { local: right_local, projections: vec![Projection::Field(slot)] }));
+            let equal = self.temp(Ty::Bool);
+            self.assign(equal, Rvalue::Binary(BinOp::Eq, Operand::Copy(left_payload), Operand::Copy(right_payload)));
+            self.assign(dest, Rvalue::Use(Operand::Copy(equal)));
+            self.terminate(Terminator::Goto(join));
+        }
+
+        self.switch_to(join);
         if !negated {
             return Ok(Operand::Copy(dest));
         }

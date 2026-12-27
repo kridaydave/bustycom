@@ -1311,6 +1311,8 @@ pub enum TExprKind {
     /// order. Its own shape for the same reason equality is: an unset tag has no
     /// payload to compare.
     OptionOrd { left: Box<TExpr>, right: Box<TExpr>, op: BinOp },
+    /// `a == b` / `a != b` on two `Result`s of the same payload types.
+    ResultEq { left: Box<TExpr>, right: Box<TExpr>, negated: bool },
     /// `for var in vec { body }`, by value: each element moves into the binding and
     /// the buffer goes back to the allocator when the loop ends.
     ForVec { var: LocalId, vec: Box<TExpr>, label: Option<String>, body: TBlock },
@@ -3604,7 +3606,9 @@ fn shift_expr(expr: &mut TExpr) {
         | TExprKind::OptionExpect { value, .. }
         | TExprKind::OptionUnwrapUnchecked { value }
         | TExprKind::ResultUnwrapUnchecked { value } => shift_expr(value),
-        TExprKind::OptionEq { left, right, .. } | TExprKind::OptionOrd { left, right, .. } => {
+        TExprKind::OptionEq { left, right, .. }
+        | TExprKind::OptionOrd { left, right, .. }
+        | TExprKind::ResultEq { left, right, .. } => {
             shift_expr(left);
             shift_expr(right);
         }
@@ -14112,6 +14116,41 @@ self.is_place(base)
                         _ => TExprKind::OptionOrd { left: Box::new(left), right: Box::new(right), op },
                     };
                     return Some(Ok((Ty::Bool, kind)));
+                }
+            }
+        }
+        // Two `Result`s of one pair of payload types compare by tag and then by
+        // the payload of the live variant, which is rustc's derived `PartialEq`.
+        // The payloads are read out of the value, so this is the copyable shape;
+        // a payload that owns a buffer still reaches its own impl below.
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            let result_parts = |ty: Ty| -> Option<(Ty, Ty)> {
+                let prelude = self.store.prelude?;
+                if let Some((template, args)) = self.res.decompose(ty) {
+                    if template == prelude.result && args.len() == 2 {
+                        return Some((args[0], args[1]));
+                    }
+                }
+                if let Ty::Adt(def) = ty {
+                    if let Some((template, ok, err)) = self.res.result_instance(def) {
+                        if template == prelude.result {
+                            return Some((ok, err));
+                        }
+                    }
+                }
+                None
+            };
+            if let (Some((left_ok, left_err)), Some((right_ok, right_err))) = (result_parts(left_ty), result_parts(right_ty)) {
+                if let (Some(ok), Some(err)) = (self.unify(left_ok, right_ok), self.unify(left_err, right_err)) {
+                    if self.res.is_copy(self.store, ok) && self.res.is_copy(self.store, err) {
+                        let result = self.representative(left_ty);
+                        let left = left.value(result, span);
+                        let right = right.value(result, span);
+                        return Some(Ok((
+                            Ty::Bool,
+                            TExprKind::ResultEq { left: Box::new(left), right: Box::new(right), negated: op == BinOp::Ne },
+                        )));
+                    }
                 }
             }
         }
@@ -58258,7 +58297,9 @@ impl Finalize<'_> {
             | TExprKind::OptionExpect { value, .. }
             | TExprKind::OptionUnwrapUnchecked { value }
             | TExprKind::ResultUnwrapUnchecked { value } => self.expr(value, false),
-            TExprKind::OptionEq { left, right, .. } | TExprKind::OptionOrd { left, right, .. } => {
+            TExprKind::OptionEq { left, right, .. }
+            | TExprKind::OptionOrd { left, right, .. }
+            | TExprKind::ResultEq { left, right, .. } => {
                 self.expr(left, false);
                 self.expr(right, false);
             }
