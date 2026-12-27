@@ -27582,7 +27582,7 @@ self.is_place(base)
                     TExprKind::Read { place } | TExprKind::Move { place } => (
                         place.clone(),
                         Some(place.local) == env_local,
-                        matches!(place.projections.last(), Some(TProjection::Deref)),
+                        matches!(place.projections.get(2), Some(TProjection::Deref)),
                     ),
                     _ => {
                         refusal(self.diags, span, &format!("`{name}` on a `Vec` that is not a place"));
