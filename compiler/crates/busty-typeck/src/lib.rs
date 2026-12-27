@@ -36283,6 +36283,10 @@ self.is_place(base)
                 // arm, as in `clap_builder`'s `any_value_parser`).
                 None => match recv_ty {
                     Ty::Dyn { def, markers, .. } => Some(Ty::Dyn { def, mutable: false, owned: false, markers }),
+                    // `name.as_ref()` where the position names no target: the
+                    // common `String -> &str` conversion, which `get(&name.as_ref())`
+                    // relies on before its key type settles.
+                    Ty::String => Some(Ty::Str),
                     _ => None,
                 },
             },
@@ -46445,9 +46449,16 @@ self.is_place(base)
                                 // reference the payload local is the tuple's
                                 // address, and an element that owns something is
                                 // a field of that borrow rather than a copy of it.
-                                let Ty::Tuple(tuple_index) = self.representative(payload) else {
-                                    refusal(self.diags, *tuple_span, "a tuple pattern against a non-tuple `Some` payload");
-                                    return Err(());
+                                let tuple_index = match self.representative(payload) {
+                                    Ty::Tuple(tuple_index) => tuple_index,
+                                    // `Some((a, b))` over `Option<&(A, B)>`: the
+                                    // payload is the tuple's address, and the
+                                    // pattern's elements are read through it.
+                                    Ty::PrimRef { elem: ElemTy::Tuple(tuple_index), .. } => tuple_index,
+                                    _ => {
+                                        refusal(self.diags, *tuple_span, "a tuple pattern against a non-tuple `Some` payload");
+                                        return Err(());
+                                    }
                                 };
                                 let members = self.store.tuple_of(tuple_index).map(|row| row.to_vec()).unwrap_or_default();
                                 if members.len() != elems.len() {
