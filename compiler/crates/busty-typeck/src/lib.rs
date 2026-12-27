@@ -56479,7 +56479,15 @@ self.function_item_of(segments)
                         }
                     }
                     let through_word = self.smart_pointer_word(base_ty).is_some()
-                        || matches!(base_ty, Ty::Ptr(_) | Ty::Ref { .. } | Ty::AppRef { .. });
+                        || matches!(
+                            base_ty,
+                            Ty::Ptr(_)
+                                | Ty::Ref { .. }
+                                | Ty::AppRef { .. }
+                                | Ty::RefTo { .. }
+                                | Ty::PrimRef { .. }
+                                | Ty::RawPtr { .. }
+                        );
                     if through_word {
                         let (_, ty) = self.smart_deref_target(base_ty, span)?;
                         let address = self.smart_pointer_address(base, span)?;
