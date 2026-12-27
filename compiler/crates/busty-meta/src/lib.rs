@@ -48,6 +48,10 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA27` adds the `insert` and `remove` body records a carried splice
+/// lowering emits. A `BUSTYMETA26` reader meets an unknown body token and refuses
+/// the image.
+///
 /// `BUSTYMETA26` adds two record kinds, `generic-impl` and `generic-trait-method`:
 /// a trait impl whose header declares type parameters and whose self type is a
 /// container built from them (`impl<T: ToTokens> ToTokens for Option<T>` in
@@ -287,7 +291,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA26";
+pub const MAGIC: &str = "BUSTYMETA27";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -2777,7 +2781,14 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// `BUSTYBODY15` adds the `App` type token (`core::iter::Once<TokenTree>`): a
 /// shipped generic application whose arguments travel with its path. A
 /// `BUSTYBODY14` file has no such token and reads unchanged.
-pub const BODY_MAGIC: &str = "BUSTYBODY15";
+///
+/// `BUSTYBODY16` adds `assocconst`: an associated constant read on an open type
+/// parameter inside a carried body (`I::MAX_STR_LEN`), resolved from the concrete
+/// impl at its instantiation. A `BUSTYBODY15` file has no such record and reads
+/// unchanged.
+/// `BUSTYBODY17` adds the two vector-mutation records `insert` and `remove`,
+/// which carry a splice lowering's item insertion and removal in one op each.
+pub const BODY_MAGIC: &str = "BUSTYBODY17";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -2805,8 +2816,10 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 14] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 16] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY16", BodyVersion::Reads),
+    ("BUSTYBODY15", BodyVersion::Reads),
     ("BUSTYBODY14", BodyVersion::Reads),
     ("BUSTYBODY13", BodyVersion::Reads),
     ("BUSTYBODY12", BodyVersion::Reads),
@@ -3016,11 +3029,27 @@ pub enum BodyOp {
     /// associated function — a method with no receiver (`FromIterator::from_iter`).
     /// It resolves to the impl `<self_ty> as <trait_path>` provides.
     TraitAssocCall { to: u32, trait_path: String, method: String, self_ty: MetaTy, type_args: Vec<MetaTy>, args: Vec<MetaOperand> },
+    /// `to = <trait_path>::<name>`: an associated constant of a type parameter
+    /// still open in the carried body, resolved to the concrete impl's value at
+    /// its instantiation.
+    AssocConst { to: u32, trait_path: String, name: String, self_ty: MetaTy, ty: MetaTy },
+    /// `to = value as <ty>`: a conversion the body wrote (`*mut u8 as *mut
+    /// I::Buffer`), carried as the conversion itself.
+    Cast { to: u32, value: MetaOperand, ty: MetaTy },
+    /// `to = <intrinsic>(<args…>)`: a call to one of the compiler's intrinsics
+    /// (`slice::from_raw_parts`), carried by its stable numeric code.
+    IntrinsicCall { to: u32, code: u8, args: Vec<MetaOperand> },
+    /// `to = <from> as &str`: a slice's two words renamed to text.
+    MakeStr { to: u32, from: u32, deref: bool, field: Option<u32> },
     /// `to = Vec::new()` at the element type the vector holds: the empty buffer a
     /// body that builds a collection starts from.
     VecNew { to: u32, elem: MetaTy },
     /// `push <base>, <value>`: one item appended to a vector local.
     Push { base: u32, value: MetaOperand },
+    /// `insert <base>, <index>, <value>`: an item inserted into a vector local.
+    VecInsert { base: u32, deref: bool, field: Option<u32>, index: MetaOperand, value: MetaOperand, elem: MetaTy },
+    /// `to = remove <base>, <index>`: the item removed from a vector local.
+    VecRemove { to: u32, base: u32, deref: bool, field: Option<u32>, index: MetaOperand, elem: MetaTy },
     /// `to = <constant>`: a value a statement spells without a local — `let x = 5;`
     /// — or the value a **return** carries, which is what `return 7` is. It is the
     /// same operand an operator's constant side uses, so it keeps its type.
@@ -3502,6 +3531,52 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&listed.join(","));
                     out.push('\n');
                 }
+                BodyOp::AssocConst { to, trait_path, name, self_ty, ty } => {
+                    out.push_str("assocconst\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(trait_path);
+                    out.push('\t');
+                    out.push_str(name);
+                    out.push('\t');
+                    out.push_str(&self_ty.encode());
+                    out.push('\t');
+                    out.push_str(&ty.encode());
+                    out.push('\n');
+                }
+                BodyOp::Cast { to, value, ty } => {
+                    out.push_str("cast\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&value.encode());
+                    out.push('\t');
+                    out.push_str(&ty.encode());
+                    out.push('\n');
+                }
+                BodyOp::IntrinsicCall { to, code, args } => {
+                    out.push_str("intrinsic\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&code.to_string());
+                    out.push('\t');
+                    let listed: Vec<String> = args.iter().map(MetaOperand::encode).collect();
+                    out.push_str(&listed.join(","));
+                    out.push('\n');
+                }
+                BodyOp::MakeStr { to, from, deref, field } => {
+                    out.push_str("makestr\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&from.to_string());
+                    out.push('\t');
+                    out.push_str(if *deref { "d" } else { "-" });
+                    out.push('\t');
+                    match field {
+                        Some(at) => out.push_str(&at.to_string()),
+                        None => out.push('-'),
+                    }
+                    out.push('\n');
+                }
                 BodyOp::VecNew { to, elem } => {
                     out.push_str("vecnew\t");
                     out.push_str(&to.to_string());
@@ -3514,6 +3589,32 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&base.to_string());
                     out.push('\t');
                     out.push_str(&value.encode());
+                    out.push('\n');
+                }
+                BodyOp::VecInsert { base, deref, field, index, value, elem } => {
+                    out.push_str("insert\t");
+                    out.push_str(&base.to_string());
+                    out.push('\t');
+                    out.push_str(&place_text(*deref, *field));
+                    out.push('\t');
+                    out.push_str(&index.encode());
+                    out.push('\t');
+                    out.push_str(&value.encode());
+                    out.push('\t');
+                    out.push_str(&elem.encode());
+                    out.push('\n');
+                }
+                BodyOp::VecRemove { to, base, deref, field, index, elem } => {
+                    out.push_str("remove\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&base.to_string());
+                    out.push('\t');
+                    out.push_str(&place_text(*deref, *field));
+                    out.push('\t');
+                    out.push_str(&index.encode());
+                    out.push('\t');
+                    out.push_str(&elem.encode());
                     out.push('\n');
                 }
                 BodyOp::OptionSome { to, value } => {
@@ -3697,8 +3798,14 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::ClosureCall { .. }
                 | BodyOp::AssocCall { .. }
                 | BodyOp::TraitAssocCall { .. }
+                | BodyOp::AssocConst { .. }
+                | BodyOp::Cast { .. }
+                | BodyOp::IntrinsicCall { .. }
+                | BodyOp::MakeStr { .. }
                 | BodyOp::VecNew { .. }
                 | BodyOp::Push { .. }
+                | BodyOp::VecInsert { .. }
+                | BodyOp::VecRemove { .. }
                 | BodyOp::OptionSome { .. }
                 | BodyOp::OptionNone { .. }
                 | BodyOp::OptionTag { .. }
@@ -3756,8 +3863,14 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::ClosureCall { .. }
         | BodyOp::AssocCall { .. }
         | BodyOp::TraitAssocCall { .. }
+        | BodyOp::AssocConst { .. }
+        | BodyOp::Cast { .. }
+        | BodyOp::IntrinsicCall { .. }
+        | BodyOp::MakeStr { .. }
         | BodyOp::VecNew { .. }
         | BodyOp::Push { .. }
+        | BodyOp::VecInsert { .. }
+        | BodyOp::VecRemove { .. }
         | BodyOp::OptionSome { .. }
         | BodyOp::OptionNone { .. }
         | BodyOp::OptionTag { .. }
@@ -3820,8 +3933,14 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::ClosureCall { .. }
                 | BodyOp::AssocCall { .. }
                 | BodyOp::TraitAssocCall { .. }
+                | BodyOp::AssocConst { .. }
+                | BodyOp::Cast { .. }
+                | BodyOp::IntrinsicCall { .. }
+                | BodyOp::MakeStr { .. }
                 | BodyOp::VecNew { .. }
                 | BodyOp::Push { .. }
+                | BodyOp::VecInsert { .. }
+                | BodyOp::VecRemove { .. }
                 | BodyOp::OptionSome { .. }
                 | BodyOp::OptionNone { .. }
                 | BodyOp::OptionTag { .. }
@@ -4329,6 +4448,68 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::TraitAssocCall { to, trait_path, method, self_ty, type_args, args });
             }
+            Some("assocconst") => {
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let trait_path = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
+                let name = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
+                let self_ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::AssocConst { to, trait_path, name, self_ty, ty });
+            }
+            Some("cast") => {
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let value = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::Cast { to, value, ty });
+            }
+            Some("intrinsic") => {
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let code = parts
+                    .next()
+                    .and_then(|text| text.parse::<u8>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let mut args = Vec::new();
+                for text in parts.next().unwrap_or("").split(',') {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    args.push(MetaOperand::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
+                }
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::IntrinsicCall { to, code, args });
+            }
+            Some("makestr") => {
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let from = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let deref = match parts.next().unwrap_or("-") {
+                    "d" => true,
+                    "-" => false,
+                    _ => return Err(MetaError::Record(format!("line {line_no}: {line}"))),
+                };
+                let field = match parts.next().unwrap_or("-") {
+                    "-" => None,
+                    text => Some(text.parse::<u32>().map_err(|_| MetaError::Record(format!("line {line_no}: {line}")))?),
+                };
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::MakeStr { to, from, deref, field });
+            }
             Some("vecnew") => {
                 let to = parts
                     .next()
@@ -4346,6 +4527,33 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let value = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::Push { base, value });
+            }
+            Some("insert") => {
+                let base = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (deref, field) = read_place(parts.next().unwrap_or("-")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let index = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let value = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let elem = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::VecInsert { base, deref, field, index, value, elem });
+            }
+            Some("remove") => {
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let base = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (deref, field) = read_place(parts.next().unwrap_or("-")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let index = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let elem = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::VecRemove { to, base, deref, field, index, elem });
             }
             Some("assoccall") => {
                 let to = parts
@@ -4585,7 +4793,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY15\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY17\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());
@@ -5057,7 +5265,7 @@ return	copy	1
     /// reader has nothing to say about it.
     #[test]
     fn a_magic_the_table_does_not_name_is_corrupt() {
-        let text = "BUSTYBODY16\nbody\tf\t2\tu64\n";
+        let text = "BUSTYBODY18\nbody\tf\t2\tu64\n";
         assert!(matches!(read_bodies(text.as_bytes()), Err(MetaError::Corrupt)));
     }
 

@@ -1077,10 +1077,23 @@ pub enum ImportedOp {
     /// `to = <trait_def>::<method>(args…)`: a call to a trait's associated function,
     /// resolved at the instantiation to the impl `<self_ty> as <trait_def>` provides.
     TraitAssocCall { to: u32, trait_def: DefId, method: String, self_ty: Ty, type_args: Vec<Ty>, args: Vec<ImportedOperand> },
+    /// `to = <trait_def>::<name>`: an associated constant on an open parameter,
+    /// resolved to the concrete impl's value at its instantiation.
+    AssocConst { to: u32, trait_def: DefId, name: String, self_ty: Ty, ty: Ty },
+    /// `to = value as <ty>`: a carried conversion.
+    Cast { to: u32, value: ImportedOperand, ty: Ty },
+    /// `to = <intrinsic>(<args…>)`: a carried intrinsic call.
+    IntrinsicCall { to: u32, intrinsic: busty_store::Intrinsic, args: Vec<ImportedOperand> },
+    /// `to = <from> as &str`: a carried slice-to-text rename.
+    MakeStr { to: u32, from: u32, deref: bool, field: Option<u32> },
     /// `to = Vec::new()`: an empty vector at the element type.
     VecNew { to: u32, elem: Ty },
     /// `push <base>, <value>`: one item appended to a vector local.
     Push { base: u32, value: ImportedOperand },
+    /// `insert <base>, <index>, <value>`: one item inserted into a vector local.
+    Insert { base: u32, deref: bool, field: Option<u32>, index: ImportedOperand, value: ImportedOperand, elem: Ty },
+    /// `to = remove <base>, <index>`: the item removed from a vector local.
+    Remove { to: u32, base: u32, deref: bool, field: Option<u32>, index: ImportedOperand, elem: Ty },
     OptionNone { to: u32, elem: Ty },
     OptionTag { to: u32, from: u32, deref: bool, field: Option<u32>, negated: bool },
     OptionPayload { to: u32, from: u32, deref: bool, field: Option<u32> },
@@ -2658,6 +2671,42 @@ fn install_body(
                         args: carried,
                     })
                 }
+                busty_meta::BodyOp::AssocConst { to, trait_path, name, self_ty, ty } => {
+                    let Some((_, trait_def)) = extern_trait_def(store, res, base.unwrap_or(CRATE_ROOT), trait_path) else {
+                        return None;
+                    };
+                    let Some(self_ty) = resolve_meta_ty(store, res, self_ty, &paths, opaques) else { return None };
+                    let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                    ops.push(ImportedOp::AssocConst { to: *to, trait_def, name: name.clone(), self_ty, ty })
+                }
+                busty_meta::BodyOp::Cast { to, value, ty } => {
+                    let value = match value {
+                        busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                            ImportedOperand::Int { value: *value, ty }
+                        }
+                    };
+                    let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                    ops.push(ImportedOp::Cast { to: *to, value, ty })
+                }
+                busty_meta::BodyOp::IntrinsicCall { to, code, args } => {
+                    let intrinsic = busty_store::Intrinsic::from_code(*code)?;
+                    let mut carried = Vec::with_capacity(args.len());
+                    for arg in args {
+                        carried.push(match arg {
+                            busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Int { value, ty } => {
+                                let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                                ImportedOperand::Int { value: *value, ty }
+                            }
+                        });
+                    }
+                    ops.push(ImportedOp::IntrinsicCall { to: *to, intrinsic, args: carried })
+                }
+                busty_meta::BodyOp::MakeStr { to, from, deref, field } => {
+                    ops.push(ImportedOp::MakeStr { to: *to, from: *from, deref: *deref, field: *field })
+                }
                 busty_meta::BodyOp::VecNew { to, elem } => {
                     let Some(elem) = resolve_meta_ty(store, res, elem, &paths, opaques) else { return None };
                     ops.push(ImportedOp::VecNew { to: *to, elem })
@@ -2671,6 +2720,35 @@ fn install_body(
                         }
                     };
                     ops.push(ImportedOp::Push { base: *base, value })
+                }
+                busty_meta::BodyOp::VecInsert { base, deref, field, index, value, elem } => {
+                    let index = match index {
+                        busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                            ImportedOperand::Int { value: *value, ty }
+                        }
+                    };
+                    let value = match value {
+                        busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                            ImportedOperand::Int { value: *value, ty }
+                        }
+                    };
+                    let Some(elem) = resolve_meta_ty(store, res, elem, &paths, opaques) else { return None };
+                    ops.push(ImportedOp::Insert { base: *base, deref: *deref, field: *field, index, value, elem })
+                }
+                busty_meta::BodyOp::VecRemove { to, base, deref, field, index, elem } => {
+                    let index = match index {
+                        busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                            ImportedOperand::Int { value: *value, ty }
+                        }
+                    };
+                    let Some(elem) = resolve_meta_ty(store, res, elem, &paths, opaques) else { return None };
+                    ops.push(ImportedOp::Remove { to: *to, base: *base, deref: *deref, field: *field, index, elem })
                 }
                 busty_meta::BodyOp::OptionSome { to, value } => {
                     let value = match value {
@@ -2868,8 +2946,14 @@ fn install_body(
                 | busty_meta::BodyOp::ClosureCall { .. }
                 | busty_meta::BodyOp::AssocCall { .. }
                 | busty_meta::BodyOp::TraitAssocCall { .. }
+                | busty_meta::BodyOp::AssocConst { .. }
+                | busty_meta::BodyOp::Cast { .. }
+                | busty_meta::BodyOp::IntrinsicCall { .. }
+                | busty_meta::BodyOp::MakeStr { .. }
                 | busty_meta::BodyOp::VecNew { .. }
                 | busty_meta::BodyOp::Push { .. }
+                | busty_meta::BodyOp::VecInsert { .. }
+                | busty_meta::BodyOp::VecRemove { .. }
                 | busty_meta::BodyOp::OptionSome { .. }
                 | busty_meta::BodyOp::OptionNone { .. }
                 | busty_meta::BodyOp::OptionTag { .. }
@@ -13868,7 +13952,7 @@ fn extern_adt(
         _ => segments.clone(),
     };
     if segments.len() == 1 && res.child(store, CRATE_ROOT, &segments[0]).is_none() {
-        for prefix in ["std::rc", "alloc::rc", "std::sync", "std::option", "core::option", "std::string", "alloc::string"] {
+        for prefix in ["std::rc", "alloc::rc", "std::sync", "std::option", "core::option", "std::string", "alloc::string", "core::mem", "std::mem"] {
             let mut spelled: Vec<String> = prefix.split("::").map(str::to_owned).collect();
             spelled.push(segments[0].clone());
             if let Ok(def) = res.item_path(store, CRATE_ROOT, &spelled, false, Namespace::Type, Span::DUMMY) {
@@ -13908,7 +13992,7 @@ fn extern_adt(
     if segments.len() == 1 {
         let name = &segments[0];
         let mut prefixes: Vec<Vec<String>> = Vec::new();
-        for prefix in ["std::rc", "alloc::rc", "std::sync", "std::option", "core::option", "std::string", "alloc::string"] {
+        for prefix in ["std::rc", "alloc::rc", "std::sync", "std::option", "core::option", "std::string", "alloc::string", "core::mem", "std::mem"] {
             let mut spelled: Vec<String> = prefix.split("::").map(str::to_owned).collect();
             spelled.push(name.clone());
             prefixes.push(spelled);

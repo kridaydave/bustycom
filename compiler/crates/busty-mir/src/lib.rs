@@ -293,6 +293,9 @@ pub enum Statement {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Rvalue {
     Use(Operand),
+    /// `T::NAME` on an open type parameter in a carried body: the instantiation
+    /// resolves the concrete impl's constant into a literal.
+    AssocConst { trait_def: DefId, name: String, self_ty: Ty, ty: Ty },
     /// A place read: one projection or more.
     Read(Place),
     /// `&place` / `&mut place`: the address of a place, which is what a reference
@@ -734,6 +737,7 @@ pub enum Terminator {
 /// this is the set `callees` reads rather than the two shapes it used to name.
 pub fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
     match rvalue {
+        Rvalue::AssocConst { .. } => Vec::new(),
         Rvalue::Use(operand) => vec![operand],
         Rvalue::Unary(_, operand) => vec![operand],
         Rvalue::Binary(_, left, right) => vec![left, right],
@@ -4503,6 +4507,14 @@ impl Builder<'_> {
             }
             // A reference-typed constant: the value is placed in read-only data
             // and the operand is that address, so nothing is built in the frame.
+            TExprKind::AssocConst { self_ty, trait_def, name } => {
+                let temp = self.temp(expr.ty);
+                self.assign(
+                    temp,
+                    Rvalue::AssocConst { trait_def: *trait_def, name: name.clone(), self_ty: *self_ty, ty: expr.ty },
+                );
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::ConstData(data) => {
                 self.mir.consts.push((expr.ty, data.clone()));
                 let index = self.mir.consts.len() as u32 - 1;
@@ -10758,6 +10770,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                 Statement::Assign(dest, rvalue) => {
                     read.push(*dest);
                     match rvalue {
+                        Rvalue::AssocConst { .. } => {}
                         Rvalue::Use(operand) | Rvalue::Unary(_, operand) => {
                             read.extend(operand_local(operand))
                         }

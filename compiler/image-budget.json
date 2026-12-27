@@ -97,9 +97,27 @@
       "repay": "none claimed; the next landing on this ladder absorbs the draw"
     },
     {
+      "bytes": 4096,
+      "reason": "the carry ladder's vector-mutation records: measured +7,248 B (+7,184 .text, +64 .rodata) against the base built from origin/master on the memory lane, 3,152 B over the 4,096 B allowance. The spend is `VecInsert`/`VecRemove` carrying a generic body's vector insert and remove across crates so `clap_lex::RawArgs::insert`'s splice lowering crosses. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "carry/vec-insert-remove",
+      "repay": "the next landing on the clap_builder ladder absorbs the draw"
+    },
+    {
       "bytes": 1024,
       "reason": "the cross-crate generic trait method wall: `Deserialize::deserialize(d)` in serde_json resolves Self from the declared return type, finds serde_core's carried `()::deserialize` method row, and instantiates its method generic; the dependant's trait-projection signature and the unit self type cross. Measured +4,672 B against base 08dd1d40b (+4,608 .text, +64 .rodata), 576 B over the 4,096 B allowance after the merge of master (it read +4,352 B against 411a32a5b before it); the 1,024 B cap leaves room for a further base drift. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "fix/serde-json-deserialize-ufcs",
+      "repay": "none claimed; the serde_json campaign absorbs the draw"
+    },
+    {
+      "bytes": 6144,
+      "reason": "carried generic trait bodies for the serde_json campaign: associated constants on open type parameters cross as a body record (`assocconst`, BUSTYBODY16), open projections of a parameter resolve through its bounds, raw pointers and references to an associated type spell as `MetaTy::Ptr` over the projection, carried casts cross (`cast`), never locals spell as unit, and `()::` self types parse back. Measured +9,248 B against base b62fa4f09 (+8,416 .text, +832 .rodata), 5,152 B over the 4,096 B allowance; the 6,144 B cap leaves room for a merged base drift. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "fix/param-assoc-projection",
+      "repay": "none claimed; the serde_json campaign absorbs the draw"
+    },
+    {
+      "bytes": 1024,
+      "reason": "serde_json campaign wall for zmij::Buffer::format_finite: carried bodies now encode intrinsic calls (`intrinsic`, e.g. slice::from_raw_parts) and slice-to-text renames (`makestr`), and a one-byte `offset_from` drops its constant division while non-zero literal divisions cross. Measured +4,784 B against base 8f13fc8f6 (+4,656 .text, +128 .rodata), 688 B over the 4,096 B allowance; the 1,024 B cap leaves room for base drift. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "fix/offset-from-stride-one",
       "repay": "none claimed; the serde_json campaign absorbs the draw"
     }
   ]
