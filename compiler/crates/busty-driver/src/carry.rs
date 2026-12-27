@@ -429,20 +429,20 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             let (base_local, deref, field) = place_shape(base)?;
             return Ok(Some(busty_meta::BodyOp::PushPath { base: ctx.at(base_local)?, deref, field, value }));
         }
-        Statement::Insert { base, index, value, elem } => {
+        Statement::Insert { base, index, value, .. } => {
             let (base_local, deref, field) = place_shape(base)?;
-            let index = carried_operand(index, ctx)?;
-            let value = carried_operand(value, ctx)?;
-            let Some(spelled) = ctx.spell(elem.ty(ctx.store)) else {
-                return Err(format!("a vector element of `{}`, a type this image cannot spell", elem.ty(ctx.store).name()));
+            let index = match index {
+                Operand::Copy(local) => local.0,
+                Operand::Int(0, _) => u32::MAX,
+                _ => return Err("an insert index that is neither a local nor zero".to_owned()),
             };
+            let value = whole_local(value).ok_or_else(|| "an inserted value that is not a local".to_owned())?;
             return Ok(Some(busty_meta::BodyOp::VecInsert {
                 base: ctx.at(base_local)?,
                 deref,
                 field,
                 index,
-                value,
-                elem: spelled,
+                value: ctx.at(value)?,
             }));
         }
         other => return Err(format!("a statement of shape {} (only a whole-local assignment is carried)", statement_kind(other))),
@@ -459,11 +459,12 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             };
             Ok(Some(busty_meta::BodyOp::VecNew { to: ctx.at(to.0)?, elem: spelled }))
         }
-        Rvalue::Remove { base, index, elem } => {
+        Rvalue::Remove { base, index, .. } => {
             let (base_local, deref, field) = place_shape(base)?;
-            let index = carried_operand(index, ctx)?;
-            let Some(spelled) = ctx.spell(elem.ty(ctx.store)) else {
-                return Err(format!("a vector element of `{}`, a type this image cannot spell", elem.ty(ctx.store).name()));
+            let index = match index {
+                Operand::Copy(local) => local.0,
+                Operand::Int(0, _) => u32::MAX,
+                _ => return Err("a remove index that is neither a local nor zero".to_owned()),
             };
             Ok(Some(busty_meta::BodyOp::VecRemove {
                 to: ctx.at(to.0)?,
@@ -471,7 +472,6 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 deref,
                 field,
                 index,
-                elem: spelled,
             }))
         }
         Rvalue::Call { callee: Callee::Func(def), args } => {
@@ -1755,52 +1755,32 @@ fn instantiate_body(
                 };
                 block.statements.push(Statement::Push { base: busty_mir::Place { local: Local(*base), projections: Vec::new() }, value });
             }
-            busty_resolve::ImportedOp::Insert { base, deref, field, index, value, elem } => {
-                let operand = |operand: &busty_resolve::ImportedOperand, store: &mut Store, res: &mut busty_resolve::Resolution| -> Result<Operand, String> {
-                    Ok(match operand {
-                        busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
-                        busty_resolve::ImportedOperand::Int { value, ty } => {
-                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
-                                return Err(format!("an argument's type `{}` does not settle at this instantiation", ty.name()));
-                            };
-                            Operand::Int(*value, ty)
-                        }
-                    })
+            busty_resolve::ImportedOp::Insert { base, deref, field, index, value } => {
+                let Some(elem) = locals.get(*value as usize).copied().and_then(|ty| busty_store::ElemTy::of(store, ty)) else {
+                    return Err("an inserted vector element has no element shape".to_owned());
                 };
-                let index = operand(index, store, res)?;
-                let value = operand(value, store, res)?;
-                let Some(elem_ty) = subst_with_closures(res, store, *elem, args_types, closure_map) else {
-                    return Err(format!("a vector's element `{}` does not settle at this instantiation", elem.name()));
-                };
-                let Some(elem_ty) = busty_store::ElemTy::of(store, elem_ty) else {
-                    return Err(format!("a vector of `{}` has no element shape", elem.name()));
+                let index = match *index {
+                    u32::MAX => Operand::Int(0, Ty::Int(busty_store::IntTy::Usize)),
+                    local => Operand::Copy(Local(local)),
                 };
                 block.statements.push(Statement::Insert {
                     base: carried_place(*base, *deref, *field),
                     index,
-                    value,
-                    elem: elem_ty,
+                    value: Operand::Copy(Local(*value)),
+                    elem,
                 });
             }
-            busty_resolve::ImportedOp::Remove { to, base, deref, field, index, elem } => {
-                let index = match index {
-                    busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
-                    busty_resolve::ImportedOperand::Int { value, ty } => {
-                        let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
-                            return Err(format!("an argument's type `{}` does not settle at this instantiation", ty.name()));
-                        };
-                        Operand::Int(*value, ty)
-                    }
+            busty_resolve::ImportedOp::Remove { to, base, deref, field, index } => {
+                let Some(elem) = locals.get(*to as usize).copied().and_then(|ty| busty_store::ElemTy::of(store, ty)) else {
+                    return Err("a removed vector element has no element shape".to_owned());
                 };
-                let Some(elem_ty) = subst_with_closures(res, store, *elem, args_types, closure_map) else {
-                    return Err(format!("a vector's element `{}` does not settle at this instantiation", elem.name()));
-                };
-                let Some(elem_ty) = busty_store::ElemTy::of(store, elem_ty) else {
-                    return Err(format!("a vector of `{}` has no element shape", elem.name()));
+                let index = match *index {
+                    u32::MAX => Operand::Int(0, Ty::Int(busty_store::IntTy::Usize)),
+                    local => Operand::Copy(Local(local)),
                 };
                 block.statements.push(Statement::Assign(
                     Local(*to),
-                    Rvalue::Remove { base: carried_place(*base, *deref, *field), index, elem: elem_ty },
+                    Rvalue::Remove { base: carried_place(*base, *deref, *field), index, elem },
                 ));
             }
             busty_resolve::ImportedOp::MethodCall { to, self_local, self_ty, method, type_args, autoref, args } => {
@@ -2326,11 +2306,7 @@ fn held_after(imported: &ImportedBody, at: usize, entering: &[bool]) -> Vec<bool
                     give(&mut held, *local);
                 }
             }
-            busty_resolve::ImportedOp::Insert { value, .. } => {
-                if let busty_resolve::ImportedOperand::Local(local) = value {
-                    give(&mut held, *local);
-                }
-            }
+            busty_resolve::ImportedOp::Insert { value, .. } => give(&mut held, *value),
             busty_resolve::ImportedOp::Remove { to, .. } => took(&mut held, *to),
             // A bound call's arguments are bare locals, and its receiver is the local
             // itself when the declaration takes it by value.
