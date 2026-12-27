@@ -1054,6 +1054,9 @@ pub enum TExprKind {
     /// what makes `true.then_some(5)` an `Option<_>` whose element the argument
     /// decides.
     BoolThenSome { cond: Box<TExpr>, value: Box<TExpr> },
+    /// `cond.then(f)`: `Some(f())` when the condition holds, `None` otherwise.
+    /// Unlike `then_some`, `f` runs only on the true branch.
+    BoolThen { cond: Box<TExpr>, f: Box<TExpr> },
     /// `o.ok_or(e)`: `Ok(payload)` where there is a payload, else `Err(e)`.
     OptionOkOr { option: Box<TExpr>, err: Box<TExpr> },
     /// `o.ok_or_else(f)`: `Ok(payload)` where there is a payload, else
@@ -3709,6 +3712,7 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::OptionAndThen { option, f } => { shift_expr(option); shift_expr(f); }
         TExprKind::OptionOr { this, other } => { shift_expr(this); shift_expr(other); }
         TExprKind::BoolThenSome { cond, value } => { shift_expr(cond); shift_expr(value); }
+        TExprKind::BoolThen { cond, f } => { shift_expr(cond); shift_expr(f); }
         TExprKind::OptionOkOr { option, err } => { shift_expr(option); shift_expr(err); }
         TExprKind::OptionOkOrElse { option, closure } => { shift_expr(option); shift_expr(closure); }
         TExprKind::ResultAndThen { value, f } | TExprKind::ResultUnwrapOrElse { value, f } => {
@@ -21039,9 +21043,11 @@ self.is_place(base)
             // reads this flag for.
             Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee).map(|inner| self.representative(inner)) {
                 Some(Ty::String) => Some((TextKind::String, true)),
+                Some(Ty::Str) => Some((TextKind::Str, true)),
                 Some(Ty::Adt(def)) => kind(def).map(|kind| (kind, true)),
                 _ => None,
             },
+            Ty::PrimRef { elem: ElemTy::Str, .. } => Some((TextKind::Str, true)),
             Ty::Ref { def, .. } => kind(def).map(|kind| (kind, true)),
             Ty::Adt(def) => kind(def).map(|kind| (kind, false)).or_else(|| self.cow_text(ty).then_some((TextKind::Cow, false))),
             // `String::from_utf8_lossy` answers an `App` (`Cow<str>` with its
@@ -21292,6 +21298,9 @@ self.is_place(base)
                 span,
                 kind: TExprKind::StrViewOf { value: Box::new(found), field: None },
             }),
+            Ty::PrimRef { elem: ElemTy::Str, .. } => {
+                Some(TExpr { ty: Ty::Str, span, kind: TExprKind::DerefRead { base: Box::new(found) } })
+            }
             Ty::String => match place_of(&found) {
                 Some(place) => Some(TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } }),
                 None => Some(TExpr {
@@ -21326,6 +21335,9 @@ self.is_place(base)
                 };
                 match pointee {
                     Ty::String => Some(TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base: place, bytes: false } }),
+                    // `&&str` where a `&str` is wanted: the outer reference's
+                    // pointee is the pair, so the place read is that text.
+                    Ty::Str => Some(TExpr { ty: Ty::Str, span, kind: TExprKind::Read { place } }),
                     // `&Box<str>` where a `&str` is wanted — `f.write_str(&self.sym)`:
                     // the box's two words *are* the view's, so the coercion is the
                     // deref retype and the read of the pair, with no field to step
@@ -26109,6 +26121,7 @@ self.is_place(base)
             Ty::Ref { def, mutable: out_mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable: out_mutable, raw: false },
             Ty::PrimRef { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable, raw: false },
             Ty::RawPtr { elem: out_elem, mutable: out_mutable } => Ty::OptRef { elem: out_elem, mutable: out_mutable, raw: true },
+            Ty::Slice { .. } => Ty::Option { elem: ElemTy::Slice(self.store.intern_pointee(out_ty)) },
             other => match ElemTy::of(self.store, other) {
                 Some(out_elem) => Ty::Option { elem: out_elem },
                 None => {
@@ -26312,6 +26325,11 @@ self.is_place(base)
         // `self.is_fixed().then_some(self.start_inclusive)` (`range.rs:116`).
         if name == "then_some" && args.len() == 1 && type_args.is_empty() {
             if let Some(call) = self.bool_then_some_call(receiver, &args[0], span, expected)? {
+                return Ok(call);
+            }
+        }
+        if name == "then" && args.len() == 1 && type_args.is_empty() {
+            if let Some(call) = self.bool_then_call(receiver, &args[0], span, expected)? {
                 return Ok(call);
             }
         }
@@ -37576,6 +37594,49 @@ self.is_place(base)
             },
         };
         Ok(Some(TExpr { ty, span, kind: TExprKind::BoolThenSome { cond: Box::new(cond), value: Box::new(value) } }))
+    }
+
+    /// `cond.then(f)`: `Some(f())` on the true branch and `None` otherwise.
+    fn bool_then_call(
+        &mut self,
+        receiver: &ExprTree,
+        arg: &ExprTree,
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Result<Option<TExpr>, ()> {
+        let is_bool = self.probe_rolled_back(|c| {
+            c.check_borrowed(receiver, None).ok().map(|cond| c.representative(cond.ty) == Ty::Bool)
+        });
+        if is_bool != Some(true) {
+            return Ok(None);
+        }
+        let hint = match expected.map(|ty| self.representative(ty)) {
+            Some(Ty::Option { elem }) => Some(elem.ty(self.store)),
+            Some(Ty::OptRef { elem, mutable, raw }) => Some(Ty::optref_payload(elem, mutable, raw)),
+            _ => None,
+        };
+        let cond = self.check_expr(receiver, Some(Ty::Bool))?;
+        let want = FnSig { unsafety: false, params: Vec::new(), ret: hint.unwrap_or(self.fresh_generic(span)) };
+        let f = self.callable_argument(arg, &want, true)?;
+        let sig = self.callable_sig_with_args(&f, span, 0)?;
+        let value_ty = self.expect(span, sig.ret, hint)?;
+        let ty = match self.representative(value_ty) {
+            Ty::Ref { def, mutable } => Ty::OptRef { elem: ElemTy::Adt(def), mutable, raw: false },
+            Ty::PrimRef { elem, mutable } => Ty::OptRef { elem, mutable, raw: false },
+            Ty::RawPtr { elem, mutable } => Ty::OptRef { elem, mutable, raw: true },
+            other => match ElemTy::of(self.store, other) {
+                Some(elem) => Ty::Option { elem },
+                None => {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!("`then` whose closure answers `{}` (this build has no `Option` of that payload)", self.shown(other)),
+                    );
+                    return Err(());
+                }
+            },
+        };
+        Ok(Some(TExpr { ty, span, kind: TExprKind::BoolThen { cond: Box::new(cond), f: Box::new(f) } }))
     }
 
     fn sequence_len_call(&mut self, receiver_expr: TExpr, name: &str, span: Span) -> Option<TExpr> {
@@ -58449,6 +58510,7 @@ impl Finalize<'_> {
             TExprKind::OptionAndThen { option, f } => { self.expr(option, false); self.expr(f, false); }
             TExprKind::OptionOr { this, other } => { self.expr(this, false); self.expr(other, false); }
             TExprKind::BoolThenSome { cond, value } => { self.expr(cond, false); self.expr(value, false); }
+            TExprKind::BoolThen { cond, f } => { self.expr(cond, false); self.expr(f, false); }
             TExprKind::OptionOkOr { option, err } => { self.expr(option, false); self.expr(err, false); }
             TExprKind::OptionOkOrElse { option, closure } => { self.expr(option, false); self.expr(closure, false); }
             TExprKind::ResultAndThen { value, f } | TExprKind::ResultUnwrapOrElse { value, f } => {
