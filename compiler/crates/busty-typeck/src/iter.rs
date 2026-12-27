@@ -59,9 +59,9 @@ const ADAPTERS: [&str; 14] = [
     "flatten", "peekable",
 ];
 /// The calls that end a sequence with a value.
-const CONSUMERS: [&str; 17] = [
-    "collect", "count", "sum", "for_each", "last", "next", "nth", "find", "find_map", "fold", "any", "all", "position",
-    "product", "peek", "max", "min",
+const CONSUMERS: [&str; 18] = [
+    "collect", "count", "sum", "for_each", "last", "next", "nth", "find", "find_map", "fold", "try_fold", "any", "all",
+    "position", "product", "peek", "max", "min",
 ];
 
 /// Where a chain's elements come from.
@@ -393,6 +393,10 @@ enum Ask {
     FindMap(TExpr, ElemTy),
     /// Carry a value through every item: `fold(init, f)` calls `f(acc, item)`.
     Fold { init: TExpr, f: TExpr },
+    /// `try_fold(init, f)`: `f(acc, item)` answers `Option<B>` and the walk stops
+    /// at the first `None`. `option` is the `Option<B>` answer and `out` the
+    /// element `B` is.
+    TryFold { init: TExpr, f: TExpr, option: Ty, out: ElemTy },
     /// Whether any item passes the closure's test, stopping at the first that does.
     Any(TExpr),
     /// Whether every item passes it, stopping at the first that does not.
@@ -457,6 +461,9 @@ enum Terminal {
     FindMap { r: LocalId, f: LocalId, f_ty: Ty, to: ElemTy },
     /// The accumulator `fold` carries, and the closure that steps it.
     Fold { acc: LocalId, f: LocalId, f_ty: Ty },
+    /// `try_fold`: the accumulator, the answer's option, the closure and the
+    /// element that option carries.
+    TryFold { acc: LocalId, r: LocalId, f: LocalId, f_ty: Ty, out: ElemTy },
     /// The answer `any`/`all` starts at and the closure that can turn it over.
     Any { r: LocalId, f: LocalId, f_ty: Ty },
     All { r: LocalId, f: LocalId, f_ty: Ty },
@@ -3147,6 +3154,45 @@ match name.as_str() {
                 let (f, _) = self.iter_closure(&args[1], &want, None, span)?;
                 self.chain_block(chain, Ask::Fold { init, f }, span, expected)
             }
+            "try_fold" => {
+                if args.len() != 2 {
+                    self.diags.error(
+                        Code::WRONG_ARG_COUNT,
+                        span,
+                        format!("this method takes 2 arguments but {} were supplied", args.len()),
+                    );
+                    return Err(());
+                }
+                let init = self.check_expr(&args[0], None)?;
+                let acc_ty = self.settled_value(init.ty);
+                let init = self.coerce(span, acc_ty, init)?;
+                let Some(out) = ElemTy::of(self.store, self.representative(acc_ty)) else {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a `try_fold` whose initial value is `{}`, which this build's chain cannot hold as an element",
+                            self.shown(acc_ty)
+                        ),
+                    );
+                    return Err(());
+                };
+                let (option, _) = self.option_of(out);
+                let want = FnSig { unsafety: false, params: vec![acc_ty, elem], ret: self.fresh_generic(span) };
+                let (f, ret) = self.iter_closure(&args[1], &want, Some(option), span)?;
+                if !matches!(self.representative(ret), Ty::Option { .. } | Ty::OptRef { .. }) {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!(
+                            "a `try_fold` whose closure answers `{}` (this build lowers the `Option<B>` try type: the walk stops at the first `None`)",
+                            self.shown(ret)
+                        ),
+                    );
+                    return Err(());
+                }
+                self.chain_block(chain, Ask::TryFold { init, f, option, out }, span, expected)
+            }
             "any" | "all" | "position" => {
                 if args.len() != 1 {
                     self.diags.error(
@@ -3612,6 +3658,19 @@ match name.as_str() {
                 block.push(TStmt::Let { local, init: Some(f) });
                 (Terminal::Fold { acc, f: local, f_ty }, acc_ty)
             }
+            Ask::TryFold { init, f, option, out } => {
+                let acc_ty = self.settled_value(init.ty);
+                let init = self.coerce(span, acc_ty, init)?;
+                let acc = self.mint(acc_ty, true, span);
+                block.push(TStmt::Let { local: acc, init: Some(init) });
+                let f_ty = f.ty;
+                let local = self.mint(f_ty, true, span);
+                block.push(TStmt::Let { local, init: Some(f) });
+                let r = self.mint(option, true, span);
+                let start = self.some_of(read(acc, acc_ty, span), out, span);
+                block.push(TStmt::Let { local: r, init: Some(start) });
+                (Terminal::TryFold { acc, r, f: local, f_ty, out }, option)
+            }
             Ask::Any(f) => self.flag_terminal(f, false, &mut block, span),
             Ask::All(f) => self.flag_terminal(f, true, &mut block, span),
             Ask::Position(f) => {
@@ -3697,6 +3756,7 @@ match name.as_str() {
                     Terminal::Count { n } => *n,
                     Terminal::Sum { acc } | Terminal::Product { acc } => *acc,
                     Terminal::Fold { acc, .. } => *acc,
+                    Terminal::TryFold { r, .. } => *r,
                     Terminal::Last { r }
                     | Terminal::Next { r }
                     | Terminal::Find { r, .. }
@@ -4324,6 +4384,36 @@ match name.as_str() {
                 let acc_ty = self.locals[*acc as usize].ty;
                 let stepped = call2(read(*f, *f_ty, span), read(*acc, acc_ty, span), value, acc_ty, span);
                 body.push(assign(*acc, stepped, span));
+            }
+            // `try_fold`: the closure answers the `Option<B>` the block's answer
+            // starts at. A `None` ends the walk with that answer; a `Some` steps
+            // the accumulator and keeps the option the block returns.
+            Terminal::TryFold { acc, r, f, f_ty, out } => {
+                let acc_ty = self.locals[*acc as usize].ty;
+                let option_ty = self.locals[*r as usize].ty;
+                let stepped = call2(read(*f, *f_ty, span), read(*acc, acc_ty, span), value, option_ty, span);
+                let next = self.mint(acc_ty, false, span);
+                let none = TExpr { ty: option_ty, span, kind: TExprKind::None { elem: *out } };
+                let otherwise = TExpr {
+                    ty: Ty::Never,
+                    span,
+                    kind: TExprKind::Block(TBlock {
+                        stmts: vec![
+                            assign(*r, none, span),
+                            TStmt::Expr(diverging(TExprKind::Break { label: None }, span)),
+                        ],
+                        tail: None,
+                        ty: Ty::Never,
+                        diverges: true,
+                    }),
+                };
+                body.push(TStmt::LetPat {
+                    pattern: TPat::OptionSome { local: next, by_ref: false, binds: true },
+                    init: stepped,
+                    otherwise: Some(otherwise),
+                });
+                body.push(assign(*acc, read(next, acc_ty, span), span));
+                body.push(assign(*r, self.some_of(read(*acc, acc_ty, span), *out, span), span));
             }
             // `any`/`all`: the answer is only ever turned over, and the loop stops
             // the first time it is.
