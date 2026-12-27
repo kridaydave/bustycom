@@ -22548,6 +22548,13 @@ self.is_place(base)
             if let Some(call) = self.trait_item_call(want, trait_def, item, args, span, callee_span)? {
                 return Ok(call);
             }
+            if let Some(inferred) = self.trait_self_from_return(trait_def, item, want, callee_span) {
+                if self.representative(inferred) != self.representative(want) {
+                    if let Some(call) = self.trait_item_call(inferred, trait_def, item, args, span, callee_span)? {
+                        return Ok(call);
+                    }
+                }
+            }
             return self.check_assoc_on(want, &trait_name, item, callee_span, args, hint, span, &[]);
         };
         let Some((receiver_arg, rest)) = args.split_first() else {
@@ -22872,6 +22879,63 @@ self.is_place(base)
             .or_else(|| self.res.impl_method_in(self.store, subject, trait_def, item))
     }
 
+    /// `Self` settled from the trait impl rows' return types: a dependency's
+    /// trait declaration carries member names without signatures, so
+    /// `Deserialize::deserialize(d)` finds the impl row whose `Result<Self, E>`
+    /// could answer the expected `Result<(), Error>`.
+    fn trait_self_from_return(&mut self, trait_def: DefId, item: &str, want: Ty, span: Span) -> Option<Ty> {
+        let rows: Vec<(Ty, FnSig, usize)> = self
+            .res
+            .methods
+            .iter()
+            .filter(|method| method.trait_def == Some(trait_def) && method.name == item)
+            .map(|method| {
+                let argc = method.impl_params().len() + method.own_params().len();
+                (method.self_ty, method.sig.clone(), argc)
+            })
+            .collect();
+        let mut found: Option<Ty> = None;
+        for (self_ty, sig, argc) in rows {
+            let inst: Vec<Ty> = (0..argc).map(|_| self.fresh_generic(span)).collect();
+            let shape = self.shape_of_sig(&sig, &inst);
+            if !self.return_shape_could_be(shape.ret, want) {
+                continue;
+            }
+            let candidate = self.settled(self_ty);
+            if matches!(
+                self.representative(candidate),
+                Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_) | Ty::Param(_)
+            ) {
+                continue;
+            }
+            match &found {
+                Some(prev) if self.representative(*prev) != self.representative(candidate) => return None,
+                Some(_) => {}
+                None => found = Some(candidate),
+            }
+        }
+        found
+    }
+
+    fn return_shape_could_be(&mut self, pattern: Ty, actual: Ty) -> bool {
+        let pattern = self.representative(pattern);
+        if matches!(
+            pattern,
+            Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_) | Ty::Param(_) | Ty::Assoc(_) | Ty::AssocRef { .. } | Ty::Opaque(_)
+        ) {
+            return true;
+        }
+        if pattern == actual {
+            return true;
+        }
+        match (self.decompose(pattern), self.decompose(actual)) {
+            (Some((pd, pa)), Some((ad, aa))) if pd == ad && pa.len() == aa.len() => {
+                pa.iter().zip(aa.iter()).all(|(p, a)| self.return_shape_could_be(*p, *a))
+            }
+            _ => false,
+        }
+    }
+
     /// `<S as Trait>::f(…)` dispatched through the trait's own impl for `S`, which
     /// is what rustc reads when the type's name lookup cannot decide. `None` for an
     /// impl this build has no row for, for a member with a receiver (a method is
@@ -22892,6 +22956,10 @@ self.is_place(base)
         };
         if self.res.trait_member_receiver(self.store, trait_def, item).is_some_and(|receiver| receiver.is_some()) {
             return Ok(None);
+        }
+        let mut inst = inst;
+        for _ in 0..found.own_params().len() {
+            inst.push(self.fresh_generic(span));
         }
         let shape = self.shape_of_sig(&found.sig, &inst);
         let checked = self.check_args(&shape, args, span, &[], None)?;
@@ -23681,7 +23749,13 @@ self.is_place(base)
             inst
         });
         let (method_params, ret) = match trait_inst {
-            Some(inst) => {
+            Some(mut inst) => {
+                // A trait method's own parameters sit after the trait's; a bound
+                // call instantiates each of them as a fresh variable for the
+                // arguments and the expected answer to settle.
+                for _ in 0..method.own_params.len() {
+                    inst.push(self.fresh_generic(span));
+                }
                 let params: Vec<Ty> = method.params.iter().map(|param| self.res.subst_shape(&mut *self.store, *param, &inst)).collect();
                 (params, self.res.subst_shape(&mut *self.store, method.ret, &inst))
             }

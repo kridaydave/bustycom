@@ -1724,6 +1724,7 @@ pub enum DeferredRecord {
         trait_def: DefId,
         name: String,
         impl_def: DefId,
+        type_params: Vec<Option<busty_meta::MetaTy>>,
         adts: HashMap<String, DefId>,
     },
     /// A carried `type` alias's right-hand side, which names the floor's
@@ -3097,6 +3098,20 @@ fn spell_internal_roots(mut path: String) -> String {
                 if !self.params(method.impl_def).is_empty() {
                     out.push((method.def, format!("{spelled}::{}", method.name), head));
                 }
+                continue;
+            }
+            let primitive = match head {
+                Ty::Unit => Some("()"),
+                Ty::Bool => Some("bool"),
+                Ty::Char => Some("char"),
+                Ty::Int(int) => Some(int.name()),
+                Ty::Float(float) => Some(float.name()),
+                Ty::String => Some("String"),
+                Ty::StrPointee => Some("str"),
+                _ => None,
+            };
+            if let Some(name) = primitive {
+                out.push((method.def, format!("{name}::{}", method.name), head));
                 continue;
             }
             let Ty::Adt(self_def) = head else { continue };
@@ -10017,6 +10032,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     (krate.clone(), record.clone(), *def, String::new())
                 }
             };
+            opaques.base = self.extern_images.iter().find(|image| image.krate == krate).map(|image| image.root);
             let settled: Result<(), String> = match &record {
                 DeferredRecord::Fn { params, ret, adts, .. } => {
                     extern_sig(store, &mut *self, adts, &mut opaques, params, ret).map(|(params, ret)| {
@@ -10061,6 +10077,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     trait_def,
                     name,
                     impl_def,
+                    type_params,
                     ..
                 } => {
                     let self_ty = *self_ty;
@@ -10069,6 +10086,13 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     let trait_def = *trait_def;
                     let name = name.clone();
                     let impl_def = *impl_def;
+                    let own = extern_method_params(store, &mut *self, adts, &mut opaques, type_params);
+                    self.push_params(def, own.clone());
+                    if own.is_empty() {
+                        self.extern_symbols.push((def, symbol.clone()));
+                    } else {
+                        self.carried_sources.insert(def, (krate.clone(), carried_key(&path, &symbol), path.clone()));
+                    }
                     extern_sig(store, &mut *self, adts, &mut opaques, params, ret).and_then(|(mut params, ret)| {
                         if let Some(kind) = receiver {
                             let ty = extern_receiver_ty(store, self_ty, kind)
@@ -10084,7 +10108,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                             self_def: def,
                             vis: Vis::Public,
                             at: trait_module,
-                            params: None,
+                            params: boxed_method_params(Vec::new(), own),
                             trait_def: Some(trait_def),
                             name,
                             def,
@@ -12117,7 +12141,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // A private field whose type the image could not name arrives as its
         // layout; the defs those make are registered once these loops are done,
         // because registering one borrows the resolver this walk is reading.
-        let mut opaques = Opaques::default();
+        let mut opaques = Opaques { base: Some(root), ..Opaques::default() };
         // The signatures this pass cannot spell. The writer's own policy for one it
         // cannot *write* is to withhold the item and warn; the reader mirrors that
         // here instead of refusing the whole dependent, because a dependent that
@@ -13223,6 +13247,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     trait_def,
                     name: method.name.clone(),
                     impl_def,
+                    type_params: method.type_params.clone(),
                     adts: adts.clone(),
                 });
                 continue;
@@ -13548,6 +13573,7 @@ fn extern_self_ty(
         return Some(Ty::DynPointee { def, row: ObjectRow::default() });
     }
     match token {
+        "()" => Some(Ty::Unit),
         "str" => Some(Ty::StrPointee),
         "String" => Some(Ty::String),
         "bool" => Some(Ty::Bool),
@@ -14314,9 +14340,11 @@ fn resolve_meta_ty(
         MetaTy::Assoc { self_ty, trait_path, name } => {
             let base = opaques.base;
             let self_ty = resolve_meta_ty(store, res, self_ty, adts, opaques)?;
-            let trait_def = base
-                .and_then(|root| extern_trait_def(store, res, root, trait_path).map(|(_, def)| def))
-                .or_else(|| res.prelude_trait_def(store, trait_path.rsplit("::").next()?))?;
+            let found = base.and_then(|root| extern_trait_def(store, res, root, trait_path).map(|(_, def)| def));
+            let trait_def = match found.or_else(|| res.prelude_trait_def(store, trait_path.rsplit("::").next()?)) {
+                Some(def) => def,
+                None => return None,
+            };
             Some(res.projection(store, self_ty, trait_def, name))
         }
     }

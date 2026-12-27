@@ -95,6 +95,12 @@
       "reason": "capability landing: syn stage 2 and the carried generic trait-method bodies. Measured +43,440 B against origin/master (43,248 text + 192 rodata) on this branch's memory lane; the draw is the generic trait-object arguments, the append_all body carry (for-loop over a type-parameter Iterator, private generic nested fns, assoc locals), projection/callable-bound normalisation, Vec-to-slice trait dispatch, and generic drop releases. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "bust-1039-dyn-generic-args-instantiate",
       "repay": "none claimed; the next landing on this ladder absorbs the draw"
+    },
+    {
+      "bytes": 512,
+      "reason": "the cross-crate generic trait method wall: `Deserialize::deserialize(d)` in serde_json resolves Self from the declared return type, finds serde_core's carried `()::deserialize` method row, and instantiates its method generic; the dependant's trait-projection signature and the unit self type cross. Measured +4,352 B against base 411a32a5b (+4,352 .text, +0 .rodata), 256 B over the 4,096 B allowance; the 512 B cap leaves room for a merged base drift. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "fix/serde-json-deserialize-ufcs",
+      "repay": "none claimed; the serde_json campaign absorbs the draw"
     }
   ]
 }
