@@ -4289,7 +4289,9 @@ fn castable(from: Ty, to: Ty) -> bool {
     match (from, to) {
         (a, b) if a.is_numeric() && b.is_numeric() => true,
         // rustc takes `bool` to an integer and nowhere else: `true as f64` is
-        // E0605 and `p as bool` is E0054.
+        // E0605 and `p as bool` is E0054. `bool as bool` and `char as char` are
+        // the identity casts rustc's own `as` accepts.
+        (Ty::Bool, Ty::Bool) | (Ty::Char, Ty::Char) => true,
         (Ty::Bool, Ty::Int(_)) => true,
         // A `char` is a `u32` value with its own type: rustc casts it to every
         // integer, truncating or zero-extending. It is what `ch as usize` in a
