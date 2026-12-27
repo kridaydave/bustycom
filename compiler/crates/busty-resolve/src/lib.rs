@@ -1090,6 +1090,10 @@ pub enum ImportedOp {
     VecNew { to: u32, elem: Ty },
     /// `push <base>, <value>`: one item appended to a vector local.
     Push { base: u32, value: ImportedOperand },
+    /// `insert <base>, <index>, <value>`: one item inserted into a vector local.
+    Insert { base: u32, deref: bool, field: Option<u32>, index: u32, value: u32 },
+    /// `to = remove <base>, <index>`: the item removed from a vector local.
+    Remove { to: u32, base: u32, deref: bool, field: Option<u32>, index: u32 },
     OptionNone { to: u32, elem: Ty },
     OptionTag { to: u32, from: u32, deref: bool, field: Option<u32>, negated: bool },
     OptionPayload { to: u32, from: u32, deref: bool, field: Option<u32> },
@@ -1596,7 +1600,7 @@ fn open_container(ty: Ty) -> Option<u8> {
 fn container_kind(ty: Ty) -> Option<u8> {
     match ty {
         Ty::Vec { .. } => Some(1),
-        Ty::Option { .. } => Some(2),
+        Ty::Option { .. } | Ty::OptRef { .. } => Some(2),
         _ => None,
     }
 }
@@ -1764,29 +1768,62 @@ pub enum DeferredRecord {
 /// A method cannot declare a default (rustc forbids it), so the `Option` a record
 /// carries for a `fn` is only ever `None` here; it is spelled the same way so a
 /// reader has one rule.
-fn extern_method_params(
+fn extern_method_params_with_bounds(
     store: &mut Store,
     res: &mut Resolution,
     adts: &HashMap<String, DefId>,
     opaques: &mut Opaques,
     type_params: &[Option<busty_meta::MetaTy>],
+    bounds: &[Vec<busty_meta::MetaBound>],
+    root: ModuleId,
 ) -> Vec<GenericParam> {
     type_params
         .iter()
         .enumerate()
-        .map(|(at, default)| GenericParam {
-            name: format!("P{at}"),
-            bounds: Vec::new(),
-            markers: Vec::new(),
-            call: None,
-            assoc: Vec::new(),
-            applied: Vec::new(),
-            higher_ranked: Vec::new(),
-            subject: Vec::new(),
-            is_const: false,
-            const_ty: None,
-            default: default.as_ref().and_then(|ty| resolve_meta_ty(store, res, ty, adts, opaques)),
-            span: Span::DUMMY,
+        .map(|(at, default)| {
+            let mut param = GenericParam {
+                name: format!("P{at}"),
+                bounds: Vec::new(),
+                markers: Vec::new(),
+                call: None,
+                assoc: Vec::new(),
+                applied: Vec::new(),
+                higher_ranked: Vec::new(),
+                subject: Vec::new(),
+                is_const: false,
+                const_ty: None,
+                default: default.as_ref().and_then(|ty| resolve_meta_ty(store, res, ty, adts, opaques)),
+                span: Span::DUMMY,
+            };
+            let Some(list) = bounds.get(at) else { return param };
+            for bound in list {
+                let Some((_, trait_def)) = extern_trait_def(store, res, root, &bound.path) else { continue };
+                let Some(args) = &bound.args else { continue };
+                let mut resolved = Vec::with_capacity(args.len());
+                let mut ok = true;
+                for arg in args {
+                    match resolve_meta_ty(store, res, arg, adts, opaques) {
+                        Some(ty) => resolved.push(ty),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                param.bounds.push(trait_def);
+                if !resolved.is_empty() {
+                    param.applied.push((trait_def, resolved));
+                }
+                for (name, ty) in &bound.bindings {
+                    if let Some(ty) = resolve_meta_ty(store, res, ty, adts, opaques) {
+                        param.assoc.push(AssocBound { trait_def, name: name.clone(), ty });
+                    }
+                }
+            }
+            param
         })
         .collect()
 }
@@ -2717,6 +2754,12 @@ fn install_body(
                     };
                     ops.push(ImportedOp::Push { base: *base, value })
                 }
+                busty_meta::BodyOp::VecInsert { base, deref, field, index, value } => {
+                    ops.push(ImportedOp::Insert { base: *base, deref: *deref, field: *field, index: *index, value: *value })
+                }
+                busty_meta::BodyOp::VecRemove { to, base, deref, field, index } => {
+                    ops.push(ImportedOp::Remove { to: *to, base: *base, deref: *deref, field: *field, index: *index })
+                }
                 busty_meta::BodyOp::OptionSome { to, value } => {
                     let value = match value {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
@@ -2919,6 +2962,8 @@ fn install_body(
                 | busty_meta::BodyOp::MakeStr { .. }
                 | busty_meta::BodyOp::VecNew { .. }
                 | busty_meta::BodyOp::Push { .. }
+                | busty_meta::BodyOp::VecInsert { .. }
+                | busty_meta::BodyOp::VecRemove { .. }
                 | busty_meta::BodyOp::OptionSome { .. }
                 | busty_meta::BodyOp::OptionNone { .. }
                 | busty_meta::BodyOp::OptionTag { .. }
@@ -6333,8 +6378,15 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// [`Resolution::impl_method_in`] at the trait's own arguments: a trait
     /// object of a generic trait carries its impl only at the arguments it was
     /// written with.
+    pub fn impl_method_in_exact(&self, store: &Store, ty: Ty, trait_def: DefId, name: &str) -> Option<(DefId, Vec<Ty>)> {
+        self.impl_method_in_at_subject(store, ty, trait_def, None, name)
+    }
+
     pub fn impl_method_in_at(&self, store: &Store, ty: Ty, trait_def: DefId, want: Option<&[Ty]>, name: &str) -> Option<(DefId, Vec<Ty>)> {
-        let subject = ty_matched(self, ty);
+        self.impl_method_in_at_subject(store, ty_matched(self, ty), trait_def, want, name)
+    }
+
+    fn impl_method_in_at_subject(&self, store: &Store, subject: Ty, trait_def: DefId, want: Option<&[Ty]>, name: &str) -> Option<(DefId, Vec<Ty>)> {
         for header in self.impls_of(trait_def) {
             let Some(mut binds) = self.header_binds_in(store, header, subject) else {
                 continue;
@@ -6352,7 +6404,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             let inst: Vec<Ty> = binds.iter_mut().map(|bind| bind.take().unwrap_or(Ty::Unit)).collect();
             return Some((method.def, inst));
         }
-        self.impl_method_row(ty, trait_def, name)
+        self.impl_method_row(subject, trait_def, name)
     }
 
     /// The method row a dependency's image carries for one concrete self type: the
@@ -9764,6 +9816,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     | Ty::Vec { elem: ElemTy::Param(_) }
                     | Ty::Box(_)
                     | Ty::Param(_)
+                    | Ty::ParamRef { .. }
                     | Ty::Option { elem: ElemTy::Param(_) }),
                 ) => {
                     let mapped = self.subst_ty(store, row, args)?;
@@ -10159,7 +10212,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     let trait_def = *trait_def;
                     let name = name.clone();
                     let impl_def = *impl_def;
-                    let own = extern_method_params(store, &mut *self, adts, &mut opaques, type_params);
+                    let own = extern_method_params_with_bounds(store, &mut *self, adts, &mut opaques, type_params, &[], CRATE_ROOT);
                     self.push_params(def, own.clone());
                     if own.is_empty() {
                         self.extern_symbols.push((def, symbol.clone()));
@@ -12603,7 +12656,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             // dependency's object, so the dependent instantiates the side file's
             // body under its own: the same rule the trait-method walk above takes,
             // and the reason the path is `<ty>::<name>` there and here.
-            let own = extern_method_params(store, res, &adts, &mut opaques, &method.type_params);
+            let own = extern_method_params_with_bounds(store, res, &adts, &mut opaques, &method.type_params, &method.bounds, root);
             if own.is_empty() {
                 res.extern_symbols.push((def, method.symbol.clone()));
             } else {
@@ -13216,7 +13269,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             let sig = FnSig { unsafety: false, params, ret };
             res.sigs.push(def, sig.clone());
             let impl_params = res.params(impl_def).to_vec();
-            let own = extern_method_params(store, res, &adts, &mut opaques, &method.type_params);
+            let own = extern_method_params_with_bounds(store, res, &adts, &mut opaques, &method.type_params, &[], CRATE_ROOT);
             let display = format!("{}::{}", method.self_ty, method.name);
             // Its body is the dependency's own generic code: it is not in the
             // dependency's object, so the instantiation emits a clone from the
@@ -13369,7 +13422,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             // body under its own symbol, exactly as it does for a named function,
             // and linking one by the dependency's name would be an undefined
             // reference.
-            let own = extern_method_params(store, res, &adts, &mut opaques, &method.type_params);
+            let own = extern_method_params_with_bounds(store, res, &adts, &mut opaques, &method.type_params, &[], CRATE_ROOT);
             if own.is_empty() {
                 res.extern_symbols.push((def, method.symbol.clone()));
             } else {

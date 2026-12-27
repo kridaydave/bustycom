@@ -17,7 +17,7 @@ self.value
 pub struct Cell<T> {
 value: T,
 }
-impl<T: Copy> Cell<T> {
+impl<T> Cell<T> {
 pub const fn new(value: T) -> Self {
 Cell { value }
 }
