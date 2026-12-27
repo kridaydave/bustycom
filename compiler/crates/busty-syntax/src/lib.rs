@@ -2016,6 +2016,10 @@ pub enum ExprKind {
     /// name as a place. The checker refuses it when what it writes through is not
     /// an address.
     DerefAssign { place: Box<ExprTree>, value: Box<ExprTree> },
+    /// `base.field = value` where the base is a value rather than a named place:
+    /// a call returning `&mut T` (`last_mut().unwrap().arguments = …`) or a
+    /// temporary whose field a store writes and discards.
+    FieldAssign(Box<FieldAssignExpr>),
     /// `unsafe { … }`. It is a scope and nothing else: the checker stops policing
     /// raw-pointer reads and writes inside it, and the block's value is its
     /// body's.
@@ -2120,6 +2124,16 @@ pub struct QualifiedPathExpr {
     pub trait_path: Vec<String>,
     pub items: Vec<String>,
     pub span: Span,
+}
+
+/// `base.field = value` where the base is a value rather than a named place, so
+/// the write goes through a statement temporary or a reference it returned.
+#[derive(Clone, Debug)]
+pub struct FieldAssignExpr {
+    pub base: Box<ExprTree>,
+    pub field: FieldName,
+    pub field_span: Span,
+    pub value: Box<ExprTree>,
 }
 
 /// [`ExprKind::Call`]: `f(args)`, and `f::<T>(args)` when the caller names the
@@ -4504,6 +4518,10 @@ pub fn rebase_body(body: &mut BodyTree, base: u32) {
                 expr(place, base);
                 expr(value, base);
             }
+            ExprKind::FieldAssign(payload) => {
+                expr(&mut payload.base, base);
+                expr(&mut payload.value, base);
+            }
             ExprKind::Unsafe(inner) => expr(inner, base),
             ExprKind::Cast(c) => expr(&mut c.value, base),
             ExprKind::Range { start, end, .. } => {
@@ -6452,6 +6470,10 @@ fn walk_nested_items(body: &BodyTree, each: &mut impl FnMut(&ItemTree, Option<Sp
             ExprKind::DerefAssign { place, value } => {
                 from_expr(place, at, each, each_use);
                 from_expr(value, at, each, each_use);
+            }
+            ExprKind::FieldAssign(payload) => {
+                from_expr(&payload.base, at, each, each_use);
+                from_expr(&payload.value, at, each, each_use);
             }
             ExprKind::Unsafe(inner) => from_expr(inner, at, each, each_use),
             ExprKind::Cast(c) => from_expr(&c.value, at, each, each_use),
@@ -9218,7 +9240,17 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                     ExprKind::Unsupported("an assignment to a field of an indexed value (`a[i].f = …`)".to_owned())
                 }
                 None if matches!(&*assign.left, syn::Expr::Field(_)) => {
-                    ExprKind::Unsupported("an assignment to a field of a temporary (`make().n = 2`)".to_owned())
+                    let syn::Expr::Field(field) = &*assign.left else { unreachable!() };
+                    let field_name = match &field.member {
+                        syn::Member::Named(ident) => FieldName::Named(ident.to_string()),
+                        syn::Member::Unnamed(index) => FieldName::Index(index.index),
+                    };
+                    ExprKind::FieldAssign(Box::new(FieldAssignExpr {
+                        base: Box::new(expr_tree(&field.base, lines, file)),
+                        field: field_name,
+                        field_span: lines.span_of(field.member.span(), file),
+                        value: Box::new(expr_tree(&assign.right, lines, file)),
+                    }))
                 }
                 None => ExprKind::NotAValue,
             },
@@ -11841,6 +11873,12 @@ impl BuiltinExpansion {
                 place: Box::new(self.expr(place, diags, failed, depth)),
                 value: Box::new(self.expr(value, diags, failed, depth)),
             }),
+            ExprKind::FieldAssign(payload) => {
+                let mut payload = (**payload).clone();
+                payload.base = Box::new(self.expr(&payload.base, diags, failed, depth));
+                payload.value = Box::new(self.expr(&payload.value, diags, failed, depth));
+                keep(ExprKind::FieldAssign(Box::new(payload)))
+            }
             ExprKind::Unsafe(inner) => keep(ExprKind::Unsafe(Box::new(self.expr(inner, diags, failed, depth)))),
             ExprKind::Cast(payload) => {
                 let CastExpr { value, ty } = &**payload;

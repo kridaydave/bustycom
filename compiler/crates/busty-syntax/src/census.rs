@@ -284,6 +284,7 @@ fn class_of(kind: &ExprKind) -> (&'static str, u64) {
         ExprKind::Index { .. } => ("index", 2),
         ExprKind::IndexAssign { .. } => ("index_assign", 3),
         ExprKind::DerefAssign { .. } => ("deref_assign", 2),
+        ExprKind::FieldAssign(_) => ("field_assign", 2),
         ExprKind::Unsafe(inner) => {
             let _ = inner;
             ("block", 1)

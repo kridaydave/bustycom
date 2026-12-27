@@ -179,6 +179,34 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
         if let Ty::Option { elem: busty_store::ElemTy::Assoc(id) } = ty {
             return Some(busty_meta::MetaTy::Option { elem: Box::new(self.spell_assoc(id)?) });
         }
+        if matches!(ty, Ty::Never) {
+            return Some(busty_meta::MetaTy::Unit);
+        }
+        // `&mut I::Buffer` — a reference to an open associated type — crosses as
+        // the pointer the image spells, with the projection as its pointee.
+        if let Ty::AssocRef { assoc, mutable } = ty {
+            return Some(busty_meta::MetaTy::Ptr { mutable, pointee: Box::new(self.spell_assoc(assoc)?) });
+        }
+        // A pointer or reference to an open associated type — `*mut I::Buffer`,
+        // `&mut I::Buffer` — crosses as the pointer the image spells, with the
+        // projection as its pointee.
+        if let Ty::RawPtr { elem, mutable } = ty {
+            let pointee = elem.ty(self.store);
+            return Some(busty_meta::MetaTy::Ptr { mutable, pointee: Box::new(self.spell(pointee)?) });
+        }
+        if let Ty::PrimRef { elem, mutable } = ty {
+            if matches!(elem, busty_store::ElemTy::Assoc(_)) {
+                let pointee = elem.ty(self.store);
+                return Some(busty_meta::MetaTy::Ptr { mutable, pointee: Box::new(self.spell(pointee)?) });
+            }
+        }
+        if let Ty::RefTo { pointee, mutable } = ty {
+            if let Some(inner) = self.store.pointee_of(pointee) {
+                if matches!(inner, Ty::Assoc(_)) {
+                    return Some(busty_meta::MetaTy::Ptr { mutable, pointee: Box::new(self.spell(inner)?) });
+                }
+            }
+        }
         // A shipped generic application: the template's path plus the arguments
         // it was instantiated at. `Once<TokenTree>` is the shape quote's
         // `TokenStreamExt::append` body holds, and the path alone would name the
@@ -647,6 +675,37 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 return Err(format!("a constant of type `{}` that the image cannot spell", ty.name()));
             };
             Ok(Some(busty_meta::BodyOp::Const { to: ctx.at(to.0)?, value: *value, ty: spelled }))
+        }
+        Rvalue::Cast { value, to: ty } => {
+            let Some(spelled) = ctx.spell(*ty) else {
+                return Err(format!("a cast to a type this image cannot spell (`{}`)", ty.name()));
+            };
+            let value = carried_operand(value, ctx)?;
+            Ok(Some(busty_meta::BodyOp::Cast { to: ctx.at(to.0)?, value, ty: spelled }))
+        }
+        Rvalue::AssocConst { trait_def, name, self_ty, ty } => {
+            let Some(trait_path) = ctx
+                .res
+                .published_traits
+                .get(trait_def)
+                .cloned()
+                .or_else(|| ctx.res.publishable_path(ctx.store, *trait_def))
+            else {
+                return Err("an associated constant through a trait this image has no path for".to_owned());
+            };
+            let Some(spelled_self) = ctx.spell(*self_ty) else {
+                return Err(format!("an associated constant of a type this image cannot spell (`{}`)", self_ty.name()));
+            };
+            let Some(spelled_ty) = ctx.spell(*ty) else {
+                return Err(format!("an associated constant whose type `{}` this image cannot spell", ty.name()));
+            };
+            Ok(Some(busty_meta::BodyOp::AssocConst {
+                to: ctx.at(to.0)?,
+                trait_path,
+                name: name.clone(),
+                self_ty: spelled_self,
+                ty: spelled_ty,
+            }))
         }
         // `dest = ()`: the arm an `if` without an `else` falls through with, which
         // is what a bare `return` inside an arm leaves behind. The value owns
@@ -1375,6 +1434,33 @@ fn instantiate_body(
     let mut block = busty_mir::BasicBlock::default();
     for op in &carried.ops {
         match op {
+            busty_resolve::ImportedOp::AssocConst { to, trait_def, name, self_ty, ty } => {
+                let Some(self_ty) = subst_with_closures(res, store, *self_ty, args_types, closure_map) else {
+                    return Err(format!("an associated constant's type `{}` does not settle at this instantiation", self_ty.name()));
+                };
+                let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                    return Err(format!("an associated constant's value type `{}` does not settle at this instantiation", ty.name()));
+                };
+                let found = res.const_in_trait(store, self_ty, *trait_def, name);
+                let constant = match found.as_slice() {
+                    [one] => *one,
+                    _ => return Err(format!("an associated constant `{name}` has no single impl for `{}` at this instantiation", self_ty.name())),
+                };
+                let operand = match &constant.init {
+                    busty_resolve::ConstInit::Scalar(busty_resolve::ConstVal::Int(value)) => Operand::Int(*value, ty),
+                    busty_resolve::ConstInit::Scalar(busty_resolve::ConstVal::Bool(value)) => Operand::Bool(*value),
+                    busty_resolve::ConstInit::Scalar(busty_resolve::ConstVal::Float(value)) => Operand::Float(*value, ty),
+                    _ => return Err(format!("an associated constant `{name}` whose value this build does not carry")),
+                };
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(operand)));
+            }
+            busty_resolve::ImportedOp::Cast { to, value, ty } => {
+                let operand = match value {
+                    busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                    busty_resolve::ImportedOperand::Int { value, ty } => Operand::Int(*value, *ty),
+                };
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::Cast { value: operand, to: *ty }));
+            }
             busty_resolve::ImportedOp::Copy { to, from } => {
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::Copy(Local(*from)))));
             }
@@ -2135,6 +2221,8 @@ fn held_after(imported: &ImportedBody, at: usize, entering: &[bool]) -> Vec<bool
             | busty_resolve::ImportedOp::Read { to, .. }
             | busty_resolve::ImportedOp::Disc { to, .. }
             | busty_resolve::ImportedOp::Const { to, .. }
+            | busty_resolve::ImportedOp::AssocConst { to, .. }
+            | busty_resolve::ImportedOp::Cast { to, .. }
             | busty_resolve::ImportedOp::Unit { to }
             | busty_resolve::ImportedOp::Binary { to, .. }
             | busty_resolve::ImportedOp::Closure { to, .. }
