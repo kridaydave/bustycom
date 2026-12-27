@@ -26,4 +26,9 @@ fn clone(&self) -> PhantomData<T> {
 PhantomData
 }
 }
+impl<T> Default for PhantomData<T> {
+fn default() -> PhantomData<T> {
+PhantomData
+}
+}
 }
