@@ -1,13 +1,12 @@
 // kind = "pass"
 // stdout = "if 42\n"
 // exit = 0
-//
+// ---
 // `*n.else_branch.as_mut().unwrap().1 = Expr::If(42)`: the star's operand is a
 // field of a call returning `&mut (…, Box<T>)`. The field is a place behind that
 // reference, so the store writes through the box in place instead of trying to
 // move the box out. syn writes `*prev.else_branch.as_mut().unwrap().1 =
 // Expr::If(expr)`.
-// ---
 enum Expr {
     If(u32),
     Other(u32),
