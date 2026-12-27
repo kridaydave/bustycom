@@ -2136,10 +2136,8 @@ match name.as_str() {
                 // the element `ElemTy::Ref` spells, which is the type a `collect`
                 // into `Vec<&OsStr>` lays down.
                 if let Some(Ty::Ref { def, mutable }) = by_ref {
-                    if self.copy_is_a_second_owner(Ty::Adt(def), 0) {
-                        chain.steps.push(Step::Map { f, to: ElemTy::Ref { def, mutable }, by_ref: None });
-                        return Ok(());
-                    }
+                    chain.steps.push(Step::Map { f, to: ElemTy::Ref { def, mutable }, by_ref: None });
+                    return Ok(());
                 }
                 let to = match by_ref {
                     Some(Ty::Ref { def, .. }) => ElemTy::Adt(def),
