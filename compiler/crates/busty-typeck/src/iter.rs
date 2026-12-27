@@ -1775,11 +1775,12 @@ match name.as_str() {
     /// `v.iter().skip(1)` already does over a sequence. anyhow's
     /// `Error::chain().skip(1)` is the shape (`src/fmt.rs:12`).
     ///
-    /// `None` when the type has no such impl, or when the name is a method the
-    /// type declares itself — an inherent `map` is the program's, not an
-    /// adapter's, and this arm runs before the ordinary lookup. The item has to
-    /// be something a slot can carry; one that is not is refused by name rather
-    /// than read as a missing method, because rustc resolves that call.
+    /// `None` when the type has no such impl, when the name is a method the type
+    /// declares itself — an inherent `map` is the program's, not an adapter's,
+    /// and this arm runs before the ordinary lookup — or when the item is not a
+    /// shape the chain's slot can carry. The last case leaves the call to the
+    /// ordinary trait-method lookup, where the trait's provided method (such as
+    /// `Iterator::any` over `Result<char, &OsStr>`) can still answer it.
     fn declared_iterator_elem(&mut self, ty: Ty, name: &str, span: Span) -> Result<Option<ElemTy>, ()> {
         // `rev` is not this path's. `rev_call`, below the adapter surface, builds
         // the `Rev<I>` value whose walk is the iterator's own `next_back` — the
@@ -1799,18 +1800,7 @@ match name.as_str() {
         let Some(item) = self.assoc_binding_in(ty, iterator, "Item", span) else { return Err(()) };
         match ElemTy::of(self.store, item) {
             Some(elem) => Ok(Some(elem)),
-            None => {
-                refusal(
-                    self.diags,
-                    span,
-                    &format!(
-                        "a chain over `{}`, whose item is `{}` (this build's chain holds an element a slot can carry)",
-                        self.shown(ty),
-                        self.shown(item)
-                    ),
-                );
-                Err(())
-            }
+            None => Ok(None),
         }
     }
 
