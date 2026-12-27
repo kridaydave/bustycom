@@ -7080,7 +7080,28 @@ impl<'a> Checker<'a> {
     /// lowering of this build except the boxed iterator's; anywhere else it is
     /// refused by name rather than dropped and answered later about a
     /// `Self::Name` nobody bound.
-    fn dyn_object_bindings(&mut self, bindings: &[(String, TySrc)], path: &[String], bounds: &[DynBound], span: Span) -> Option<()> {
+    fn dyn_object_bindings(
+        &mut self,
+        bindings: &[(String, TySrc)],
+        args: &[TySrc],
+        path: &[String],
+        bounds: &[DynBound],
+        span: Span,
+    ) -> Option<()> {
+        if !args.is_empty() {
+            let listed = args.iter().map(TySrc::spelling).collect::<Vec<_>>().join(", ");
+            let mut spelling = format!("dyn {}<{listed}>", path.join("::"));
+            for bound in bounds {
+                spelling.push_str(" + ");
+                spelling.push_str(&bound.spelling());
+            }
+            refusal(
+                self.diags,
+                span,
+                &format!("a trait object whose trait is named with type arguments (`{spelling}`)"),
+            );
+            return None;
+        }
         if bindings.is_empty() {
             return Some(());
         }
@@ -12985,7 +13006,7 @@ self.is_place(base)
             // `Box<T>` is a type of the language, not of a declared item: a `let`
             // annotation names it here, and a signature names it in registration.
             TySrc::App { name, args } if name == "Box" && matches!(args.as_slice(), [TySrc::Dyn { .. }]) => {
-                let Some(TySrc::Dyn { path, bounds, bindings }) = args.first() else { unreachable!("guarded above") };
+                let Some(TySrc::Dyn { path, args: trait_args, bounds, bindings }) = args.first() else { unreachable!("guarded above") };
                 // `Box<dyn Iterator<Item = T>>`: the sequence a chain over `T` is,
                 // the same reading `Map<I, F>` gets, and the one the `Box` arm of
                 // registration gives it — a declaration's field type and a body's
@@ -13000,7 +13021,7 @@ self.is_place(base)
                         }
                     };
                 }
-                self.dyn_object_bindings(bindings, path, bounds, span)?;
+                self.dyn_object_bindings(bindings, trait_args, path, bounds, span)?;
                 let def = self.dyn_trait_of(path, span)?;
                 let markers = self.dyn_markers(path, bounds, span)?;
                 Some(Ty::Dyn { def, mutable: false, owned: true, markers })
@@ -13154,8 +13175,8 @@ self.is_place(base)
             // A trait object behind `&` or `&mut`: two words, and the same shape
             // however the things it points at differ.
             TySrc::Ref { mutable, of } if matches!(of.as_ref(), TySrc::Dyn { .. }) => {
-                let TySrc::Dyn { path, bounds, bindings } = of.as_ref() else { unreachable!("guarded above") };
-                self.dyn_object_bindings(bindings, path, bounds, span)?;
+                let TySrc::Dyn { path, args, bounds, bindings } = of.as_ref() else { unreachable!("guarded above") };
+                self.dyn_object_bindings(bindings, args, path, bounds, span)?;
                 let def = self.dyn_trait_of(path, span)?;
                 let markers = self.dyn_markers(path, bounds, span)?;
                 Some(Ty::Dyn { def, mutable: *mutable, owned: false, markers })
@@ -13164,8 +13185,8 @@ self.is_place(base)
             // but never a value. A reference or a `Box` built from it is the
             // two-word `Ty::Dyn`; a position that wants a size refuses the object
             // where the size is asked for, so the row itself is not an error.
-            TySrc::Dyn { path, bounds, bindings } => {
-                self.dyn_object_bindings(bindings, path, bounds, span)?;
+            TySrc::Dyn { path, args, bounds, bindings } => {
+                self.dyn_object_bindings(bindings, args, path, bounds, span)?;
                 let def = self.dyn_trait_of(path, span)?;
                 let markers = self.dyn_markers(path, bounds, span)?;
                 Some(Ty::DynPointee { def, markers })

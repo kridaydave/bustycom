@@ -10088,8 +10088,13 @@ fn sequence_into_iter(ty: Ty) -> bool {
 /// One `dyn Trait + …` bound list, as the source wrote it. The refusal that names
 /// the type quotes this rather than the object trait alone, so a reader compares
 /// the whole type they wrote against the message.
-fn dyn_spelling(path: &[String], bounds: &[DynBound]) -> String {
+fn dyn_spelling(path: &[String], args: &[busty_syntax::TySrc], bounds: &[DynBound]) -> String {
     let mut text = format!("dyn {}", path.join("::"));
+    if !args.is_empty() {
+        text.push('<');
+        text.push_str(&args.iter().map(busty_syntax::TySrc::spelling).collect::<Vec<_>>().join(", "));
+        text.push('>');
+    }
     for bound in bounds {
         text.push_str(" + ");
         text.push_str(&bound.spelling());
@@ -10113,6 +10118,7 @@ fn dyn_object(
     res: &mut Resolution,
     module: ModuleId,
     path: &[String],
+    args: &[busty_syntax::TySrc],
     bounds: &[DynBound],
     bindings: &[(String, busty_syntax::TySrc)],
     what: &str,
@@ -10132,7 +10138,21 @@ fn dyn_object(
             span,
             &format!(
                 "a trait object that binds an associated type (`{}`), at a position other than `Box<dyn Iterator>` (this build lowers only the boxed iterator object, as the sequence it hands)",
-                dyn_spelling(path, bounds)
+                dyn_spelling(path, args, bounds)
+            ),
+        );
+        return None;
+    }
+    // A trait object whose trait carries positional type arguments
+    // (`dyn IterTrait<'a, T>`) names an instantiation of that trait, and this
+    // build's object row has no room for its arguments yet.
+    if !args.is_empty() {
+        refusal(
+            diags,
+            span,
+            &format!(
+                "a trait object whose trait is named with type arguments (`{}`)",
+                dyn_spelling(path, args, bounds)
             ),
         );
         return None;
@@ -10148,7 +10168,7 @@ fn dyn_object(
                     span,
                     format!(
                         "{what} is the type `{}`: only an auto trait (`Send`, `Sync`, `Unpin`) can stand beside the object's own, and this build's trait object carries one trait's vtable",
-                        dyn_spelling(path, bounds)
+                        dyn_spelling(path, args, bounds)
                     ),
                 );
                 return None;
@@ -10177,8 +10197,8 @@ fn object_type(
     span: Span,
     diags: &mut Diags,
 ) -> Result<Option<Ty>, ()> {
-    let busty_syntax::TySrc::Dyn { path, bounds, bindings } = src else { return Ok(None) };
-    match dyn_object(store, res, module, path, bounds, bindings, what, span, diags) {
+    let busty_syntax::TySrc::Dyn { path, args, bounds, bindings } = src else { return Ok(None) };
+    match dyn_object(store, res, module, path, args, bounds, bindings, what, span, diags) {
         Some((def, markers)) => Ok(Some(Ty::DynPointee { def, markers })),
         None => Err(()),
     }
@@ -19713,9 +19733,9 @@ fn arg_of(
         // wherever a *value* would have to sit; a `?Sized` slot is the one place no
         // sized value sits, and the row it carries is `Ty::DynPointee`, the type
         // `type Target = dyn Trait;` already names.
-        TySrc::Dyn { path, bounds, bindings } => {
+        TySrc::Dyn { path, args, bounds, bindings } => {
             if slot.markers.iter().any(|marker| marker == "?Sized") {
-                let (def, markers) = dyn_object(store, res, module, path, bounds, bindings, what, span, diags)?;
+                let (def, markers) = dyn_object(store, res, module, path, args, bounds, bindings, what, span, diags)?;
                 Some(Ty::DynPointee { def, markers })
             } else {
                 diags.error(
@@ -19723,7 +19743,7 @@ fn arg_of(
                     span,
                     format!(
                         "the size for values of type `{}` cannot be known at compilation time: `{}` is `Sized` unless it is written `?Sized`, and an object type is not",
-                        dyn_spelling(path, bounds),
+                        dyn_spelling(path, args, bounds),
                         slot.name
                     ),
                 );
@@ -21170,7 +21190,7 @@ fn ty_of(
         // the same value shape a `&dyn Trait` is and differs only in who releases
         // it — the same distinction `Box<T>` and `&T` already have.
         TySrc::App { name, args } if name == "Box" && matches!(args.as_slice(), [TySrc::Dyn { .. }]) => {
-            let [TySrc::Dyn { path, bounds, bindings }] = args.as_slice() else { unreachable!("guarded above") };
+            let [TySrc::Dyn { path, args: trait_args, bounds, bindings }] = args.as_slice() else { unreachable!("guarded above") };
             // `Box<dyn Iterator<Item = T>>`: the sequence a chain of `T` is, exactly
             // as `Map<I, F>` and `Cloned<I>` are (`shipped::iter::adaptor_ty`). The
             // box is the object's own two words, and an object that hands a
@@ -21193,7 +21213,7 @@ fn ty_of(
                     }
                 };
             }
-            let (def, markers) = dyn_object(store, res, module, path, bounds, bindings, what, span, diags)?;
+            let (def, markers) = dyn_object(store, res, module, path, trait_args, bounds, bindings, what, span, diags)?;
             Some(Ty::Dyn { def, mutable: false, owned: true, markers })
         }
         // `Box<T>`: one heap address owning a `T`. It is a type of the language
@@ -21480,8 +21500,8 @@ fn ty_of(
         // only way an unsized type can be named. The pointee's size is the
         // vtable's business, so nothing here has to know it.
         TySrc::Ref { mutable, of } if matches!(of.as_ref(), TySrc::Dyn { .. }) => {
-            let TySrc::Dyn { path, bounds, bindings } = of.as_ref() else { unreachable!("guarded above") };
-            let (def, markers) = dyn_object(store, res, module, path, bounds, bindings, what, span, diags)?;
+            let TySrc::Dyn { path, args, bounds, bindings } = of.as_ref() else { unreachable!("guarded above") };
+            let (def, markers) = dyn_object(store, res, module, path, args, bounds, bindings, what, span, diags)?;
             Some(Ty::Dyn { def, mutable: *mutable, owned: false, markers })
         }
         TySrc::Ref { mutable: false, of } if matches!(of.as_ref(), TySrc::Str) => {
@@ -21550,8 +21570,8 @@ fn ty_of(
         // the pair, so the width is the element's and the pointer's mood is
         // part of what a dereference through it is allowed to write.
         TySrc::Ptr { mutable, of } if matches!(of.as_ref(), TySrc::Dyn { .. }) => {
-            let TySrc::Dyn { path, bounds, bindings } = of.as_ref() else { unreachable!("guarded above") };
-            let (def, markers) = dyn_object(store, res, module, path, bounds, bindings, what, span, diags)?;
+            let TySrc::Dyn { path, args, bounds, bindings } = of.as_ref() else { unreachable!("guarded above") };
+            let (def, markers) = dyn_object(store, res, module, path, args, bounds, bindings, what, span, diags)?;
             Some(Ty::RawPtr {
                 elem: ElemTy::Dyn { def, mutable: *mutable, owned: false, markers },
                 mutable: *mutable,
@@ -21684,13 +21704,13 @@ fn ty_of(
         // nameable behind `&`, `&mut` or `Box` and as a type alias's right-hand
         // side — the alias is read by `register` below, which is the one place an
         // object type with no value behind it is allowed.
-        TySrc::Dyn { path, bounds, .. } => {
+        TySrc::Dyn { path, args, bounds, .. } => {
             diags.error(
                 Code::TRAIT_NOT_IMPLEMENTED,
                 span,
                 format!(
                     "the size for values of type `{}` cannot be known at compilation time: {what} is a trait object by value, and one is only nameable behind `&`, `&mut` or `Box`",
-                    dyn_spelling(path, bounds)
+                    dyn_spelling(path, args, bounds)
                 ),
             );
             None

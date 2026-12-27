@@ -1205,7 +1205,7 @@ pub enum TySrc {
     /// `bindings` are the associated types its own argument list fixed
     /// (`dyn Iterator<Item = u8>`), which is what tells an iterator object what it
     /// hands.
-    Dyn { path: Vec<String>, bounds: Vec<DynBound>, bindings: Vec<(String, TySrc)> },
+    Dyn { path: Vec<String>, args: Vec<TySrc>, bounds: Vec<DynBound>, bindings: Vec<(String, TySrc)> },
     /// `impl Trait`: an opaque type — in return position, the concrete type
     /// of the body's tail, settled when that body is checked; in parameter
     /// position it never reaches here (it becomes an anonymous generic
@@ -1266,8 +1266,8 @@ fn dyn_bound(bound: &syn::TypeParamBound) -> Option<DynBound> {
 /// One `dyn Trait + …` bound list, as the source wrote it: the trait's own path
 /// with each `+ …` bound after it, which is the spelling a reader of a refusal
 /// compares against their line.
-fn dyn_spelling(path: &[String], bounds: &[DynBound]) -> String {
-    let mut text = format!("dyn {}", path.join("::"));
+fn dyn_spelling(path: &[String], args: &[TySrc], bounds: &[DynBound]) -> String {
+    let mut text = format!("dyn {}{}", path.join("::"), args_of(args));
     for bound in bounds {
         text.push_str(" + ");
         text.push_str(&bound.spelling());
@@ -1319,7 +1319,7 @@ impl TySrc {
             TySrc::Slice { bare: false, mutable: true, of } => format!("the type `&mut [{}]`", of.spelling()),
             TySrc::Ptr { mutable: false, of } => format!("the type `*const {}`", of.spelling()),
             TySrc::Ptr { mutable: true, of } => format!("the type `*mut {}`", of.spelling()),
-            TySrc::Dyn { path, bounds, .. } => format!("the type `{}`", dyn_spelling(path, bounds)),
+            TySrc::Dyn { path, args, bounds, .. } => format!("the type `{}`", dyn_spelling(path, args, bounds)),
             TySrc::ImplTrait { .. } => "the type `impl Trait`".to_owned(),
             TySrc::Tuple(elements) => {
                 let listed: Vec<String> = elements.iter().map(|element| element.spelling()).collect();
@@ -1506,7 +1506,7 @@ impl TySrc {
             TySrc::Qualified { self_ty, trait_path, trait_args, name } => {
                 format!("<{} as {}{}>::{name}", self_ty.spelling(), trait_path.join("::"), args_of(trait_args))
             }
-            TySrc::Dyn { path, bounds, .. } => dyn_spelling(path, bounds),
+            TySrc::Dyn { path, args, bounds, .. } => dyn_spelling(path, args, bounds),
             TySrc::Unsupported(text) => text.clone(),
         }
     }
@@ -7954,6 +7954,7 @@ fn ty_src(ty: &syn::Type, cfg: Option<&CfgSet>) -> TySrc {
                 // instantiation whose vtable this build has no row for, and stays
                 // outside the shapes read here.
                 let mut bindings: Vec<(String, TySrc)> = Vec::new();
+                let mut args: Vec<TySrc> = Vec::new();
                 if let Some(last) = bound.path.segments.last() {
                     match &last.arguments {
                         syn::PathArguments::None => {}
@@ -7961,6 +7962,7 @@ fn ty_src(ty: &syn::Type, cfg: Option<&CfgSet>) -> TySrc {
                             for argument in &arguments.args {
                                 match argument {
                                     syn::GenericArgument::Lifetime(_) => {}
+                                    syn::GenericArgument::Type(written) => args.push(ty_src(written, cfg)),
                                     syn::GenericArgument::AssocType(binding) => {
                                         bindings.push((binding.ident.to_string(), ty_src(&binding.ty, cfg)))
                                     }
@@ -7972,7 +7974,7 @@ fn ty_src(ty: &syn::Type, cfg: Option<&CfgSet>) -> TySrc {
                     }
                 }
                 match read {
-                    true => TySrc::Dyn { path: path_segments(&bound.path), bounds, bindings },
+                    true => TySrc::Dyn { path: path_segments(&bound.path), args, bounds, bindings },
                     false => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
                 }
             }
