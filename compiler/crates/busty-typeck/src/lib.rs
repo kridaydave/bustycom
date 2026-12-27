@@ -28739,7 +28739,10 @@ self.is_place(base)
                                 return Err(());
                             }
                         };
-                        let values = self.check_expr_temp_ok(&args[1], Some(Ty::Vec { elem }))?;
+                        let outer_collect = std::mem::replace(&mut self.collect_receiver, true);
+                        let values = self.check_expr_temp_ok(&args[1], Some(Ty::Vec { elem }));
+                        self.collect_receiver = outer_collect;
+                        let values = values?;
                         let values_ty = Ty::Vec { elem };
                         let vals = self.mint(values_ty, false, span);
                         let mut stmts = vec![TStmt::Let { local: vals, init: Some(values) }];
