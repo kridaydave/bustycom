@@ -55928,12 +55928,10 @@ self.function_item_of(segments)
             }
             ExprKind::Index { base, index } => {
                 if matches!(index.kind, ExprKind::Range { .. }) {
-                    refusal(
-                        self.diags,
-                        span,
-                        "a slice that is not borrowed (a range index read as a value): borrow the range, because a bare slice has no size",
-                    );
-                    return Err(());
+                    let Some((start, end, inclusive)) = self.range_index_ends(index, span)? else {
+                        return Err(());
+                    };
+                    return self.check_slice_range(base, start, end, inclusive, false, span);
                 }
                 if !self.is_place(base) {
                     return self.check_index_of_temporary(base, index, span);
