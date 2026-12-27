@@ -123,6 +123,9 @@ struct Encoding<'a, N: Fn(DefId) -> Option<String>> {
     /// The private free functions the body calls, collected so the image publishes
     /// them under the path the body names.
     named_fns: &'a std::cell::RefCell<Vec<DefId>>,
+    /// The crate-private associated functions the body calls: an image carries
+    /// only public methods, so these defs are published as method rows too.
+    named_methods: &'a std::cell::RefCell<Vec<DefId>>,
 }
 
 impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
@@ -478,6 +481,7 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 // whole operand list, and the dependent resolves the row the same
                 // way it resolves a method's.
                 if row.receiver.is_none() && row.trait_def.is_none() {
+                    ctx.named_methods.borrow_mut().push(row.def);
                     let mut carried = Vec::with_capacity(args.len());
                     for arg in args {
                         carried.push(carried_operand(arg, ctx)?);
@@ -980,9 +984,10 @@ pub fn encode_body<'a>(
     closure_mir: &dyn Fn(u32) -> Option<&'a busty_mir::MirBody>,
     assoc_locals: &[bool],
     named_fns: &std::cell::RefCell<Vec<DefId>>,
+    named_methods: &std::cell::RefCell<Vec<DefId>>,
 ) -> Result<CarriedBody, String> {
     let mut next_closure = 0u32;
-    encode_body_at(mir, path, name, type_name, store, res, closure_mir, &mut next_closure, false, assoc_locals, None, named_fns)
+    encode_body_at(mir, path, name, type_name, store, res, closure_mir, &mut next_closure, false, assoc_locals, None, named_fns, named_methods)
 }
 
 /// One body or one closure's own body, with the flat closure numbering it hands
@@ -1001,6 +1006,7 @@ fn encode_body_at<'a>(
     assoc_locals: &[bool],
     own_env: Option<DefId>,
     named_fns: &std::cell::RefCell<Vec<DefId>>,
+    named_methods: &std::cell::RefCell<Vec<DefId>>,
 ) -> Result<CarriedBody, String> {
     if mir.params == 0 && !nested {
         return Err("a body with no parameters, which is a concrete function this build emits as an object".to_owned());
@@ -1049,7 +1055,7 @@ fn encode_body_at<'a>(
         closure_index.insert(*id, base + at as u32);
     }
     *next_closure += used.len() as u32;
-    let ctx = Encoding { folded: &folded, remap: &remap, name, type_name, store, res, closures: &closure_index, local_tys: &mir.locals, own_env, named_fns };
+    let ctx = Encoding { folded: &folded, remap: &remap, name, type_name, store, res, closures: &closure_index, local_tys: &mir.locals, own_env, named_fns, named_methods };
     let mut closures = Vec::with_capacity(used.len());
     for (at, id) in used.iter().enumerate() {
         let Some(row) = store.closures.get(*id as usize).cloned() else {
@@ -1070,7 +1076,7 @@ fn encode_body_at<'a>(
         let Some(mir) = closure_mir(*id) else {
             return Err("a closure whose shim body this crate does not hold".to_owned());
         };
-        let body = encode_body_at(mir, &format!("{path}#closure{at}"), name, type_name, store, res, closure_mir, next_closure, true, &[], Some(row.env), named_fns)?;
+        let body = encode_body_at(mir, &format!("{path}#closure{at}"), name, type_name, store, res, closure_mir, next_closure, true, &[], Some(row.env), named_fns, named_methods)?;
         closures.push(busty_meta::CarriedClosure { kind: kind.to_owned(), captures, body });
     }
     let mut locals = Vec::with_capacity(kept as usize);
@@ -2053,11 +2059,20 @@ fn held_after(imported: &ImportedBody, at: usize, entering: &[bool]) -> Vec<bool
             | busty_resolve::ImportedOp::Unit { to }
             | busty_resolve::ImportedOp::Binary { to, .. }
             | busty_resolve::ImportedOp::Closure { to, .. }
-            | busty_resolve::ImportedOp::OptionSome { to, .. }
             | busty_resolve::ImportedOp::OptionNone { to, .. }
             | busty_resolve::ImportedOp::OptionTag { to, .. }
             | busty_resolve::ImportedOp::OptionPayload { to, .. }
             | busty_resolve::ImportedOp::Panic { to, .. } => took(&mut held, *to),
+            // `Some(v)` stores the operand in the option: the local it was read
+            // from no longer holds it. Without this the value is counted as left
+            // behind at the return and the instantiation is refused as a leak
+            // (proc-macro2's `Literal::subspan` returns `Some(Span::_new(…))`).
+            busty_resolve::ImportedOp::OptionSome { to, value } => {
+                took(&mut held, *to);
+                if let busty_resolve::ImportedOperand::Local(local) = value {
+                    give(&mut held, *local);
+                }
+            }
             busty_resolve::ImportedOp::Inert { from, deref, field } => {
                 if !deref && field.is_none() {
                     give(&mut held, *from);

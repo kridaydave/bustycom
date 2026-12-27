@@ -2401,7 +2401,11 @@ impl Resolution {
             // declaring crate's root: `std::rc::Rc` is the floor's `Rc` (the one
             // with methods), while a scaffold module under the dependency's root is
             // only a name.
-            if matches!(path.split("::").next(), Some("core" | "std" | "alloc")) {
+            // Shipped crates resolve through this crate's own floor/splice, not
+            // the declaring crate's root: `proc_macro::Literal` is spliced under
+            // `__busty_proc_macro_crate` in the dependent, and the declaring
+            // crate's tree has no path for it.
+            if matches!(path.split("::").next(), Some("core" | "std" | "alloc" | "proc_macro")) {
                 continue;
             }
             if let Some(found) = base.and_then(|base| item_under_root(store, self, base, &path)) {
@@ -13756,7 +13760,10 @@ fn extern_adt(
         Some(root) => root,
         None => res.child(store, CRATE_ROOT, &rewritten[0]).map(|child| child.module)?,
     };
-    if res.module(root).def.is_some() && !matches!(segments[0].as_str(), "core" | "std") {
+    if res.module(root).def.is_some()
+        && !matches!(segments[0].as_str(), "core" | "std")
+        && !matches!(rewritten[0].as_str(), "__busty_proc_macro_crate" | "__busty_alloc_crate")
+    {
         return None;
     }
     let found = res

@@ -5629,6 +5629,10 @@ struct Checker<'a> {
     /// nothing, and `let x = Default::default(); x + 1u8;` is `E0790` there while
     /// it compiles if the operator's unification is read as the settlement.
     named_settles: Vec<u32>,
+    /// Generic function items instantiated with open parameters for a bound to
+    /// settle: (span, name, parameter names, the parameter variables). One still
+    /// open at the body's end is the E0283 a value-position refusal gives.
+    unpinned_items: Vec<(Span, String, Vec<String>, Vec<u32>)>,
     /// The variables an operator settled, and nothing else did. An operator's
     /// unification is a width its operands are read at, so it settles a binding
     /// that no position names — `let x = Default::default(); x + 1u8;` is rustc's
@@ -6175,6 +6179,39 @@ pub fn check_body(
     let mut pending = std::mem::take(&mut checker.inner_closures);
     let vars = checker.vars.clone();
     let generic = std::mem::take(&mut checker.generic);
+    let unpinned = std::mem::take(&mut checker.unpinned_items);
+    let mut missing_unpinned = Vec::new();
+    for (span, name, params, indices) in unpinned {
+        let bound = |idx: u32| -> bool {
+            let mut cur = idx;
+            let mut steps = 0;
+            loop {
+                match generic.get(cur as usize).and_then(|(bound, _)| *bound) {
+                    Some(Ty::GenVar(next)) if next != cur && steps < 32 => {
+                        cur = next;
+                        steps += 1;
+                    }
+                    Some(Ty::IntVar(i)) => {
+                        return vars.get(i as usize).and_then(|cell| cell.bound).is_some();
+                    }
+                    Some(Ty::FloatVar(i)) => {
+                        return vars.get(i as usize).and_then(|cell| cell.bound).is_some();
+                    }
+                    Some(_) => return true,
+                    None => return false,
+                }
+            }
+        };
+        if indices.iter().any(|index| !bound(*index)) {
+            missing_unpinned.push((span, name, params));
+        }
+    }
+    if !missing_unpinned.is_empty() {
+        for (span, name, params) in missing_unpinned {
+            refusal_unpinned(diags, span, &name, &params);
+        }
+        return None;
+    }
     let deferred_none = std::mem::take(&mut checker.deferred_none);
     let deferred_vec = std::mem::take(&mut checker.deferred_vec);
     let deferred_map = std::mem::take(&mut checker.deferred_map);
@@ -6527,6 +6564,7 @@ impl<'a> Checker<'a> {
             deferred_lets: Vec::new(),
             deferred_just: None,
             named_settles: Vec::new(),
+            unpinned_items: Vec::new(),
             operand_settled: Vec::new(),
             fn_item_hint: None,
             param_reads: Vec::new(),
@@ -42131,6 +42169,7 @@ self.is_place(base)
             deferred_lets: Vec::new(),
             deferred_just: None,
             named_settles: Vec::new(),
+            unpinned_items: Vec::new(),
             operand_settled: Vec::new(),
             fn_item_hint: None,
             param_reads: self.param_reads.clone(),
@@ -42949,7 +42988,17 @@ self.is_place(base)
             let settled: Vec<Ty> = if params.iter().all(|param| param.default.is_some()) {
                 params.iter().filter_map(|param| param.default).collect()
             } else {
-                params.iter().map(|_| self.fresh_generic(span)).collect()
+                let vars: Vec<Ty> = params.iter().map(|_| self.fresh_generic(span)).collect();
+                let indices: Vec<u32> = vars
+                    .iter()
+                    .filter_map(|ty| match *ty {
+                        Ty::GenVar(index) => Some(index),
+                        _ => None,
+                    })
+                    .collect();
+                let name = self.store.def_name(def).unwrap_or("this function").to_owned();
+                self.unpinned_items.push((span, name, self.params_named(def), indices));
+                vars
             };
             return match self.instantiate_checked(def, &settled, span) {
                 Some(clone) => Ok(Some(clone)),

@@ -1612,6 +1612,9 @@ pub struct Session {
     pub carried_private_types: Vec<(DefId, String)>,
     /// The private free functions carried bodies call, by def and braced path.
     pub carried_private_fns: Vec<(DefId, String)>,
+    /// Crate-private associated functions carried bodies call, published as
+    /// method rows so a dependent's instantiation resolves them.
+    pub carried_private_methods: Vec<DefId>,
     /// Objects the backend produced.
     pub objects: u32,
     /// Every object file this run wrote, so a failed build can take them back:
@@ -1843,6 +1846,7 @@ impl Session {
             carried: busty_meta::BodyFile::default(),
             carried_private_types: Vec::new(),
             carried_private_fns: Vec::new(),
+            carried_private_methods: Vec::new(),
             crate_files: Vec::new(),
             items_checked: 0,
             objects: 0,
@@ -3712,6 +3716,7 @@ fn open_projection_in(res: &busty_resolve::Resolution, store: &busty_store::Stor
             &s.carried,
             &s.carried_private_types,
             &s.carried_private_fns,
+            &s.carried_private_methods,
             &mut s.diags,
         );
         let bytes = busty_meta::write_meta(&index);
@@ -4414,6 +4419,7 @@ fn metadata_image(
     carried: &busty_meta::BodyFile,
     carried_private: &[(DefId, String)],
     carried_private_fns: &[(DefId, String)],
+    carried_private_methods: &[DefId],
     diags: &mut Diags,
 ) -> busty_meta::MetaIndex {
     let prefix = symbol_prefix(inv);
@@ -5541,7 +5547,7 @@ fn metadata_image(
     let mut method_types: Vec<(DefId, String)> = kept.clone();
     method_types.extend(published.into_iter().filter(|(def, _)| res.adt(*def).is_some()));
     method_types.extend(carried_private.iter().cloned());
-    publish_methods(&mut index, store, res, &prefix, &shipped_paths, &method_types, carried, diags);
+    publish_methods(&mut index, store, res, &prefix, &shipped_paths, &method_types, carried, carried_private_methods, diags);
     index.touched_items = index.fns.len() + index.consts.len() + index.structs.len();
     // Flushed last: the closures above hold an immutable borrow of the resolver, and a
     // carried call must name a trait exactly where its impl rows were filed.
@@ -6003,6 +6009,7 @@ fn publish_methods(
     shipped_paths: &[(DefId, String)],
     types: &[(DefId, String)],
     carried: &busty_meta::BodyFile,
+    carried_private_methods: &[DefId],
     diags: &mut Diags,
 ) {
     let template_paths: Vec<(DefId, String)> = types
@@ -6043,6 +6050,20 @@ fn publish_methods(
                 }
                 let Ty::Adt(head_def) = method.self_ty else { continue };
                 if store.def_name(head_def).map(str::to_owned) == self_name {
+                    rows.push(method.clone());
+                }
+            }
+        }
+        for extra in carried_private_methods {
+            if rows.iter().any(|seen| seen.def == *extra) {
+                continue;
+            }
+            if let Some(method) = res.methods.by_def(*extra).filter(|method| method.trait_def.is_none()) {
+                let head = match method.self_ty {
+                    Ty::Adt(def) | Ty::Ref { def, .. } => res.template_of(def),
+                    _ => *extra,
+                };
+                if head == *def {
                     rows.push(method.clone());
                 }
             }
@@ -6804,6 +6825,7 @@ fn carry_generic_bodies(
     // whose bodies need none of them pays no byte for the table.
     let mut private_types: Vec<(DefId, String)> = Vec::new();
     let mut private_fns: Vec<(DefId, String)> = Vec::new();
+    let mut private_methods: Vec<DefId> = Vec::new();
     // What the open checks below found a declaration does not promise. One
     // vector, drained per body, because a record is about a *parameter* and the
     // def it belongs to is the body being checked.
@@ -6975,7 +6997,8 @@ fn carry_generic_bodies(
         // `next` answers all cross that way.
         let assoc_locals: Vec<bool> = vec![true; mir.locals.len()];
         let named_fns = std::cell::RefCell::new(Vec::new());
-        let encoded = crate::carry::encode_body(&mir, &path, &spell, &spell_type, &s.store, resolution, &|id| closure_mirs.get(&id), &assoc_locals, &named_fns);
+        let named_methods = std::cell::RefCell::new(Vec::new());
+        let encoded = crate::carry::encode_body(&mir, &path, &spell, &spell_type, &s.store, resolution, &|id| closure_mirs.get(&id), &assoc_locals, &named_fns, &named_methods);
         let body = match encoded {
             Ok(body) => body,
             Err(why) => {
@@ -6983,6 +7006,11 @@ fn carry_generic_bodies(
                 continue;
             }
         };
+        for def in named_methods.borrow().iter().copied() {
+            if !private_methods.contains(&def) {
+                private_methods.push(def);
+            }
+        }
         for def in named_fns.borrow().iter().copied() {
             if private_fns.iter().any(|(seen, _)| *seen == def) {
                 continue;
@@ -7097,6 +7125,7 @@ fn carry_generic_bodies(
     resolution.pending.clear();
     s.carried_private_types = private_types;
     s.carried_private_fns = private_fns;
+    s.carried_private_methods = private_methods;
     file
 }
 
