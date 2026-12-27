@@ -240,3 +240,54 @@ fn main() {
     assert_eq!(code, Some(0), "the program compiles and runs:\n{stderr}");
     assert_eq!(stdout, "7\n", "the carried reference impl dispatched through its bound");
 }
+
+/// `Option<&Key>` is the niche'd `OptRef` shape: the carried `Option<T>` impl
+/// matches it as `T = &Key`, and its body's bound call dispatches to the
+/// carried `&T` impl and through its own dereference.
+const OPTION_REF_DEP: &str = "\
+pub trait Tok {
+    fn go(&self) -> u64;
+}
+
+impl<X: Tok + ?Sized> Tok for &X {
+    fn go(&self) -> u64 {
+        (**self).go()
+    }
+}
+
+impl<X: Tok> Tok for Option<X> {
+    fn go(&self) -> u64 {
+        match self {
+            Some(x) => x.go(),
+            None => 99,
+        }
+    }
+}
+";
+
+#[test]
+fn a_carried_option_impl_runs_on_a_reference_payload() {
+    let dir = scratch("option-ref");
+    let out = dependency(&dir, OPTION_REF_DEP);
+    let app = "\
+use dep::Tok;
+
+struct Key(u64);
+
+impl Tok for Key {
+    fn go(&self) -> u64 {
+        self.0
+    }
+}
+
+fn main() {
+    let k = Key(7);
+    let some: Option<&Key> = Some(&k);
+    let none: Option<&Key> = None;
+    println!(\"{} {}\", some.go(), none.go());
+}
+";
+    let (code, stdout, stderr) = program(&dir, &out, app);
+    assert_eq!(code, Some(0), "the program compiles and runs:\n{stderr}");
+    assert_eq!(stdout, "7 99\n", "the carried option impl dispatched on a reference payload");
+}

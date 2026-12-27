@@ -8382,6 +8382,20 @@ impl<'a> Checker<'a> {
             (Ty::Option { elem: a }, Ty::Option { elem: b }) => {
                 self.unify_elem(a, b).map(|elem| Ty::Option { elem })
             }
+            (Ty::Option { elem: a }, Ty::OptRef { elem: b, mutable, raw }) => {
+                let payload = Ty::optref_payload(b, mutable, raw);
+                match ElemTy::of(self.store, payload) {
+                    Some(payload_elem) => self.unify_elem(a, payload_elem).map(|elem| Ty::Option { elem }),
+                    None => None,
+                }
+            }
+            (Ty::OptRef { elem: b, mutable, raw }, Ty::Option { elem: a }) => {
+                let payload = Ty::optref_payload(b, mutable, raw);
+                match ElemTy::of(self.store, payload) {
+                    Some(payload_elem) => self.unify_elem(a, payload_elem).map(|elem| Ty::Option { elem }),
+                    None => None,
+                }
+            }
             (Ty::Vec { elem: a }, Ty::Vec { elem: b }) => self.unify_elem(a, b).map(|elem| Ty::Vec { elem }),
             (Ty::RawPtr { elem: a, mutable: m }, Ty::RawPtr { elem: b, mutable: n }) if m == n => {
                 self.unify_elem(a, b).map(|elem| Ty::RawPtr { elem, mutable: m })
@@ -25543,6 +25557,11 @@ self.is_place(base)
                         let ty = self.expect(span, Ty::String, expected)?;
                         Ok(TExpr { ty, span, kind: TExprKind::StringFrom(Box::new(source)) })
                     }
+                    Ty::BoxStr => {
+                        let view = self.text_view(span, source).unwrap_or(TExpr { ty: Ty::Str, span, kind: TExprKind::Str(String::new()) });
+                        let ty = self.expect(span, Ty::String, expected)?;
+                        Ok(TExpr { ty, span, kind: TExprKind::StringFrom(Box::new(view)) })
+                    }
                     // rustc answers `From<i64> for String` with `E0277`, the
                     // trait bound it is missing; this build has the one impl and
                     // says the same thing with the same code. A declared
@@ -25745,7 +25764,9 @@ self.is_place(base)
     /// path does, so they set the flag the value-position refusal keeps clear.
     fn check_receiver_borrowed(&mut self, receiver: &ExprTree, expected: Option<Ty>) -> Result<TExpr, ()> {
         let outer = std::mem::replace(&mut self.deref_reader, true);
+        self.receiver_borrow += 1;
         let checked = self.check_borrowed(receiver, expected);
+        self.receiver_borrow -= 1;
         self.deref_reader = outer;
         checked
     }
@@ -28450,21 +28471,31 @@ self.is_place(base)
                         // signature's and what it names is the vector the elements
                         // come out of: the borrow's own check is the mutability one,
                         // asked of the place it names.
-                        let source = match &args[0].kind {
-                            ExprKind::Ref { mutable: true, inner } => (**inner).clone(),
+                        let (source, bound) = match &args[0].kind {
+                            ExprKind::Ref { mutable: true, inner } => ((**inner).clone(), None),
                             _ => {
-                                let found = self.check_expr(&args[0], None)?;
+                                let deref = ExprTree {
+                                    span: args[0].span,
+                                    kind: ExprKind::Unary(UnOp::Deref, Box::new(args[0].clone())),
+                                };
                                 let wanted = busty_resolve::referenced(self.store, Ty::Vec { elem }, true).unwrap_or(receiver_expr.ty);
-                                self.diags.error(
-                                    Code::TYPE_MISMATCH,
-                                    args[0].span,
-                                    format!("mismatched types: expected `{}`, found `{}`", self.shown(wanted), self.shown(found.ty)),
-                                );
-                                return Err(());
+                                let place = if self.is_place(&args[0]) {
+                                    let (mut place, ty) = self.check_place(&args[0])?;
+                                    self.expect(args[0].span, ty, Some(wanted))?;
+                                    place.projections.push(TProjection::Deref);
+                                    Some(place)
+                                } else {
+                                    let checked = self.check_expr(&args[0], None)?;
+                                    self.expect(args[0].span, checked.ty, Some(wanted))?;
+                                    None
+                                };
+                                (deref, place)
                             }
                         };
                         let mut stmts = Vec::new();
-                        let source_place = if self.is_place(&source) {
+                        let source_place = if let Some(place) = bound {
+                            place
+                        } else if self.is_place(&source) {
                             let (place, ty) = self.check_place(&source)?;
                             self.expect(source.span, ty, Some(Ty::Vec { elem }))?;
                             place
@@ -47825,13 +47856,24 @@ self.is_place(base)
                     }
                     return Ok(TPat::OptionNone);
                 }
-                let decomposed = self.decompose(scrutinee_ty);
+                let qualifier = &path[..path.len().saturating_sub(1)];
+                let decomposed = match self.decompose(scrutinee_ty) {
+                    Some(found) => Some(found),
+                    None if !qualifier.is_empty() => {
+                        match self.try_type_path(qualifier, *path_span) {
+                            Some(named) if self.unify(scrutinee_ty, Ty::Adt(named)).is_some() => {
+                                self.decompose(self.representative(scrutinee_ty))
+                            }
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                };
                 let Some((def, inst)) = decomposed else {
                     // A variant path against a value that is not an enum: rustc
                     // reads the path as naming the enum and reports the mismatch —
                     // unless the path names nothing, in which case that is the error
                     // it reports first.
-                    let qualifier = &path[..path.len().saturating_sub(1)];
                     if !qualifier.is_empty() {
                         // What the qualifier names decides the code: a module with no
                         // such constant is E0531, a type with no such associated item
@@ -52861,6 +52903,14 @@ self.is_place(base)
                 );
                 return Err(());
             }
+            if callee.len() == 2 && callee[0] == "Box" && callee[1] == "default" && args.is_empty() {
+                if type_args.len() == 1 && matches!(type_args[0], TySrc::Str) {
+                    let empty = TExpr { ty: Ty::Str, span, kind: TExprKind::Str(String::new()) };
+                    let boxed = TExpr { ty: Ty::BoxStr, span, kind: TExprKind::BoxStrFrom(Box::new(empty)) };
+                    let ty = self.expect(span, Ty::BoxStr, expected)?;
+                    return Ok(TExpr { ty, ..boxed });
+                }
+            }
             // An unsized type argument is rustc's `E0277`: every item here carries
             // rustc's implicit `T: Sized`, with a reference's pointee the exception
             // rustc itself makes. `size_of::<[u8]>()`, `size_of::<dyn Trait>()` and
@@ -54571,7 +54621,7 @@ self.function_item_of(segments)
                         );
                         return Err(());
                     }
-                    if owns && !self.in_format_arg && self.place_behind_ref(&place).is_some() {
+                    if owns && !self.in_format_arg && self.receiver_borrow == 0 && self.place_behind_ref(&place).is_some() {
                         if !self.match_scrutinee {
                             self.diags.error(
                                 Code::MOVE_OUT_OF_REF,
