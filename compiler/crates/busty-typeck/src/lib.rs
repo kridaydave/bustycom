@@ -27739,6 +27739,29 @@ self.is_place(base)
                         });
                     }
                 }
+                // `[u8]`'s byte-run tests reach a vector through `Deref<Target = [T]>`.
+                if let ("starts_with" | "ends_with", 1) = (name, args.len()) {
+                    if type_args.is_empty() && elem == ElemTy::Int(IntTy::U8) {
+                        let Some(place) = crate::iter::sequence_place(&receiver_expr) else {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!("`{name}` on a vector that is not a place (bind it to a `let` first)"),
+                            );
+                            return Err(());
+                        };
+                        let slice_ty = Ty::Slice { elem, mutable: false, raw: false };
+                        let base = TExpr {
+                            ty: slice_ty,
+                            span,
+                            kind: TExprKind::MakeSlice { place, mutable: false, elem, len: 0 },
+                        };
+                        let pat = self.check_expr(&args[0], Some(slice_ty))?;
+                        let pat = self.coerce(span, slice_ty, pat)?;
+                        let kind = if name == "starts_with" { 0u8 } else { 1u8 };
+                        return Ok(TExpr { ty: Ty::Bool, span, kind: TExprKind::StrTest { base: Box::new(base), pat: Box::new(pat), kind } });
+                    }
+                }
                 // `v.copy_from_slice(src)`: rustc reaches the slice's own copy
                 // through the same deref `get` and `first` take, so the vector's
                 // buffer is written where it is.
