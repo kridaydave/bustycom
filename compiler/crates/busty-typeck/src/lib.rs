@@ -25470,6 +25470,11 @@ self.is_place(base)
                         let ty = self.expect(span, Ty::String, expected)?;
                         Ok(TExpr { ty, span, kind: TExprKind::StringFrom(Box::new(source)) })
                     }
+                    Ty::BoxStr => {
+                        let view = self.text_view(span, source).unwrap_or(TExpr { ty: Ty::Str, span, kind: TExprKind::Str(String::new()) });
+                        let ty = self.expect(span, Ty::String, expected)?;
+                        Ok(TExpr { ty, span, kind: TExprKind::StringFrom(Box::new(view)) })
+                    }
                     // rustc answers `From<i64> for String` with `E0277`, the
                     // trait bound it is missing; this build has the one impl and
                     // says the same thing with the same code. A declared
