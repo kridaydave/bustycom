@@ -48,11 +48,19 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
-/// `BUSTYMETA24` adds one record, `text-eq`: a type whose crate carries a blanket
+/// `BUSTYMETA25` adds one record, `text-eq`: a type whose crate carries a blanket
 /// `impl<T: ?Sized + AsRef<str>> PartialEq<T>` (`proc-macro2`'s `Ident`). A dependent
 /// can then compare the value with text through its `Display` text, where the
-/// generic impl's body cannot cross. A `BUSTYMETA23` reader meets an unknown
-/// record and refuses the image rather than guessing.
+/// generic impl's body cannot cross. A `BUSTYMETA24` reader meets an unknown
+/// record and refuses the image rather than guessing. It also adds the generic
+/// application token `App { path, args }` (`Once<TokenTree>`), carried body and
+/// all.
+///
+/// `BUSTYMETA24` adds the `Cow<str>` token: a signature whose return is an
+/// `impl Display` settled to `Cow<str>` crosses as a type the dependent can
+/// name and format. A `BUSTYMETA23` reader had no spelling for it, so the
+/// method (`clap_lex`'s `ParsedArg::display`) was withheld and every dependent
+/// failed at BUSTY002.
 ///
 /// `BUSTYMETA23` widens what a `trait-impl` and a `trait-method` record's **self type**
 /// may spell: an impl written on a **trait object** crosses as `dyn <trait path>` with
@@ -271,7 +279,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA24";
+pub const MAGIC: &str = "BUSTYMETA25";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -341,6 +349,11 @@ pub enum MetaTy {
     /// dependent as no impl at all — and `"4".parse()` then silently resolved to
     /// the *integer* parse, which is the wrong answer rather than a refusal.
     Result { ok: Box<MetaTy>, err: Box<MetaTy> },
+    /// `Cow<'_, str>`: the borrowed-or-owned text view `to_string_lossy` and
+    /// other text conversions return. It has a token of its own for the same
+    /// reason `Result` does — a path carries no arguments, and a dependent
+    /// handed the bare template cannot format or lay out the instantiation.
+    CowStr,
     /// A struct or enum of the crate that wrote the image, by its public path.
     Adt(String),
     /// A type the image cannot name, carried as the layout it has.
@@ -425,6 +438,7 @@ impl MetaTy {
             MetaTy::Vec { elem } => format!("Vec<{}>", elem.encode()),
             MetaTy::Option { elem } => format!("Option<{}>", elem.encode()),
             MetaTy::Result { ok, err } => format!("Result<{},{}>", ok.encode(), err.encode()),
+            MetaTy::CowStr => "Cow<str>".to_owned(),
             MetaTy::Adt(path) => path.clone(),
             MetaTy::Opaque { size, align } => format!("opaque:{size}/{align}"),
             MetaTy::Param(at) => format!("param:{at}"),
@@ -568,6 +582,9 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
             if let Some(inner) = text.strip_prefix("Result<").and_then(|t| t.strip_suffix('>')) {
                 let (ok, err) = split_ty_pair(inner)?;
                 return Some(MetaTy::Result { ok: Box::new(decode_ty(ok)?), err: Box::new(decode_ty(err)?) });
+            }
+            if text == "Cow<str>" {
+                return Some(MetaTy::CowStr);
             }
             if let Some(at) = text.find('<').filter(|_| text.ends_with('>')) {
                 let path = &text[..at];
@@ -5278,6 +5295,7 @@ return	copy	1
             MetaTy::ArrayParam { elem: Box::new(MetaTy::Primitive("u8".to_owned())), param: 0 },
             MetaTy::Vec { elem: Box::new(MetaTy::Str) },
             MetaTy::Option { elem: Box::new(MetaTy::Adt("a::B".to_owned())) },
+            MetaTy::CowStr,
             MetaTy::Adt("a::B".to_owned()),
             MetaTy::Ref { path: "a::B".to_owned(), mutable: true },
             MetaTy::App {

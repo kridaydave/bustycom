@@ -5187,7 +5187,7 @@ fn metadata_image(
             filed_traits.push((trait_def, path.clone()));
         }
         let Some(self_name) = self_token(header.self_ty) else { continue };
-        let spell = |ty: Ty| ty_to_meta(ty, &published_name, store);
+        let spell = |ty: Ty| stored_ty_to_meta(res, store, ty, &published_name);
         let record = header
             .trait_args()
             .iter()
@@ -6055,6 +6055,17 @@ fn spell_signature_ty(
 ) -> Option<busty_meta::MetaTy> {
     if depth > 8 {
         return None;
+    }
+    let ty = res.opaque_resolved(ty);
+    if matches!(ty, Ty::Adt(def) if res.is_cow_str_instance(def)) {
+        return Some(busty_meta::MetaTy::CowStr);
+    }
+    if let Some(cow) = res.builtins.cow {
+        if let Some((template, args)) = res.decompose(ty) {
+            if template == cow && args.len() == 1 && args[0].is_text() {
+                return Some(busty_meta::MetaTy::CowStr);
+            }
+        }
     }
     match ty {
         Ty::Assoc(id) => {

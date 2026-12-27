@@ -6082,6 +6082,7 @@ impl Builder<'_> {
             }
             TExprKind::ResultMap { value, f } => self.lower_result_map(expr, value, f, false),
             TExprKind::ResultMapErr { value, f } => self.lower_result_map(expr, value, f, true),
+            TExprKind::ResultInspectErr { value, f } => self.lower_result_inspect(expr, value, f),
             TExprKind::VecEq { left, right, stride, kind } => {
                 let temp = self.temp(expr.ty);
                 let left = self.place(left);
@@ -8073,6 +8074,52 @@ impl Builder<'_> {
         self.assign(dest, Rvalue::Aggregate { variant: Some(carry_variant), fields: vec![Operand::Copy(carried)] });
         self.terminate(Terminator::Goto(join));
         self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
+    /// `r.inspect_err(f)`: call `f` on the error payload by reference when the
+    /// result is `Err`, then hand the same result on. The payload is borrowed
+    /// through the field's address, never copied, so an error owning a buffer
+    /// stays with the result.
+    fn lower_result_inspect(&mut self, expr: &TExpr, value: &TExpr, f: &TExpr) -> Result<Operand, ()> {
+        let operand = self.lower_expr(value)?;
+        let local = self.materialise(operand, value.ty);
+        let place = Place { local, projections: Vec::new() };
+        let prelude = self.store.prelude.ok_or(())?;
+        let err_slot = self.payload_slot(value.ty, prelude.err)?;
+        let payload_ty = self.result_payload_ty(value.ty, prelude.err)?;
+        let callee = self.lower_expr(f)?;
+        let callee_ty = f.ty;
+        let callee_kind = self.callable_callee(callee, callee_ty)?;
+        let param_ty = match callee_ty {
+            Ty::Closure(id) => self.store.closures.get(id as usize).and_then(|row| row.sig.params.first().copied()),
+            Ty::FnPtr(row) => self.store.fn_ptrs.get(row as usize).and_then(|sig| sig.params.first().copied()),
+            Ty::FnItem(def) => self.res.sig(def).and_then(|sig| sig.params.first().copied()),
+            _ => None,
+        }
+        .unwrap_or(Ty::Unit);
+        let tag = self.temp(Ty::Int(IntTy::I32));
+        self.assign(tag, Rvalue::Discriminant(place.clone()));
+        let is_ok = self.temp(Ty::Bool);
+        self.assign(is_ok, Rvalue::Binary(BinOp::Eq, Operand::Copy(tag), Operand::Int(prelude.ok as i128, Ty::Int(IntTy::I32))));
+        let ok_bb = self.new_block();
+        let err_bb = self.new_block();
+        let join = self.new_block();
+        let dest = self.temp(expr.ty);
+        self.terminate(Terminator::Switch { cond: Operand::Copy(is_ok), then_bb: ok_bb, else_bb: err_bb });
+        self.switch_to(ok_bb);
+        self.assign(dest, Rvalue::Use(Operand::Copy(local)));
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(err_bb);
+        let slot = Place { local, projections: vec![Projection::Field(err_slot)] };
+        let borrowed = self.temp(param_ty);
+        self.assign(borrowed, Rvalue::Borrow(slot));
+        let called = self.temp(Ty::Unit);
+        self.assign(called, Rvalue::Call { callee: callee_kind, args: vec![Operand::Copy(borrowed)] });
+        self.assign(dest, Rvalue::Use(Operand::Copy(local)));
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        let _ = payload_ty;
         Ok(Operand::Copy(dest))
     }
 

@@ -79,6 +79,12 @@
    "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
   },
   {
+   "bytes": 6144,
+   "reason": "capability landing naming its draw: the clap_builder ladder carried on this branch (Cow<str> metadata spelling, macro match-arm hygiene, trait-impl associated-type spelling, and the earlier member of the same ladder) measured +9,808 B against its base (+8,656 .text, +1,152 .rodata), 5,712 B over the 4,096 B landing allowance. The memory lane's 10x bar still held on every priced rung. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+   "ref": "typeck/vec-last-mut",
+   "repay": "the next landing on the clap_builder ladder absorbs the draw"
+  },
+  {
    "bytes": 24576,
    "reason": "capability landing naming its draw: a trait object of a generic trait (`dyn IterTrait<'a, T>`, syn's `punctuated.rs`) reads its written arguments and instantiates the trait's methods and its supertrait's associated bindings at them (store `dyn_args` table, resolve `dyn_object` argument resolution and `dyn_decl_binding`, typeck `check_dyn_call` substitution and vtable argument selection), together with BUST-1040's two commits the branch carries (`typeck, resolve, carry: a foreign generic trait method carries a shipped generic app` and `typeck, meta: a foreign blanket PartialEq compares through Display; const length from expected type`). Measured paired against `origin/master` after #1826 and #1831 landed (one host, same path): +23,232 B image (+23,424 .text, -192 .rodata) against the 4,096 B budget. Store types restored: `size_of::<Ty>()` 16, `size_of::<ElemTy>()` 8 after packing the object row into one u32. #1831's 252 kB cut already landed on the 2k row. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
    "ref": "bust-1039-dyn-generic-args-instantiate",

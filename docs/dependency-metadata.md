@@ -15,12 +15,12 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA24`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA25`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA24
+BUSTYMETA25
 crate	helper
 fn	poke	busty_helper_<hash>_1425		i64	unsafe
 method	Point	new	busty_helper_<hash>_1427	-		i64,i64	Point	safe
@@ -187,6 +187,12 @@ Two shapes stay out of a `method` record and are recorded as `withheld`: a metho
 that sits in an **`impl`** that declares type parameters (one argument list cannot
 name both lists as `param:<pos>`), and one whose signature names a type the image
 cannot spell.
+
+Since `BUSTYMETA24` a signature may spell `Cow<str>` as `Cow<str>`. It has a token
+of its own rather than an `Adt` path because a path carries no arguments, and the
+concrete instantiation is the type an opaque `impl Display` settled to
+(`clap_lex`'s `ParsedArg::display`). A `BUSTYMETA23` reader has no token for it
+and withholds the method.
 
 A `trait-method` record is one method of an `impl` of a trait the crate publishes,
 which is what makes `impl ToKebabCase for str` in a dependency answerable. Its
