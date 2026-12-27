@@ -1,0 +1,123 @@
+pub mod result {
+pub enum Result<T, E> {
+Ok(T),
+Err(E),
+}
+// The three a caller reads a `Result` with, and the same `unwrap` rule an
+// `Option`'s has: an `Err` unwinds the frames above it and ends the process
+// with no message of its own.
+impl<T, E> Result<T, E> {
+pub fn is_ok(&self) -> bool {
+match self {
+Result::Ok(_) => true,
+Result::Err(_) => false,
+}
+}
+pub fn is_err(&self) -> bool {
+match self {
+Result::Ok(_) => false,
+Result::Err(_) => true,
+}
+}
+pub fn unwrap(self) -> T {
+match self {
+Result::Ok(value) => value,
+Result::Err(_) => __busty_panic(),
+}
+}
+// `unwrap_err` is `unwrap`'s mirror: the `Err` payload, and a panic on the
+// `Ok` side. rustc's own body is that pair of arms, so writing it here is the
+// same rule read the other way rather than a second mechanism.
+pub fn unwrap_err(self) -> E {
+match self {
+Result::Err(error) => error,
+Result::Ok(_) => __busty_panic(),
+}
+}
+}
+// `expect` is `unwrap` with rustc's message in front of it: the text the program
+// wrote, a colon, and the error's `Debug`. That makes it the one method here with
+// a bound, and one rustc writes too, so it sits in an `impl` of its own — an
+// `Err` without a `Debug` still answers `is_ok` and `unwrap`.
+impl<T, E: crate::core::fmt::Debug> Result<T, E> {
+pub fn expect(self, msg: &str) -> T {
+match self {
+Result::Ok(value) => value,
+Result::Err(error) => panic!("{}: {:?}", msg, error),
+}
+}
+}
+fn __busty_panic<T>() -> T {
+loop {}
+}
+}
+pub mod option {
+// One `Option` in this build: the tag-and-payload type `Some` and `None`
+// build, which a type position reads through this declared item's name
+// whether the name was written bare or bound by a `use`. So the item is
+// a name, not a second enum — no `impl` here, because every method
+// (`is_some`, `is_none`, `unwrap`, `map`, …) is the checker's on that
+// one shape, for the borrowed spellings as well as the owned ones.
+pub enum Option<T> {
+Some(T),
+None,
+}
+// `std::option::IntoIter<T>`: rustc's by-value walk over an `Option`, holding
+// the option it was made from. `syn` writes it as the field of every punctuated
+// walk (`Pairs::last: option::IntoIter<&T>`) and steps it with `next`, counts it
+// with `len`, and clones it, so the type is one a program binds and calls rather
+// than only mentions. Its `into_iter()` answers this type where the position
+// names it (`typeck`'s `option_into_iter_value`); an open position keeps the
+// materialised vector it always had.
+pub struct IntoIter<T> {
+inner: Option<T>,
+}
+impl<T> IntoIter<T> {
+// How many elements are left: the option holds at most one.
+pub fn len(&self) -> usize {
+if self.inner.is_some() {
+1
+} else {
+0
+}
+}
+}
+impl<T> core::iter::Iterator for IntoIter<T> {
+type Item = T;
+fn next(&mut self) -> Option<T> {
+self.inner.take()
+}
+}
+impl<T: Clone> Clone for IntoIter<T> {
+fn clone(&self) -> IntoIter<T> {
+IntoIter {
+inner: self.inner.clone(),
+}
+}
+}
+}
+// `main` returning `Result<(), E>`: rustc ends such a program through
+// `impl<E: Debug> Termination for Result<(), E>`, which prints `Error: {e:?}`
+// on stderr and exits 1. The checker wraps the body of the crate's `main` in a
+// call to `report` below, so the report is checked Rust rather than a shape the
+// backend writes — and everything it needs (`{:?}`, the exit status) is the
+// surface a program's own code already uses.
+pub mod termination {
+use crate::core::fmt::Debug;
+use crate::std::result::Result;
+// The same intrinsic `std::process::exit` is: a crate whose `main` returns
+// a `Result` may never name `process`, and its module is spliced only when
+// the crate's own text demands it.
+fn __busty_exit(code: i32) {
+loop {}
+}
+pub fn report<E: Debug>(result: Result<(), E>) {
+match result {
+Result::Ok(_) => (),
+Result::Err(error) => {
+eprintln!("Error: {:?}", error);
+__busty_exit(1)
+}
+}
+}
+}

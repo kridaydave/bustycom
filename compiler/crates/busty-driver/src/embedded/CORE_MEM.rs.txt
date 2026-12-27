@@ -1,0 +1,181 @@
+pub mod mem {
+pub fn size_of<T>() -> usize {
+__busty_size_of::<T>()
+}
+/// `mem::needs_drop`: whether a value of `T` releases anything when it goes.
+/// rustc answers it from the type's drop glue, and so does this build: the
+/// emitter's own `needs_glue` is the question "is there a release at all", so
+/// the constant this call answers cannot disagree with the release the same
+/// type gets. `ManuallyDrop<T>` answers false, which is the type's purpose.
+pub fn needs_drop<T>() -> bool {
+__busty_needs_drop::<T>()
+}
+pub fn size_of_val<T: ?Sized>(value: &T) -> usize {
+__busty_size_of_val(value)
+}
+pub fn align_of<T>() -> usize {
+__busty_align_of::<T>()
+}
+/// `mem::align_of_val`: the alignment of the value's own type. A slice and a
+/// `str` are aligned as their element or their byte is, so the type argument
+/// is allowed the relaxation rustc's signature carries.
+pub fn align_of_val<T: ?Sized>(value: &T) -> usize {
+__busty_align_of_val(value)
+}
+/// `mem::transmute`: a value's bytes read back as a type of the same
+/// width. It converts nothing — the bit pattern is the answer's — which
+/// is why it is the one way a crate reaches a register type this build
+/// declares opaquely: `zmij` builds its sse2 vectors as
+/// `transmute([e0, e1])` and `transmute([e0, e1, e2, e3])`, in a
+/// `const fn`, from an array of the same sixteen bytes.
+///
+/// The two types must be the same width. The refusal for the ones that
+/// are not names both and their sizes, because a transmute that
+/// truncated would be a wrong answer where rustc's is an error.
+pub const fn transmute<T, U>(value: T) -> U {
+__busty_transmute(value)
+}
+pub fn swap<T>(a: &mut T, b: &mut T) {
+__busty_swap(a, b)
+}
+pub fn replace<T>(dest: &mut T, src: T) -> T {
+__busty_replace(dest, src)
+}
+/// rustc's `take` is `replace(dest, T::default())`: the destination is refilled
+/// with its type's `Default`, not with zeros. The zero-fill intrinsic is that
+/// value only for a number, a `bool`, a `char`, a `String` and a `Vec`, which is
+/// why the call was refused for every other type — `clap_builder` takes a
+/// `Command` whose default names its own binary. Written as the `replace` rustc
+/// writes, the call is the `Default` impl the type declares.
+pub fn take<T: Default>(dest: &mut T) -> T {
+    replace(dest, T::default())
+}
+pub fn forget<T>(value: T) {
+__busty_forget(value)
+}
+/// `mem::drop` runs the destructor a scope's end would have run. The value
+/// moves into `__busty_release`, which is where this build emits it: an
+/// empty body would drop it as a live local of *this* frame, one call too
+/// late for the caller to have given it up.
+pub fn drop<T>(value: T) {
+__busty_release(value)
+}
+/// A slot a value is written into after the slot itself exists, which is
+/// what a buffer is: `MaybeUninit<[u8; 24]>::uninit()` is 24 bytes the
+/// program owns and has not written yet.
+///
+/// The field is a plain `T` because this build has no union and no
+/// `ManuallyDrop`: `uninit()` writes zeros and `assume_init` moves the
+/// field out. Nothing here suppresses a drop that rustc would too — this
+/// build's drop glue runs for a `Box`, a `Vec` and a `String`, and a
+/// `MaybeUninit<Box<T>>` that is dropped drops its payload where rustc's
+/// does not. `compiler/corpus/README.md` names that divergence; no case
+/// depends on it.
+pub struct MaybeUninit<T> {
+value: T,
+}
+// `core::mem::MaybeUninit` is `Copy` exactly when its payload is, which is
+// the bound rustc's own impl carries: itoa's `Buffer` holds
+// `[MaybeUninit<u8>; 40]` as a field and implements `Copy`, and without this
+// the field is not copyable and the impl is `E0204`.
+impl<T: Copy> Copy for MaybeUninit<T> {}
+impl<T: Copy> Clone for MaybeUninit<T> {
+fn clone(&self) -> MaybeUninit<T> {
+MaybeUninit { value: self.value }
+}
+}
+impl<T> MaybeUninit<T> {
+pub fn uninit() -> Self {
+__busty_uninit()
+}
+pub fn write(&mut self, value: T) {
+self.value = value;
+}
+pub fn assume_init(self) -> T {
+self.value
+}
+}
+/// `core::mem::ManuallyDrop`: a `T` that is never dropped.
+///
+/// The type is one field and its size and alignment are the payload's, which
+/// is what makes it a cast's shape: `ErrorImpl<ManuallyDrop<E>>` is
+/// `ErrorImpl<E>` laid out. What it is *for* is the release it declines —
+/// the payload leaves by a move out of `into_inner` or by being read through
+/// a pointer, and the owner releases it itself, so the end of a scope must
+/// free nothing. `codegen`'s `needs_glue` answers no for this def whatever
+/// the payload owns, which is the one rule the field's own type cannot state.
+pub struct ManuallyDrop<T> {
+value: T,
+}
+impl<T> ManuallyDrop<T> {
+pub fn new(value: T) -> Self {
+ManuallyDrop { value }
+}
+/// Declared with rustc's own signature — the payload by value and not
+/// `self`, which is why `m.into_inner()` is a miss in rustc too — and
+/// not built: handing the field out by value is the one move this build
+/// does not lower (`MaybeUninit::assume_init` of a `Copy` payload is a
+/// read and is here; a non-`Copy` one is refused the same way). The
+/// registrar names the call in its table, so a program that makes it
+/// hears `ManuallyDrop::into_inner` and not a move it cannot make.
+pub fn into_inner(slot: ManuallyDrop<T>) -> T {
+__busty_manually_drop_into_inner_not_built()
+}
+}
+// rustc's own two impls: the wrapper reads and writes through to the value
+// it is keeping alive without taking ownership of it, which is the only way
+// a program touches the payload short of a move out. The dereference is the
+// field itself, so nothing here runs the payload's release — the wrapper
+// still declines the end of scope, and `&*m`/`&mut *m` see exactly the value
+// a `T` at that address is.
+impl<T> core::ops::Deref for ManuallyDrop<T> {
+type Target = T;
+fn deref(&self) -> &T {
+&self.value
+}
+}
+impl<T> core::ops::DerefMut for ManuallyDrop<T> {
+fn deref_mut(&mut self) -> &mut T {
+&mut self.value
+}
+}
+fn __busty_manually_drop_into_inner_not_built<T>() -> T {
+loop {}
+}
+fn __busty_size_of<T>() -> usize {
+loop {}
+}
+fn __busty_needs_drop<T>() -> bool {
+loop {}
+}
+fn __busty_size_of_val<T: ?Sized>(value: &T) -> usize {
+loop {}
+}
+fn __busty_align_of<T>() -> usize {
+loop {}
+}
+fn __busty_align_of_val<T: ?Sized>(value: &T) -> usize {
+loop {}
+}
+fn __busty_transmute<T, U>(value: T) -> U {
+loop {}
+}
+fn __busty_swap<T>(a: &mut T, b: &mut T) {
+loop {}
+}
+fn __busty_replace<T>(dest: &mut T, src: T) -> T {
+loop {}
+}
+fn __busty_take<T>(dest: &mut T) -> T {
+loop {}
+}
+fn __busty_forget<T>(value: T) {
+loop {}
+}
+fn __busty_release<T>(value: T) {
+loop {}
+}
+fn __busty_uninit<T>() -> T {
+loop {}
+}
+}

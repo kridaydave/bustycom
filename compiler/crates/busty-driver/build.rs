@@ -71,6 +71,109 @@ fn main() {
     }
     std::fs::write(out_dir.join("runtime_provenance.rs"), provenance)
         .unwrap_or_else(|e| panic!("could not write the runtime provenance: {e}"));
+    embedded_texts(&src_dir, &out_dir);
+}
+
+/// The embedded Rust source the compiler splices into a crate: one file per
+/// literal under `src/embedded/`, with its comment lines dropped into
+/// `OUT_DIR/<NAME>.txt` and emitted into `embedded_text.rs` as a `&'static str`.
+///
+/// The comment lines are the quarter of that text no compile ever splices, and
+/// the image is the `portable:2k` peak: leaving them in `.rodata` costs that row
+/// a kilobyte per kilobyte of prose. The source file keeps them — they document
+/// the surface — and the copy the image carries does not.
+fn embedded_texts(src_dir: &Path, out_dir: &Path) {
+    let dir = src_dir.join("embedded");
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let mut files: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("could not list {}: {e}", dir.display()))
+        .map(|entry| entry.expect("a readable embedded-text entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "txt"))
+        .map(|path| {
+            let name = path.file_stem().and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.strip_suffix(".rs"))
+                .unwrap_or_else(|| panic!("{} has no literal name", path.display()));
+            (name.to_owned(), path)
+        })
+        .collect();
+    files.sort();
+    let mut module = String::from("// Written by build.rs from src/embedded/*.rs.txt.\n");
+    for (name, path) in files {
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("could not read {}: {e}", path.display()));
+        let stripped = strip_comment_lines(&text);
+        std::fs::write(out_dir.join(format!("{name}.txt")), &stripped)
+            .unwrap_or_else(|e| panic!("could not write {name}.txt: {e}"));
+        module.push_str(&format!(
+            "pub static {name}: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/{name}.txt\"));\n"
+        ));
+    }
+    std::fs::write(out_dir.join("embedded_text.rs"), module)
+        .unwrap_or_else(|e| panic!("could not write embedded_text.rs: {e}"));
+}
+
+/// The same rule [`crate::prelude::push_without_comment_lines`] applies at
+/// splice time, applied here so the comment lines never reach the image.
+fn strip_comment_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut raw_hashes: Option<usize> = None;
+    let mut in_string = false;
+    for line in text.split_inclusive('\n') {
+        let b = line.as_bytes();
+        let mut comment = false;
+        let mut first_code = true;
+        let mut i = 0;
+        while i < b.len() {
+            if let Some(hashes) = raw_hashes {
+                if b[i] == b'"' && (1..=hashes).all(|k| b.get(i + k) == Some(&b'#')) {
+                    raw_hashes = None;
+                    i += 1 + hashes;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if in_string {
+                match b[i] {
+                    b'\\' => i += 2,
+                    b'"' => {
+                        in_string = false;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+                continue;
+            }
+            if first_code && !b[i].is_ascii_whitespace() {
+                first_code = false;
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
+                    comment = true;
+                    break;
+                }
+            }
+            if b[i] == b'r' {
+                let mut hashes = 0;
+                let mut k = i + 1;
+                while b.get(k) == Some(&b'#') {
+                    hashes += 1;
+                    k += 1;
+                }
+                if b.get(k) == Some(&b'"') {
+                    raw_hashes = Some(hashes);
+                    i = k + 1;
+                    continue;
+                }
+            }
+            if b[i] == b'"' {
+                in_string = true;
+            }
+            i += 1;
+        }
+        if !comment {
+            out.push_str(line);
+        }
+    }
+    out
 }
 
 /// Whether the object an earlier run left in `OUT_DIR` is the one *this* source

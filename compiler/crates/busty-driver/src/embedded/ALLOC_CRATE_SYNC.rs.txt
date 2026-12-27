@@ -1,0 +1,4 @@
+pub mod sync {
+pub use crate::std::sync::Arc;
+pub use crate::std::sync::Weak;
+}

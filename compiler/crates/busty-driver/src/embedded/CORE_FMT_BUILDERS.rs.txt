@@ -1,0 +1,203 @@
+impl Formatter {
+/// rustc's `Formatter::pad`: a value's own text, laid out at the
+/// placeholder's width. This build does not carry a placeholder's
+/// spec down to a sink (see `width`, `align`, `fill` and `alternate`
+/// above), so there is no width to lay text out at, and a width on a
+/// value whose own `fmt` runs is refused by the checker rather than
+/// printed unpadded. What is left of `pad` is the leaf `Display` and
+/// `Debug` bodies reach when they write a value's text through it.
+pub fn pad(&mut self, s: &str) -> Result {
+self.write_str(s)
+}
+/// rustc's `Formatter::debug_struct`: the builder a `Debug` body
+/// fills with named fields. The builder holds the sink and writes
+/// through it as fields arrive, so `Name { a: 1, b: 2 }` is emitted
+/// in rustc's order — the name once, on the first field.
+pub fn debug_struct(&mut self, name: &str) -> DebugStruct<'_> {
+DebugStruct { f: self, name, has_fields: false }
+}
+/// rustc's `Formatter::debug_tuple`: `Name(a, b)`, and the bare name
+/// when no field is written.
+pub fn debug_tuple(&mut self, name: &str) -> DebugTuple<'_> {
+DebugTuple { f: self, name, fields: 0 }
+}
+/// rustc's `Formatter::debug_list`: `[a, b]`, and `[]` when empty.
+pub fn debug_list(&mut self) -> DebugList<'_> {
+DebugList { f: self, has_fields: false }
+}
+}
+/// `core::fmt::DebugStruct`: what `Formatter::debug_struct` answers.
+///
+/// rustc's builder is `{ fmt, result, has_fields, empty_non_exhaustive }`
+/// and takes its values as `&dyn Debug`. This build cannot make a trait
+/// object out of a `&T` (there is no coercion from a reference to a
+/// concrete type), so `field` is generic over `T: Debug` instead: every
+/// call site in the ecosystem writes `field("name", &value)`, which
+/// settles `T` the same way. The divergence is the erased object, not the
+/// bytes printed, and it names one wall — a value whose own type is a
+/// reference cannot be a generic argument here (see the report).
+pub struct DebugStruct<'a> {
+f: &'a mut Formatter,
+name: &'a str,
+has_fields: bool,
+}
+impl<'a> DebugStruct<'a> {
+/// One `name: value` pair. The first writes the struct's name and
+/// the opening brace; every later one writes the separator.
+///
+/// Under `{:#?}` the shape is rustc's alternate one: a break and one
+/// level of indentation per field, and a comma after each — `S {\n    a:
+/// 1,\n}` — which is what a `PadAdapter` writes for rustc's builder.
+pub fn field<T: Debug>(&mut self, name: &str, value: &T) -> &mut DebugStruct<'a> {
+let pretty = self.f.alternate();
+if !self.has_fields {
+self.has_fields = true;
+self.f.write_str(self.name);
+self.f.write_str(" {");
+if pretty {
+self.f.pretty_indent(1);
+} else {
+self.f.write_str(" ");
+}
+} else if pretty {
+self.f.write_str(",");
+} else {
+self.f.write_str(", ");
+}
+if pretty {
+self.f.pretty_break();
+}
+self.f.write_str(name);
+self.f.write_str(": ");
+if pretty {
+write!(self.f, "{:#?}", value);
+} else {
+write!(self.f, "{:?}", value);
+}
+self
+}
+/// Close the struct: a ` }` after the last field, and the bare name
+/// for a struct with no fields, which is rustc's shape for a unit
+/// struct's derived `Debug`.
+pub fn finish(&mut self) -> Result {
+if self.has_fields {
+if self.f.alternate() {
+self.f.write_str(",");
+self.f.pretty_indent(-1);
+self.f.pretty_break();
+self.f.write_str("}");
+} else {
+self.f.write_str(" }");
+}
+} else {
+self.f.write_str(self.name);
+}
+Result::Ok(())
+}
+}
+/// `core::fmt::DebugTuple`: what `Formatter::debug_tuple` answers.
+pub struct DebugTuple<'a> {
+f: &'a mut Formatter,
+name: &'a str,
+fields: usize,
+}
+impl<'a> DebugTuple<'a> {
+/// One payload. Under `{:#?}` each one is its own indented line with a
+/// trailing comma, rustc's `Some(\n    [\n        1,\n    ],\n)`.
+pub fn field<T: Debug>(&mut self, value: &T) -> &mut DebugTuple<'a> {
+let pretty = self.f.alternate();
+if self.fields == 0 {
+self.f.write_str(self.name);
+self.f.write_str("(");
+if pretty {
+self.f.pretty_indent(1);
+}
+} else if pretty {
+self.f.write_str(",");
+} else {
+self.f.write_str(", ");
+}
+self.fields = self.fields + 1;
+if pretty {
+self.f.pretty_break();
+}
+if pretty {
+write!(self.f, "{:#?}", value);
+} else {
+write!(self.f, "{:?}", value);
+}
+self
+}
+pub fn finish(&mut self) -> Result {
+if self.fields == 0 {
+self.f.write_str(self.name);
+} else if self.f.alternate() {
+self.f.write_str(",");
+self.f.pretty_indent(-1);
+self.f.pretty_break();
+self.f.write_str(")");
+} else {
+self.f.write_str(")");
+}
+Result::Ok(())
+}
+}
+/// `core::fmt::DebugList`: what `Formatter::debug_list` answers.
+pub struct DebugList<'a> {
+f: &'a mut Formatter,
+has_fields: bool,
+}
+impl<'a> DebugList<'a> {
+pub fn entry<T: Debug>(&mut self, value: &T) -> &mut DebugList<'a> {
+let pretty = self.f.alternate();
+if !self.has_fields {
+self.has_fields = true;
+self.f.write_str("[");
+if pretty {
+self.f.pretty_indent(1);
+}
+} else if pretty {
+self.f.write_str(",");
+} else {
+self.f.write_str(", ");
+}
+if pretty {
+self.f.pretty_break();
+}
+if pretty {
+write!(self.f, "{:#?}", value);
+} else {
+write!(self.f, "{:?}", value);
+}
+self
+}
+/// rustc's `DebugList::entries`: one entry per item of an iterator.
+/// It is written as a `loop`/`match` here rather than a `for`,
+/// because a `for` over an `Iterator` bound is refused by this build
+/// ("use of moved value"), the same way `Iterator::fold` had to be.
+pub fn entries<I: IntoIterator<Item = T>, T: Debug>(&mut self, iterable: I) -> &mut DebugList<'a> {
+let mut it = iterable.into_iter();
+loop {
+match it.next() {
+Some(value) => {
+self.entry(&value);
+}
+None => break,
+}
+}
+self
+}
+pub fn finish(&mut self) -> Result {
+if self.has_fields {
+if self.f.alternate() {
+self.f.write_str(",");
+self.f.pretty_indent(-1);
+self.f.pretty_break();
+}
+self.f.write_str("]");
+} else {
+self.f.write_str("[]");
+}
+Result::Ok(())
+}
+}

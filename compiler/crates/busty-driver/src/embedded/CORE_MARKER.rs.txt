@@ -1,0 +1,29 @@
+// `core::marker`: the auto traits a crate binds with an `unsafe impl`. rustc
+// derives both for every type whose fields are likewise, so an `unsafe impl`
+// exists to *remove* that implicit promise rather than add one; this build has
+// no threads, so the promise cannot be broken here and cannot be checked here.
+// The traits are declared, an `unsafe impl` of one binds, and a `T: Send` bound
+// admits any type — the honest reading of a single thread of control.
+pub mod marker {
+pub trait Send {}
+pub trait Sync {}
+/// `core::marker::PhantomData<T>`: the name a struct gives a type or a
+/// lifetime it holds no value of. It is a unit struct here as in rustc —
+/// `PhantomData` is a value and `PhantomData<X>` a type — so a field of it
+/// occupies no bytes and is laid out the way `()` is (resolve's
+/// `zero_sized_uses_are_plain` admits it for exactly this reason).
+///
+/// The declaration carries no `?Sized` bound, because this build has no
+/// sizedness bound to write; `PhantomData<[u8]>` is the one shape a caller
+/// writes without a reference, and nothing here holds a value of it.
+pub struct PhantomData<T>;
+// rustc's marker is `Copy` and `Clone` for every `T`, and a struct that
+// derives either over a `PhantomData` field needs the bound to hold
+// (`memchr`'s `Iter` derives `Clone`).
+impl<T> Copy for PhantomData<T> {}
+impl<T> Clone for PhantomData<T> {
+fn clone(&self) -> PhantomData<T> {
+PhantomData
+}
+}
+}
