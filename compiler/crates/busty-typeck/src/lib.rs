@@ -19752,7 +19752,13 @@ self.is_place(base)
                         self.fn_item_hint = Some(hint.clone());
                     }
                     let mark = self.diags.checkpoint();
+                    // A call argument is a deref-coercion site too: `takes(r)` with
+                    // `r: &Box<A>` at a `&A` parameter is rustc's `&*r`, and the
+                    // strict check would refuse it before `coerce_argument` runs.
+                    let saved_site = self.coerce_site;
+                    self.coerce_site = Some((arg.span, CoercionSite::Argument));
                     let answer = self.check_expr(arg, Some(param));
+                    self.coerce_site = saved_site;
                     // A **borrow** at a parameter is a deref-coercion site: `&b`
                     // where `&A` is declared, with `b: B` and `impl Deref for B {
                     // type Target = A }`, is rustc's `&*b`, and the chain is the

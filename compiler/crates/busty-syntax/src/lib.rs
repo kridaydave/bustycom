@@ -3041,7 +3041,7 @@ impl SynFrontend {
             }
             None => (syn::parse_str::<syn::Item>(text).ok()?, text),
         };
-        let positioned = OffsetLines { lines: LineIndex::new(anchored), base: piece.lo };
+        let positioned = OffsetLines { lines: LineIndex::new(anchored).with_cfg(self.cfg.clone()), base: piece.lo };
         // An `extern` block's declarations are items of their own, so the piece
         // reads as many items as the block declares — the same reading the
         // whole-file parse gives it.
@@ -15616,6 +15616,19 @@ mod tests {
             .expect("parses");
         let ItemData::Fn(f) = &parsed.items[0].data else { panic!("not a function") };
         assert_eq!(f.attrs.list.iter().map(|a| a.path.as_str()).collect::<Vec<_>>(), ["inline", "cold"]);
+    }
+
+    #[test]
+    fn a_cfg_gated_field_in_a_constant_struct_literal_is_kept_when_its_cfg_holds() {
+        let src = "struct S { #[cfg(feature = \"full\")] a: u8 }\nconst N: S = S { #[cfg(feature = \"full\")] a: 1 };";
+        let mut diags = Diags::new();
+        let parsed = SynFrontend::new(&["feature=\"full\"".to_owned()])
+            .parse_file(FileId(0), src, &mut diags)
+            .expect("parses");
+        let ItemData::Const(tree) = &parsed.items[1].data else { panic!("the constant") };
+        let value = tree.value.as_ref().expect("an initialiser");
+        let ExprKind::StructLit(literal) = &value.kind else { panic!("a struct literal") };
+        assert_eq!(literal.fields.len(), 1, "a #[cfg] field that holds is written");
     }
 
     #[test]
