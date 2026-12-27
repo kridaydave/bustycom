@@ -19582,8 +19582,23 @@ self.is_place(base)
             Some(listed) => subst.extend(listed),
             None => subst.extend(self.store.dyn_args_of(dyn_args).iter().copied()),
         }
-        let params: Vec<Ty> = method.params.iter().map(|param| self.res.subst_shape(self.store, *param, &subst)).collect();
-        let ret = self.res.subst_shape(self.store, method.ret, &subst);
+        // A substituted signature is read back through `settle_app` because
+        // `subst_shape` answers an applied struct as the open application it
+        // rebuilt — `Result<usize>`'s own row inside the trait was the settled
+        // instantiation, and handing an application to MIR where a settled type
+        // was expected stored an `i32` into a `Result` slot.
+        let params: Vec<Ty> = method
+            .params
+            .iter()
+            .map(|param| {
+                let mapped = self.res.subst_shape(self.store, *param, &subst);
+                self.settle_app(mapped, span)
+            })
+            .collect();
+        let ret = {
+            let mapped = self.res.subst_shape(self.store, method.ret, &subst);
+            self.settle_app(mapped, span)
+        };
         let declared = FnSig { unsafety: false, params, ret };
         let checked = self.check_args(&declared, args, span, &[], None)?;
         // The signature the call is made at is interned here, while the trait's
@@ -23640,6 +23655,8 @@ self.is_place(base)
         let saved_generic = self.generic.clone();
         let saved_vars = self.vars.clone();
         let saved_locals = self.locals.clone();
+        let saved_moves = self.move_flags();
+        let saved_reads = self.param_reads.clone();
         let borrows = self.borrows.len();
         let mut types: Vec<Ty> = Vec::with_capacity(args.len());
         let mut all = true;
@@ -23656,6 +23673,8 @@ self.is_place(base)
         self.generic = saved_generic;
         self.vars = saved_vars;
         self.locals = saved_locals;
+        self.restore_move_flags(&saved_moves);
+        self.param_reads = saved_reads;
         self.borrows.truncate(borrows);
         all.then_some(types)
     }
@@ -23777,6 +23796,11 @@ self.is_place(base)
             let saved_generic = self.generic.clone();
             let saved_vars = self.vars.clone();
             let saved_locals = self.locals.clone();
+            // A candidate probe that reads a by-value argument (`token.into()`)
+            // must not spend the caller's binding: the marks go back with the
+            // diagnostics so the next candidate, and the call itself, still see it.
+            let saved_moves = self.move_flags();
+            let saved_reads = self.param_reads.clone();
             let vars: Vec<Ty> = method.impl_params().iter().map(|_| self.fresh_generic(span)).collect();
             let shape = self.shape_of_sig(&method.sig, &vars);
             // A method's signature carries its receiver first; the arguments this
@@ -23798,6 +23822,8 @@ self.is_place(base)
             self.generic = saved_generic;
             self.vars = saved_vars;
             self.locals = saved_locals;
+            self.restore_move_flags(&saved_moves);
+            self.param_reads = saved_reads;
             if ok {
                 // A parameter that is still an unresolved variable after the
                 // probe fits whatever was written, so it never names the impl
@@ -23839,13 +23865,27 @@ self.is_place(base)
         let saved_generic = self.generic.clone();
         let saved_vars = self.vars.clone();
         let saved_locals = self.locals.clone();
+        // A probe that reads a by-value receiver (`token.into()`) must not spend
+        // the binding: the move marks go back with the diagnostics, as every
+        // other probe here restores them.
+        let saved_moves = self.move_flags();
+        let saved_reads = self.param_reads.clone();
         let checked = self.check_expr(arg, None).ok().map(|expr| expr.ty);
+        self.restore_move_flags(&saved_moves);
+        self.param_reads = saved_reads;
         self.diags.rewind(mark);
         self.generic = saved_generic;
         self.vars = saved_vars;
         self.locals = saved_locals;
         let adapted = self.adapted_item(arg);
-        let arg_ty = checked.map(|checked| self.representative(checked));
+        // A call's answer is an open application until it is settled: `iter::once(x)`
+        // handed straight to `extend` arrived as `Once<{generic}>` where the same
+        // value bound to a local was the settled instantiation, and the Item
+        // question below had nothing to read.
+        let arg_ty = checked.map(|checked| {
+            let settled = self.representative(checked);
+            self.settle_app(settled, Span::DUMMY)
+        });
 
         let mut matching: Vec<Vec<Ty>> = Vec::new();
         for list in self.res.trait_arg_lists(ty, trait_def) {
@@ -23933,7 +23973,11 @@ self.is_place(base)
         let saved_generic = self.generic.clone();
         let saved_vars = self.vars.clone();
         let saved_locals = self.locals.clone();
+        let saved_moves = self.move_flags();
+        let saved_reads = self.param_reads.clone();
         let checked = self.check_expr(arg, None).ok().map(|expr| expr.ty);
+        self.restore_move_flags(&saved_moves);
+        self.param_reads = saved_reads;
         self.diags.rewind(mark);
         self.generic = saved_generic;
         self.vars = saved_vars;
@@ -32421,6 +32465,20 @@ self.is_place(base)
     ) -> Option<Result<FieldThroughDeref, ()>> {
         let mut receiver = TExpr { ty: base_ty, span, kind: TExprKind::Read { place } };
         let mut wrapper = self.representative(base_ty);
+        // A field read through a reference to the wrapper (`self.span` where
+        // `self: &Underscore`) is the wrapper's own `Deref`: the reference is
+        // peeled here, the same walk the place's own autoderef makes, because
+        // `has_user_deref` answers false for a reference itself.
+        while let Some(inner) = match wrapper {
+            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+            Ty::AppRef { app, .. } => Some(Ty::App(app)),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
+            Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
+            _ => None,
+        } {
+            receiver = TExpr { ty: inner, span, kind: TExprKind::DerefRead { base: Box::new(receiver) } };
+            wrapper = self.representative(inner);
+        }
         let mut passed = Vec::new();
         loop {
             if !self.has_user_deref(wrapper, false) || passed.contains(&wrapper) {
