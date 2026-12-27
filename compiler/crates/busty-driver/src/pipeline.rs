@@ -5181,6 +5181,7 @@ fn metadata_image(
     // impls — `Clone for i8`, `ToOwned for String` — are the dependent's already,
     // and their symbols are not this crate's.
     let mut spelled_impls: Vec<SpelledImpl> = Vec::new();
+    let mut spelled_impl_keys: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for header in &res.impls {
         if !res.params(header.def).is_empty() || shipped_def(store, preludes, header.def) {
             continue;
@@ -5202,6 +5203,14 @@ fn metadata_image(
             filed_traits.push((trait_def, path.clone()));
         }
         let Some(self_name) = self_token(header.self_ty) else { continue };
+        // Two block-local types can carry one module path — serde's macro writes
+        // an `EnumVisitor` inside two functions — and two trait-impl rows under
+        // one path are two impls of one trait for one type to a dependent, which
+        // coherence refuses. The dependent cannot name either type, so the first
+        // record is the whole surface.
+        if !spelled_impl_keys.insert((path.clone(), self_name.clone())) {
+            continue;
+        }
         let spell = |ty: Ty| stored_ty_to_meta(res, store, ty, &published_name);
         let record = header
             .trait_args()
