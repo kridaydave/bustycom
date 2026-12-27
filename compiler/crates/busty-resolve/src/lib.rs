@@ -7736,7 +7736,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                         return true;
                     }
                     let byte_slice = matches!(target, Ty::Slice { elem, .. } | Ty::SlicePointee { elem } if matches!(elem, ElemTy::Int(IntTy::U8)));
-                    let as_bytes = byte_slice && matches!(ty, Ty::String);
+                    // `impl AsRef<[u8]> for str` (and its `&str` view through the
+                    // blanket) beside `String`'s.
+                    let as_bytes = byte_slice && matches!(ty, Ty::String | Ty::Str | Ty::StrPointee);
                     // `impl<T> AsRef<[T]> for Vec<T>`: a vector's view is the slice
                     // over its buffer, for every element — the bytes are the one
                     // spelling this build's own text conversions already needed,

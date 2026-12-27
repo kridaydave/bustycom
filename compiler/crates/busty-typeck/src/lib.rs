@@ -25066,7 +25066,9 @@ self.is_place(base)
             return params.get(index as usize).and_then(of);
         }
         params.iter().enumerate().find_map(|(index, param)| {
-            self.subst.get(index).is_some_and(|settled| self.representative(*settled) == ty).then(|| of(param)).flatten()
+            let settled = self.subst.get(index).map(|settled| self.representative(*settled))?;
+            let same = settled == ty || self.pointee_head(ty) == settled;
+            same.then(|| of(param)).flatten()
         })
     }
 
@@ -37362,6 +37364,10 @@ self.is_place(base)
         }
         if recv_ty == Ty::Str && want == Ty::Str {
             return Ok(Some(receiver_expr));
+        }
+        // `str: AsRef<[u8]>`: the text's two words read as the byte slice's.
+        if recv_ty == Ty::Str && matches!(want, Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false }) {
+            return Ok(Some(TExpr { ty: want, span, kind: TExprKind::StrAsBytes(Box::new(receiver_expr)) }));
         }
         // `Vec<T>` is `AsRef<[T]>` through rustc's `impl<T> AsRef<[T]> for Vec<T>`,
         // and the view it answers is the slice over its buffer — the call
