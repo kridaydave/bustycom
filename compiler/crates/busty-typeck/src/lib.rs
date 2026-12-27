@@ -9363,13 +9363,21 @@ impl<'a> Checker<'a> {
         if open {
             return Ok(());
         }
-        let same = declared.params.len() == pointer.params.len()
-            && declared
-                .params
-                .iter()
-                .zip(&pointer.params)
-                .all(|(a, b)| self.representative(*a) == self.representative(*b))
-            && self.representative(declared.ret) == self.representative(pointer.ret);
+        // Unify rather than compare: the expected pointer's own signature can hold
+        // an open argument (`input.call::<T>` expects `fn(&ParseBuffer) -> Result<T>`
+        // and the item being handed it fixes `T`).
+        let mut same = declared.params.len() == pointer.params.len();
+        if same {
+            for (have, want) in declared.params.iter().zip(&pointer.params) {
+                if self.unify(*have, *want).is_none() {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        if same && self.unify(declared.ret, pointer.ret).is_none() {
+            same = false;
+        }
         if same {
             return Ok(());
         }
@@ -19337,11 +19345,18 @@ self.is_place(base)
                     .position(|ty| matches!(ty, Ty::GenVar(other) if *other == g))
                     .and_then(|position| position.checked_sub(offset))
                     .and_then(|index| params.get(index))
-                    .and_then(|param| param.call.as_ref())
-                    .map(|bound| FnSig {
-                        unsafety: bound.sig.unsafety,
-                        params: bound.sig.params.iter().map(|ty| self.res.subst_shape(&mut *self.store, *ty, inst)).collect(),
-                        ret: self.res.subst_shape(&mut *self.store, bound.sig.ret, inst),
+                    .and_then(|param| match param.call.as_ref() {
+                        Some(bound) => Some(FnSig {
+                            unsafety: bound.sig.unsafety,
+                            params: bound.sig.params.iter().map(|ty| self.res.subst_shape(&mut *self.store, *ty, inst)).collect(),
+                            ret: self.res.subst_shape(&mut *self.store, bound.sig.ret, inst),
+                        }),
+                        // A parameter bounded by a trait whose blanket impl requires
+                        // `F: FnOnce(..) -> ..` is a callable too: `peek(Token![#])`
+                        // passes the generic fn `Pound` where `T: Peek` and the
+                        // blanket `impl<F: FnOnce(TokenMarker) -> T, T: Token> Peek
+                        // for F` is what names `Pound`'s `S = TokenMarker`.
+                        None => self.callable_bound_hint(param),
                     }),
                 _ => None,
             };
@@ -42459,9 +42474,19 @@ self.is_place(base)
                     (Some(ty), _) => ty,
                     (None, [single]) => match self.res.prelude_trait_def(self.store, single) {
                         Some(trait_def) => Ty::Adt(trait_def),
-                        None => return false,
+                        None => {
+                            return self.try_value_path(segments, *span).is_some_and(|def| {
+                                self.res.sig(def).is_some() && !self.res.params(def).is_empty()
+                            });
+                        }
                     },
-                    (None, _) => return false,
+                    // A module path (`crate::token::Pound` from a macro expansion) is
+                    // not a type qualifier: resolve the whole path as a value.
+                    (None, _) => {
+                        return self.try_value_path(segments, *span).is_some_and(|def| {
+                            self.res.sig(def).is_some() && !self.res.params(def).is_empty()
+                        });
+                    }
                 };
                 // `Trait::method` is the same shape one step further out: the
                 // function is one per implementing type, which only the position's
@@ -42522,6 +42547,32 @@ self.is_place(base)
                 .map(|bound| bound.sig.clone()),
             _ => None,
         }
+    }
+
+    /// A parameter's callable signature when its bound's blanket impl asks for an
+    /// `Fn(..) -> ..` bound on the implementing type (`T: Peek` via
+    /// `impl<F: FnOnce(TokenMarker) -> T, T: Token> Peek for F`).
+    fn callable_bound_hint(&mut self, param: &busty_resolve::GenericParam) -> Option<FnSig> {
+        let mut found: Option<(FnSig, usize)> = None;
+        for bound in &param.bounds {
+            for header in self.res.impls_of(*bound) {
+                let Ty::Param(index) = header.self_ty else { continue };
+                if let Some(call) = header.params().get(index as usize).and_then(|param| param.call.as_ref()) {
+                    found = Some((call.sig.clone(), header.params().len()));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let (sig, count) = found?;
+        let inst: Vec<Ty> = (0..count).map(|_| self.fresh_generic(Span::DUMMY)).collect();
+        Some(FnSig {
+            unsafety: sig.unsafety,
+            params: sig.params.iter().map(|ty| self.res.subst_shape(&mut *self.store, *ty, &inst)).collect(),
+            ret: self.res.subst_shape(&mut *self.store, sig.ret, &inst),
+        })
     }
 
     /// Whether this type is a closure with an empty environment, which is the one

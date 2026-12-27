@@ -7725,7 +7725,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 }
             }
             if let Some(call) = params[index].call.as_ref() {
-                if !self.call_signature_binds(&call.sig, arg, index, own, binds) {
+                if !self.call_signature_binds(store, &call.sig, arg, index, own, binds) {
                     return false;
                 }
             }
@@ -7746,13 +7746,21 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// function alone would accept the obligation and print `()` where rustc prints
     /// the output. `false` is an argument whose signature gives one slot two types,
     /// which no substitution makes one row.
-    fn call_signature_binds(&self, written: &FnSig, arg: Ty, index: usize, own: &[GenericParam], binds: &mut [Option<Ty>]) -> bool {
-        let Ty::Param(open) = arg else { return true };
-        let Some(asker) = own.get(open as usize).and_then(|mine| mine.call.as_ref()) else { return true };
-        if asker.sig.params.len() != written.params.len() {
+    fn call_signature_binds(&self, store: &Store, written: &FnSig, arg: Ty, index: usize, own: &[GenericParam], binds: &mut [Option<Ty>]) -> bool {
+        // A closed callable (`fn item` or `fn` pointer) carries its signature too:
+        // `impl<F: Copy + FnOnce(TokenMarker) -> T, T: Token> Peek for F` asked of
+        // the fn item `fn(TokenMarker) -> Pound` reads `T` from that signature.
+        let closed = match arg {
+            Ty::FnItem(def) => self.sig(def).cloned(),
+            Ty::FnPtr(row) => store.fn_ptrs.get(row as usize).cloned(),
+            Ty::Param(open) => own.get(open as usize).and_then(|mine| mine.call.as_ref()).map(|asker| asker.sig.clone()),
+            _ => None,
+        };
+        let Some(asker) = closed else { return true };
+        if asker.params.len() != written.params.len() {
             return true;
         }
-        for (want, have) in written.params.iter().zip(asker.sig.params.iter()).chain(std::iter::once((&written.ret, &asker.sig.ret))) {
+        for (want, have) in written.params.iter().zip(asker.params.iter()).chain(std::iter::once((&written.ret, &asker.ret))) {
             if let Ty::Param(slot) = *want {
                 let slot = slot as usize;
                 if slot == index || slot >= binds.len() {
