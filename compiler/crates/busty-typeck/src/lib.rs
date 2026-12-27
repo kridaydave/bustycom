@@ -31240,6 +31240,28 @@ self.is_place(base)
                             continue 'lookup;
                         }
                     }
+                    // `OsString`'s own `Deref<Target = OsStr>` is not a row this
+                    // build declares, so a trait method `clap_lex::OsStrExt`
+                    // implements for `OsStr` — `raw_val.contains(needle)` — is
+                    // looked up on the text view the same borrow answers. The
+                    // walk continues on `&OsStr`, where the method is a candidate.
+                    if let Some(prelude) = self.store.prelude {
+                        if matches!(self.representative(receiver_ty), Ty::Adt(def) if def == prelude.os_string) {
+                            if let Some(place) = self.receiver_place(&receiver_expr) {
+                                let borrowed = Ty::Ref { def: prelude.os_str, mutable: false };
+                                let text = self.text_pair_of(place, span);
+                                let view = TExpr { ty: borrowed, span, kind: TExprKind::TextView(Box::new(text)) };
+                                if deref_subject.is_none() {
+                                    deref_subject = Some(Ty::Adt(prelude.os_string));
+                                }
+                                receiver_ty = view.ty;
+                                probe_ty = view.ty;
+                                receiver_expr = view;
+                                receiver_local = None;
+                                continue 'lookup;
+                            }
+                        }
+                    }
                     // One `Deref`/`DerefMut` level: `w.method()` on a wrapper
                     // implementing `Deref` runs the wrapper's own `deref` first, and
                     // `DerefMut` is the one that applies when the method needs a
