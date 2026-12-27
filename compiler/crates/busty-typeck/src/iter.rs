@@ -64,6 +64,49 @@ const CONSUMERS: [&str; 18] = [
     "position", "product", "peek", "max", "min",
 ];
 
+/// Whether an expression names the conversion trait method used as a value:
+/// `Into::into` or `From::from`. In a generic body the item's implementing type is
+/// a parameter with the trait as a bound, not a concrete `From` impl whose address
+/// could name one function item; lowering it to a method call on the item keeps
+/// the conversion dispatchable at instantiation.
+fn is_conversion_method(expr: &ExprTree) -> bool {
+    let ExprKind::Path(payload) = &expr.kind else { return false };
+    let segments = &payload.segments;
+    let tail = segments.len().saturating_sub(2);
+    matches!(&segments[tail..], [trait_name, method] if (trait_name == "Into" && method == "into") || (trait_name == "From" && method == "from"))
+}
+
+/// The closure `|x| x.into()` a conversion trait method read as a value stands for.
+fn conversion_closure(span: Span) -> ExprTree {
+    let name = "converted";
+    let param = ExprTree {
+        span,
+        kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+    };
+    ExprTree {
+        span,
+        kind: ExprKind::Closure(Box::new(ClosureExpr {
+            params: vec![ClosureParamTree {
+                pattern: PatTree::Binding { name: name.to_owned(), mutable: false, by_ref: None, span },
+                ty: None,
+                span,
+            }],
+            body: Box::new(ExprTree {
+                span,
+                kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                    receiver: Box::new(param),
+                    name: "into".to_owned(),
+                    name_span: span,
+                    type_args: Vec::new(),
+                    args: Vec::new(),
+                })),
+            }),
+            by_move: false,
+            ret: None,
+        })),
+    }
+}
+
 /// Where a chain's elements come from.
 enum Source {
     /// A slice value — `&v`, `&arr`, a subslice, a `&[T]` parameter — read by index.
@@ -2082,12 +2125,19 @@ match name.as_str() {
                 // the closure is checked again with no expectation at all, which is
                 // the shape that goes on to produce that refusal.
                 let hint = self.collected_element(expected);
+                let converted;
+                let arg = if is_conversion_method(&args[0]) {
+                    converted = conversion_closure(span);
+                    &converted
+                } else {
+                    &args[0]
+                };
                 let mut checked = None;
                 if let Some(hint) = hint {
                     let mark = self.diags.checkpoint();
                     let locals = self.locals.len();
                     let want = FnSig { unsafety: false, params: vec![item], ret: self.fresh_generic(span) };
-                    match self.iter_closure(&args[0], &want, Some(hint), span) {
+                    match self.iter_closure(arg, &want, Some(hint), span) {
                         Ok(pair) => checked = Some(pair),
                         Err(()) => {
                             self.diags.rewind(mark);
@@ -2099,7 +2149,7 @@ match name.as_str() {
                     Some(pair) => pair,
                     None => {
                         let want = FnSig { unsafety: false, params: vec![item], ret: self.fresh_generic(span) };
-                        self.iter_closure(&args[0], &want, None, span)?
+                        self.iter_closure(arg, &want, None, span)?
                     }
                 };
                 // A closure answering a reference (`|p| &p.x`) hands this build the
@@ -2501,8 +2551,12 @@ match name.as_str() {
         // instantiation — the step's own signature says which, exactly as a
         // parameter's `Fn(..)` bound does at a call.
         let saved_hint = self.fn_item_hint.take();
+        let asked_sig = match hint {
+            Some(hint) => FnSig { unsafety: want.unsafety, params: want.params.clone(), ret: hint },
+            None => want.clone(),
+        };
         if self.names_generic_fn(arg) {
-            self.fn_item_hint = Some(want.clone());
+            self.fn_item_hint = Some(asked_sig);
         }
         let value = self.check_expr(arg, None);
         self.fn_item_hint = saved_hint;
