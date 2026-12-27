@@ -87,7 +87,6 @@ impl_header_bound.rs	E0277	T: Show` is not satisfied
 macro_no_rule.rs	BUSTY004	has no rule matching
 macro_recursion_limit.rs	BUSTY004	reached this build's expansion depth of 128
 macro_before_definition.rs	BUSTY002	used before its `macro_rules!` definition
-macro_hygiene.rs	BUSTY002	no macro hygiene
 macro_repeat_binding.rs	BUSTY002	a repetition whose transcriber binds `x`
 macro_brace_body.rs	BUSTY002	a macro call in a transcriber whose braces name `n`
 slice_not_borrowed.rs	BUSTY002	a slice that is not borrowed

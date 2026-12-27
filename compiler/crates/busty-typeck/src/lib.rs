@@ -217,7 +217,7 @@ const UNIMPLEMENTED_OPTION_METHODS: [&str; 10] = [
     "inspect",
 ];
 
-const UNIMPLEMENTED_VEC_METHODS: [&str; 6] = [
+const UNIMPLEMENTED_VEC_METHODS: [&str; 5] = [
     "get_mut",
     "as_mut_slice",
     "sort_by",
@@ -227,9 +227,6 @@ const UNIMPLEMENTED_VEC_METHODS: [&str; 6] = [
     // transfer of ownership. It is a unit of its own; a `Box<[T]>` here is built
     // from a borrowed slice.
     "into_boxed_slice",
-    // `last_mut` is `[T]`'s `&mut` tail read, reached through a `Vec`'s deref; the
-    // distance tree's `clap_builder` calls it on its `Vec` of matched values.
-    "last_mut",
     // Of the names that are `[T]`'s own, `get`, `first`, `last`, `as_slice` and
     // `to_vec` are answered on the sequence path and are absent here on purpose:
     // they reach a `Vec` through that same call.
@@ -1065,6 +1062,8 @@ pub enum TExprKind {
     OptionOkOrElse { option: Box<TExpr>, closure: Box<TExpr> },
     /// `r.and_then(f)`: `f(value)` where `Ok`, else the `Err` carried through.
     ResultAndThen { value: Box<TExpr>, f: Box<TExpr> },
+    /// `r.inspect_err(f)`: call `f` on the error by reference, return `r`.
+    ResultInspectErr { value: Box<TExpr>, f: Box<TExpr> },
     /// `r.unwrap_or_else(f)`: the `Ok` payload, or `f(error)`.
     ResultUnwrapOrElse { value: Box<TExpr>, f: Box<TExpr> },
     /// `r.unwrap_or(default)`: the `Ok` payload, or `default` when the `Result`
@@ -3699,7 +3698,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(default);
             shift_expr(f);
         }
-        TExprKind::ResultMap { value, f } | TExprKind::ResultMapErr { value, f } => {
+        TExprKind::ResultMap { value, f } | TExprKind::ResultMapErr { value, f } | TExprKind::ResultInspectErr { value, f } => {
             shift_expr(value);
             shift_expr(f);
         }
@@ -15162,7 +15161,26 @@ self.is_place(base)
         right: ComparisonOperand,
         span: Span,
     ) -> Option<Result<(Ty, TExprKind), ()>> {
-        let Some(kind) = sequence_kind(elem.ty(self.store)) else {
+        let nested = match self.representative(elem.ty(self.store)) {
+            Ty::Vec { elem: inner } => {
+                let inner_ty = self.representative(inner.ty(self.store));
+                let text = matches!(inner_ty, Ty::String)
+                    || self.store.prelude.is_some_and(|prelude| inner_ty == Ty::Adt(prelude.os_string));
+                let stride =
+                    busty_store::size_of(inner_ty, &self.res.layouts, &self.store.tuples, &self.store.pointees);
+                (text && stride == 24).then_some(4u8)
+            }
+            _ => None,
+        };
+        let kind = if nested.is_some() {
+            if !matches!(op, BinOp::Eq | BinOp::Ne) {
+                refusal(self.diags, span, "an ordering comparison between nested vectors");
+                return Some(Err(()));
+            }
+            4
+        } else if let Some(kind) = sequence_kind(elem.ty(self.store)) {
+            kind
+        } else {
             let what = match self.representative(container) {
                 Ty::Slice { .. } => "slices",
                 _ => "vectors",
@@ -17598,7 +17616,7 @@ self.is_place(base)
             // three — a refusal turned into a silent accept, which is the direction no
             // corpus row can see and the one that ships wrong programs.
             let written = written_receiver(&args[0]);
-            if !receiver_shape_fits(written, receiver) {
+            if !receiver_shape_fits(written, receiver) && !self.path_receiver_fits(&args[0], receiver) {
                 self.refuse_written_receiver(name, receiver, written, args[0].span);
                 return Err(());
             }
@@ -17632,6 +17650,35 @@ self.is_place(base)
     /// paths that read a receiver out of a first argument — the type's own method
     /// and the associated-item lookup's fallback — so they cannot disagree about
     /// what a path call requires.
+    fn path_receiver_fits(&mut self, arg: &ExprTree, declared: busty_syntax::ReceiverKind) -> bool {
+        if written_receiver(arg).is_some() {
+            return false;
+        }
+        use busty_syntax::ReceiverKind::{MutRef, Ref, Value};
+        self.probe_rolled_back(|checker| {
+            checker.check_expr(arg, None).ok().is_some_and(|found| {
+                let ty = checker.representative(found.ty);
+                match declared {
+                    Ref => matches!(
+                        ty,
+                        Ty::Ref { mutable: false, .. }
+                            | Ty::AppRef { mutable: false, .. }
+                            | Ty::PrimRef { mutable: false, .. }
+                            | Ty::RefTo { mutable: false, .. }
+                    ),
+                    MutRef => matches!(
+                        ty,
+                        Ty::Ref { mutable: true, .. }
+                            | Ty::AppRef { mutable: true, .. }
+                            | Ty::PrimRef { mutable: true, .. }
+                            | Ty::RefTo { mutable: true, .. }
+                    ),
+                    Value => false,
+                }
+            })
+        })
+    }
+
     fn refuse_written_receiver(
         &mut self,
         name: &str,
@@ -22729,8 +22776,15 @@ self.is_place(base)
                 if matches!(self.representative(self_ty), Ty::Adt(def) if def == prelude.os_str) {
                     let borrowed = Ty::Ref { def: prelude.os_str, mutable: false };
                     let ty = self.expect(span, borrowed, hint)?;
-                    let text = self.check_expr(&args[0], Some(Ty::Str))?;
-                    let text = self.coerce(span, Ty::Str, text)?;
+                    let found = self.check_expr(&args[0], None)?;
+                    let text = match self.text_view(span, found.clone()) {
+                        Some(text) => text,
+                        None => {
+                            let kind = found.kind.clone();
+                            let fallback = TExpr { ty: found.ty, span: found.span, kind };
+                            self.coerce(span, Ty::Str, fallback)?
+                        }
+                    };
                     return Ok(TExpr { ty, span, kind: TExprKind::TextView(Box::new(text)) });
                 }
             }
@@ -22996,7 +23050,7 @@ self.is_place(base)
             if let Some((receiver, rest)) = args.split_first() {
                 let written = written_receiver(receiver);
                 if let Some(declared) = self.declared_receiver(self_ty, item) {
-                    if !receiver_shape_fits(written, declared) {
+                    if !receiver_shape_fits(written, declared) && !self.path_receiver_fits(receiver, declared) {
                         self.refuse_written_receiver(item, declared, written, receiver.span);
                         return Err(());
                     }
@@ -26885,22 +26939,35 @@ self.is_place(base)
         // half's default is the one value no source body can write.
         if name == "to_string_lossy" && args.is_empty() {
             if let Some(prelude) = self.store.prelude {
+                let mut view_expr = receiver_expr.clone();
+                let mut view_base = base_ty;
+                let is_text = |ty: Ty| matches!(ty, Ty::Adt(def) if def == prelude.os_str || def == prelude.os_string || def == prelude.path || def == prelude.path_buf);
+                if let Ty::Adt(def) = self.representative(view_base) {
+                    if !is_text(Ty::Adt(def))
+                        && self.res.deref_impl(Ty::Adt(def), false).is_some_and(|row| is_text(row.target))
+                    {
+                        if let Some((call, target)) = self.deref_call(view_expr.clone(), Ty::Adt(def), span, false) {
+                            view_expr = call;
+                            view_base = target;
+                        }
+                    }
+                }
                 // `rustc`'s method is the four text types' own, so a receiver
                 // written `&OsStr`, `&OsString`, `&Path` or `&PathBuf` answers it
                 // too: the reference's pointee is the type the arm reads, and the
                 // place walk below already steps through the borrow.
-                let text_receiver = match self.representative(base_ty) {
+                let text_receiver = match self.representative(view_base) {
                     Ty::Ref { def, .. } => Ty::Adt(def),
                     other => other,
                 };
                 if matches!(text_receiver, Ty::Adt(def) if def == prelude.os_str || def == prelude.os_string || def == prelude.path || def == prelude.path_buf) {
                     if let Some(cow) = self.res.builtins.cow {
-                        let view_place = self.first_field_place(&receiver_expr);
+                        let view_place = self.first_field_place(&view_expr);
                         // An `&OsStr` or `&Path` receiver is the pair already, so
                         // its text is the value retyped; the two owning types are
                         // the `String` field behind their own dereference.
                         let text = if matches!(text_receiver, Ty::Adt(def) if def == prelude.os_str || def == prelude.path) {
-                            Some(TExpr { ty: Ty::Str, span, kind: TExprKind::TextView(Box::new(receiver_expr.clone())) })
+                            Some(TExpr { ty: Ty::Str, span, kind: TExprKind::TextView(Box::new(view_expr.clone())) })
                         } else {
                             view_place.map(|base| TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base, bytes: false } })
                         };
@@ -27255,6 +27322,34 @@ self.is_place(base)
                 // constraining use settled answers its methods with that element,
                 // and one nothing has settled yet answers with the open slot.
                 let elem = self.generic_elem(elem);
+                if name == "push" && args.len() == 1 && type_args.is_empty() {
+                    let rt = self.representative(receiver_expr.ty);
+                    let through_mut_vec = match rt {
+                        Ty::PrimRef { elem, mutable: true } => matches!(elem.ty(self.store), Ty::Vec { .. }),
+                        Ty::RefTo { pointee, mutable: true } => self
+                            .store
+                            .pointee_of(pointee)
+                            .is_some_and(|inner| matches!(self.representative(inner), Ty::Vec { .. })),
+                        _ => false,
+                    };
+                    if through_mut_vec {
+                        let local = self.mint(rt, false, span);
+                        let place = TPlace { local, projections: vec![TProjection::Deref] };
+                        let value = self.check_expr(&args[0], Some(elem.ty(self.store)))?;
+                        let value = self.coerce(span, elem.ty(self.store), value)?;
+                        let push = TExpr { ty: Ty::Unit, span, kind: TExprKind::VecPush { base: place, value: Box::new(value) } };
+                        return Ok(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::Block(TBlock {
+                                stmts: vec![TStmt::Let { local, init: Some(receiver_expr) }],
+                                tail: Some(Box::new(push)),
+                                ty: Ty::Unit,
+                                diverges: false,
+                            }),
+                        });
+                    }
+                }
                 // `v.copy_from_slice(src)`: rustc reaches the slice's own copy
                 // through the same deref `get` and `first` take, so the vector's
                 // buffer is written where it is.
@@ -27886,7 +27981,7 @@ self.is_place(base)
                     // `first`, `last`, `as_slice` and `to_vec` are `[T]`'s own
                     // methods, which a `Vec` reaches by deref: the three words it
                     // holds are the pair these read plus a capacity they do not.
-                    "first" | "last" | "as_slice" | "to_vec" | "as_mut" => {
+                    "first" | "last" | "last_mut" | "as_slice" | "to_vec" | "as_mut" => {
                         if !args.is_empty() {
                             self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
                             return Err(());
@@ -28213,7 +28308,7 @@ self.is_place(base)
             // `Result::map` / `map_err`: the payload-transforming halves of the
             // `Result` surface, the same shape `Option::map` takes below. The
             // function is checked against the signature rustc's bound gives it.
-            _ if (name == "map" || name == "map_err" || name == "and_then" || name == "unwrap_or_else")
+            _ if (name == "map" || name == "map_err" || name == "and_then" || name == "unwrap_or_else" || name == "inspect_err")
                 && args.len() == 1
                 && self.store.prelude.is_some_and(|prelude| {
                     self.res.decompose(base_ty).is_some_and(|(template, params)| template == prelude.result && params.len() == 2)
@@ -28223,6 +28318,18 @@ self.is_place(base)
                 let Some((template, params)) = self.res.decompose(base_ty) else { return Err(()) };
                 if template == prelude.result && params.len() == 2 {
                     let (ok_ty, err_ty) = (params[0], params[1]);
+                    if name == "inspect_err" {
+                        let borrowed = self.reference_to_value(err_ty, false).unwrap_or(err_ty);
+                        let (f, sig) = self.one_argument_closure(&args[0], borrowed, Ty::Unit, span, true)?;
+                        if !self.expr_diverges(&f) {
+                            self.expect(span, Ty::Unit, Some(sig.ret))?;
+                        }
+                        return Ok(TExpr {
+                            ty: base_ty,
+                            span,
+                            kind: TExprKind::ResultInspectErr { value: Box::new(receiver_expr), f: Box::new(f) },
+                        });
+                    }
                     let seen = match name {
                         "map" | "and_then" => ok_ty,
                         _ => err_ty,
@@ -28306,7 +28413,7 @@ self.is_place(base)
             // `first`, `last`, `as_slice` and `to_vec` read that pair whichever
             // element type it holds.
             Ty::Slice { elem, .. } | Ty::Array { elem, .. } => {
-                if matches!(name, "first" | "last" | "as_slice" | "to_vec") {
+                if matches!(name, "first" | "last" | "last_mut" | "as_slice" | "to_vec") {
                     if !args.is_empty() || !type_args.is_empty() {
                         self.diags.error(
                             Code::WRONG_ARG_COUNT,
@@ -37427,7 +37534,7 @@ self.is_place(base)
     /// the base with the absolute index, exactly as `strip_prefix` composes them.
     fn slice_sequence_call(&mut self, name: &str, receiver_expr: TExpr, span: Span) -> Result<Option<TExpr>, ()> {
         let sequence = self.representative(receiver_expr.ty);
-        if !matches!(name, "first" | "last" | "as_slice" | "to_vec") {
+        if !matches!(name, "first" | "last" | "last_mut" | "as_slice" | "to_vec") {
             return Ok(None);
         }
         // `as_slice` is a `Vec`'s and an array's: `[T]::as_slice` is unstable
@@ -37582,6 +37689,10 @@ self.is_place(base)
         span: Span,
     ) -> Result<TExpr, ()> {
         let usize_ty = Ty::Int(IntTy::Usize);
+        let mutable = name == "last_mut";
+        if mutable {
+            self.check_place_can_write(&place, span, false)?;
+        }
         self.referenceable_element(name, elem, span)?;
         let one = || TExpr { ty: usize_ty, span, kind: TExprKind::Int(1) };
         let bounded = start.is_some() || end.is_some();
@@ -37609,7 +37720,7 @@ self.is_place(base)
             },
         };
         let answer = TExpr {
-            ty: Ty::OptRef { elem, mutable: false, raw: false },
+            ty: Ty::OptRef { elem, mutable, raw: false },
             span,
             kind: TExprKind::SliceGet { base: place.clone(), index, elem, checked: true },
         };
@@ -37661,7 +37772,7 @@ self.is_place(base)
     fn referenceable_element(&mut self, name: &str, elem: ElemTy, span: Span) -> Result<(), ()> {
         let held = self.representative(elem.ty(self.store));
         let referenceable = match held {
-            Ty::Adt(def) => self.res.layout(def).is_some_and(|layout| !layout.is_zst()),
+            Ty::Adt(def) => self.res.layout(def).is_none_or(|layout| !layout.is_zst()),
             Ty::App(_) => true,
             // An element the checker has not settled is a hole, not a shape it can
             // judge: the answer is `Option<&?0>`, the pointer to a slot whose width
@@ -37669,6 +37780,7 @@ self.is_place(base)
             // settles it is E0282 at the vector. Refusing here would name the
             // reference before the element exists.
             _ if elem.is_open() => true,
+            Ty::Vec { .. } | Ty::String => true,
             other => match ElemTy::of(self.store, other) {
                 Some(elem) => !elem.is_open() && !elem.owns_a_block(),
                 None => false,
@@ -58199,7 +58311,7 @@ impl Finalize<'_> {
                 self.expr(option, false);
                 self.expr(f, false);
             }
-            TExprKind::ResultMap { value, f } | TExprKind::ResultMapErr { value, f } => {
+            TExprKind::ResultMap { value, f } | TExprKind::ResultMapErr { value, f } | TExprKind::ResultInspectErr { value, f } => {
                 self.expr(value, false);
                 self.expr(f, false);
             }

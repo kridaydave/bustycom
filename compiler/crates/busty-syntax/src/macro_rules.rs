@@ -33,9 +33,10 @@
 //!   together with every `break`/`continue` in the same transcriber that names
 //!   it, so a loop a transcriber wraps around a caller's tokens is one the caller
 //!   cannot break out of by name. Field, method and
-//!   path names are not renamed (they are not bindings), and a name bound in a
-//!   *pattern* is refused by name rather than renamed, because renaming it means
-//!   rewriting the arm it belongs to. `compiler/corpus/README.md` says which.
+//!   path names are not renamed (they are not bindings). A `match` arm's pattern
+//!   binding is renamed with the guard and body of its own arm, so the caller's
+//!   tokens in the scrutinee keep their scope. `compiler/corpus/README.md` says
+//!   which shapes this covers.
 //! - **`$crate`** is the defining crate's root: the `crate` keyword for a
 //!   definition of this crate, and the defining crate's name for one whose arms
 //!   were re-read out of another crate's metadata.
@@ -352,13 +353,6 @@ impl Definition {
         for arm in arms {
             expected.push(arm.written.clone());
             let Some(bindings) = match_sequence(&arm.matcher, &found) else { continue };
-            // A binding this arm writes in a *pattern* is resolved by name here, so
-            // a call whose tokens write the same name would capture it: refused
-            // rather than compiled wrong. A `let` or a parameter is renamed below,
-            // which is what rustc's hygiene does for the same names.
-            if let Some(name) = pattern_clash(&arm.transcriber, &bindings) {
-                return Err(Failure::Hygiene { name });
-            }
             // A repetition is transcribed once per iteration from one template, so
             // a name its body binds would have to be fresh in each of them; refused
             // rather than bound once and reused across the iterations.
@@ -1011,42 +1005,6 @@ fn binds_a_name(name: &proc_macro2::Ident, items: &[Transcriber], at: usize) -> 
     }
 }
 
-/// Every identifier a set of bindings holds, inside groups and across repetitions.
-fn bound_identifiers(bindings: &Bindings, names: &mut Vec<String>) {
-    for binding in bindings.values() {
-        match binding {
-            Binding::Tokens(tokens) => collect_idents(tokens, names),
-            Binding::Seq(elements) => {
-                for element in elements {
-                    let mut one: Bindings = Bindings::new();
-                    one.insert(String::new(), element.clone());
-                    bound_identifiers(&one, names);
-                }
-            }
-        }
-    }
-}
-
-fn collect_idents(tokens: &[TokenTree], names: &mut Vec<String>) {
-    for (at, token) in tokens.iter().enumerate() {
-        match token {
-            TokenTree::Ident(ident) => {
-                // `p.x` names a field, not the caller's local `x`, and refusing
-                // it would refuse a program that is right.
-                let field = matches!(at.checked_sub(1).and_then(|index| tokens.get(index)), Some(TokenTree::Punct(dot)) if dot.as_char() == '.');
-                if !field {
-                    names.push(ident.to_string());
-                }
-            }
-            TokenTree::Group(group) => {
-                let inside: Vec<TokenTree> = group.stream().into_iter().collect();
-                collect_idents(&inside, names);
-            }
-            _ => {}
-        }
-    }
-}
-
 /// Every string literal written in a transcriber, as the value a format string
 /// would have: `lit.to_string()` is the token's source text, so it is parsed back
 /// through `syn` for the one place escaping matters.
@@ -1068,38 +1026,6 @@ fn transcriber_literals(items: &[Transcriber], out: &mut Vec<String>) {
             // arm is walked like any other.
             Transcriber::Repeat { items, .. } => transcriber_literals(items, out),
             Transcriber::Token(_) | Transcriber::Var(_) | Transcriber::CrateRoot => {}
-        }
-    }
-}
-
-/// The first name a transcriber binds in a *pattern* that the invocation's own
-/// tokens also write, if there is one. `let` names and parameters are renamed
-/// instead (see [`Renamer`]); a pattern binding cannot be renamed here without
-/// rewriting the arm it belongs to, so that one shape is refused rather than
-/// resolved to the wrong name.
-fn pattern_clash(items: &[Transcriber], bindings: &Bindings) -> Option<String> {
-    let mut written = Vec::new();
-    arm_pattern_names(items, &mut written);
-    if written.is_empty() {
-        return None;
-    }
-    let mut invoked = Vec::new();
-    bound_identifiers(bindings, &mut invoked);
-    written.into_iter().find(|name| invoked.contains(name))
-}
-
-/// The names every `match` arm in this transcriber binds in its pattern.
-fn arm_pattern_names(items: &[Transcriber], names: &mut Vec<String>) {
-    for item in items {
-        match item {
-            Transcriber::Group { delim: Delimiter::Brace, items: inside } => {
-                arm_patterns(inside, names);
-                arm_pattern_names(inside, names);
-            }
-            Transcriber::Group { items: inside, .. } | Transcriber::Repeat { items: inside, .. } => {
-                arm_pattern_names(inside, names)
-            }
-            _ => {}
         }
     }
 }
@@ -1625,6 +1551,7 @@ impl Renamer {
         &mut self,
         items: &[Transcriber],
         field_list: bool,
+        match_pattern: bool,
         out: &mut Vec<Transcriber>,
         binds: &mut Vec<(String, String)>,
     ) {
@@ -1643,6 +1570,14 @@ impl Renamer {
                         continue;
                     }
                     let next = items.get(at + 1);
+                    // A unit variant (`None`, `Break`) is a path, not a binding:
+                    // in a match pattern the capitalised spelling names the
+                    // declaration, and the resolver decides it later.
+                    if match_pattern && written.chars().next().is_some_and(|c| c.is_uppercase()) {
+                        out.push(items[at].clone());
+                        at += 1;
+                        continue;
+                    }
                     // `::` is a path's separator and its first colon is Joint.
                     let followed_by_path = matches!(
                         next,
@@ -1699,7 +1634,7 @@ impl Renamer {
                 }
                 Transcriber::Group { delim, items: inside } => {
                     let mut rewritten = Vec::with_capacity(inside.len());
-                    self.rename_bindings(inside, *delim == Delimiter::Brace, &mut rewritten, binds);
+                    self.rename_bindings(inside, *delim == Delimiter::Brace, match_pattern, &mut rewritten, binds);
                     out.push(Transcriber::Group { delim: *delim, items: rewritten });
                     field_position = false;
                     at += 1;
@@ -1769,7 +1704,7 @@ impl Renamer {
                     };
                     let mut pattern = Vec::new();
                     let mut binds = Vec::new();
-                    self.rename_bindings(&items[at + 1..equal], false, &mut pattern, &mut binds);
+                    self.rename_bindings(&items[at + 1..equal], false, false, &mut pattern, &mut binds);
                     // `_` binds no name, so nothing is renamed for it: rewriting it
                     // into a named binding would turn a discard into a move, move a
                     // temporary's drop to the end of the block, and capture every
@@ -1949,6 +1884,29 @@ impl Renamer {
                         None => out.push(items[at + 1].clone()),
                     }
                     at += 2;
+                }
+                // A `match` the transcriber writes: each arm's pattern binds
+                // def-site names the body reads, and renaming both keeps the
+                // caller's tokens in the scrutinee out of their scope. The
+                // scrutinee itself is rewritten normally, then the first brace
+                // group that holds an arm arrow is the arm list.
+                Transcriber::Token(TokenTree::Ident(word)) if word == "match" => {
+                    out.push(items[at].clone());
+                    at += 1;
+                    while at < items.len() {
+                        if let Transcriber::Group { delim: Delimiter::Brace, items: inside } = &items[at] {
+                            if find_arrow(inside).is_some() {
+                                let mut arms = Vec::new();
+                                self.rewrite_match_arms(inside, scope, &mut arms);
+                                out.push(Transcriber::Group { delim: Delimiter::Brace, items: arms });
+                                at += 1;
+                                break;
+                            }
+                        }
+                        let mut rewritten = self.rewrite(std::slice::from_ref(&items[at]), scope, false);
+                        out.append(&mut rewritten);
+                        at += 1;
+                    }
                 }
                 Transcriber::Token(TokenTree::Ident(word)) if word == "fn" => {
                     out.push(items[at].clone());
@@ -2132,6 +2090,58 @@ impl Renamer {
         scope.truncate(depth);
         out
     }
+
+    /// One `match` arm list as a transcriber wrote it: each arm's pattern names
+    /// are renamed before its guard and body are rewritten, so the caller's
+    /// tokens in the scrutinee keep their own spelling.
+    fn rewrite_match_arms(&mut self, inside: &[Transcriber], scope: &[(String, String)], out: &mut Vec<Transcriber>) {
+        let mut at = 0usize;
+        let mut start = 0usize;
+        while at <= inside.len() {
+            let comma = matches!(inside.get(at), Some(Transcriber::Token(TokenTree::Punct(p))) if p.as_char() == ',');
+            if at == inside.len() || comma {
+                if at > start {
+                    self.rewrite_match_arm(&inside[start..at], scope, out);
+                }
+                if at < inside.len() {
+                    out.push(inside[at].clone());
+                }
+                start = at + 1;
+            }
+            at += 1;
+        }
+    }
+
+    fn rewrite_match_arm(&mut self, arm: &[Transcriber], scope: &[(String, String)], out: &mut Vec<Transcriber>) {
+        let Some(arrow) = find_arrow(arm) else {
+            let mut outer = scope.to_vec();
+            out.extend(self.rewrite(arm, &mut outer, false));
+            return;
+        };
+        let guard = (0..arrow).find(|index| matches!(arm.get(*index), Some(Transcriber::Token(TokenTree::Ident(word))) if word == "if"));
+        let pattern_end = guard.unwrap_or(arrow);
+        let mut pattern = Vec::new();
+        let mut binds = Vec::new();
+        self.rename_bindings(&arm[..pattern_end], false, true, &mut pattern, &mut binds);
+        out.extend(pattern);
+        let mut inner = scope.to_vec();
+        inner.extend(binds);
+        out.extend(self.rewrite(&arm[pattern_end..], &mut inner, false));
+    }
+}
+
+/// The position of a top-level `=>` in one match arm's tokens.
+fn find_arrow(items: &[Transcriber]) -> Option<usize> {
+    for at in 0..items.len().saturating_sub(1) {
+        if let (Some(Transcriber::Token(TokenTree::Punct(equal))), Some(Transcriber::Token(TokenTree::Punct(gt)))) =
+            (items.get(at), items.get(at + 1))
+        {
+            if equal.as_char() == '=' && gt.as_char() == '>' {
+                return Some(at);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2480,6 +2490,26 @@ mod tests {
         let src = "macro_rules! m { ($t:tt $i:ident) => { $t $i } }";
         assert_eq!(expand(src, "(1 + 2) x").unwrap(), "(1 + 2) x");
         assert!(expand(src, "1 x").is_ok());
+    }
+
+    #[test]
+    fn a_match_arm_pattern_binds_a_fresh_name_and_leaves_the_scrutinee_alone() {
+        let out = expand(
+            "macro_rules! ok { ($e:expr) => { match $e { Ok(val) => val, Err(err) => return Err(err) } } }",
+            "f(val)",
+        )
+        .unwrap();
+        assert!(out.contains("Ok (val__macro0_1)"), "{out}");
+        assert!(out.contains("Ok (val__macro0_1) => val__macro0_1"), "{out}");
+        assert!(out.contains("f (val)"), "the caller's token keeps its spelling: {out}");
+        assert!(out.contains("Err (err__macro0_2) => return Err (err__macro0_2)"), "{out}");
+        let some = expand(
+            "macro_rules! some { ($e:expr) => { match $e { Some(val) => val, None => { return None; } } } }",
+            "f(val)",
+        )
+        .unwrap();
+        assert!(some.contains("Some (val__macro0_1) => val__macro0_1"), "{some}");
+        assert!(some.contains("None =>"), "a unit variant is a path, not a binding: {some}");
     }
 
     #[test]

@@ -1,82 +1,88 @@
 {
- "allowance_bytes": 4096,
- "basis": "release bustc, `size -A` .text + .rodata: the image a compile enters",
- "fallback_bytes": 8192,
- "file": 6282178,
- "head": "51d58891bae2a588abdcc9a5cc6c330443bc69da",
- "image": 5410329,
- "measured": "2026-12-21T02:07Z",
- "note": "portable:2k reads 60% of its peak as this image and a compile enters ~96% of it, so the budget is the floor of every small rung. 15 Dec: 4,081,836 B and 11.93x; today: this, and 9.96x. `--check` judges a branch against the base built from origin/master on the same runner, so the budget tightens by itself as a diet lands; this figure is the fallback for a run with no base and the record of where the campaign starts. The paired budget is 4 kB (both numbers from one host); the fallback is 8 kB because the same source reads 5,412,001 B here and 5,414,993 B on the graded runner, a 2,992 B cross-host delta.",
- "reason": "capability landing, a spend out of #1734's repayment and not an exemption: BUSTYBODY8 adds boundtys, the carried body of a trait's method reached through the type, with the method's own type arguments (Extend::extend<I>). Measured +9,104 B of .text (0 .rodata) against a base built from cc22c99 at matched path length. #1734 landed at 70adcad25 and repaid -95,992 B on the graded runner, so the trunk stays 86,888 B below where it stood this morning; this draw is spent there. The closure campaign inherits the repayment obligation for its own landing.)",
- "recorded_by": "scripts/image_budget.py --record --as-writer",
- "rodata": 901748,
- "target_image": 4912001,
- "text": 4508581,
- "waivers": [
-  {
-   "bytes": 11360,
-   "reason": "capability landing naming its draw: BUSTYBODY10 adds a `for` loop over a type parameter. Measured +15,264 B (+14,688 .text, +576 .rodata) against a base built from origin/master da5d66b2b at matched path length: the option records (Some/None/tag/payload), the `inert` move cut, the `assoc:` projection token, the bound `next` lowering (its receiver borrowed, not copied, and its `Option<Self::Item>` return settled), and the drop of an associated-type local. The same patch pushes `proc_macro2` past the for-loop wall: `{imp}::TokenStream::extend` now stops at the next shape (`discriminant`), and `fallback::TokenStream::extend` at its own. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
-   "ref": "carry-for-loop",
-   "repay": "none claimed; the next landing on this ladder absorbs the draw"
-  },
-  {
-   "bytes": 2048,
-   "reason": "the qualified-path comparison rule: measured 6,048 B of .text growth against the 4,096 B a landing gets, so this tops the allowance to 6,144 and leaves 96 B for the drift a re-merge of master moves (the same rule paired 6,032 B before the merge and 6,048 B after it, one host). Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
-   "ref": "typeck/qualified-path-reference-subject",
-   "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
-  },
-  {
-   "bytes": 6144,
-   "reason": "the comparison traits' provided members: 9,728 B of .text growth against the 4,096 B a landing gets, measured against the base this lands on (eb272f44). The same patch paired 11,824 B against 6ef13977 before #1661 moved the base's image by ~6 kB, so a waiver must be measured against the base it lands on and not the one it was first measured against. The spend is one mechanism -- the four operators answered from partial_cmp, Ord's min/max/clamp from cmp, and the trait-qualified route -- with #1661's builtin eq/ne route kept for the scalar shapes it owns.",
-   "ref": "bust-partial-ord-defaults",
-   "repay": "the ItemData side-table cut"
-  },
-  {
-   "bytes": 512,
-   "reason": "the scalar `Display` rows and the `then_some` arm: measured 4,288 B against the 4,096 B a landing gets, paired against the base built from origin/master 426eebc6c on one host. The spend is two mechanisms that cannot be split without refusing a shape the other fixes: the demand-spliced `Display` rows, +896 B of .rodata parsed only by a crate that names `Display`, and the `then_some` arm, its lowering and the niche'd `Option<&T>` answer, +3,392 B of .text. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
-   "ref": "b971-then-some-scalar-display",
-   "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
-  },
-  {
-   "bytes": 1920,
-   "reason": "the associated-function-as-value rows: measured 5,904 B of paired image growth (4,880 .text, 1,024 .rodata) against the base built from origin/master a07d1d2 on one host, against the 4,096 B a landing gets. One mechanism with three faces, none removable without refusing a shape clap_builder writes: the value path that resolves a builtin or prelude text type's associated function (and the floor function each one is), the two `into_boxed_*` handovers under an unsized box, and `Type::method(receiver)` read as the method it names. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
-   "ref": "resolve/assoc-fn-values",
-   "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
-  },
-  {
-   "bytes": 9104,
-   "reason": "capability landing, a spend out of #1734's repayment and not an exemption: BUSTYBODY8 adds `boundtys`, the carried body of a trait's method reached through the type with the method's own type arguments (`Extend::extend<I>`), which `bound` cannot carry because its fields are already the receiver borrow and the arguments. Measured +9,104 B of .text and 0 of .rodata against a base built from cc22c99 at matched path length. #1734 landed at 70adcad25 and repaid -95,992 B on the graded runner, so the trunk stays 86,888 B below where it stood that morning and this draw is spent there, not against the allowance. The closure campaign inherits the repayment obligation for its own landing.",
-   "ref": "trait-method-bound",
-   "repay": "the closure campaign's first landing carries a net image cost of zero"
-  },
-  {
-   "ref": "capy/typeck-mir-a-btreemap",
-   "bytes": 512,
-   "reason": "capability landing: BTreeMap Debug/fmt. Measured +3,952 B paired against a base at ca6c5ea49 on poopmachine after trimming; the CI runner's paired reading of the prior head (untrimmed, +128 B .rodata and +4,096 B .text of the pair) was 128 B over the 4,096 B allowance. This 512 B is a cross-host drift allowance for the same landing, capped at the named branch."
-  },
-  {
-   "bytes": 5120,
-   "reason": "capability landing naming its draw: `disc` adds the match's tag read (`Rvalue::Discriminant`) as one carried-body record, its reader, and the instantiation's statement. Measured +8,944 B (+8,896 .text, +48 .rodata) against the base built on the lane from origin/master 91067ea03 at matched path length. The same patch moves `quote` past the discriminant wall onto the next withheld body. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
-   "ref": "carry-discriminant-pr",
-   "repay": "none claimed; the next landing on this ladder absorbs the draw"
-  },
-  {
-   "bytes": 9216,
-   "reason": "the collect-into-FromIterator carrying shape: measured +12,304 B (+11,728 .text, +576 .rodata) by the memory lane on the merged tree against its base, and +11,088 B in the local paired reading against origin/master 215da4daf (10,640 .text, 448 .rodata), against the 4,096 B a landing gets. The spend is one mechanism with three sides a carried `.collect()` needs at once: the FromIterator target selection and lowered `from_iter` call in typeck, and the three additive records (`assoccall`, `vecnew`, `push`) the carried body is written in and instantiated from (BUSTYBODY13; a BUSTYBODY12 file still reads). Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
-   "ref": "carry/collect-from-iterator",
-   "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
-  },
-  {
-   "bytes": 28896,
-   "reason": "capability landing naming its draw: BUSTYBODY14 carries `quote`'s `extend` instantiation (capturing closure environments, `len`/`index`/`aggregate`/`borrowp`/`readp`/`pushpath`, private fn and generic private-method records, the `Vec` `IntoIter`/`PopFront` normalisation, and `Rc::make_mut` in the shipped surface). The memory lane measured +32,992 B against its base (+31,344 .text, +1,648 .rodata) against the 4,096 B allowance, and the same run cleared 10x at `portable:2k` (own 10.21x, tree 10.21x) on every rep. The Captain approved this draw out of #1734's repayment; the closure campaign's next landing repays it.",
-   "ref": "carry/extend-instantiation-and-captures",
-   "repay": "the closure campaign's next landing repays the 28,896 B draw"
-  },
-  {
-   "ref": "typeck/btree-entry-api",
-   "bytes": 4096,
-   "reason": "the BTreeMap entry API: measured +8,000 B paired against the base built from master 3a59002d3 on one host (+7,296 .text, +704 .rodata; +8,096 against 215da4daf before the merge), against the 4,096 B a landing gets. One mechanism with four faces serde_json's Map::entry needs: `entry` with lazy `or_insert_with`, `OccupiedEntry::get/get_mut/into_mut` with a consuming key release, the probe and slot emitters, and a runtime abort for a slot whose key the table lost. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
-   "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
-  }
- ]
+  "allowance_bytes": 4096,
+  "basis": "release bustc, `size -A` .text + .rodata: the image a compile enters",
+  "fallback_bytes": 8192,
+  "file": 6282178,
+  "head": "51d58891bae2a588abdcc9a5cc6c330443bc69da",
+  "image": 5410329,
+  "measured": "2026-12-21T02:07Z",
+  "note": "portable:2k reads 60% of its peak as this image and a compile enters ~96% of it, so the budget is the floor of every small rung. 15 Dec: 4,081,836 B and 11.93x; today: this, and 9.96x. `--check` judges a branch against the base built from origin/master on the same runner, so the budget tightens by itself as a diet lands; this figure is the fallback for a run with no base and the record of where the campaign starts. The paired budget is 4 kB (both numbers from one host); the fallback is 8 kB because the same source reads 5,412,001 B here and 5,414,993 B on the graded runner, a 2,992 B cross-host delta.",
+  "reason": "capability landing, a spend out of #1734's repayment and not an exemption: BUSTYBODY8 adds boundtys, the carried body of a trait's method reached through the type, with the method's own type arguments (Extend::extend<I>). Measured +9,104 B of .text (0 .rodata) against a base built from cc22c99 at matched path length. #1734 landed at 70adcad25 and repaid -95,992 B on the graded runner, so the trunk stays 86,888 B below where it stood this morning; this draw is spent there. The closure campaign inherits the repayment obligation for its own landing.)",
+  "recorded_by": "scripts/image_budget.py --record --as-writer",
+  "rodata": 901748,
+  "target_image": 4912001,
+  "text": 4508581,
+  "waivers": [
+    {
+      "bytes": 11360,
+      "reason": "capability landing naming its draw: BUSTYBODY10 adds a `for` loop over a type parameter. Measured +15,264 B (+14,688 .text, +576 .rodata) against a base built from origin/master da5d66b2b at matched path length: the option records (Some/None/tag/payload), the `inert` move cut, the `assoc:` projection token, the bound `next` lowering (its receiver borrowed, not copied, and its `Option<Self::Item>` return settled), and the drop of an associated-type local. The same patch pushes `proc_macro2` past the for-loop wall: `{imp}::TokenStream::extend` now stops at the next shape (`discriminant`), and `fallback::TokenStream::extend` at its own. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "carry-for-loop",
+      "repay": "none claimed; the next landing on this ladder absorbs the draw"
+    },
+    {
+      "bytes": 2048,
+      "reason": "the qualified-path comparison rule: measured 6,048 B of .text growth against the 4,096 B a landing gets, so this tops the allowance to 6,144 and leaves 96 B for the drift a re-merge of master moves (the same rule paired 6,032 B before the merge and 6,048 B after it, one host). Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "typeck/qualified-path-reference-subject",
+      "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
+    },
+    {
+      "bytes": 6144,
+      "reason": "the comparison traits' provided members: 9,728 B of .text growth against the 4,096 B a landing gets, measured against the base this lands on (eb272f44). The same patch paired 11,824 B against 6ef13977 before #1661 moved the base's image by ~6 kB, so a waiver must be measured against the base it lands on and not the one it was first measured against. The spend is one mechanism -- the four operators answered from partial_cmp, Ord's min/max/clamp from cmp, and the trait-qualified route -- with #1661's builtin eq/ne route kept for the scalar shapes it owns.",
+      "ref": "bust-partial-ord-defaults",
+      "repay": "the ItemData side-table cut"
+    },
+    {
+      "bytes": 512,
+      "reason": "the scalar `Display` rows and the `then_some` arm: measured 4,288 B against the 4,096 B a landing gets, paired against the base built from origin/master 426eebc6c on one host. The spend is two mechanisms that cannot be split without refusing a shape the other fixes: the demand-spliced `Display` rows, +896 B of .rodata parsed only by a crate that names `Display`, and the `then_some` arm, its lowering and the niche'd `Option<&T>` answer, +3,392 B of .text. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "b971-then-some-scalar-display",
+      "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
+    },
+    {
+      "bytes": 1920,
+      "reason": "the associated-function-as-value rows: measured 5,904 B of paired image growth (4,880 .text, 1,024 .rodata) against the base built from origin/master a07d1d2 on one host, against the 4,096 B a landing gets. One mechanism with three faces, none removable without refusing a shape clap_builder writes: the value path that resolves a builtin or prelude text type's associated function (and the floor function each one is), the two `into_boxed_*` handovers under an unsized box, and `Type::method(receiver)` read as the method it names. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "resolve/assoc-fn-values",
+      "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
+    },
+    {
+      "bytes": 9104,
+      "reason": "capability landing, a spend out of #1734's repayment and not an exemption: BUSTYBODY8 adds `boundtys`, the carried body of a trait's method reached through the type with the method's own type arguments (`Extend::extend<I>`), which `bound` cannot carry because its fields are already the receiver borrow and the arguments. Measured +9,104 B of .text and 0 of .rodata against a base built from cc22c99 at matched path length. #1734 landed at 70adcad25 and repaid -95,992 B on the graded runner, so the trunk stays 86,888 B below where it stood that morning and this draw is spent there, not against the allowance. The closure campaign inherits the repayment obligation for its own landing.",
+      "ref": "trait-method-bound",
+      "repay": "the closure campaign's first landing carries a net image cost of zero"
+    },
+    {
+      "bytes": 512,
+      "reason": "capability landing: BTreeMap Debug/fmt. Measured +3,952 B paired against a base at ca6c5ea49 on poopmachine after trimming; the CI runner's paired reading of the prior head (untrimmed, +128 B .rodata and +4,096 B .text of the pair) was 128 B over the 4,096 B allowance. This 512 B is a cross-host drift allowance for the same landing, capped at the named branch.",
+      "ref": "capy/typeck-mir-a-btreemap"
+    },
+    {
+      "bytes": 5120,
+      "reason": "capability landing naming its draw: `disc` adds the match's tag read (`Rvalue::Discriminant`) as one carried-body record, its reader, and the instantiation's statement. Measured +8,944 B (+8,896 .text, +48 .rodata) against the base built on the lane from origin/master 91067ea03 at matched path length. The same patch moves `quote` past the discriminant wall onto the next withheld body. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "carry-discriminant-pr",
+      "repay": "none claimed; the next landing on this ladder absorbs the draw"
+    },
+    {
+      "bytes": 9216,
+      "reason": "the collect-into-FromIterator carrying shape: measured +12,304 B (+11,728 .text, +576 .rodata) by the memory lane on the merged tree against its base, and +11,088 B in the local paired reading against origin/master 215da4daf (10,640 .text, 448 .rodata), against the 4,096 B a landing gets. The spend is one mechanism with three sides a carried `.collect()` needs at once: the FromIterator target selection and lowered `from_iter` call in typeck, and the three additive records (`assoccall`, `vecnew`, `push`) the carried body is written in and instantiated from (BUSTYBODY13; a BUSTYBODY12 file still reads). Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "carry/collect-from-iterator",
+      "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
+    },
+    {
+      "bytes": 28896,
+      "reason": "capability landing naming its draw: BUSTYBODY14 carries `quote`'s `extend` instantiation (capturing closure environments, `len`/`index`/`aggregate`/`borrowp`/`readp`/`pushpath`, private fn and generic private-method records, the `Vec` `IntoIter`/`PopFront` normalisation, and `Rc::make_mut` in the shipped surface). The memory lane measured +32,992 B against its base (+31,344 .text, +1,648 .rodata) against the 4,096 B allowance, and the same run cleared 10x at `portable:2k` (own 10.21x, tree 10.21x) on every rep. The Captain approved this draw out of #1734's repayment; the closure campaign's next landing repays it.",
+      "ref": "carry/extend-instantiation-and-captures",
+      "repay": "the closure campaign's next landing repays the 28,896 B draw"
+    },
+    {
+      "bytes": 4096,
+      "reason": "the BTreeMap entry API: measured +8,000 B paired against the base built from master 3a59002d3 on one host (+7,296 .text, +704 .rodata; +8,096 against 215da4daf before the merge), against the 4,096 B a landing gets. One mechanism with four faces serde_json's Map::entry needs: `entry` with lazy `or_insert_with`, `OccupiedEntry::get/get_mut/into_mut` with a consuming key release, the probe and slot emitters, and a runtime abort for a slot whose key the table lost. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "typeck/btree-entry-api",
+      "repay": "the ItemData side-table cut, ~500 kB on 20k and ~90 kB on 2k"
+    },
+    {
+      "bytes": 6144,
+      "reason": "capability landing naming its draw: the clap_builder ladder carried on this branch (Cow<str> metadata spelling, macro match-arm hygiene, trait-impl associated-type spelling, and the earlier member of the same ladder) measured +9,808 B against its base (+8,656 .text, +1,152 .rodata), 5,712 B over the 4,096 B landing allowance. The memory lane's 10x bar still held on every priced rung. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "typeck/vec-last-mut",
+      "repay": "the next landing on the clap_builder ladder absorbs the draw"
+    }
+  ]
 }

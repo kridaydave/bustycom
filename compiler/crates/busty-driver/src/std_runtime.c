@@ -1526,6 +1526,8 @@ static int busty_scalar_cmp(const unsigned char *a, const unsigned char *b, size
  * walks its two buffers with it, and `Vec::dedup` asks it about two neighbours.
  * A second copy of this comparison in the generated code is how the two would
  * come to disagree. */
+int busty_vec_eq(const char *a, size_t a_len, const char *b, size_t b_len, size_t stride, size_t kind);
+
 int busty_elem_eq(const char *ea, const char *eb, size_t stride, size_t kind) {
     if (kind == 1) {
         const char *da;
@@ -1556,6 +1558,18 @@ int busty_elem_eq(const char *ea, const char *eb, size_t stride, size_t kind) {
         memcpy(&va, ea, sizeof va);
         memcpy(&vb, eb, sizeof vb);
         if (!(va == vb)) {
+            return 0;
+        }
+    } else if (kind == 4) {
+        const char *ad;
+        const char *bd;
+        size_t al;
+        size_t bl;
+        memcpy(&ad, ea, sizeof ad);
+        memcpy(&bd, eb, sizeof bd);
+        memcpy(&al, ea + 8, sizeof al);
+        memcpy(&bl, eb + 8, sizeof bl);
+        if (!busty_vec_eq(ad, al, bd, bl, 24, 1)) {
             return 0;
         }
     } else if (memcmp(ea, eb, stride) != 0) {
