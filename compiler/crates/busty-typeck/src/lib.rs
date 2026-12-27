@@ -8378,6 +8378,20 @@ impl<'a> Checker<'a> {
             (Ty::Option { elem: a }, Ty::Option { elem: b }) => {
                 self.unify_elem(a, b).map(|elem| Ty::Option { elem })
             }
+            (Ty::Option { elem: a }, Ty::OptRef { elem: b, mutable, raw }) => {
+                let payload = Ty::optref_payload(b, mutable, raw);
+                match ElemTy::of(self.store, payload) {
+                    Some(payload_elem) => self.unify_elem(a, payload_elem).map(|elem| Ty::Option { elem }),
+                    None => None,
+                }
+            }
+            (Ty::OptRef { elem: b, mutable, raw }, Ty::Option { elem: a }) => {
+                let payload = Ty::optref_payload(b, mutable, raw);
+                match ElemTy::of(self.store, payload) {
+                    Some(payload_elem) => self.unify_elem(a, payload_elem).map(|elem| Ty::Option { elem }),
+                    None => None,
+                }
+            }
             (Ty::Vec { elem: a }, Ty::Vec { elem: b }) => self.unify_elem(a, b).map(|elem| Ty::Vec { elem }),
             (Ty::RawPtr { elem: a, mutable: m }, Ty::RawPtr { elem: b, mutable: n }) if m == n => {
                 self.unify_elem(a, b).map(|elem| Ty::RawPtr { elem, mutable: m })

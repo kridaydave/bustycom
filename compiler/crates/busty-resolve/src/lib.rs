@@ -1587,7 +1587,7 @@ fn open_container(ty: Ty) -> Option<u8> {
 fn container_kind(ty: Ty) -> Option<u8> {
     match ty {
         Ty::Vec { .. } => Some(1),
-        Ty::Option { .. } => Some(2),
+        Ty::Option { .. } | Ty::OptRef { .. } => Some(2),
         _ => None,
     }
 }
@@ -6284,8 +6284,15 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// [`Resolution::impl_method_in`] at the trait's own arguments: a trait
     /// object of a generic trait carries its impl only at the arguments it was
     /// written with.
+    pub fn impl_method_in_exact(&self, store: &Store, ty: Ty, trait_def: DefId, name: &str) -> Option<(DefId, Vec<Ty>)> {
+        self.impl_method_in_at_subject(store, ty, trait_def, None, name)
+    }
+
     pub fn impl_method_in_at(&self, store: &Store, ty: Ty, trait_def: DefId, want: Option<&[Ty]>, name: &str) -> Option<(DefId, Vec<Ty>)> {
-        let subject = ty_matched(self, ty);
+        self.impl_method_in_at_subject(store, ty_matched(self, ty), trait_def, want, name)
+    }
+
+    fn impl_method_in_at_subject(&self, store: &Store, subject: Ty, trait_def: DefId, want: Option<&[Ty]>, name: &str) -> Option<(DefId, Vec<Ty>)> {
         for header in self.impls_of(trait_def) {
             let Some(mut binds) = self.header_binds_in(store, header, subject) else {
                 continue;
@@ -6303,7 +6310,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             let inst: Vec<Ty> = binds.iter_mut().map(|bind| bind.take().unwrap_or(Ty::Unit)).collect();
             return Some((method.def, inst));
         }
-        self.impl_method_row(ty, trait_def, name)
+        self.impl_method_row(subject, trait_def, name)
     }
 
     /// The method row a dependency's image carries for one concrete self type: the
@@ -9715,6 +9722,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     | Ty::Vec { elem: ElemTy::Param(_) }
                     | Ty::Box(_)
                     | Ty::Param(_)
+                    | Ty::ParamRef { .. }
                     | Ty::Option { elem: ElemTy::Param(_) }),
                 ) => {
                     let mapped = self.subst_ty(store, row, args)?;

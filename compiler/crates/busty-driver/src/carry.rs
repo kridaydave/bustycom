@@ -1411,7 +1411,7 @@ fn instantiate_body(
                     ));
                     continue;
                 }
-                let (callee, inst) = match res.impl_method_in(store, self_ty, *trait_def, method) {
+                let (callee, inst) = match res.impl_method_in_exact(store, self_ty, *trait_def, method) {
                     Some(found) => found,
                     None => return Err(absent_call_reason(res, store, self_ty, *trait_def, method)),
                 };
@@ -1533,7 +1533,7 @@ fn instantiate_body(
                 let Some(self_ty) = subst_with_closures(res, store, *self_ty, args_types, closure_map) else {
                     return Err(format!("a call's dispatch type `{}` does not settle at this instantiation", self_ty.name()));
                 };
-                let (callee, inst) = match res.impl_method_in(store, self_ty, *trait_def, method) {
+                let (callee, inst) = match res.impl_method_in_exact(store, self_ty, *trait_def, method) {
                     Some(found) => found,
                     None => return Err(absent_call_reason(res, store, self_ty, *trait_def, method)),
                 };
