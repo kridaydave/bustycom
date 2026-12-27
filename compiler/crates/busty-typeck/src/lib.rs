@@ -55928,6 +55928,14 @@ self.function_item_of(segments)
             }
             ExprKind::Index { base, index } => {
                 if matches!(index.kind, ExprKind::Range { .. }) {
+                    if !self.match_scrutinee {
+                        refusal(
+                            self.diags,
+                            span,
+                            "a slice that is not borrowed (a range index read as a value): borrow the range, because a bare slice has no size",
+                        );
+                        return Err(());
+                    }
                     let Some((start, end, inclusive)) = self.range_index_ends(index, span)? else {
                         return Err(());
                     };
