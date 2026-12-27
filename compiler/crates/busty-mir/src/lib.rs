@@ -6081,6 +6081,7 @@ impl Builder<'_> {
             TExprKind::OptionMap { option, f } => self.lower_option_map(expr, option, f),
             TExprKind::OptionOr { this, other } => self.lower_option_or(expr, this, other),
             TExprKind::BoolThenSome { cond, value } => self.lower_bool_then_some(expr, cond, value),
+            TExprKind::BoolThen { cond, f } => self.lower_bool_then(expr, cond, f),
             TExprKind::OptionAndThen { option, f } => self.lower_option_and_then(expr, option, f),
             TExprKind::OptionOkOr { option, err } => self.lower_option_ok_or(expr, option, err),
             TExprKind::OptionOkOrElse { option, closure } => self.lower_option_ok_or_else(expr, option, closure),
@@ -7987,6 +7988,30 @@ impl Builder<'_> {
     /// is registered for the statement's own drop: the `None` arm answers without
     /// it, so that arm's drop is what frees a payload nothing owns, and the `Some`
     /// arm clears the flag once the value is in the answer.
+    fn lower_bool_then(&mut self, expr: &TExpr, cond: &TExpr, f: &TExpr) -> Result<Operand, ()> {
+        let cond_val = self.lower_expr(cond)?;
+        let callee = self.lower_expr(f)?;
+        let callee_kind = self.callable_callee(callee, f.ty)?;
+        let (elem, payload_ty) = match expr.ty {
+            Ty::Option { elem } => (elem, elem.ty(self.store)),
+            Ty::OptRef { elem, mutable, raw } => (elem, Ty::optref_payload(elem, mutable, raw)),
+            _ => return Err(()),
+        };
+        let (some_bb, none_bb, join) = (self.new_block(), self.new_block(), self.new_block());
+        let dest = self.temp(expr.ty);
+        self.terminate(Terminator::Switch { cond: cond_val, then_bb: some_bb, else_bb: none_bb });
+        self.switch_to(some_bb);
+        let value = self.temp(payload_ty);
+        self.assign(value, Rvalue::Call { callee: callee_kind, args: Vec::new() });
+        self.assign(dest, Rvalue::OptionSome(Operand::Copy(value)));
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(none_bb);
+        self.assign(dest, Rvalue::OptionNone { elem });
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        Ok(Operand::Copy(dest))
+    }
+
     fn lower_bool_then_some(&mut self, expr: &TExpr, cond: &TExpr, value: &TExpr) -> Result<Operand, ()> {
         let cond_val = self.lower_expr(cond)?;
         let value_val = self.lower_expr(value)?;
