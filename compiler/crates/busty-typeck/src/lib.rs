@@ -52786,6 +52786,14 @@ self.is_place(base)
                 );
                 return Err(());
             }
+            if callee.len() == 2 && callee[0] == "Box" && callee[1] == "default" && args.is_empty() {
+                if type_args.len() == 1 && matches!(type_args[0], TySrc::Str) {
+                    let empty = TExpr { ty: Ty::Str, span, kind: TExprKind::Str(String::new()) };
+                    let boxed = TExpr { ty: Ty::BoxStr, span, kind: TExprKind::BoxStrFrom(Box::new(empty)) };
+                    let ty = self.expect(span, Ty::BoxStr, expected)?;
+                    return Ok(TExpr { ty, ..boxed });
+                }
+            }
             // An unsized type argument is rustc's `E0277`: every item here carries
             // rustc's implicit `T: Sized`, with a reference's pointee the exception
             // rustc itself makes. `size_of::<[u8]>()`, `size_of::<dyn Trait>()` and
