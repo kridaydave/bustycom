@@ -76,6 +76,16 @@ impl Buffer {
         }
         string
     }
+    pub fn as_text<I: Integer>(&mut self, i: I) -> usize {
+        let buf_ptr = self.bytes.as_mut_ptr().cast::<I::Buffer>();
+        let n = i.write(unsafe { &mut *buf_ptr });
+        let base = self.bytes.as_ptr().cast::<u8>();
+        let end = self.bytes.as_mut_ptr().cast::<u8>();
+        let _dist = unsafe { end.offset_from(base) };
+        let bytes = unsafe { core::slice::from_raw_parts(base, n) };
+        let text = unsafe { core::str::from_utf8_unchecked(bytes) };
+        text.len()
+    }
 }
 ";
 
@@ -85,7 +95,9 @@ use dep::Integer;
 
 fn main() {
     let mut b = dep::Buffer::new();
-    println!(\"{}\", b.format(7u64));
+    let n = b.format(7u64);
+    let t = b.as_text(7u64);
+    println!(\"{} {}\", n, t);
 }
 ";
 

@@ -645,6 +645,21 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             };
             Ok(Some(busty_meta::BodyOp::Const { to: ctx.at(to.0)?, value: *value, ty: spelled }))
         }
+        Rvalue::MakeStr(place) => {
+            let (from, deref, field) = place_shape(place)?;
+            Ok(Some(busty_meta::BodyOp::MakeStr { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
+        }
+        Rvalue::Call { callee: busty_mir::Callee::Intrinsic(intrinsic), args } => {
+            let mut carried = Vec::with_capacity(args.len());
+            for arg in args {
+                carried.push(carried_operand(arg, ctx)?);
+            }
+            Ok(Some(busty_meta::BodyOp::IntrinsicCall {
+                to: ctx.at(to.0)?,
+                code: intrinsic.code(),
+                args: carried,
+            }))
+        }
         Rvalue::Cast { value, to: ty } => {
             let Some(spelled) = ctx.spell(*ty) else {
                 return Err(format!("a cast to a type this image cannot spell (`{}`)", ty.name()));
@@ -873,7 +888,9 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
         // place of an explicit `panic!`). A frame printing nothing is a divergence
         // this format would rather refuse than print.
         Rvalue::Binary(op, left, right) => {
-            if matches!(op, BinOp::Div | BinOp::Rem) {
+            if matches!(op, BinOp::Div | BinOp::Rem)
+                && !matches!(right, Operand::Int(value, _) if *value != 0)
+            {
                 return Err("a division or remainder, whose zero divisor this build cannot report across a crate boundary"
                     .to_owned());
             }
@@ -1422,6 +1439,22 @@ fn instantiate_body(
                     _ => return Err(format!("an associated constant `{name}` whose value this build does not carry")),
                 };
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(operand)));
+            }
+            busty_resolve::ImportedOp::MakeStr { to, from, deref, field } => {
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::MakeStr(carried_place(*from, *deref, *field))));
+            }
+            busty_resolve::ImportedOp::IntrinsicCall { to, intrinsic, args } => {
+                let mut carried = Vec::with_capacity(args.len());
+                for arg in args {
+                    carried.push(match arg {
+                        busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                        busty_resolve::ImportedOperand::Int { value, ty } => Operand::Int(*value, *ty),
+                    });
+                }
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::Call { callee: busty_mir::Callee::Intrinsic(*intrinsic), args: carried },
+                ));
             }
             busty_resolve::ImportedOp::Cast { to, value, ty } => {
                 let operand = match value {
@@ -2144,6 +2177,8 @@ fn held_after(imported: &ImportedBody, at: usize, entering: &[bool]) -> Vec<bool
             | busty_resolve::ImportedOp::Const { to, .. }
             | busty_resolve::ImportedOp::AssocConst { to, .. }
             | busty_resolve::ImportedOp::Cast { to, .. }
+            | busty_resolve::ImportedOp::IntrinsicCall { to, .. }
+            | busty_resolve::ImportedOp::MakeStr { to, .. }
             | busty_resolve::ImportedOp::Unit { to }
             | busty_resolve::ImportedOp::Binary { to, .. }
             | busty_resolve::ImportedOp::Closure { to, .. }

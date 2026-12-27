@@ -3029,6 +3029,11 @@ pub enum BodyOp {
     /// `to = value as <ty>`: a conversion the body wrote (`*mut u8 as *mut
     /// I::Buffer`), carried as the conversion itself.
     Cast { to: u32, value: MetaOperand, ty: MetaTy },
+    /// `to = <intrinsic>(<args…>)`: a call to one of the compiler's intrinsics
+    /// (`slice::from_raw_parts`), carried by its stable numeric code.
+    IntrinsicCall { to: u32, code: u8, args: Vec<MetaOperand> },
+    /// `to = <from> as &str`: a slice's two words renamed to text.
+    MakeStr { to: u32, from: u32, deref: bool, field: Option<u32> },
     /// `to = Vec::new()` at the element type the vector holds: the empty buffer a
     /// body that builds a collection starts from.
     VecNew { to: u32, elem: MetaTy },
@@ -3537,6 +3542,30 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&ty.encode());
                     out.push('\n');
                 }
+                BodyOp::IntrinsicCall { to, code, args } => {
+                    out.push_str("intrinsic\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&code.to_string());
+                    out.push('\t');
+                    let listed: Vec<String> = args.iter().map(MetaOperand::encode).collect();
+                    out.push_str(&listed.join(","));
+                    out.push('\n');
+                }
+                BodyOp::MakeStr { to, from, deref, field } => {
+                    out.push_str("makestr\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&from.to_string());
+                    out.push('\t');
+                    out.push_str(if *deref { "d" } else { "-" });
+                    out.push('\t');
+                    match field {
+                        Some(at) => out.push_str(&at.to_string()),
+                        None => out.push('-'),
+                    }
+                    out.push('\n');
+                }
                 BodyOp::VecNew { to, elem } => {
                     out.push_str("vecnew\t");
                     out.push_str(&to.to_string());
@@ -3734,6 +3763,8 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::TraitAssocCall { .. }
                 | BodyOp::AssocConst { .. }
                 | BodyOp::Cast { .. }
+                | BodyOp::IntrinsicCall { .. }
+                | BodyOp::MakeStr { .. }
                 | BodyOp::VecNew { .. }
                 | BodyOp::Push { .. }
                 | BodyOp::OptionSome { .. }
@@ -3795,6 +3826,8 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::TraitAssocCall { .. }
         | BodyOp::AssocConst { .. }
         | BodyOp::Cast { .. }
+        | BodyOp::IntrinsicCall { .. }
+        | BodyOp::MakeStr { .. }
         | BodyOp::VecNew { .. }
         | BodyOp::Push { .. }
         | BodyOp::OptionSome { .. }
@@ -3861,6 +3894,8 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::TraitAssocCall { .. }
                 | BodyOp::AssocConst { .. }
                 | BodyOp::Cast { .. }
+                | BodyOp::IntrinsicCall { .. }
+                | BodyOp::MakeStr { .. }
                 | BodyOp::VecNew { .. }
                 | BodyOp::Push { .. }
                 | BodyOp::OptionSome { .. }
@@ -4391,6 +4426,46 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::Cast { to, value, ty });
+            }
+            Some("intrinsic") => {
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let code = parts
+                    .next()
+                    .and_then(|text| text.parse::<u8>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let mut args = Vec::new();
+                for text in parts.next().unwrap_or("").split(',') {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    args.push(MetaOperand::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
+                }
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::IntrinsicCall { to, code, args });
+            }
+            Some("makestr") => {
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let from = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let deref = match parts.next().unwrap_or("-") {
+                    "d" => true,
+                    "-" => false,
+                    _ => return Err(MetaError::Record(format!("line {line_no}: {line}"))),
+                };
+                let field = match parts.next().unwrap_or("-") {
+                    "-" => None,
+                    text => Some(text.parse::<u32>().map_err(|_| MetaError::Record(format!("line {line_no}: {line}")))?),
+                };
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::MakeStr { to, from, deref, field });
             }
             Some("vecnew") => {
                 let to = parts
