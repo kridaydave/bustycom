@@ -53119,7 +53119,23 @@ self.function_item_of(segments)
                 // x as char` is the `i32` `x` fell back to, which is E0604.
                 let unsuffixed_int = matches!(&value.kind, ExprKind::Int { suffix: None, .. });
                 let value = self.check_expr(value, None)?;
-                let Some(to) = self.ty_of(to_src, span) else { return Err(()) };
+                let Some(mut to) = self.ty_of(to_src, span) else { return Err(()) };
+                if matches!(
+                    self.representative(to),
+                    Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_) | Ty::Param(_)
+                ) {
+                    if let Some(want) = expected.map(|ty| self.representative(ty)) {
+                        if self.unify(to, want).is_some() {
+                            let settled = self.representative(to);
+                            if !matches!(
+                                settled,
+                                Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_) | Ty::Param(_)
+                            ) {
+                                to = settled;
+                            }
+                        }
+                    }
+                }
                 // A literal cast has no other evidence for its own type, so it
                 // settles on rustc's fallback before the conversion is judged —
                 // except at a `char` target, which only a `u8` reaches: `65 as
