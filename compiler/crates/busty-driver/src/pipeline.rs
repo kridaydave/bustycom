@@ -5194,6 +5194,7 @@ fn metadata_image(
                 }?;
                 Some(format!("dyn {path}{suffix}{}", row.markers().suffix()))
             }
+            Ty::Unit => Some("()".to_owned()),
             Ty::StrPointee => Some("str".to_owned()),
             Ty::String => Some("String".to_owned()),
             Ty::Bool => Some("bool".to_owned()),
@@ -6381,7 +6382,13 @@ fn spell_signature_ty(
             let bound = res.assoc_bindings(store, row.self_ty, Some(row.trait_def), &name);
             match bound.as_slice() {
                 [one] => spell_signature_ty(res, store, *one, adt_name, depth + 1),
-                _ => None,
+                _ => {
+                    // An unbound projection — `D::Error` for a method's own `D:
+                    // Deserializer<'de>` — crosses as the projection itself.
+                    let trait_path = res.publishable_path(store, row.trait_def)?;
+                    let self_ty = spell_signature_ty(res, store, row.self_ty, adt_name, depth + 1)?;
+                    Some(busty_meta::MetaTy::Assoc { self_ty: Box::new(self_ty), trait_path, name })
+                }
             }
         }
         ty => match result_operands(res, store, ty) {
