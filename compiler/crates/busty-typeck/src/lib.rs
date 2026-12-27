@@ -18610,6 +18610,29 @@ self.is_place(base)
                         None => return Err(()),
                     }
                 };
+                // A primitive's associated byte-order conversion reached through an
+                // alias (`type Chunk = u64; Chunk::from_le_bytes(b)`) takes the same
+                // expected-argument path the bare width does.
+                if let Ty::Int(int) = self.representative(denoted) {
+                    if let Some(op) = IntMethod::associated(item) {
+                        if args.len() != 1 {
+                            self.diags.error(
+                                Code::WRONG_ARG_COUNT,
+                                callee_span,
+                                format!("this function takes 1 argument but {} were supplied", args.len()),
+                            );
+                            return Err(());
+                        }
+                        let arg_ty = op.arg_ty(int, 0);
+                        let arg = self.check_expr(&args[0], Some(arg_ty))?;
+                        let bytes = self.coerce(callee_span, arg_ty, arg)?;
+                        return Ok(TExpr {
+                            ty: Ty::Int(int),
+                            span,
+                            kind: TExprKind::IntMethod { op, value: Box::new(bytes), arg: None, arg2: None },
+                        });
+                    }
+                }
                 // The built-in types modelled as shapes have no declaration to
                 // resolve an associated item on; their constructor tables take the
                 // name the table carries, so the alias's target is spelled back as
@@ -36104,6 +36127,9 @@ self.is_place(base)
     /// reference type an `Ok` carries.
     fn slice_array_target(&self, ty: Ty) -> Option<(ElemTy, u64, bool, Ty)> {
         let ty = self.representative(ty);
+        if let Ty::Array { elem, len } = ty {
+            return Some((elem, len, false, ty));
+        }
         let candidate = match ty {
             Ty::RefTo { .. } => ty,
             _ => match self.decompose(ty) {
@@ -36113,12 +36139,25 @@ self.is_place(base)
                 _ => return None,
             },
         };
+        if let Ty::Array { elem, len } = candidate {
+            return Some((elem, len, false, candidate));
+        }
         if let Ty::RefTo { pointee, mutable } = candidate {
             if let Some(Ty::Array { elem, len }) = self.store.pointee_of(pointee).map(|t| self.representative(t)) {
                 return Some((elem, len, mutable, candidate));
             }
         }
         None
+    }
+
+    fn slice_array_data(&mut self, receiver_expr: TExpr, target_ty: Ty, span: Span) -> TExpr {
+        if matches!(self.representative(target_ty), Ty::Array { .. }) {
+            let ref_ty = Ty::RefTo { pointee: self.store.intern_pointee(target_ty), mutable: false };
+            let ptr = TExpr { ty: ref_ty, span, kind: TExprKind::SliceDataPtr { value: Box::new(receiver_expr) } };
+            TExpr { ty: target_ty, span, kind: TExprKind::Deref(Box::new(ptr)) }
+        } else {
+            TExpr { ty: target_ty, span, kind: TExprKind::SliceDataPtr { value: Box::new(receiver_expr) } }
+        }
     }
 
     /// `char::from_u32(v)`: `Some` of the scalar when `v` is one — at most
@@ -37604,11 +37643,7 @@ self.is_place(base)
                 Box::new(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(len as i128) }),
             ),
         };
-        let data = TExpr {
-            ty: target_ty,
-            span,
-            kind: TExprKind::SliceDataPtr { value: Box::new(receiver_expr) },
-        };
+        let data = self.slice_array_data(receiver_expr, target_ty, span);
         let ok = TExpr {
             ty: result_ty,
             span,
@@ -37685,11 +37720,7 @@ self.is_place(base)
                 Box::new(TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(len as i128) }),
             ),
         };
-        let data = TExpr {
-            ty: target_ty,
-            span,
-            kind: TExprKind::SliceDataPtr { value: Box::new(receiver_expr) },
-        };
+        let data = self.slice_array_data(receiver_expr, target_ty, span);
         let panic = TExpr {
             ty: Ty::Never,
             span,
