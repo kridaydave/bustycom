@@ -4371,6 +4371,33 @@ struct SpelledImpl {
     record: Option<usize>,
 }
 
+/// Every local ADT a signature's type names, recursing into generic arguments and
+/// the container spellings a trait method returns.
+fn collect_signature_adts(res: &busty_resolve::Resolution, store: &Store, ty: Ty, out: &mut Vec<DefId>) {
+    match ty {
+        Ty::Adt(def) => {
+            if res.adt(def).is_some() && !out.contains(&def) {
+                out.push(def);
+            }
+            if let Some((_, args)) = res.decompose(ty) {
+                for arg in args {
+                    collect_signature_adts(res, store, arg, out);
+                }
+            }
+        }
+        Ty::Ref { def, .. } | Ty::PrimRef { elem: busty_store::ElemTy::Adt(def), .. } => {
+            if res.adt(def).is_some() && !out.contains(&def) {
+                out.push(def);
+            }
+        }
+        Ty::Option { elem } | Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } => {
+            collect_signature_adts(res, store, elem.ty(store), out);
+        }
+        Ty::RawPtr { elem, .. } => collect_signature_adts(res, store, elem.ty(store), out),
+        _ => {}
+    }
+}
+
 fn metadata_image(
     inv: &Invocation,
     store: &mut Store,
@@ -4606,6 +4633,32 @@ fn metadata_image(
     // type a dependent cannot see, and a body that borrows it then carries a
     // reference to one type and a field of another. Publishing the field under the
     // type's own unnameable path keeps the two the same type on both sides.
+    // A private-module type named only by a public trait method's signature —
+    // `clap_lex`'s `OsStrExt::split` returns `Split<'s, 'n>` from a private `ext`
+    // module — still has to cross so the dependent can call the method and walk
+    // the answer. It is carried under the braced path `publishable_path` gives,
+    // exactly like a type a carried body dispatches on.
+    let mut carried_private = carried_private.to_vec();
+    for method in res.methods.iter() {
+        if method.trait_def.is_none() {
+            continue;
+        }
+        let mut named = Vec::new();
+        for ty in method.sig.params.iter().copied().chain(std::iter::once(method.sig.ret)) {
+            collect_signature_adts(res, store, ty, &mut named);
+        }
+        for def in named {
+            if shipped_def(store, preludes, def)
+                || kept.iter().any(|(seen, _)| *seen == def)
+                || carried_private.iter().any(|(seen, _)| *seen == def)
+            {
+                continue;
+            }
+            if let Some(path) = res.publishable_path(store, def).filter(|path| path.contains('{')) {
+                carried_private.push((def, path));
+            }
+        }
+    }
     let private_path = |def: DefId| carried_private.iter().find(|(seen, _)| *seen == def).map(|(_, path)| path.clone());
     let published_name = |def: DefId| private_path(def).or_else(|| adt_name(def).or_else(|| shipped_name(def)));
     // Structs first: a function's signature is encoded against this list.
@@ -4626,7 +4679,7 @@ fn metadata_image(
     // writable in a dependent — braces cannot appear in an identifier — and a
     // dependent that never instantiates such a body never reads the record.
     let mut published_private: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for (def, path) in carried_private {
+    for (def, path) in &carried_private {
         // A generic type's template and its instantiation are two defs that spell
         // one braced path. Two records under one name leave the dependent's method
         // table attached to one def and its call resolving against the other; the
