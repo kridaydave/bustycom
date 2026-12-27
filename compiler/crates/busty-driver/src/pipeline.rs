@@ -6611,6 +6611,13 @@ fn ty_to_meta(
             let inner = *store.pointees.get(row as usize)?;
             Some(MetaTy::App { path: "Box".to_owned(), args: vec![ty_to_meta(inner, adt_name, store)?] })
         }
+        // `&(&T)` is a `PrimRef` over the reference it points at; the row's
+        // pointee is the inner type, spelled as a reference to it.
+        Ty::PrimRef { elem: ElemTy::RefTo(row), mutable } => {
+            let inner = *store.pointees.get(row as usize)?;
+            let inner_meta = ty_to_meta(inner, adt_name, store)?;
+            Some(MetaTy::Ref { path: inner_meta.encode(), mutable })
+        }
         // `&T` for a declaration's parameter: a carried generic body's borrow of
         // its parameter (`&self` on `impl<T> Trait for Option<T>`) is a local of
         // this shape, so the reference has to cross like any other type. The path

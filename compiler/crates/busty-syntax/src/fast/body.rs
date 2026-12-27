@@ -822,9 +822,15 @@ impl<'a> Parser<'a> {
                 None if field_base_is_index(&lhs) => {
                     ExprKind::Unsupported("an assignment to a field of an indexed value (`a[i].f = …`)".to_owned())
                 }
-                None if matches!(lhs.kind, ExprKind::Field(_)) => {
-                    ExprKind::Unsupported("an assignment to a field of a temporary (`make().n = 2`)".to_owned())
-                }
+                None => match &lhs.kind {
+                    ExprKind::Field(field) => ExprKind::FieldAssign(Box::new(crate::FieldAssignExpr {
+                        base: field.base.clone(),
+                        field: field.field.clone(),
+                        field_span: field.field_span,
+                        value: Box::new(value),
+                    })),
+                    _ => ExprKind::NotAValue,
+                },
                 None => ExprKind::NotAValue,
             },
         };
@@ -2925,7 +2931,11 @@ impl<'a> Parser<'a> {
     }
 
     fn path_ty(&mut self) -> Result<TySrc, Refusal> {
+        let start = self.pos;
         let (segments, leading, _span) = self.pattern_path()?;
+        if self.at_punct("!") {
+            return self.type_macro(start);
+        }
         let mut args: Option<Vec<TySrc>> = None;
         if self.at_punct("<") {
             self.bump();
@@ -2970,6 +2980,45 @@ impl<'a> Parser<'a> {
             return Ok(named_ty(&segments[0]));
         }
         Ok(TySrc::Path(segments))
+    }
+
+    /// A macro invocation in type position (`Ty![u]`). The `syn` front end
+    /// carries it as the `Unsupported` spelling `quote!` renders, and the
+    /// expansion pass replaces it where the macro is in scope; this names the
+    /// same spelling through `proc_macro2`, so the two trees compare equal.
+    fn type_macro(&mut self, start: usize) -> Result<TySrc, Refusal> {
+        use std::str::FromStr as _;
+        self.bump(); // !
+        let delim = match self.cur().kind {
+            Kind::Open(d) => d,
+            _ => return Err(self.unexpected("a macro delimiter")),
+        };
+        self.bump();
+        let mut depth = 1usize;
+        while !self.at_eof() {
+            match self.cur().kind {
+                Kind::Open(_) => {
+                    depth += 1;
+                    self.bump();
+                }
+                Kind::Close(_) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    self.bump();
+                }
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+        self.expect_close(delim)?;
+        let written = self.slice_between(self.tokens[start].lo, self.tokens[self.pos - 1].hi);
+        let rendered = proc_macro2::TokenStream::from_str(written)
+            .map(|tokens| tokens.to_string())
+            .unwrap_or_else(|_| written.to_owned());
+        Ok(TySrc::Unsupported(format!("the type `{rendered}`")))
     }
 
     fn array_len(&mut self) -> Result<ArrayLen, Refusal> {
@@ -3710,6 +3759,37 @@ mod tests {
                 Err(refusal) => panic!("{body} must parse: {}", refusal.message),
             }
         }
+    }
+
+    /// A macro invocation in type position: the `syn` front end carries the
+    /// invocation as the spelling its `quote!` renders, and the expansion pass
+    /// replaces it where the macro is in scope. All three positions a corpus
+    /// case writes — a `let` annotation, a turbofish argument and a qualified
+    /// path's self type — parse here with that same spelling.
+    #[test]
+    fn a_macro_invocation_in_type_position_parses() {
+        use crate::{StmtForm, TySrc};
+
+        let annotation = |body: &str| -> TySrc {
+            let tree = parse_body(body, FileId(0), 0).unwrap_or_else(|r| panic!("{body}: {}", r.message));
+            let stmt = tree.stmts.first().unwrap_or_else(|| panic!("{body}: no statement"));
+            let StmtForm::Let(statement) = &stmt.form else {
+                panic!("{body}: the first statement must be a let: {stmt:?}")
+            };
+            statement.ty.clone().expect("the let carries an annotation")
+        };
+        assert_eq!(annotation("{ let x: Ty![u] = 5; }"), TySrc::Unsupported("the type `Ty ! [u]`".to_owned()));
+
+        assert!(parse_body("{ parse::<Ty![u8]>() }", FileId(0), 0).is_ok());
+        let tree = parse_body("{ <Tok![,]>::default() }", FileId(0), 0).expect("a qualified path with a macro self type");
+        let tail = tree.tail.as_ref().expect("a tail expression");
+        let ExprKind::CallValue(call) = &tail.kind else {
+            panic!("the tail must be the call on the qualified path: {tail:?}")
+        };
+        let ExprKind::QualifiedPath(qualified) = &call.callee.kind else {
+            panic!("the callee must be a qualified path: {call:?}")
+        };
+        assert_eq!(qualified.self_ty, TySrc::Unsupported("the type `Tok ! [,]`".to_owned()));
     }
 
     /// The reverse: a shorthand field takes its mode and then its name and
