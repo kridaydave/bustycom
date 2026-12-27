@@ -21366,6 +21366,11 @@ self.is_place(base)
                     kind: TExprKind::StrViewOf { value: Box::new(found), field: Some(0) },
                 }),
             },
+            // A second `OsStr`/`Path` def reaches a dependent through an
+            // imported image's `std::ffi` path; the name is the same text view.
+            Ty::Ref { def, mutable: false } if matches!(self.store.def_name(def), Some("OsStr" | "Path")) => {
+                Some(TExpr { ty: Ty::Str, ..found })
+            }
             // `&OsStr` *is* the text view: an address beside a length over the
             // bytes it names, so reading it as a `&str` is the type changing and
             // nothing else — the shape the `&mut str` arm above already answers
@@ -27030,7 +27035,18 @@ self.is_place(base)
                         let text = if matches!(text_receiver, Ty::Adt(def) if def == prelude.os_str || def == prelude.path) {
                             Some(TExpr { ty: Ty::Str, span, kind: TExprKind::TextView(Box::new(view_expr.clone())) })
                         } else {
-                            view_place.map(|base| TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base, bytes: false } })
+                            view_place
+                                .map(|base| TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base, bytes: false } })
+                                .or_else(|| {
+                                    // A reference produced by an expression (`…expect(..)`)
+                                    // is not a place this walk can name; the field view
+                                    // of the value reads the same String one deref in.
+                                    Some(TExpr {
+                                        ty: Ty::Str,
+                                        span,
+                                        kind: TExprKind::StrViewOf { value: Box::new(view_expr.clone()), field: Some(0) },
+                                    })
+                                })
                         };
                         if let Some(text) = text {
                             // The argument is the *unsized* `str`, the same one
