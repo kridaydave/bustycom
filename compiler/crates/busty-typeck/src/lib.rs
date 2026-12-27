@@ -47757,13 +47757,26 @@ self.is_place(base)
                     }
                     return Ok(TPat::OptionNone);
                 }
-                let decomposed = self.decompose(scrutinee_ty);
+                let qualifier = &path[..path.len().saturating_sub(1)];
+                let decomposed = match self.decompose(scrutinee_ty) {
+                    Some(found) => Some(found),
+                    None if !qualifier.is_empty()
+                        && matches!(self.representative(scrutinee_ty), Ty::GenVar(_)) =>
+                    {
+                        match self.try_type_path(qualifier, *path_span) {
+                            Some(named) if self.unify(scrutinee_ty, Ty::Adt(named)).is_some() => {
+                                self.decompose(self.representative(scrutinee_ty))
+                            }
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                };
                 let Some((def, inst)) = decomposed else {
                     // A variant path against a value that is not an enum: rustc
                     // reads the path as naming the enum and reports the mismatch —
                     // unless the path names nothing, in which case that is the error
                     // it reports first.
-                    let qualifier = &path[..path.len().saturating_sub(1)];
                     if !qualifier.is_empty() {
                         // What the qualifier names decides the code: a module with no
                         // such constant is E0531, a type with no such associated item
