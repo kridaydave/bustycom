@@ -1,0 +1,10 @@
+/// The `alloc` crate's surface, bound by an `extern crate alloc;` in the crate
+/// being compiled. It is a module of the crate root with an internal name, and the
+/// `extern crate` item binds the name `alloc` to it, so a crate that never writes
+/// the item cannot reach it — rustc's rule for a sysroot crate that is not in the
+/// extern prelude.
+pub mod __busty_alloc_crate {
+/// `alloc::vec`, `alloc::string` and `alloc::boxed`: the modules `Vec`,
+/// `String` and `Box` are imported from. The three types are builtins of this
+/// compiler rather than declarations here, so a `use` of one binds the name the
+/// prelude already provides.

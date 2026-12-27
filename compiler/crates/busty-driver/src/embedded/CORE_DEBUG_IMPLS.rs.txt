@@ -1,0 +1,131 @@
+/// `impl Debug for` the scalars and the two text types, which are what a
+/// builder's `field` takes most often.
+///
+/// rustc reaches these through a leaf the placeholder itself selects
+/// (`{:?}` of an integer never calls a `Debug` impl), so they exist here
+/// for the one path that needs them: a value handed to a generic
+/// `T: Debug` parameter. Each body is the leaf that prints it, so the
+/// bytes a builder writes are the bytes `{:?}` writes.
+///
+/// A `char` and a `&str` are **not** among them: `{:?}` of either is a
+/// leaf that writes its own quotes and escapes (rustc's
+/// `Debug for char`/`str`), and an impl here would have to choose
+/// between the quoted form the leaf already prints and the bare one
+/// `Display` writes. `Debug for String` is `Debug for str`'s text without
+/// a borrow, so it is spelled through the same leaf.
+macro_rules! debug_int {
+($($ty:ident),*) => {
+$(
+impl Debug for $ty {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_int(*self as i64);
+Result::Ok(())
+}
+}
+)*
+};
+}
+macro_rules! debug_uint {
+($($ty:ident),*) => {
+$(
+impl Debug for $ty {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_uint(*self as u64);
+Result::Ok(())
+}
+}
+)*
+};
+}
+debug_int!(i8, i16, i32, i64, isize);
+debug_uint!(u8, u16, u32, u64, usize);
+impl Debug for bool {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_bool(*self);
+Result::Ok(())
+}
+}
+impl Debug for f32 {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_float_debug(*self as f64);
+Result::Ok(())
+}
+}
+impl Debug for f64 {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_float_debug(*self);
+Result::Ok(())
+}
+}
+impl Debug for String {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str_debug(self.as_bytes());
+Result::Ok(())
+}
+}
+impl<T: Debug> Debug for Option<T> {
+fn fmt(&self, f: &mut Formatter) -> Result {
+match self {
+Option::None => f.write_str("None"),
+Option::Some(payload) => {
+f.write_str("Some(");
+let answer = Debug::fmt(payload, f);
+f.write_str(")");
+answer
+}
+}
+}
+}
+impl<T: Debug> Debug for Vec<T> {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str("[");
+let mut first = true;
+let mut at = 0;
+while at < self.len() {
+if first {
+first = false;
+} else {
+f.write_str(", ");
+}
+Debug::fmt(&self[at], f);
+at = at + 1;
+}
+f.write_str("]");
+Result::Ok(())
+}
+}
+/// `impl Debug for` the tuples, which rustc reaches through a builtin impl
+/// per arity and this build has no row for either. A tuple's `Debug` is its
+/// members' own — the same elementwise rule the comparison traits follow —
+/// so each body writes the brackets and hands every member to its own
+/// `Debug::fmt`. Arity decides which impl: `(A, B)` is not `(A, B, C)`.
+impl<A: Debug> Debug for (A,) {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str("(");
+Debug::fmt(&self.0, f);
+f.write_str(",)");
+Result::Ok(())
+}
+}
+impl<A: Debug, B: Debug> Debug for (A, B) {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str("(");
+Debug::fmt(&self.0, f);
+f.write_str(", ");
+Debug::fmt(&self.1, f);
+f.write_str(")");
+Result::Ok(())
+}
+}
+impl<A: Debug, B: Debug, C: Debug> Debug for (A, B, C) {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str("(");
+Debug::fmt(&self.0, f);
+f.write_str(", ");
+Debug::fmt(&self.1, f);
+f.write_str(", ");
+Debug::fmt(&self.2, f);
+f.write_str(")");
+Result::Ok(())
+}
+}

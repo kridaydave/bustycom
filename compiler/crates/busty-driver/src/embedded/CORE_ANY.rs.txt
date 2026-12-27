@@ -1,0 +1,17 @@
+
+/// `core::any::Any`: the one-question trait, "which type is this really".
+///
+/// rustc declares it a supertrait of `'static` and impls it once for every type —
+/// `impl<T: ?Sized + 'static> Any for T` — so that blanket row is what a caller's
+/// `T: Any` bound is satisfied by and what `x.type_id()` reaches. The answer is
+/// `TypeId::of::<T>()`, the *payload* type and never the reference a caller
+/// happened to hold it by.
+pub trait Any: 'static {
+fn type_id(&self) -> TypeId;
+}
+impl<T: ?Sized + 'static> Any for T {
+fn type_id(&self) -> TypeId {
+TypeId::of::<T>()
+}
+}
+}

@@ -1,0 +1,111 @@
+// The scalar leaves' own `Clone`, `Default` and `Hash`: the impls rustc's
+// core writes one by one. They are what a generic body dispatches to when
+// its parameter settles on a number — a derived `Clone` over `T` clones
+// through `T`'s impl at the instantiation, and without these rows there is
+// no method there to call. Each `Hash` mixes its own width — one byte for
+// `u8`, two for `u16` — and a 128-bit integer mixes both of its words, the
+// bytes rustc's `write_u128` writes; the value is not observable outside the
+// program that mixes it, but the *bytes* are what a printed hash compares.
+impl Clone for i8 { fn clone(&self) -> i8 { *self } }
+impl Clone for i16 { fn clone(&self) -> i16 { *self } }
+impl Clone for i32 { fn clone(&self) -> i32 { *self } }
+impl Clone for i64 { fn clone(&self) -> i64 { *self } }
+impl Clone for i128 { fn clone(&self) -> i128 { *self } }
+impl Clone for isize { fn clone(&self) -> isize { *self } }
+impl Clone for u8 { fn clone(&self) -> u8 { *self } }
+impl Clone for u16 { fn clone(&self) -> u16 { *self } }
+impl Clone for u32 { fn clone(&self) -> u32 { *self } }
+impl Clone for u64 { fn clone(&self) -> u64 { *self } }
+impl Clone for u128 { fn clone(&self) -> u128 { *self } }
+impl Clone for usize { fn clone(&self) -> usize { *self } }
+impl Clone for f32 { fn clone(&self) -> f32 { *self } }
+impl Clone for f64 { fn clone(&self) -> f64 { *self } }
+impl Clone for bool { fn clone(&self) -> bool { *self } }
+impl Clone for char { fn clone(&self) -> char { *self } }
+// The two container rows rustc's core writes and a *bound* asks about:
+// `Option<T>: Clone` holds only when `T: Clone` holds, and `Option<String>:
+// Clone` only when `String: Clone` does. A call on a concrete `String`
+// (`s.clone()`) is still the checker's at the call — through `as_str` —
+// because `&self` on a `String` is a row this build reads as a place, and
+// the impl is what a generic body and a bound read instead. The option row
+// is the one the `Some(v)` arm of a generic body needs: `v` is the payload
+// behind the borrow, so its clone is `T`'s.
+impl Clone for String { fn clone(&self) -> String { String::from(self.as_str()) } }
+impl<T: Clone> Clone for Option<T> {
+fn clone(&self) -> Option<T> {
+match self {
+Some(v) => Some(v.clone()),
+None => None,
+}
+}
+}
+// A tuple's `Clone` is elementwise and a **deep** copy: rustc's builtin impl per
+// arity clones every member through its own `Clone`, so a member that owns a buffer
+// is a second owner of a second buffer, never a second owner of the first. Arity
+// decides which impl — `(A, B)` is not `(A, B, C)`. The checker byte-copies a tuple
+// whose members all copy on read; this is what the rest reach.
+impl<A: Clone> Clone for (A,) {
+fn clone(&self) -> (A,) {
+(self.0.clone(),)
+}
+}
+impl<A: Clone, B: Clone> Clone for (A, B) {
+fn clone(&self) -> (A, B) {
+(self.0.clone(), self.1.clone())
+}
+}
+impl<A: Clone, B: Clone, C: Clone> Clone for (A, B, C) {
+fn clone(&self) -> (A, B, C) {
+(self.0.clone(), self.1.clone(), self.2.clone())
+}
+}
+// `Vec<T>: Clone` is rustc's `impl<T: Clone> Clone for Vec<T>`: a fresh buffer with
+// every element cloned into it, which is what a *bound* asks for — a tuple member
+// that is `Option<Vec<OsStr>>` is `Clone` only through this row and the option's.
+// A `v.clone()` on a concrete vector is still the checker's own at the call.
+impl<T: Clone> Clone for Vec<T> {
+fn clone(&self) -> Vec<T> {
+let mut out: Vec<T> = Vec::new();
+let mut at: usize = 0;
+while at < self.len() {
+out.push(self[at].clone());
+at = at + 1;
+}
+out
+}
+}
+// `Hash for String` stays the checker's at the call (`hash` through
+// `write_str`) rather than an impl row.
+impl Default for i8 { fn default() -> i8 { 0 } }
+impl Default for i16 { fn default() -> i16 { 0 } }
+impl Default for i32 { fn default() -> i32 { 0 } }
+impl Default for i64 { fn default() -> i64 { 0 } }
+impl Default for i128 { fn default() -> i128 { 0 } }
+impl Default for isize { fn default() -> isize { 0 } }
+impl Default for u8 { fn default() -> u8 { 0 } }
+impl Default for u16 { fn default() -> u16 { 0 } }
+impl Default for u32 { fn default() -> u32 { 0 } }
+impl Default for u64 { fn default() -> u64 { 0 } }
+impl Default for u128 { fn default() -> u128 { 0 } }
+impl Default for usize { fn default() -> usize { 0 } }
+impl Default for f32 { fn default() -> f32 { 0.0 } }
+impl Default for f64 { fn default() -> f64 { 0.0 } }
+impl Default for bool { fn default() -> bool { false } }
+impl Default for char { fn default() -> char { '\0' } }
+impl Default for String { fn default() -> String { String::new() } }
+impl<T> Default for Vec<T> { fn default() -> Vec<T> { Vec::new() } }
+impl<T> Default for Option<T> { fn default() -> Option<T> { None } }
+impl crate::core::hash::Hash for i8 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i8(*self); } }
+impl crate::core::hash::Hash for i16 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i16(*self); } }
+impl crate::core::hash::Hash for i32 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i32(*self); } }
+impl crate::core::hash::Hash for i64 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i64(*self); } }
+impl crate::core::hash::Hash for i128 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_i64(*self as i64); state.write_i64((*self >> 64) as i64); } }
+impl crate::core::hash::Hash for isize { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_isize(*self); } }
+impl crate::core::hash::Hash for u8 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u8(*self); } }
+impl crate::core::hash::Hash for u16 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u16(*self); } }
+impl crate::core::hash::Hash for u32 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u32(*self); } }
+impl crate::core::hash::Hash for u64 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u64(*self); } }
+impl crate::core::hash::Hash for u128 { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u64(*self as u64); state.write_u64((*self >> 64) as u64); } }
+impl crate::core::hash::Hash for usize { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_usize(*self); } }
+impl crate::core::hash::Hash for bool { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u8(*self as u8); } }
+impl crate::core::hash::Hash for char { fn hash<H: crate::core::hash::Hasher>(&self, state: &mut H) { state.write_u32(*self as u32); } }

@@ -1,0 +1,14 @@
+/// `core::alloc::Layout`: a size and an alignment, declared beside the
+/// allocator that allocates with it so one item serves `core::alloc`,
+/// `alloc::alloc` and `std::alloc`.
+pub mod alloc {
+pub use crate::__busty_alloc_crate::alloc::Layout;
+}
+/// `core::borrow`: rustc declares `Borrow` in `core` and re-exports it at
+/// `alloc::borrow` and `std::borrow`, so a crate may write any of the three
+/// paths. This build declares the trait once in the `alloc` crate's `borrow`
+/// module; this is the `core` spelling of that one trait, added because
+/// serde_json reads `use core::borrow::Borrow;` (`src/map.rs:19`).
+pub mod borrow {
+pub use crate::__busty_alloc_crate::borrow::Borrow;
+}

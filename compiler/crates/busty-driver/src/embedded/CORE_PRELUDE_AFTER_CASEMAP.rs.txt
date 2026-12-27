@@ -1,0 +1,241 @@
+/// The case predicates `char::is_lowercase` / `is_uppercase` /
+/// `is_alphanumeric` answer with here, over four blocks (ASCII, the
+/// Latin-1 supplement, Greek, Cyrillic) plus `ı`/`ſ`, and ASCII digits
+/// for alphanumeric. That list is narrower than `CaseMap`, which answers
+/// what rustc answers for every scalar: a letter outside these blocks —
+/// Armenian's, Georgian's, Cherokee's, a CJK ideograph, an Arabic letter
+/// — reads as non-alphanumeric here where rustc counts it. Closing the
+/// predicate wants rustc's property table, which is a second table
+/// answering a second question; the mapping and the predicate are
+/// separate units, and this one is the mapping.
+pub fn is_lowercase_char(c: char) -> bool {
+let n = c as u32;
+(n >= 97 && n <= 122)
+|| (n >= 0xE0 && n <= 0xFE && n != 0xF7)
+|| (n >= 0x3B1 && n <= 0x3C1)
+|| (n >= 0x3C2 && n <= 0x3CB)
+|| (n >= 0x430 && n <= 0x44F)
+|| (n >= 0x450 && n <= 0x45F)
+|| n == 0x131
+|| n == 0x17F
+}
+pub fn is_uppercase_char(c: char) -> bool {
+let n = c as u32;
+(n >= 65 && n <= 90)
+|| (n >= 0xC0 && n <= 0xDE && n != 0xD7)
+|| (n >= 0x391 && n <= 0x3A1)
+|| (n >= 0x3A3 && n <= 0x3A9)
+|| (n >= 0x410 && n <= 0x42F)
+|| (n >= 0x400 && n <= 0x40F)
+}
+pub fn is_alphanumeric_char(c: char) -> bool {
+let n = c as u32;
+is_lowercase_char(c) || is_uppercase_char(c) || (n >= 48 && n <= 57)
+}
+pub trait Debug {
+fn fmt(&self, f: &mut Formatter) -> Result;
+}
+/// `core::fmt::Alignment`: where a padded value sits in its field.
+///
+/// Three unit variants, in rustc's order (`Left`, `Right`, `Center`), so a
+/// `match` over one is a `match` over an ordinary enum. The real enum is
+/// `#[non_exhaustive]`; nothing compiled here can see that marker, and the
+/// corpus writes the `_` arm rustc requires from outside the crate.
+pub enum Alignment {
+Left,
+Right,
+Center,
+}
+/// `core::fmt::Write`: the sink a `Display` impl writes through.
+///
+/// rustc's trait also has a provided `write_fmt`; this build's `write!`
+/// lowers straight to `Formatter`'s own leaves rather than through this
+/// trait, so a `write!(my_writer, …)` over a crate's own sink is the
+/// `&mut Formatter` form the macro checks and is refused
+/// (`compiler/corpus/README.md` names that divergence). A sink's own
+/// methods are dispatch on that type, and `write_fmt` is the one method
+/// rustc provides: an `Arguments` here already holds its formatted text,
+/// so the body appends it as one string.
+///
+/// The body is only reached through a *method* call. A fully-qualified
+/// `Write::write_fmt(&mut w, args)` — serde_core's spelling in a trait
+/// default body — type-checks and then fails to link, because a provided
+/// body reached that way is never instantiated; that is the trait lane's
+/// (BUST-313), not this one's.
+pub trait Write {
+fn write_str(&mut self, s: &str) -> Result;
+/// rustc's provided `write_char`: one scalar, encoded as UTF-8 by
+/// appending it to a string, then handed to `write_str`. A sink that
+/// writes only `write_str` — which is every sink in rustc's own tree —
+/// omits this method, and a call to it on such a sink runs this body
+/// instantiated at that type (`anyhow`'s `Indented` is one). The
+/// declaration has to carry the body for that to hold: an impl owes
+/// only what the declaration did not provide.
+fn write_char(&mut self, c: char) -> Result {
+let mut text = String::new();
+text.push(c);
+self.write_str(text.as_str())
+}
+fn write_fmt(&mut self, args: Arguments<'_>) -> Result {
+// The sink's own answer, then the arguments': a value whose `Display` body
+// answered `Err` while the text was built leaves the write unfinished, and
+// rustc's adapter answers that from the piece that refused.
+// The paths are the whole `crate::core::fmt::…` spelling because a provided
+// body is checked with the crate root in scope, not this module (`Result::`
+// there answers `the crate root`'s).
+let refused = args.failed;
+let sink = self.write_str(args.text.as_str());
+if refused {
+crate::core::fmt::Result::Err(crate::core::fmt::Error)
+} else {
+sink
+}
+}
+}
+/// `impl Write for String`: rustc's sink for text built up in memory, and
+/// the receiver a crate renders into before it hands the bytes on. Both
+/// methods append and answer `Ok(())`, which is the `fmt::Result` a `?`
+/// after the call propagates. `write_char` is provided by the declaration
+/// above, but this impl writes it anyway: `push` appends a scalar without
+/// the intermediate string the provided body builds.
+impl Write for String {
+fn write_str(&mut self, s: &str) -> Result {
+self.push_str(s);
+Result::Ok(())
+}
+fn write_char(&mut self, c: char) -> Result {
+self.push(c);
+Result::Ok(())
+}
+}
+/// `impl Write for Formatter`: rustc's, and the row that lets a *decorator*
+/// over a formatter satisfy the `W: Write` its own impl is written under.
+///
+/// anyhow's `Indented<'_, D> where D: Write` holds `&'a mut D`, and its one
+/// caller builds it with `inner: f` — `D` is the `Formatter` a `Debug` body
+/// was handed. Without this row the bound does not hold at that instantiation,
+/// so the decorator's own `write!(self.inner, …)` found no `write_str` at all.
+/// The append is the formatter's own leaf, so the two sinks stay one write.
+impl Write for Formatter {
+fn write_str(&mut self, s: &str) -> Result {
+self.append(s.as_bytes());
+Result::Ok(())
+}
+}
+/// rustc's `fmt::write`: hand one whole `Arguments` to a sink.
+///
+/// rustc's `Arguments` borrows the pieces of the call and formats them as the
+/// sink takes them; this build's already holds the text `format_args!` wrote,
+/// so the call is one `write_str` and answers the sink's own `Result`. A sink
+/// that refuses the text — `anyhow`'s `Buf` answers `Err` for a value too wide
+/// for it — refuses the write, which is what the call exists for.
+pub fn write(output: &mut dyn Write, args: Arguments<'_>) -> Result {
+output.write_fmt(args)
+}
+impl Formatter {
+pub fn open(kind: i64) -> Formatter {
+loop {}
+}
+pub fn append(&mut self, s: &[u8]) {
+loop {}
+}
+pub fn flush(&mut self) {
+loop {}
+}
+/// rustc's `Formatter::write_str` answers `fmt::Result`, and every
+/// `Display`/`Debug` body in the ecosystem ends with it. It is source
+/// rather than a leaf for that reason: the append is the leaf, and the
+/// `Ok` is what a body hands back.
+pub fn write_str(&mut self, s: &str) -> Result {
+self.append(s.as_bytes());
+Result::Ok(())
+}
+pub fn write_int(&mut self, v: i64) {
+loop {}
+}
+pub fn write_uint(&mut self, v: u64) {
+loop {}
+}
+pub fn write_bool(&mut self, v: bool) {
+loop {}
+}
+pub fn write_str_debug(&mut self, s: &[u8]) {
+loop {}
+}
+pub fn write_float(&mut self, v: f64) {
+loop {}
+}
+pub fn write_float_debug(&mut self, v: f64) {
+loop {}
+}
+pub fn take(&mut self) -> Buffer {
+loop {}
+}
+/// The minimum field width the format string asked for, as a `fmt`
+/// body reads it. A placeholder's width reaches the leaf that prints
+/// the value — the runtime pads at it — but it does not reach the sink,
+/// which is why a spec on a value whose own `fmt` writes the bytes is
+/// refused rather than printed unpadded: an impl that asks here would
+/// get `None` where rustc hands it the width.
+pub fn width(&self) -> Option<usize> {
+None
+}
+/// The alignment a width would use, or `None` when none was written.
+pub fn align(&self) -> Option<Alignment> {
+None
+}
+/// The fill character a width would pad with: rustc's default is a
+/// space.
+pub fn fill(&self) -> char {
+' '
+}
+/// Whether the `#` flag was written, as a `Display`/`Debug` body reads
+/// it: `anstyle`'s `Style` picks its reset form under `{:#}`, and a
+/// derived `Debug` breaks its fields onto indented lines. The flag is
+/// the argument's own: the printer sets it from the placeholder's spec
+/// before the argument's bytes, so the impl a value reaches sees the
+/// spec it was written under and nothing else.
+pub fn alternate(&self) -> bool {
+loop {}
+}
+/// Record the flag the next argument was written under. A leaf, set by
+/// the format string's own lowering, never by source.
+pub fn set_alternate(&mut self, on: bool) {
+loop {}
+}
+/// One level in or out of the alternate form's indentation.
+pub fn pretty_indent(&mut self, delta: i64) {
+loop {}
+}
+/// The alternate form's line break: a newline, then the indentation the
+/// containers entered so far add up to.
+pub fn pretty_break(&mut self) {
+loop {}
+}
+/// Append one Unicode scalar, encoded as UTF-8.
+pub fn write_char(&mut self, c: char) -> Result {
+let mut code: u32 = c as u32;
+let mut buf: [u8; 4] = [0; 4];
+let mut len: usize = 1;
+if code < 128 {
+buf[0] = code as u8;
+} else if code < 2048 {
+buf[0] = (192 | (code >> 6)) as u8;
+buf[1] = (128 | (code & 63)) as u8;
+len = 2;
+} else if code < 65536 {
+buf[0] = (224 | (code >> 12)) as u8;
+buf[1] = (128 | ((code >> 6) & 63)) as u8;
+buf[2] = (128 | (code & 63)) as u8;
+len = 3;
+} else {
+buf[0] = (240 | (code >> 18)) as u8;
+buf[1] = (128 | ((code >> 12) & 63)) as u8;
+buf[2] = (128 | ((code >> 6) & 63)) as u8;
+buf[3] = (128 | (code & 63)) as u8;
+len = 4;
+}
+self.append(&buf[0..len]);
+Result::Ok(())
+}
+}

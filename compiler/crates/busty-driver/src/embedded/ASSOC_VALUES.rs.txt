@@ -1,0 +1,17 @@
+pub mod assoc_values {
+pub fn __assoc_string_new() -> String {
+String::new()
+}
+pub fn __assoc_string_as_str(s: &String) -> &str {
+s.as_str()
+}
+pub fn __assoc_string_into_boxed_str(s: String) -> Box<str> {
+s.into_boxed_str()
+}
+pub fn __assoc_vec_new<T>() -> Vec<T> {
+Vec::new()
+}
+pub fn __assoc_vec_as_slice<T>(v: &Vec<T>) -> &[T] {
+v.as_slice()
+}
+}
