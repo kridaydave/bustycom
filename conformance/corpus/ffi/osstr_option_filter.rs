@@ -4,11 +4,18 @@
 // ---
 use std::ffi::OsStr;
 
-fn main() {
+fn filtered() -> bool {
     let text = OsStr::new("x");
     let some: Option<&OsStr> = Some(text);
-    let kept = some.filter(|value| !value.is_empty());
-    println!("{}", kept.is_some());
+    some.filter(|value| !value.is_empty()).is_some()
+}
+
+fn default_empty() -> bool {
     let none: Option<&OsStr> = None;
-    println!("{}", none.unwrap_or_default().is_empty());
+    none.unwrap_or_default().is_empty()
+}
+
+fn main() {
+    println!("{}", filtered());
+    println!("{}", default_empty());
 }

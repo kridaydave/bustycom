@@ -6066,7 +6066,10 @@ impl Builder<'_> {
                 self.assign(keeps, Rvalue::Call { callee, args: vec![Operand::Copy(seen)] });
                 self.terminate(Terminator::Switch { cond: Operand::Copy(keeps), then_bb: keep_bb, else_bb: none_bb });
                 self.switch_to(keep_bb);
-                self.assign(dest, Rvalue::OptionSome(Operand::Copy(payload)));
+                // The filtered option is the value that was already held: keeping
+                // it copies the option itself, which is right for the niched
+                // `Option<&T>` as well as the tagged `Option<T>`.
+                self.assign(dest, Rvalue::Read(Place::of(held)));
                 self.terminate(Terminator::Goto(join));
                 self.switch_to(none_bb);
                 self.assign(dest, Rvalue::OptionNone { elem });
