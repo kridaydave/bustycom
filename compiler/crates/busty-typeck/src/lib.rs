@@ -47760,9 +47760,7 @@ self.is_place(base)
                 let qualifier = &path[..path.len().saturating_sub(1)];
                 let decomposed = match self.decompose(scrutinee_ty) {
                     Some(found) => Some(found),
-                    None if !qualifier.is_empty()
-                        && matches!(self.representative(scrutinee_ty), Ty::GenVar(_)) =>
-                    {
+                    None if !qualifier.is_empty() => {
                         match self.try_type_path(qualifier, *path_span) {
                             Some(named) if self.unify(scrutinee_ty, Ty::Adt(named)).is_some() => {
                                 self.decompose(self.representative(scrutinee_ty))
