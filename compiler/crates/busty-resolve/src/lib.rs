@@ -1090,6 +1090,10 @@ pub enum ImportedOp {
     VecNew { to: u32, elem: Ty },
     /// `push <base>, <value>`: one item appended to a vector local.
     Push { base: u32, value: ImportedOperand },
+    /// `insert <base>, <index>, <value>`: one item inserted into a vector local.
+    Insert { base: u32, deref: bool, field: Option<u32>, index: ImportedOperand, value: ImportedOperand, elem: Ty },
+    /// `to = remove <base>, <index>`: the item removed from a vector local.
+    Remove { to: u32, base: u32, deref: bool, field: Option<u32>, index: ImportedOperand, elem: Ty },
     OptionNone { to: u32, elem: Ty },
     OptionTag { to: u32, from: u32, deref: bool, field: Option<u32>, negated: bool },
     OptionPayload { to: u32, from: u32, deref: bool, field: Option<u32> },
@@ -2717,6 +2721,35 @@ fn install_body(
                     };
                     ops.push(ImportedOp::Push { base: *base, value })
                 }
+                busty_meta::BodyOp::VecInsert { base, deref, field, index, value, elem } => {
+                    let index = match index {
+                        busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                            ImportedOperand::Int { value: *value, ty }
+                        }
+                    };
+                    let value = match value {
+                        busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                            ImportedOperand::Int { value: *value, ty }
+                        }
+                    };
+                    let Some(elem) = resolve_meta_ty(store, res, elem, &paths, opaques) else { return None };
+                    ops.push(ImportedOp::Insert { base: *base, deref: *deref, field: *field, index, value, elem })
+                }
+                busty_meta::BodyOp::VecRemove { to, base, deref, field, index, elem } => {
+                    let index = match index {
+                        busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                            ImportedOperand::Int { value: *value, ty }
+                        }
+                    };
+                    let Some(elem) = resolve_meta_ty(store, res, elem, &paths, opaques) else { return None };
+                    ops.push(ImportedOp::Remove { to: *to, base: *base, deref: *deref, field: *field, index, elem })
+                }
                 busty_meta::BodyOp::OptionSome { to, value } => {
                     let value = match value {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
@@ -2919,6 +2952,8 @@ fn install_body(
                 | busty_meta::BodyOp::MakeStr { .. }
                 | busty_meta::BodyOp::VecNew { .. }
                 | busty_meta::BodyOp::Push { .. }
+                | busty_meta::BodyOp::VecInsert { .. }
+                | busty_meta::BodyOp::VecRemove { .. }
                 | busty_meta::BodyOp::OptionSome { .. }
                 | busty_meta::BodyOp::OptionNone { .. }
                 | busty_meta::BodyOp::OptionTag { .. }
