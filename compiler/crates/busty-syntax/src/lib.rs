@@ -6201,7 +6201,7 @@ fn item_tree<S: SpanSource>(item: &syn::Item, lines: &S, file: FileId, cfg: &Cfg
 /// One parsed item that a macro produced: every span is the invocation's.
 #[cfg(feature = "syn-frontend")]
 fn item_tree_at(item: &syn::Item, at: Span, cfg: &CfgSet) -> Option<ItemTree> {
-    let mut tree = item_tree_spans(item, &SpanMap::plain(at), at.file, cfg)?;
+    let mut tree = item_tree_spans(item, &SpanMap(at, Some(cfg)), at.file, cfg)?;
     tree.origin = None;
     Some(tree)
 }
@@ -6249,7 +6249,7 @@ pub fn parse_items(tokens: &str, at: Span, cfg: &CfgSet) -> Result<Vec<ItemTree>
     Ok(file.items.iter().flat_map(|item| match item {
         // An `extern` block a macro wrote is positioned at the invocation, like
         // every other item the expansion carries.
-        syn::Item::ForeignMod(block) => foreign_trees(block, &SpanMap::plain(at), at.file, cfg),
+        syn::Item::ForeignMod(block) => foreign_trees(block, &SpanMap(at, Some(cfg)), at.file, cfg),
         _ => item_tree_at(item, at, cfg).into_iter().collect(),
     }).collect())
 }
@@ -6309,7 +6309,7 @@ impl syn::parse::Parse for ImplItemsReader {
 #[cfg(feature = "syn-frontend")]
 fn parse_impl_items(tokens: &str, at: Span, cfg: &CfgSet) -> Result<ImplItems, String> {
     let read = syn::parse_str::<ImplItemsReader>(tokens).map_err(|err| err.to_string())?;
-    Ok(impl_items(&read.0, &SpanMap::plain(at), at.file, cfg))
+    Ok(impl_items(&read.0, &SpanMap(at, Some(cfg)), at.file, cfg))
 }
 
 /// One item written in real source text, at real spans: the text is an item's
@@ -11981,7 +11981,7 @@ impl BuiltinExpansion {
         let walked = match syn::parse_str::<syn::Expr>(&expanded.to_string()) {
             Ok(parsed) => {
                 let literals = std::mem::take(&mut self.expansion_literals);
-                let tree = as_expansion(literals.clone(), || expr_tree(&parsed, &SpanMap::plain(at), at.file));
+                let tree = as_expansion(literals.clone(), || expr_tree(&parsed, &SpanMap(at, Some(&self.cfg)), at.file));
                 let mut failed = false;
                 // The walk is inside the frame too: a macro this expansion calls
                 // parses its own output on top of it, and a literal the outer
@@ -12176,7 +12176,7 @@ impl BuiltinExpansion {
                 return None;
             }
         };
-        let tree = expr_tree(&parsed, &SpanMap::plain(at), at.file);
+        let tree = expr_tree(&parsed, &SpanMap(at, Some(&self.cfg)), at.file);
         let mut failed = false;
         // Everything written in the fragment is resolved in the fragment: the file
         // this splice read was found beside the invoking file, and a relative path
@@ -12210,7 +12210,7 @@ impl BuiltinExpansion {
                 return None;
             }
         };
-        let tree = expr_tree(&parsed, &SpanMap::plain(at), at.file);
+        let tree = expr_tree(&parsed, &SpanMap(at, Some(&self.cfg)), at.file);
         let mut failed = false;
         let expanded = self.with_splice_dir(included_dir(&resolved), |engine| engine.expr(&tree, diags, &mut failed, depth + 1));
         match failed {
