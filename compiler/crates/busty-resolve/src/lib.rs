@@ -1911,6 +1911,12 @@ pub struct Resolution {
     /// are the size of the distinct `Result`s a crate builds, and the table that
     /// answers `4` cannot be recomputed later.
     result_instances: HashMap<DefId, (DefId, Ty, Ty)>,
+    /// The `Cow<str>` instantiations this crate built, by their clone defs. Like
+    /// `result_instances`, the image writer reads this after the instantiation
+    /// tables are freed: a public signature returning `Cow<str>` (or an opaque
+    /// `impl Display` settled to one, as `clap_lex`'s `ParsedArg::display` does)
+    /// has to cross with its argument, and a bare def cannot say which it was.
+    cow_str_instances: Vec<DefId>,
     /// The names an `extern crate self as name;` item at the crate root gave the
     /// crate's own root. rustc answers such a name from every module, and through a
     /// leading `::`, exactly as it answers a crate in the extern prelude — this is
@@ -9668,6 +9674,12 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         self.result_instances.get(&def).copied()
     }
 
+    /// Whether `def` is a `Cow<str>` instantiation this crate built, so the image
+    /// can spell the type after the instantiation rows are freed.
+    pub fn is_cow_str_instance(&self, def: DefId) -> bool {
+        self.cow_str_instances.contains(&def)
+    }
+
     /// Settle the records the images wrote whose signature names the floor's
     /// `Result`, and answer whether every one of them resolved.
     ///
@@ -9964,6 +9976,13 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             if named_result && self.is_floor(self.module_of(template)) {
                 self.result_instances.insert(clone, (template, *ok, *err));
             }
+        }
+        if args.len() == 1
+            && args[0].is_text()
+            && (self.builtins.cow == Some(template)
+                || (store.def_name(template) == Some("Cow") && self.is_floor(self.module_of(template))))
+        {
+            self.cow_str_instances.push(clone);
         }
         // An instantiation of an intrinsic is the same primitive under a new def:
         // `Command::args` over an `IntoIterator` is checked once per element shape,
@@ -13547,6 +13566,19 @@ fn floor_result(store: &Store, res: &Resolution) -> Option<DefId> {
     res.lookup_type(store, result, "Result")
 }
 
+/// `std::alloc::borrow::Cow`, found the way [`floor_result`] finds `Result`: for a
+/// record resolved before [`Builtins`] names the shipped `Cow` or before its
+/// declaration has parameters.
+fn floor_cow(store: &Store, res: &Resolution) -> Option<DefId> {
+    let std = res.child_module(store, CRATE_ROOT, "std")?;
+    let alloc = res.child_module(store, std, "alloc")?;
+    let borrow = res.child_module(store, alloc, "borrow")?;
+    if res.is_unspliced(borrow) {
+        return None;
+    }
+    res.lookup_type(store, borrow, "Cow")
+}
+
 /// One record's type as a type this compilation holds. A path in a record is the
 /// providing image's own (`X`) or another image's (`dep::X`) — the two spellings
 /// [`extern_adt`] answers — so a dependency's trait impl for a type its own
@@ -13623,6 +13655,14 @@ fn resolve_meta_ty(
                 return Some(res.app(result, vec![ok, err]));
             }
             res.instantiate(store, result, &[ok, err]).map(Ty::Adt)
+        }
+        MetaTy::CowStr => {
+            let cow = res.builtins.cow.or_else(|| floor_cow(store, res))?;
+            let str = Ty::StrPointee;
+            if res.params(cow).is_empty() {
+                return Some(res.app(cow, vec![str]));
+            }
+            res.instantiate(store, cow, &[str]).map(Ty::Adt)
         }
         // A raw pointer is one type in this build's store (there is no const/mut
         // distinction in `Ty::Ptr`), so the mood is carried for the reader that
@@ -16329,6 +16369,7 @@ pub fn register(
         extern_images: Vec::new(),
         deferred: Vec::new(),
         result_instances: HashMap::new(),
+        cow_str_instances: Vec::new(),
         self_aliases: Vec::new(),
         reexport_roots: Vec::new(),
         foreign_methods: Vec::new(),

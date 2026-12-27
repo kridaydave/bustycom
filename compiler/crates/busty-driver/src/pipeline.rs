@@ -11227,6 +11227,17 @@ fn spell_signature_ty(
     if depth > 8 {
         return None;
     }
+    let ty = res.opaque_resolved(ty);
+    if matches!(ty, Ty::Adt(def) if res.is_cow_str_instance(def)) {
+        return Some(busty_meta::MetaTy::CowStr);
+    }
+    if let Some(cow) = res.builtins.cow {
+        if let Some((template, args)) = res.decompose(ty) {
+            if template == cow && args.len() == 1 && args[0].is_text() {
+                return Some(busty_meta::MetaTy::CowStr);
+            }
+        }
+    }
     match ty {
         Ty::Assoc(id) => {
             let row = res.projection_row(id)?;
