@@ -55818,7 +55818,7 @@ self.function_item_of(segments)
                     Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. } | Ty::PrimRef { .. } | Ty::Box(_)
                 );
                 if !behind_address {
-                    refusal(self.diags, span, "an assignment to a field of a temporary (`make().n = 2`)");
+                    refusal(self.diags, span, "an assignment to a field of a temporary value");
                     return Err(());
                 }
                 let local = self.fresh_literal_local(base_expr.ty, span);
