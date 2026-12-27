@@ -9705,12 +9705,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 DeferredRecord::Method { params, ret, adts, self_ty, receiver, .. } => {
                     let self_ty = *self_ty;
                     let receiver = *receiver;
-                    extern_sig(store, &mut *self, adts, &mut opaques, params, ret).and_then(|(mut params, ret)| {
-                        if let Some(kind) = receiver {
-                            let ty = extern_receiver_ty(store, self_ty, kind)
-                                .ok_or_else(|| "a receiver this build cannot spell".to_owned())?;
-                            params.insert(0, ty);
-                        }
+                    extern_sig(store, &mut *self, adts, &mut opaques, params, ret).and_then(|(params, ret)| {
                         let sig = FnSig { unsafety: false, params, ret };
                         self.sigs.push(def, sig.clone());
                         self.extern_symbols.push((def, symbol.clone()));
