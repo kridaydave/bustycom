@@ -97,8 +97,8 @@
       "repay": "none claimed; the next landing on this ladder absorbs the draw"
     },
     {
-      "bytes": 4096,
-      "reason": "the carry ladder's vector-mutation records: measured +7,248 B (+7,184 .text, +64 .rodata) against the base built from origin/master on the memory lane, 3,152 B over the 4,096 B allowance. The spend is `VecInsert`/`VecRemove` carrying a generic body's vector insert and remove across crates so `clap_lex::RawArgs::insert`'s splice lowering crosses. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "bytes": 5120,
+      "reason": "the clap_builder ladder on this branch: the vector-mutation carry records (VecInsert/VecRemove, BUSTYBODY16) plus the map(Into::into) conversion closure and splice iterator collection. Measured +8,464 B (+8,336 .text, +128 .rodata) against the base built from origin/master on the memory lane, 4,368 B over the 4,096 B allowance. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "carry/vec-insert-remove",
       "repay": "the next landing on the clap_builder ladder absorbs the draw"
     },
