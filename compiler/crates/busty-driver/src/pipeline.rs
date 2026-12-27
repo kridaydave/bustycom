@@ -5983,6 +5983,9 @@ fn stored_ty_to_meta(
         // is `ShortFlags::next_flag`'s return, and the old leaf path asked
         // `ty_to_meta` for the element, which has no spelling for a Result.
         None => match ty {
+            Ty::OptRef { elem, mutable, raw } => Some(busty_meta::MetaTy::Option {
+                elem: Box::new(stored_ty_to_meta(res, store, Ty::optref_payload(elem, mutable, raw), adt_name)?),
+            }),
             Ty::Option { elem } => Some(busty_meta::MetaTy::Option {
                 elem: Box::new(stored_ty_to_meta(res, store, elem.ty(store), adt_name)?),
             }),
@@ -6072,6 +6075,9 @@ fn spell_signature_ty(
                 err: Box::new(spell_signature_ty(res, store, err, adt_name, depth + 1)?),
             }),
             None => match ty {
+                Ty::OptRef { elem, mutable, raw } => Some(busty_meta::MetaTy::Option {
+                    elem: Box::new(spell_signature_ty(res, store, Ty::optref_payload(elem, mutable, raw), adt_name, depth + 1)?),
+                }),
                 Ty::Option { elem } => Some(busty_meta::MetaTy::Option {
                     elem: Box::new(spell_signature_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
                 }),

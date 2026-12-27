@@ -13649,7 +13649,10 @@ fn resolve_meta_ty(
             Some(Ty::ArrayParam { elem: resolve_elem_ty(store, res, elem, adts, opaques)?, param: *param })
         }
         MetaTy::Vec { elem } => Some(Ty::Vec { elem: resolve_elem_ty(store, res, elem, adts, opaques)? }),
-        MetaTy::Option { elem } => Some(Ty::Option { elem: resolve_elem_ty(store, res, elem, adts, opaques)? }),
+        MetaTy::Option { elem } => {
+            let inner = resolve_meta_ty(store, res, elem, adts, opaques)?;
+            option_payload(store, inner)
+        }
         // The floor's `Result<A, B>`, by its two arguments. It is *instantiated*
         // rather than applied: a signature's type has to be the type the
         // dependency laid out — `Result<Num, String>` has the discriminant and the

@@ -6019,7 +6019,17 @@ impl Builder<'_> {
                 self.assign(held, Rvalue::Use(value));
                 let callee = self.lower_expr(predicate)?;
                 let callee_ty = predicate.ty;
-                let Ty::Option { elem } = option.ty else { return Err(()) };
+                let (elem, payload_ty, borrowed_ty) = match option.ty {
+                    Ty::Option { elem } => {
+                        let borrowed_ty = match elem {
+                            busty_store::ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
+                            other => Ty::PrimRef { elem: other, mutable: false },
+                        };
+                        (elem, elem.ty(self.store), Some(borrowed_ty))
+                    }
+                    Ty::OptRef { elem, mutable, raw } => (elem, Ty::optref_payload(elem, mutable, raw), None),
+                    _ => return Err(()),
+                };
                 let some_bb = self.new_block();
                 let none_bb = self.new_block();
                 let keep_bb = self.new_block();
@@ -6029,14 +6039,16 @@ impl Builder<'_> {
                 self.assign(tag, Rvalue::OptionTag { value: Place::of(held), negated: false });
                 self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
                 self.switch_to(some_bb);
-                let payload = self.temp(elem.ty(self.store));
+                let payload = self.temp(payload_ty);
                 self.assign(payload, Rvalue::OptionPayload(Place::of(held)));
-                let borrowed_ty = match elem {
-                    busty_store::ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
-                    other => Ty::PrimRef { elem: other, mutable: false },
+                let seen = match borrowed_ty {
+                    Some(borrowed_ty) => {
+                        let borrowed = self.temp(borrowed_ty);
+                        self.assign(borrowed, Rvalue::Borrow(Place { local: payload, projections: Vec::new() }));
+                        borrowed
+                    }
+                    None => payload,
                 };
-                let borrowed = self.temp(borrowed_ty);
-                self.assign(borrowed, Rvalue::Borrow(Place { local: payload, projections: Vec::new() }));
                 let callee = match callee_ty {
                     Ty::FnItem(def) => Callee::Func(def),
                     Ty::FnPtr(_) => Callee::Ptr(callee),
@@ -6044,7 +6056,7 @@ impl Builder<'_> {
                     _ => return Err(()),
                 };
                 let keeps = self.temp(Ty::Bool);
-                self.assign(keeps, Rvalue::Call { callee, args: vec![Operand::Copy(borrowed)] });
+                self.assign(keeps, Rvalue::Call { callee, args: vec![Operand::Copy(seen)] });
                 self.terminate(Terminator::Switch { cond: Operand::Copy(keeps), then_bb: keep_bb, else_bb: none_bb });
                 self.switch_to(keep_bb);
                 self.assign(dest, Rvalue::OptionSome(Operand::Copy(payload)));

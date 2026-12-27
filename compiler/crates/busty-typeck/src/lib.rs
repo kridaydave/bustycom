@@ -25147,6 +25147,12 @@ self.is_place(base)
             Ty::Unit => (Ty::Unit, TExprKind::Unit),
             Ty::Option { elem } => (Ty::Option { elem }, TExprKind::None { elem }),
             Ty::Vec { elem } => (Ty::Vec { elem }, TExprKind::VecNew { elem, capacity: None }),
+            // rustc has `impl Default for &OsStr` (the empty view), which
+            // `Option<&OsStr>::unwrap_or_default` asks for.
+            Ty::Ref { def, mutable: false } if self.store.prelude.is_some_and(|prelude| def == prelude.os_str) => (
+                Ty::Ref { def, mutable: false },
+                TExprKind::TextView(Box::new(TExpr { ty: Ty::Str, span, kind: TExprKind::Str(String::new()) })),
+            ),
             _ => return None,
         };
         Some(TExpr { ty, span, kind })
@@ -30186,6 +30192,24 @@ self.is_place(base)
                                 default: Box::new(default),
                                 f: Box::new(f),
                             },
+                        });
+                    }
+                    // `o.filter(|v| ..)` on `Option<&T>`: the payload is the
+                    // reference the option holds, and the predicate reads it before
+                    // the same option is handed back.
+                    ("filter", 1) => {
+                        let seen = Ty::optref_payload(elem, mutable, raw);
+                        let hint = FnSig { unsafety: false, params: vec![seen], ret: Ty::Bool };
+                        let predicate = self.callable_argument(&args[0], &hint, true)?;
+                        let sig = self.callable_sig_with_args(&predicate, span, 1)?;
+                        if !self.expr_diverges(&predicate) {
+                            self.expect(span, seen, Some(sig.params[0]))?;
+                            self.expect(span, Ty::Bool, Some(sig.ret))?;
+                        }
+                        return Ok(TExpr {
+                            ty: Ty::OptRef { elem, mutable, raw },
+                            span,
+                            kind: TExprKind::OptionFilter { option: Box::new(receiver_expr), predicate: Box::new(predicate) },
                         });
                     }
                     // `o.map(f)` on `Option<&T>`: `Some(f(&payload))` where
