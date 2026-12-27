@@ -34,7 +34,7 @@ pub mod any {
 /// derived impls read the one field. `Debug` is rustc's field name and
 /// shape; the number it prints is this build's hash and not rustc's, so a
 /// program that prints one reads a different value here.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct TypeId {
 t: u64,
 }
