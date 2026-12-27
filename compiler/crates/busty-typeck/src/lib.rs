@@ -54489,6 +54489,38 @@ self.function_item_of(segments)
                                 kind: TExprKind::FieldRef { base: Box::new(pointer), deref: true, index, mutable: *mutable },
                             });
                         }
+                        // `&path.segments.last().unwrap().arguments`: the base is a
+                        // reference value (a call's answer), and the field sits in
+                        // the pointee it names, so the borrow is one dereference
+                        // through that reference rather than a borrow of a temporary.
+                        if !self.is_place(base) {
+                            let mark = self.diags.checkpoint();
+                            if let Ok(value) = self.check_expr(base, None) {
+                                let value_ty = self.representative(value.ty);
+                                let target = match value_ty {
+                                    Ty::Ref { def, mutable: only, .. } if only || !*mutable => Some(Ty::Adt(def)),
+                                    Ty::AppRef { app, mutable: only, .. } if only || !*mutable => Some(Ty::App(app)),
+                                    Ty::RefTo { pointee, mutable: only } if only || !*mutable => self.store.pointee_of(pointee),
+                                    Ty::PrimRef { elem, mutable: only } if only || !*mutable => Some(elem.ty(self.store)),
+                                    Ty::Box(id) => self.store.pointee_of(id),
+                                    _ => None,
+                                };
+                                if let Some(target) = target {
+                                    let found_mark = self.diags.checkpoint();
+                                    if let Ok((index, ty)) = self.field_of(self.representative(target), field, *field_span) {
+                                        let borrowed = self.reference_of(ty, *mutable);
+                                        let ty = self.expect(span, borrowed, expected)?;
+                                        return Ok(TExpr {
+                                            ty,
+                                            span,
+                                            kind: TExprKind::FieldRef { base: Box::new(value), deref: true, index, mutable: *mutable },
+                                        });
+                                    }
+                                    self.diags.rewind(found_mark);
+                                }
+                            }
+                            self.diags.rewind(mark);
+                        }
                     }
                     let what = match &inner.kind {
                         ExprKind::Index { index, .. } if !matches!(index.kind, ExprKind::Range { .. }) => {
