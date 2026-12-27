@@ -133,3 +133,69 @@ fn a_program_runs_a_carried_loop_over_a_type_parameter() {
     assert_eq!(stdout, "10\n", "the loop ran and summed rustc's answer");
 }
 
+/// `quote`'s `TokenStreamExt::append_all` shape: a generic trait method calls a
+/// private generic nested function with `iter.into_iter()`, and that function
+/// walks its own `I: Iterator` parameter by value.
+const APPEND_DEP: &str = "\
+pub struct Sink {
+    pub total: u64,
+}
+
+pub trait Item {
+    fn emit(&self, sink: &mut Sink);
+}
+
+pub trait Append {
+    fn append_all<I>(&mut self, iter: I)
+    where
+        I: IntoIterator,
+        I::Item: Item;
+}
+
+impl Append for Sink {
+    fn append_all<I>(&mut self, iter: I)
+    where
+        I: IntoIterator,
+        I::Item: Item,
+    {
+        do_append_all(self, iter.into_iter());
+
+        fn do_append_all<I>(sink: &mut Sink, iter: I)
+        where
+            I: Iterator,
+            I::Item: Item,
+        {
+            for item in iter {
+                item.emit(sink);
+            }
+        }
+    }
+}
+";
+
+#[test]
+fn a_carried_trait_method_with_a_nested_generic_fn_and_loop_runs() {
+    let dir = scratch("append-all");
+    let out = dependency(&dir, APPEND_DEP);
+    let app = "\
+use dep::Append;
+
+struct Num(u64);
+
+impl dep::Item for Num {
+    fn emit(&self, sink: &mut dep::Sink) {
+        sink.total = sink.total + self.0;
+    }
+}
+
+fn main() {
+    let mut sink = dep::Sink { total: 0 };
+    sink.append_all(vec![Num(2), Num(3)]);
+    println!(\"{}\", sink.total);
+}
+";
+    let (code, stdout, stderr) = program(&dir, &out, app);
+    assert_eq!(code, Some(0), "the program compiles and runs:\n{stderr}");
+    assert_eq!(stdout, "5\n", "the carried loop summed rustc's answer");
+}
+

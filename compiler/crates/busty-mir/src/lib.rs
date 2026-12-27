@@ -1284,7 +1284,7 @@ fn owns_something(store: &Store, ty: Ty) -> bool {
 /// already asks through its `Option` arm, so `option_owns` is not a third question
 /// here and the sites that used to spell all three out are asking this one.
 fn releases_on_drop(store: &Store, ty: Ty) -> bool {
-    owns_something(store, ty) || owns_buffer(ty) || matches!(ty, Ty::Assoc(_))
+    owns_something(store, ty) || owns_buffer(ty) || matches!(ty, Ty::Param(_) | Ty::Assoc(_))
 }
 
 /// Whether a type owns a buffer the runtime frees rather than one its own glue
@@ -3912,7 +3912,9 @@ impl Builder<'_> {
             self.drop_option_if_held(local, elem, flag);
             return;
         }
-        if !owns_something(self.store, ty) && !owns_buffer(ty) {
+        let parameter = (local.0 as usize) < self.mir.params as usize;
+        let open_may_own = matches!(ty, Ty::Assoc(_)) || (matches!(ty, Ty::Param(_)) && !parameter);
+        if !owns_something(self.store, ty) && !owns_buffer(ty) && !open_may_own {
             return;
         }
         let flag = self.flag_of(local);

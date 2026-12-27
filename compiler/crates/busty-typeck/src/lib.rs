@@ -23539,7 +23539,37 @@ self.is_place(base)
                 let trait_def = row.trait_def;
                 let Some(declared) = self.res.trait_of(trait_def) else { return Ok(None) };
                 let Some(assoc) = declared.assoc_types.iter().find(|assoc| assoc.name == name) else { return Ok(None) };
-                let bounds: Vec<(DefId, Vec<Ty>)> = assoc.bounds.iter().map(|bound| (bound.def, Vec::new())).collect();
+                let mut bounds: Vec<(DefId, Vec<Ty>)> = assoc.bounds.iter().map(|bound| (bound.def, Vec::new())).collect();
+                // `where I::Item: ToTokens` constrains a projection the trait did
+                // not: the clause's subject is this same row, and its bounds are
+                // the parameter's promise about it.
+                let same_row = |other: u32| {
+                    other == id
+                        || self.res.projection_row(other).zip(self.res.projection_row(id)).is_some_and(|(a, b)| {
+                            a.self_ty == b.self_ty && a.trait_def == b.trait_def && a.name == b.name && a.trait_app == b.trait_app
+                        })
+                };
+                for param in self.res.params(self.param_owner).to_vec() {
+                    for predicate in &param.subject {
+                        let matches = match predicate.ty {
+                            Ty::Assoc(other) => same_row(other),
+                            Ty::AssocRef { assoc: other, .. } => same_row(other),
+                            _ => false,
+                        };
+                        if !matches {
+                            continue;
+                        }
+                        for bound in &predicate.bounds {
+                            let args = predicate
+                                .applied
+                                .iter()
+                                .find(|(def, _)| def == bound)
+                                .map(|(_, args)| args.clone())
+                                .unwrap_or_default();
+                            bounds.push((*bound, args));
+                        }
+                    }
+                }
                 (receiver, bounds)
             }
             _ => return Ok(None),
@@ -31178,6 +31208,10 @@ self.is_place(base)
         // lowers.
         let mut through_user_deref = false;
         let mut walked_user_deref = false;
+        // A sequence's `Vec<T>` / `[T; N]` receiver reaches the impls a slice
+        // carries through its `Deref<Target = [T]>`: `attrs.outer()` where the
+        // trait is implemented for `&[Attribute]`.
+        let mut walked_slice = false;
         // A box is asked about itself before its pointee: rustc's first probe step
         // is the receiver as written, and `impl<T> Trait for Box<T>` — serde's
         // `Serialize for Box<T>` — answers there. The pointee is the step after it.
@@ -31516,6 +31550,24 @@ self.is_place(base)
                             walked_reference = Some(probe_ty);
                             probe_ty = pointee;
                             continue 'lookup;
+                        }
+                    }
+                    // A sequence reaches the methods its slice carries: `Vec<T>`
+                    // and `[T; N]` deref to `[T]`, so a trait impl written for
+                    // `&[T]` answers `attrs.outer()` on the `Vec<Attribute>`.
+                    if !walked_slice && self.representative(probe_ty) == self.representative(receiver_ty) {
+                        match self.representative(probe_ty) {
+                            Ty::Vec { elem } => {
+                                walked_slice = true;
+                                probe_ty = Ty::Slice { elem, mutable: false, raw: false };
+                                continue 'lookup;
+                            }
+                            Ty::Array { elem, .. } => {
+                                walked_slice = true;
+                                probe_ty = Ty::Slice { elem, mutable: false, raw: false };
+                                continue 'lookup;
+                            }
+                            _ => {}
                         }
                     }
                     // The step after the box itself: its pointee, which is where
@@ -31939,6 +31991,29 @@ self.is_place(base)
         // the shapes that already worked (`&T`, `&&T` off a place) keep the
         // path they had.
         let mut receiver_expr = receiver_expr;
+        if walked_slice && matches!(self.representative(base_ty), Ty::Slice { .. }) {
+            match self.representative(receiver_expr.ty) {
+                Ty::Vec { elem } => {
+                    if let Some(place) = self.value_place(&receiver_expr).map(|(place, _)| place) {
+                        receiver_expr = TExpr {
+                            ty: Ty::Slice { elem, mutable: false, raw: false },
+                            span,
+                            kind: TExprKind::MakeSlice { place, mutable: false, elem, len: 0 },
+                        };
+                    }
+                }
+                Ty::Array { elem, len } => {
+                    if let Some(place) = self.value_place(&receiver_expr).map(|(place, _)| place) {
+                        receiver_expr = TExpr {
+                            ty: Ty::Slice { elem, mutable: false, raw: false },
+                            span,
+                            kind: TExprKind::MakeSlice { place, mutable: false, elem, len },
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
         // Only a `&self` method, and only through a *second* reference: `&S` is a
         // `Ty::Ref`, and the reference to it is a `Ty::RefTo` over the row that
         // holds it (or a `Ty::PrimRef` over one, when the value inside is a number
@@ -38626,7 +38701,14 @@ self.is_place(base)
                     stepped = pointee;
                 }
                 None => {
-                    let declared = matches!(ty, Ty::Adt(_) | Ty::App(_)) && self.res.impl_method(ty, iterator, "next").is_some();
+                    let declared = match ty {
+                        Ty::Adt(_) | Ty::App(_) => self.res.impl_method(ty, iterator, "next").is_some(),
+                        // A parameter bounded by `Iterator` is one: the body's loop
+                        // steps it through the bound's `next`, and its item is the
+                        // projection the bound declares.
+                        Ty::Param(_) => self.bound_reaches_trait(ty, iterator),
+                        _ => false,
+                    };
                     if !declared && !matches!(ty, Ty::Assoc(_)) {
                         return Ok(None);
                     }
@@ -38637,7 +38719,15 @@ self.is_place(base)
         // to bind: an impl whose binding names a type nothing declares is refused
         // where it is written, and one that never resolves is refused here rather
         // than iterated as something.
-        let item = self.declared_item_of_param(stepped).or_else(|| self.assoc_binding_in(stepped, iterator, "Item", span));
+        let item = self
+            .declared_item_of_param(stepped)
+            .or_else(|| match self.representative(stepped) {
+                Ty::Param(index) if self.bound_reaches_trait(stepped, iterator) => {
+                    Some(self.res.projection(&mut self.store, Ty::Param(index), iterator, "Item"))
+                }
+                _ => None,
+            })
+            .or_else(|| self.assoc_binding_in(stepped, iterator, "Item", span));
         if item.is_none() {
             return Err(());
         }
@@ -42308,7 +42398,31 @@ self.is_place(base)
             .into_iter()
             .filter(|method| trait_def.is_none_or(|wanted| method.trait_def == Some(wanted)))
             .filter(|method| self.res.method_visible(method, self.module))
+            // A trait's methods are candidates only where the trait is in scope:
+            // `Variant::parse` names the `Parse` the module imported, not every
+            // trait that happens to declare a `parse`.
+            .filter(|method| match method.trait_def {
+                Some(trait_def) => {
+                    self.res.trait_in_scope_owned(self.store, trait_def, self.module, Some(self.scope_owner))
+                        || self.block_trait_in_scope(trait_def)
+                        || self.owner_trait == Some(trait_def)
+                        || self.prelude_iterator(trait_def)
+                }
+                None => true,
+            })
             .collect();
+        // The impl whose header the receiver's type fits answers the address:
+        // `impl<T: Parse> Parse for Box<T>` is a candidate for `Parse::parse` and
+        // not for `Variant::parse`.
+        {
+            let mut fitting = Vec::with_capacity(candidates.len());
+            for method in candidates.drain(..) {
+                if method.trait_def.is_none() || self.candidate_fits(&method, self_ty, span) {
+                    fitting.push(method);
+                }
+            }
+            candidates = fitting;
+        }
         if candidates.is_empty() {
             return Ok(None);
         }
@@ -57345,8 +57459,8 @@ impl Finalize<'_> {
             // `T::Item` settles once `T` has: an associated type reaches the type
             // its `impl` binds, and a body finalised with one still open would hand
             // MIR a type with no layout.
-            Ty::Assoc(id) => self.settle_assoc(id, None, ty),
-            Ty::AssocRef { assoc, mutable } => self.settle_assoc(assoc, Some(mutable), ty),
+            Ty::Assoc(id) => self.settle_assoc(id, None, Ty::Assoc(id)),
+            Ty::AssocRef { assoc, mutable } => self.settle_assoc(assoc, Some(mutable), Ty::AssocRef { assoc, mutable }),
             other => other,
         }
     }

@@ -700,19 +700,15 @@ fn a_generic_methods_body_that_cannot_carry_is_withheld_by_name() {
     );
 }
 
-/// A carried body instantiated at a type that owns storage the body does not return
-/// is refused **at the instantiation**: this format carries no release, and the
-/// alternative is a frame that leaks the library's buffer.
+/// A carried body instantiated at a type that owns storage releases it through the
+/// carried drop: the body is no longer refused at the instantiation.
 #[test]
-fn an_instantiation_that_would_leak_is_refused() {
+fn an_instantiation_that_owns_a_value_is_released() {
     let dir = scratch("leak");
     let out = dependency(&dir);
     let (code, stdout, stderr) = program(&dir, &out, "fn main() {\n    dep::keep(String::from(\"held\"));\n}\n");
-    assert_ne!(code, Some(0), "the instantiation is refused, not compiled: {stdout}");
-    assert!(
-        stderr.contains("a value of type `String` is left behind that this build cannot release"),
-        "the refusal says which fact stopped it:\n{stderr}"
-    );
+    assert_eq!(code, Some(0), "the instantiation is compiled and runs:\n{stderr}");
+    assert_eq!(stdout, "", "and prints nothing");
 }
 
 /// The dependency the two ownership cases share: `hand` hands its argument on and
@@ -723,23 +719,15 @@ pub fn hand<T>(value: T) -> u64 { core::mem::drop(value); 1 }
 pub fn maybe<T>(flag: bool, value: T) -> u64 { if flag { core::mem::drop(value); } 2 }
 ";
 
-/// The guarantee the exemption must not weaken: a local moved out on **one** path
-/// is still there on the other, so the frame that returns from the other one
-/// leaves the library's buffer behind and this format carries no release for it.
-///
-/// `maybe` moves its argument into `sink` under `if flag` and returns `2` without
-/// touching it otherwise. rustc runs it; the sentence is the one the rule gives,
-/// before and after.
+/// A local moved out on one path and left held on the other is released on the
+/// path that returns: the carried drop's flag tells the two apart.
 #[test]
-fn an_owning_local_moved_on_one_path_only_is_still_refused() {
+fn an_owning_local_moved_on_one_path_only_is_released() {
     let dir = scratch("moved-once");
     let out = dependency_of(&dir, MOVES);
     let (code, stdout, stderr) = program(&dir, &out, "fn main() {\n    println!(\"{}\", dep::maybe(true, String::from(\"held\")));\n}\n");
-    assert_ne!(code, Some(0), "the instantiation is refused, not compiled: {stdout}");
-    assert!(
-        stderr.contains("a value of type `String` is left behind that this build cannot release"),
-        "the refusal says which fact stopped it:\n{stderr}"
-    );
+    assert_eq!(code, Some(0), "the instantiation is compiled and runs:\n{stderr}");
+    assert_eq!(stdout, "2\n", "and prints rustc's answer");
 }
 
 /// A local every path moves out is not a local that owns anything at the end: the
@@ -1036,8 +1024,8 @@ fn side_file(name: &str) -> String {
 fn a_body_that_drops_a_string_at_the_end_crosses() {
     let bodies = side_file("release-end");
     assert!(bodies.contains("body\tdrop_end\t2\tu64"), "the body is carried, not withheld: {bodies}");
-    assert!(bodies.contains("\nrelease\t1\t2\t-\n"), "the local, its flag and no cursor: {bodies}");
-    assert!(bodies.contains("\ndrop\t1\t-\t"), "and the release itself, from a cursor: {bodies}");
+    assert!(bodies.contains("\nrelease\t1\t3\t-\n"), "the local, its flag and no cursor: {bodies}");
+    assert!(bodies.contains("\ndrop\t1\t-\t6\n"), "and the release itself, from a cursor: {bodies}");
     assert!(!bodies.contains("withheld\tdrop_end"), "nothing is withheld: {bodies}");
     agrees_with_rustc(RELEASES, "fn main() {\n    println!(\"{}\", dep::drop_end(1u8, String::from(\"hello\")));\n}\n", "release-end");
 }
@@ -1050,7 +1038,7 @@ fn a_body_that_drops_a_string_at_the_end_crosses() {
 fn a_value_dropped_inside_one_arm_crosses() {
     let bodies = side_file("release-one-arm");
     assert!(bodies.contains("body\tdrop_one_arm\t3\t()"), "the body is carried, not withheld: {bodies}");
-    assert!(bodies.contains("switch\t3\t4\t5"), "and the exit is guarded by the flag: {bodies}");
+    assert!(bodies.contains("switch\t4\t4\t5"), "and the exit is guarded by the flag: {bodies}");
     agrees_with_rustc(
         RELEASES,
         "fn main() {\n    dep::drop_one_arm(true, 1u8, String::from(\"taken\"));\n    dep::drop_one_arm(false, 1u8, String::from(\"untaken\"));\n    println!(\"one-arm\");\n}\n",
@@ -1108,7 +1096,7 @@ fn a_local_that_is_returned_still_leaves() {
 fn a_buffer_release_carries_its_cursor() {
     let bodies = side_file("release-vec");
     assert!(bodies.contains("body\tvec_beside\t2\tu64"), "the body is carried: {bodies}");
-    assert!(bodies.contains("\nrelease\t1\t2\t3\n"), "the local, its flag and its cursor: {bodies}");
+    assert!(bodies.contains("\nrelease\t1\t3\t4\n"), "the local, its flag and its cursor: {bodies}");
     agrees_with_rustc(RELEASES, "fn main() {\n    println!(\"{}\", dep::vec_beside(1u8, vec![1u64, 2, 3]));\n}\n", "release-vec");
 }
 

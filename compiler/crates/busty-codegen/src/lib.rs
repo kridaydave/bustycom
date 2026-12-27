@@ -2500,6 +2500,9 @@ impl LlvmBackend {
                     ty.is_some_and(|ty| needs_glue(item, ty))
                 }
                 Statement::Assign(_, Rvalue::Heap(_) | Rvalue::BoxSliceFrom(_) | Rvalue::VecFromSlice(_)) | Statement::FreeBox(_) => true,
+                // A release the carried body brings in frees a buffer with `free`,
+                // even when this module allocates nothing of its own.
+                Statement::DropVec { .. } | Statement::ReleaseVec { .. } => true,
                 _ => false,
             })
         });
@@ -8705,7 +8708,10 @@ fn sequence_element_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
 /// elements' glue through a call, and this language refuses an array whose element
 /// is a box.
 fn frees_heap_directly(ty: Ty) -> bool {
-    matches!(ty, Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxUnsized(_) | Ty::BoxStr)
+    matches!(
+        ty,
+        Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxUnsized(_) | Ty::BoxStr | Ty::Vec { .. } | Ty::String
+    )
 }
 
 /// The vtable rows this module's body builds, in the order it builds them and

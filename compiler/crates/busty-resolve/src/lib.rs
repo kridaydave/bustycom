@@ -6839,6 +6839,39 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             if !self.match_template(&store.pointees, template, self_ty, &mut binds) {
                 continue;
             }
+            // An impl parameter bounded by a callable (`F: FnOnce(..) -> T`) whose
+            // implementing type is a function item settles the parameters its
+            // signature names: `impl<F: FnOnce(TokenMarker) -> T, T: Token> Peek for F`
+            // over `Comma::<TokenMarker>` has `T` = `Comma`.
+            for index in 0..params.len() {
+                let Some(actual) = binds[index] else { continue };
+                let Some(call) = params[index].call.as_ref() else { continue };
+                let sig = match actual {
+                    Ty::FnItem(def) => self.sig(def).cloned(),
+                    Ty::FnPtr(id) => store.fn_ptrs.get(id as usize).cloned(),
+                    _ => None,
+                };
+                let Some(sig) = sig else { continue };
+                if sig.params.len() != call.sig.params.len() {
+                    continue;
+                }
+                for (written, found) in call.sig.params.iter().zip(sig.params.iter()) {
+                    if let Ty::Param(at) = *written {
+                        if let Some(slot) = binds.get_mut(at as usize) {
+                            if slot.is_none() {
+                                *slot = Some(*found);
+                            }
+                        }
+                    }
+                }
+                if let Ty::Param(at) = call.sig.ret {
+                    if let Some(slot) = binds.get_mut(at as usize) {
+                        if slot.is_none() {
+                            *slot = Some(sig.ret);
+                        }
+                    }
+                }
+            }
             if let Some(wanted) = args {
                 if !self.trait_args_match(store, &trait_args, wanted, &mut binds, &[]) {
                     continue;

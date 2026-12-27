@@ -3631,6 +3631,7 @@ fn open_projection_in(res: &busty_resolve::Resolution, store: &busty_store::Stor
     // bodies end so it does not read those as a body that silently skipped codegen.
     let crate_bodies = s.store.counts().bodies;
     if !s.diags.has_errors() {
+        seed_published_traits(&s.store, &mut resolution);
         let carried = carry_generic_bodies(
             s,
             &mut resolution,
@@ -4809,7 +4810,33 @@ fn metadata_image(
     }
     for (def, path) in carried_private_fns {
         if !res.params(*def).is_empty() {
-            continue;
+            // A private generic function a carried body calls: its body crossed
+            // with the caller's, so the record names its parameters and the
+            // dependent instantiates it under its own symbol — the same shape a
+            // public generic function takes.
+            if carried.body(path).is_none() {
+                continue;
+            }
+            let Some(sig) = res.sig(*def).cloned() else { continue };
+            let Some(params) = sig.params.iter().map(|ty| signature_ty(res, store, *ty, &published_name)).collect::<Option<Vec<_>>>() else { continue };
+            let Some(ret) = signature_ty(res, store, sig.ret, &published_name) else { continue };
+            let defaults: Vec<Option<Ty>> = res.params(*def).iter().map(|param| param.default).collect();
+            let mut type_params: Vec<Option<busty_meta::MetaTy>> = Vec::with_capacity(defaults.len());
+            for default in defaults {
+                type_params.push(match default {
+                    Some(ty) => signature_ty(res, store, ty, &published_name),
+                    None => None,
+                });
+            }
+            index.fns.push(busty_meta::MetaFn {
+                path: path.clone(),
+                symbol: String::new(),
+                type_params,
+                params,
+                ret,
+                unsafety: unsafe_def(store, *def),
+            });
+                        continue;
         }
         let Some(sig) = res.sig(*def).cloned() else { continue };
         let Some(params) = sig.params.iter().map(|ty| signature_ty(res, store, *ty, &published_name)).collect::<Option<Vec<_>>>() else { continue };
@@ -6433,6 +6460,55 @@ fn build_closure_mirs(
     true
 }
 
+/// The public path a trait is reachable by in this crate's image, seeded before
+/// the carried bodies are encoded: a `pub use` of a trait declared in a private
+/// module is the one name the impl rows and a carried bound call can agree on.
+fn seed_published_traits(store: &Store, res: &mut busty_resolve::Resolution) {
+    let mut found: Vec<(DefId, String)> = Vec::new();
+    for id in 0..res.modules.modules.len() {
+        let mut parts: Vec<String> = Vec::new();
+        let mut cursor = Some(id as busty_resolve::ModuleId);
+        let mut public = true;
+        while let Some(module) = cursor {
+            if module == busty_resolve::CRATE_ROOT {
+                break;
+            }
+            let Some(row) = res.modules.modules.get(module as usize) else {
+                public = false;
+                break;
+            };
+            let parent_public = row.parent.and_then(|parent| res.modules.modules.get(parent as usize)).is_some_and(|parent| {
+                parent.children.iter().any(|child| {
+                    child.module == module && store.get_str(child.name) == Some(row.name.as_str()) && matches!(child.vis, busty_syntax::Vis::Public)
+                })
+            });
+            if !parent_public {
+                public = false;
+                break;
+            }
+            parts.push(row.name.clone());
+            cursor = row.parent;
+        }
+        if !public {
+            continue;
+        }
+        parts.reverse();
+        for reexport in res.public_reexports(store, id as busty_resolve::ModuleId) {
+            let mut path = parts.clone();
+            path.push(reexport.name.clone());
+            let joined = path.join("::");
+            for def in &reexport.defs {
+                if res.trait_of(*def).is_some() {
+                    found.push((*def, joined.clone()));
+                }
+            }
+        }
+    }
+    for (def, path) in found {
+        res.published_traits.entry(def).or_insert(path);
+    }
+}
+
 fn carry_generic_bodies(
     s: &mut Session,
     resolution: &mut busty_resolve::Resolution,
@@ -6478,7 +6554,7 @@ fn carry_generic_bodies(
     let floor: Vec<busty_span::FileId> = preludes.clone();
     // The `Self` of a generic method: the check below hands it the body so a
     // method's `&self` binds, and a free function answers `None`.
-    let candidates: Vec<(DefId, String, Option<Ty>)> = resolution
+    let mut candidates: Vec<(DefId, String, Option<Ty>)> = resolution
         .public_generic_fns(&s.store)
         .into_iter()
         .map(|(def, path)| (def, path, None))
@@ -6500,8 +6576,11 @@ fn carry_generic_bodies(
                 .map(|(def, path, self_ty)| (def, path, Some(self_ty))),
         )
         .collect();
-    let published: Vec<DefId> = candidates.iter().map(|(def, _, _)| *def).collect();
-    for (def, path, self_ty) in candidates {
+    let mut published: Vec<DefId> = candidates.iter().map(|(def, _, _)| *def).collect();
+    let mut next = 0;
+    while next < candidates.len() {
+        let (def, path, self_ty) = candidates[next].clone();
+        next += 1;
         if file.bodies.len() >= crate::carry::BODY_COUNT_CAP {
             file.withheld.push(busty_meta::WithheldBody {
                 path,
@@ -6625,16 +6704,11 @@ fn carry_generic_bodies(
             }
             Some(path)
         };
-        // An associated-type local is spelled for the positions this landing
-        // opened — the `for` loop's iterator, and a body that builds a closure
-        // (the chain's iterator) — and a written `it.next()` keeps its old walk.
-        let assoc_locals: Vec<bool> = if checked.closures.is_empty() {
-            (0..mir.locals.len())
-                .map(|at| checked.locals.get(at).is_some_and(|local| local.name == "<the iterator of this for loop>"))
-                .collect()
-        } else {
-            vec![true; mir.locals.len()]
-        };
+        // An associated-type local is spelled as its projection, and the dependent
+        // normalises it at each instantiation: the iterator a `for` loop over a
+        // type parameter walks, the loop's binding and the `Option<Item>` its
+        // `next` answers all cross that way.
+        let assoc_locals: Vec<bool> = vec![true; mir.locals.len()];
         let named_fns = std::cell::RefCell::new(Vec::new());
         let encoded = crate::carry::encode_body(&mir, &path, &spell, &spell_type, &s.store, resolution, &|id| closure_mirs.get(&id), &assoc_locals, &named_fns);
         let body = match encoded {
@@ -6652,7 +6726,14 @@ fn carry_generic_bodies(
             if !private_path.contains('{') {
                 continue;
             }
-            private_fns.push((def, private_path));
+            private_fns.push((def, private_path.clone()));
+                        // A private generic function a carried body calls has no object a
+            // dependent can link: its body must cross in this file too, under the
+            // same path the call names.
+            if !resolution.params(def).is_empty() && !published.contains(&def) && body_of.contains_key(&def) {
+                published.push(def);
+                candidates.push((def, private_path, None));
+            }
         }
         // A private type a body names is published with the body or not at all: a
         // record naming a path the image does not carry fails the *whole* side

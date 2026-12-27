@@ -169,16 +169,12 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
         // published path travel with it, so a dependent rebuilds the projection
         // and an instantiation normalises it to the concrete type.
         if let Ty::Assoc(id) = ty {
-            let row = self.res.projection_row(id)?;
-            let trait_path = self
-                .res
-                .published_traits
-                .get(&row.trait_def)
-                .cloned()
-                .or_else(|| self.res.publishable_path(self.store, row.trait_def))?;
-            let name = self.store.get_str(row.name)?.to_owned();
-            let base = self.spell(row.self_ty)?;
-            return Some(busty_meta::MetaTy::Assoc { self_ty: Box::new(base), trait_path, name });
+            return self.spell_assoc(id);
+        }
+        // `Iterator::next`'s answer over an open parameter: `Option<{associated
+        // type}>`, the shape the loop's desugaring holds between turns.
+        if let Ty::Option { elem: busty_store::ElemTy::Assoc(id) } = ty {
+            return Some(busty_meta::MetaTy::Option { elem: Box::new(self.spell_assoc(id)?) });
         }
         // A shipped generic application: the template's path plus the arguments
         // it was instantiated at. `Once<TokenTree>` is the shape quote's
@@ -227,6 +223,19 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
             _ => return false,
         };
         !self.res.params(def).is_empty()
+    }
+
+    fn spell_assoc(&self, id: u32) -> Option<busty_meta::MetaTy> {
+        let row = self.res.projection_row(id)?;
+        let trait_path = self
+            .res
+            .published_traits
+            .get(&row.trait_def)
+            .cloned()
+            .or_else(|| self.res.publishable_path(self.store, row.trait_def))?;
+        let name = self.store.get_str(row.name)?.to_owned();
+        let base = self.spell(row.self_ty)?;
+        Some(busty_meta::MetaTy::Assoc { self_ty: Box::new(base), trait_path, name })
     }
 
     /// The index a statement's operand names after the folded locals are removed.
@@ -1366,10 +1375,21 @@ fn instantiate_body(
             // continues where it stopped in this frame too.
             busty_resolve::ImportedOp::Drop { from, deref, field, cursor } => {
                 let place = carried_place(*from, *deref, *field);
-                block.statements.push(match cursor {
+                let concrete = locals.get(*from as usize).copied().unwrap_or(Ty::Unit);
+                let drop = match cursor {
                     Some(cursor) => Statement::DropVec { base: place, from: Local(*cursor) },
+                    None if matches!(concrete, Ty::Vec { .. } | Ty::String) => {
+                        let at = locals.len() as u32;
+                        locals.push(Ty::Int(busty_store::IntTy::Usize));
+                        block.statements.push(Statement::Assign(
+                            Local(at),
+                            Rvalue::Use(Operand::Int(0, Ty::Int(busty_store::IntTy::Usize))),
+                        ));
+                        Statement::DropVec { base: place, from: Local(at) }
+                    }
                     None => Statement::Drop(place),
-                });
+                };
+                block.statements.push(drop);
             }
             // A method a declared bound promised: the instantiation is where the
             // type to dispatch at is known, so the callee is the impl's own function
