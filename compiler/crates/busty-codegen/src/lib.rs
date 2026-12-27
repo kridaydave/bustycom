@@ -4557,7 +4557,7 @@ impl LlvmBackend {
                                 (tag, irwrite::ssa(&payload))
                             }
                         };
-                        let payload_ty = "ptr";
+                        let payload_ty = item.llvm(dest_ty);
                         let chosen = temps.next();
                         { crate::text::w(format_args!("  %{} = select i1 %{}, {} {}, {} {}\n", chosen, tag, payload_ty, payload, payload_ty, default), ir); };
                         { crate::text::w(format_args!("  store {} %{}, ptr %l{}\n", payload_ty, chosen, dest.0), ir); };

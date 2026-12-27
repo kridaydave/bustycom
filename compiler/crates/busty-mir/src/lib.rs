@@ -6019,7 +6019,24 @@ impl Builder<'_> {
                 self.assign(held, Rvalue::Use(value));
                 let callee = self.lower_expr(predicate)?;
                 let callee_ty = predicate.ty;
-                let Ty::Option { elem } = option.ty else { return Err(()) };
+                let (elem, payload_ty, borrowed_ty) = match option.ty {
+                    Ty::Option { elem } => {
+                        let borrowed_ty = match elem {
+                            busty_store::ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
+                            other => Ty::PrimRef { elem: other, mutable: false },
+                        };
+                        (elem, elem.ty(self.store), Some(borrowed_ty))
+                    }
+                    Ty::OptRef { elem, mutable, raw } => {
+                        let payload_ty = Ty::optref_payload(elem, mutable, raw);
+                        let borrowed_ty = Ty::RefTo {
+                            pointee: self.store.pointees.iter().position(|inner| *inner == payload_ty).map(|at| at as u32).unwrap_or(0),
+                            mutable: false,
+                        };
+                        (elem, payload_ty, Some(borrowed_ty))
+                    }
+                    _ => return Err(()),
+                };
                 let some_bb = self.new_block();
                 let none_bb = self.new_block();
                 let keep_bb = self.new_block();
@@ -6029,14 +6046,16 @@ impl Builder<'_> {
                 self.assign(tag, Rvalue::OptionTag { value: Place::of(held), negated: false });
                 self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: none_bb });
                 self.switch_to(some_bb);
-                let payload = self.temp(elem.ty(self.store));
+                let payload = self.temp(payload_ty);
                 self.assign(payload, Rvalue::OptionPayload(Place::of(held)));
-                let borrowed_ty = match elem {
-                    busty_store::ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
-                    other => Ty::PrimRef { elem: other, mutable: false },
+                let seen = match borrowed_ty {
+                    Some(borrowed_ty) => {
+                        let borrowed = self.temp(borrowed_ty);
+                        self.assign(borrowed, Rvalue::Borrow(Place { local: payload, projections: Vec::new() }));
+                        borrowed
+                    }
+                    None => payload,
                 };
-                let borrowed = self.temp(borrowed_ty);
-                self.assign(borrowed, Rvalue::Borrow(Place { local: payload, projections: Vec::new() }));
                 let callee = match callee_ty {
                     Ty::FnItem(def) => Callee::Func(def),
                     Ty::FnPtr(_) => Callee::Ptr(callee),
@@ -6044,10 +6063,13 @@ impl Builder<'_> {
                     _ => return Err(()),
                 };
                 let keeps = self.temp(Ty::Bool);
-                self.assign(keeps, Rvalue::Call { callee, args: vec![Operand::Copy(borrowed)] });
+                self.assign(keeps, Rvalue::Call { callee, args: vec![Operand::Copy(seen)] });
                 self.terminate(Terminator::Switch { cond: Operand::Copy(keeps), then_bb: keep_bb, else_bb: none_bb });
                 self.switch_to(keep_bb);
-                self.assign(dest, Rvalue::OptionSome(Operand::Copy(payload)));
+                // The filtered option is the value that was already held: keeping
+                // it copies the option itself, which is right for the niched
+                // `Option<&T>` as well as the tagged `Option<T>`.
+                self.assign(dest, Rvalue::Read(Place::of(held)));
                 self.terminate(Terminator::Goto(join));
                 self.switch_to(none_bb);
                 self.assign(dest, Rvalue::OptionNone { elem });
@@ -6550,6 +6572,7 @@ impl Builder<'_> {
             TExprKind::OptionUnwrapUnchecked { value } => self.lower_option_unwrap_unchecked(expr, value),
             TExprKind::ResultUnwrapUnchecked { value } => self.lower_result_unwrap_unchecked(expr, value),
             TExprKind::OptionEq { left, right, negated } => self.lower_option_eq(expr, left, right, *negated),
+            TExprKind::ResultEq { left, right, negated } => self.lower_result_eq(expr, left, right, *negated),
             TExprKind::OptionOrd { left, right, op } => self.lower_option_ord(expr, left, right, *op),
             TExprKind::FnItem(def) => Ok(Operand::FnAddr(*def)),
             // A closure value is two words: its shim's address and the environment.
@@ -7529,6 +7552,76 @@ impl Builder<'_> {
 
         self.switch_to(join);
         let _ = prelude;
+        if !negated {
+            return Ok(Operand::Copy(dest));
+        }
+        let inverted = self.temp(Ty::Bool);
+        self.assign(inverted, Rvalue::Unary(UnOp::Not, Operand::Copy(dest)));
+        Ok(Operand::Copy(inverted))
+    }
+
+    /// `a == b` / `a != b` on two `Result`s: compare the tags, then only the
+    /// live variant's payload. Both payloads are `Copy` (the type checker only
+    /// admits that shape here), so reading them out of the value is a copy and
+    /// a variant that is not live is never read.
+    fn lower_result_eq(&mut self, expr: &TExpr, left: &TExpr, right: &TExpr, negated: bool) -> Result<Operand, ()> {
+        let prelude = self.store.prelude.ok_or(())?;
+        let left_value = self.lower_expr(left)?;
+        let right_value = self.lower_expr(right)?;
+        let left_local = self.materialise(left_value, left.ty);
+        let right_local = self.materialise(right_value, right.ty);
+        let left_tag = self.temp(Ty::Int(IntTy::I32));
+        self.assign(left_tag, Rvalue::Discriminant(Place::of(left_local)));
+        let right_tag = self.temp(Ty::Int(IntTy::I32));
+        self.assign(right_tag, Rvalue::Discriminant(Place::of(right_local)));
+        let agree = self.temp(Ty::Bool);
+        self.assign(agree, Rvalue::Binary(BinOp::Eq, Operand::Copy(left_tag), Operand::Copy(right_tag)));
+
+        let dest = self.temp(Ty::Bool);
+        let tags_bb = self.new_block();
+        let differ_bb = self.new_block();
+        let ok_bb = self.new_block();
+        let err_bb = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(agree), then_bb: tags_bb, else_bb: differ_bb });
+
+        self.switch_to(differ_bb);
+        self.assign(dest, Rvalue::Use(Operand::Bool(false)));
+        self.terminate(Terminator::Goto(join));
+
+        self.switch_to(tags_bb);
+        let is_ok = self.temp(Ty::Bool);
+        self.assign(
+            is_ok,
+            Rvalue::Binary(
+                BinOp::Eq,
+                Operand::Copy(left_tag),
+                Operand::Int(prelude.ok as i128, Ty::Int(IntTy::I32)),
+            ),
+        );
+        self.terminate(Terminator::Switch { cond: Operand::Copy(is_ok), then_bb: ok_bb, else_bb: err_bb });
+
+        for (variant, block) in [(prelude.ok, ok_bb), (prelude.err, err_bb)] {
+            self.switch_to(block);
+            let slot = self.payload_slot(left.ty, variant)?;
+            let payload_ty = self.result_payload_ty(left.ty, variant)?;
+            if payload_ty == Ty::Unit {
+                // Two unit payloads are equal without reading anything.
+                self.assign(dest, Rvalue::Use(Operand::Bool(true)));
+                self.terminate(Terminator::Goto(join));
+                continue;
+            }
+            let left_payload = self.temp(payload_ty);
+            self.assign(left_payload, Rvalue::Read(Place { local: left_local, projections: vec![Projection::Field(slot)] }));
+            let right_payload = self.temp(payload_ty);
+            self.assign(right_payload, Rvalue::Read(Place { local: right_local, projections: vec![Projection::Field(slot)] }));
+            let equal = self.temp(Ty::Bool);
+            self.assign(equal, Rvalue::Binary(BinOp::Eq, Operand::Copy(left_payload), Operand::Copy(right_payload)));
+            self.assign(dest, Rvalue::Use(Operand::Copy(equal)));
+            self.terminate(Terminator::Goto(join));
+        }
+
+        self.switch_to(join);
         if !negated {
             return Ok(Operand::Copy(dest));
         }
