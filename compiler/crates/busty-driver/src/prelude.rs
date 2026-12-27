@@ -584,7 +584,11 @@ pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<
     // `partial_cmp` — on a float, on a slice, on a `&str` — reached the checker with
     // no `core::cmp` in the prelude and read as a method the type does not have.
     if !kept.contains(&"cmp")
-        && (words.contains("Ord") || words.contains("PartialOrd") || words.contains("partial_cmp"))
+        && (words.contains("Ord")
+            || words.contains("PartialOrd")
+            || words.contains("partial_cmp")
+            || words.contains("TypeId")
+            || words.contains("type_id"))
     {
         kept.push("cmp");
     }

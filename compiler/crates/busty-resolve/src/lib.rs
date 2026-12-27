@@ -7387,6 +7387,24 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 }
             }
         }
+        // `String` is a text shape rather than a scalar, and rustc's comparison
+        // and hash impls for it are as builtin as `&str`'s: `serde_json`'s
+        // `Map::get(&token)` instantiates `String: Ord + Eq + Hash` with
+        // `Q = String`.
+        if matches!(ty, Ty::String) {
+            if let Some(decl) = self.trait_of(trait_def).filter(|decl| decl.builtin) {
+                let written = args.first().map(|arg| match *arg {
+                    Ty::Param(index) => subst.get(index as usize).copied().unwrap_or(*arg),
+                    other => other,
+                });
+                let same = args.is_empty() || (args.len() == 1 && written == Some(ty));
+                if (same && matches!(decl.name.as_str(), "PartialEq" | "PartialOrd"))
+                    || (args.is_empty() && matches!(decl.name.as_str(), "Eq" | "Ord" | "Hash"))
+                {
+                    return true;
+                }
+            }
+        }
         // `IntoIterator` for the shapes its `for` lowering walks needs no `impl`
         // block, and this is the same list `builtin_iter_item` yields items for —
         // plus the floor's ranges, which are one type apiece rather than a shape

@@ -27538,6 +27538,30 @@ self.is_place(base)
                 }
             }
         }
+        // `s.eq_ignore_ascii_case(t)`: compare the two text views lowered to
+        // ASCII, which is the byte walk `str`'s own method uses.
+        if name == "eq_ignore_ascii_case" && args.len() == 1 && type_args.is_empty() {
+            let left = self.text_view(span, receiver_expr.clone());
+            if let Some(left) = left {
+                let right_arg = self.check_expr(&args[0], None)?;
+                if let Some(right) = self.text_view(span, right_arg) {
+                    let lower = |view: TExpr| TExpr {
+                        ty: Ty::String,
+                        span,
+                        kind: TExprKind::StrAsciiCase { value: Box::new(view), upper: false },
+                    };
+                    let view = |text: TExpr| TExpr {
+                        ty: Ty::Str,
+                        span,
+                        kind: TExprKind::StrViewOf { value: Box::new(text), field: None },
+                    };
+                    let left = view(lower(left));
+                    let right = view(lower(right));
+                    let (ty, kind) = self.text_comparison(BinOp::Eq, left, right, span);
+                    return Ok(TExpr { ty, span, kind });
+                }
+            }
+        }
         // `to_string_lossy` on an `OsStr`/`OsString`/`Path`/`PathBuf`: rustc's
         // `Cow<str>` borrowed half. Every `OsStr` here holds UTF-8 (the prelude's
         // own divergence), so the lossy half never happens and the answer is
@@ -28126,10 +28150,10 @@ self.is_place(base)
                 // A captured vector lives in the closure's environment, not in a
                 // frame slot of its own body: the same walk the path form takes.
                 let env_local = self.closure.as_ref().map(|closure| closure.env_local);
-                let (place, captured) = match &receiver_expr.kind {
+                let (place, captured, captured_by_ref) = match &receiver_expr.kind {
                     TExprKind::Local(local) => match self.capture_of(*local) {
-                        Some(access) => (self.capture_place(access), true),
-                        None => (TPlace { local: *local, projections: Vec::new() }, false),
+                        Some(access) => (self.capture_place(access), true, access.by_ref),
+                        None => (TPlace { local: *local, projections: Vec::new() }, false, false),
                     },
                     // A capture read on the way in is already the environment
                     // field, which `check_place` built: the closure's own frame slot
@@ -28137,9 +28161,11 @@ self.is_place(base)
                     // A capture read that took the value is the same place with
                     // the field cut behind it (`read_of_local`'s `Move`): the words
                     // are still the environment's, which is what this asks.
-                    TExprKind::Read { place } | TExprKind::Move { place } => {
-                        (place.clone(), Some(place.local) == env_local)
-                    }
+                    TExprKind::Read { place } | TExprKind::Move { place } => (
+                        place.clone(),
+                        Some(place.local) == env_local,
+                        matches!(place.projections.get(2), Some(TProjection::Deref)),
+                    ),
                     _ => {
                         refusal(self.diags, span, &format!("`{name}` on a `Vec` that is not a place"));
                         return Err(());
@@ -28175,14 +28201,24 @@ self.is_place(base)
                 // changing them is refused by name rather than emitted wrongly.
                 let writer = |checker: &mut Self| -> Result<(), ()> {
                     if captured {
-                        refusal(
-                            checker.diags,
-                            span,
-                            &format!(
-                                "`{name}` on a vector reached through a closure's environment (this build reads the environment's copy of the vector's words but cannot write them back)"
-                            ),
-                        );
-                        return Err(());
+                        if !captured_by_ref {
+                            refusal(
+                                checker.diags,
+                                span,
+                                &format!(
+                                    "`{name}` on a vector reached through a closure's environment (this build reads the environment's copy of the vector's words but cannot write them back)"
+                                ),
+                            );
+                            return Err(());
+                        }
+                        if let Some(closure) = checker.closure.as_mut() {
+                            if let Some(TProjection::Field(field)) = place.projections.get(1) {
+                                if let Some(row) = closure.captures.get_mut(*field as usize) {
+                                    row.mutable = true;
+                                }
+                            }
+                            closure.kind = CallKind::FnMut;
+                        }
                     }
                     checker.check_place_can_write(&place, span, false)
                 };
@@ -41827,7 +41863,13 @@ self.is_place(base)
             Ty::Closure(id) => self.store.closures.get(id as usize).map(|row| row.kind),
             _ => None,
         };
-        if declared_kind.or(instantiated_kind) == Some(CallKind::FnMut) {
+        let mutably_captures = match ty {
+            Ty::Closure(id) => self.store.closures.get(id as usize).is_some_and(|row| row.captures.iter().any(|capture| capture.mutable)),
+            _ => false,
+        };
+        if declared_kind != Some(CallKind::FnOnce)
+            && (declared_kind.or(instantiated_kind) == Some(CallKind::FnMut) || mutably_captures)
+        {
             if let Some(local) = self.callee_place_binding(&callee.kind) {
                 let root = &self.locals[local as usize];
                 // A receiver is behind a reference: whether the call may write is
