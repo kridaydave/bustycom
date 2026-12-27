@@ -4100,7 +4100,7 @@ impl Builder<'_> {
     /// the dereference names, for `*expr` over a value.
     fn lower_object_pair(&mut self, expr: &TExpr) -> Result<(Operand, Option<Local>), ()> {
         let pair = match expr.ty {
-            Ty::DynPointee { def, markers } => Ty::Dyn { def, mutable: false, owned: false, markers },
+            Ty::DynPointee { def, args, markers } => Ty::Dyn { def, args, mutable: false, owned: false, markers },
             other => other,
         };
         let temp = self.temp(pair);
@@ -4146,7 +4146,7 @@ impl Builder<'_> {
             match projection {
                 Projection::Deref => {
                     ty = match ty {
-                        Ty::Dyn { def, markers, .. } => Ty::DynPointee { def, markers },
+                        Ty::Dyn { def, args, markers, .. } => Ty::DynPointee { def, args, markers },
                         Ty::RefTo { pointee, .. } | Ty::Ptr(pointee) => match self.store.pointee_of(pointee) {
                             Some(inner) => inner,
                             None => return false,
@@ -4391,8 +4391,8 @@ impl Builder<'_> {
                     }
                     // The pair the pointer holds, read as a value of the
                     // two-word shape the object is.
-                    let Ty::DynPointee { def, markers } = receiver.ty else { return Err(()) };
-                    let pair = Ty::Dyn { def, mutable: autoref.unwrap_or(false), owned: false, markers };
+                    let Ty::DynPointee { def, args, markers } = receiver.ty else { return Err(()) };
+                    let pair = Ty::Dyn { def, args, mutable: autoref.unwrap_or(false), owned: false, markers };
                     let temp = self.temp(pair);
                     self.assign(temp, Rvalue::Read(place));
                     Operand::Copy(temp)

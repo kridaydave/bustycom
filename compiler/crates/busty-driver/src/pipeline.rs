@@ -8734,6 +8734,7 @@ fn open_projection_in(res: &busty_resolve::Resolution, store: &busty_store::Stor
             pointees: &s.store.pointees,
             fn_ptrs: &s.store.fn_ptrs,
             vtables: &s.store.vtables,
+            dyn_args: &s.store.dyn_args,
             globals: &s.store.globals,
             prefix: &prefix,
             intrinsics: &intrinsics_index,
@@ -8784,6 +8785,7 @@ fn open_projection_in(res: &busty_resolve::Resolution, store: &busty_store::Stor
                 pointees: &s.store.pointees,
                 fn_ptrs: &s.store.fn_ptrs,
                 vtables: &s.store.vtables,
+                dyn_args: &s.store.dyn_args,
                 globals: &s.store.globals,
                 prefix: &prefix,
                 intrinsics: &intrinsics_index,
@@ -10282,12 +10284,13 @@ fn metadata_image(
             // The object is the whole type rustc keys the impl on, markers included:
             // `dyn Expected + Send` is not `dyn Expected`, so a row that dropped the
             // markers would answer for a type the crate never implemented the trait for.
-            Ty::DynPointee { def, markers } | Ty::Dyn { def, mutable: false, owned: false, markers } => {
+            Ty::DynPointee { def, markers, .. } | Ty::Dyn { def, mutable: false, owned: false, markers, .. } => {
+                let suffix = "";
                 let path = match shipped_def(store, preludes, def) {
                     true => shipped_trait_path(def),
                     false => public_path(def),
                 }?;
-                Some(format!("dyn {path}{}", markers.suffix()))
+                Some(format!("dyn {path}{suffix}{}", markers.suffix()))
             }
             Ty::StrPointee => Some("str".to_owned()),
             Ty::String => Some("String".to_owned()),

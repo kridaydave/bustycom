@@ -165,6 +165,10 @@ pub struct CodegenItem<'a> {
     /// the rows this module's body builds are emitted here; a module that drops an
     /// object loads slot 0 out of the value's own second word.
     pub vtables: &'a [busty_store::VTableRow],
+    /// Every trait object's positional type arguments, by the row a `Ty::Dyn`
+    /// carries: an object of a generic trait is a type of its own per
+    /// instantiation.
+    pub dyn_args: &'a [Box<[Ty]>],
     /// The prefix every symbol of this crate carries, which is what an address
     /// taken here is spelled with.
     pub prefix: &'a str,
@@ -7090,7 +7094,7 @@ fn type_id_spelling(item: &CodegenItem<'_>, ty: Ty, out: &mut String) -> Result<
             out.push_str(&item.symbol_at(def));
             out.push(')');
         }
-        Ty::Dyn { def, mutable, owned, markers } => {
+        Ty::Dyn { def, args, mutable, owned, markers } => {
             out.push_str("dyn(");
             out.push_str(&item.symbol_at(def));
             out.push(',');
@@ -7102,6 +7106,16 @@ fn type_id_spelling(item: &CodegenItem<'_>, ty: Ty, out: &mut String) -> Result<
             // Send>` and `Box<dyn Error + Send + Sync>` are two types in rustc and
             // must not share a `TypeId`.
             out.push_str(&format!("{}", markers.bits()));
+            // The trait's positional arguments are part of the type as well:
+            // `dyn IterTrait<'a, u8>` and `dyn IterTrait<'a, i32>` are two types.
+            if let Some(row) = args.checked_sub(1) {
+                if let Some(listed) = item.dyn_args.get(row as usize) {
+                    for arg in listed.iter() {
+                        out.push(',');
+                        type_id_spelling(item, *arg, out)?;
+                    }
+                }
+            }
             out.push(')');
         }
         Ty::RefTo { pointee, mutable } => {
@@ -13042,8 +13056,8 @@ fn place_address(
                 // the object itself and moves no byte. Re-borrowing one
                 // (`&mut *boxed`) is the pair copied out, which is what
                 // `Rvalue::Borrow` below reads.
-                if let Ty::Dyn { def, markers, .. } = ty {
-                    ty = Ty::DynPointee { def, markers };
+                if let Ty::Dyn { def, args, markers, .. } = ty {
+                    ty = Ty::DynPointee { def, args, markers };
                     continue;
                 }
                 // A box of a type with no size is the same retype a boxed slice is:
@@ -16885,7 +16899,7 @@ mod tests {
             closures: &[],
             pointees: &[],
             fn_ptrs: &[],
-            vtables: &[],
+            vtables: &[], dyn_args: &[],
             tuples: &[],
             prefix: "busty_",
             intrinsics: empty_strings(),
@@ -17153,7 +17167,7 @@ mod tests {
     fn one_item_is_one_module_with_its_literal_and_its_call() {
         let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], dyn_args: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
         let text = backend.module_text(&item).expect("a module");
         // The label is a function of the bytes — `hello\n` and its terminator —
         // so it is the same name in every module that holds them.
@@ -17178,7 +17192,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
-        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
+        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], dyn_args: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
         assert!(text.contains("%l0 = alloca i32"), "{text}");
@@ -17199,7 +17213,7 @@ mod tests {
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
         let sigs: busty_resolve::Table<FnSig> = [(7u32, FnSig { unsafety: false, params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })].into_iter().collect();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], dyn_args: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
         assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
@@ -17234,7 +17248,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], dyn_args: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
         assert!(text.contains("%l0 = alloca %adt0"), "{text}");
@@ -17252,7 +17266,7 @@ mod tests {
     fn a_dispatch_reads_a_slot_past_the_dropper_and_a_build_names_its_table() {
         let backend = backend();
         let mut mir = hello_mir();
-        mir.locals = vec![Ty::Dyn { def: 5, mutable: false, owned: true, markers: Default::default() }, Ty::Int(IntTy::I64)];
+        mir.locals = vec![Ty::Dyn { def: 5, args: 0, mutable: false, owned: true, markers: Default::default() }, Ty::Int(IntTy::I64)];
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].statements.push(Statement::Assign(
@@ -17283,6 +17297,7 @@ mod tests {
             pointees: &[],
             fn_ptrs: &fn_ptrs,
             vtables: &vtables,
+            dyn_args: &[],
             tuples: &[],
             prefix: "busty_",
             intrinsics: empty_strings(),
