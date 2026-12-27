@@ -7436,6 +7436,17 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 Ty::Param(index) => subst.get(index as usize).copied().unwrap_or(asked),
                 other => other,
             };
+            let same_ty = |a: Ty, b: Ty| {
+                a == b || match (self.decompose(a), self.decompose(b)) {
+                    (Some((ad, aa)), Some((bd, ba))) => {
+                        ad == bd
+                            && aa.len() == ba.len()
+                            && aa.iter().zip(ba.iter()).all(|(x, y)| x == y)
+                    }
+                    _ => false,
+                }
+            };
+
             // An argument nothing has settled yet says nothing decidable —
             // the rule `trait_args_match` already follows for a header's own
             // arguments. `conv::<U, T>(x)` asks `T: Into<U>` before `U` is
@@ -7464,7 +7475,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     // `u32.into()` in a body answered `u64`.
                     return numeric_from(ty, settled(args[0]));
                 }
-                "From" if args.len() == 1 && settled(args[0]) == ty => return true,
+                "From" if args.len() == 1 && same_ty(settled(args[0]), ty) => return true,
                 // `u8: From<u8>` is reflexive above; the rest of rustc's `From`
                 // matrix for the primitives is the *lossless* conversions, which no
                 // crate writes and the floor does not spell either: `zmij`'s
