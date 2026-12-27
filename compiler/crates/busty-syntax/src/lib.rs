@@ -7513,9 +7513,9 @@ fn qualified_path_src(path: &syn::ExprPath, cfg: Option<&CfgSet>) -> Option<(TyS
     }
     let trait_path = segments.iter().take(position).map(|segment| segment.ident.to_string()).collect();
     let self_ty = ty_src(&qself.ty, cfg);
-    if matches!(self_ty, TySrc::Unsupported(_)) {
-        return None;
-    }
+    // An `Unsupported` self type is kept rather than refusing the whole path:
+    // `Token![,]` in `<Token![,]>::default` is a type macro whose expansion is
+    // applied afterwards to the `QualifiedPath` expression's own type.
     Some((self_ty, trait_path, items))
 }
 
@@ -11872,11 +11872,15 @@ impl BuiltinExpansion {
             | ExprKind::Str(_)
             | ExprKind::Unit
             | ExprKind::Path(_)
-            | ExprKind::QualifiedPath(_)
             | ExprKind::Break { .. }
             | ExprKind::Continue { .. }
             | ExprKind::Unsupported(_)
             | ExprKind::NotAValue => keep(expr.kind.clone()),
+            ExprKind::QualifiedPath(p) => {
+                let mut p = (**p).clone();
+                self.expand_one_type(&mut p.self_ty, p.span, diags, depth);
+                keep(ExprKind::QualifiedPath(Box::new(p)))
+            }
             ExprKind::Discard(value) => keep(ExprKind::Discard(Box::new(self.expr(value, diags, failed, depth)))),
             // An expansion's arguments were expanded before it was built, so the
             // pieces a `Fmt` holds are already final.

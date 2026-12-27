@@ -9193,8 +9193,16 @@ impl<'a> Checker<'a> {
             // A hand-written argument position coerces whatever the parameter is:
             // `unwrap_or(&self.name)` on an `Option<&str>` is rustc's `&*name`,
             // and [`Self::coerce_argument`] is what reports the mismatch when the
-            // chain ends nowhere.
-            CoercionSite::Argument => true,
+            // chain ends nowhere. The one pair that line keeps strict is `&str`
+            // at a plain `&[u8]`, which rustc refuses (E0308) unless the
+            // parameter's own signature names `AsRef<[u8]>` — `bytes_view_param`.
+            CoercionSite::Argument => {
+                let is_bytes_view = matches!(
+                    (self.representative(ty), self.representative(expected)),
+                    (Ty::Str, Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. })
+                );
+                !is_bytes_view || self.bytes_view_param
+            }
         }
     }
 
