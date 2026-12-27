@@ -23222,13 +23222,13 @@ self.is_place(base)
         let (receiver, bounds) = match self.representative(receiver.ty) {
             Ty::Param(index) => {
                 let Some(param) = self.res.params(self.param_owner).get(index as usize).cloned() else { return Ok(None) };
-                let bounds: Vec<DefId> = self.res.param_bounds(&param).into_iter().map(|(bound, _)| bound).collect();
+                let bounds: Vec<(DefId, Vec<Ty>)> = self.res.param_bounds(&param).into_iter().map(|(bound, args)| (bound, args.to_vec())).collect();
                 (receiver, bounds)
             }
             Ty::ParamRef { index, .. } => {
                 let ty = Ty::Param(index);
                 let Some(param) = self.res.params(self.param_owner).get(index as usize).cloned() else { return Ok(None) };
-                let bounds = self.res.param_bounds(&param).into_iter().map(|(bound, _)| bound).collect();
+                let bounds: Vec<(DefId, Vec<Ty>)> = self.res.param_bounds(&param).into_iter().map(|(bound, args)| (bound, args.to_vec())).collect();
                 let deref = TExpr { ty, span: receiver.span, kind: TExprKind::Deref(Box::new(receiver)) };
                 (deref, bounds)
             }
@@ -23244,7 +23244,7 @@ self.is_place(base)
                 let trait_def = row.trait_def;
                 let Some(declared) = self.res.trait_of(trait_def) else { return Ok(None) };
                 let Some(assoc) = declared.assoc_types.iter().find(|assoc| assoc.name == name) else { return Ok(None) };
-                let bounds: Vec<DefId> = assoc.bounds.iter().map(|bound| bound.def).collect();
+                let bounds: Vec<(DefId, Vec<Ty>)> = assoc.bounds.iter().map(|bound| (bound.def, Vec::new())).collect();
                 (receiver, bounds)
             }
             _ => return Ok(None),
@@ -23255,9 +23255,28 @@ self.is_place(base)
         // is the shape `zmij`'s `F: Float`/`Sealed::is_nonfinite(self)` is written
         // in, and the vtable's flattened walk drops it: that walk answers a `dyn`
         // dispatch, where a `self` method is not on the table at all.
-        let (trait_def, slot, method) = match self.res.nearest_declared_method(&bounds, name) {
+        let bound_defs: Vec<DefId> = bounds.iter().map(|(bound, _)| *bound).collect();
+        let (trait_def, slot, method) = match self.res.nearest_declared_method(&bound_defs, name) {
             busty_resolve::NearestDeclared::One(trait_def, slot, method) => (trait_def, slot, method),
             busty_resolve::NearestDeclared::Several | busty_resolve::NearestDeclared::None => return Ok(None),
+        };
+        // The bound's written arguments (`U: Into<TokenTree>`) are the trait's
+        // parameters after `Self`, so a declared return the trait wrote in its own
+        // parameter space (`Into::into -> T`) is the argument the bound names —
+        // `Tree`, not `{type parameter}`, which is what `iter::once(token.into())`
+        // has to know to pick the `Extend` impl.
+        let trait_inst: Option<Vec<Ty>> = bounds.iter().find(|(bound, _)| *bound == trait_def).map(|(_, args)| {
+            let mut inst = Vec::with_capacity(args.len() + 1);
+            inst.push(receiver.ty);
+            inst.extend(args.iter().copied());
+            inst
+        });
+        let (method_params, ret) = match trait_inst {
+            Some(inst) => {
+                let params: Vec<Ty> = method.params.iter().map(|param| self.res.subst_shape(&mut *self.store, *param, &inst)).collect();
+                (params, self.res.subst_shape(&mut *self.store, method.ret, &inst))
+            }
+            None => (method.params.clone(), method.ret),
         };
         // The receiver the declaration wrote decides how the value is handed over.
         let autoref = match method.receiver {
@@ -23292,7 +23311,7 @@ self.is_place(base)
             .locals
             .get(loop_iterator as usize)
             .is_some_and(|decl| decl.name == "<the iterator of this for loop>");
-        let mut ret = method.ret;
+        let mut ret = ret;
         if loop_iterator {
             if let Ty::Option { elem: busty_store::ElemTy::Assoc(inner) } = ret {
                 let projected = self.projection(Ty::Assoc(inner));
@@ -23301,7 +23320,7 @@ self.is_place(base)
                 }
             }
         }
-        let declared = FnSig { unsafety: false, params: method.params.clone(), ret };
+        let declared = FnSig { unsafety: false, params: method_params, ret };
         let checked = self.check_args(&declared, args, span, &[], None)?;
         let sig = self.store.intern_fn_ptr(declared);
         Ok(Some(TExpr {

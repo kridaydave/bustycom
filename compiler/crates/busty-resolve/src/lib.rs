@@ -2369,6 +2369,13 @@ impl Resolution {
         let base = self.extern_images.iter().find(|image| image.krate == krate).map(|image| image.root);
         let mut paths = std::collections::HashMap::new();
         for path in body_own_paths(body) {
+            // A shipped path resolves through this crate's own floor, not the
+            // declaring crate's root: `std::rc::Rc` is the floor's `Rc` (the one
+            // with methods), while a scaffold module under the dependency's root is
+            // only a name.
+            if matches!(path.split("::").next(), Some("core" | "std" | "alloc")) {
+                continue;
+            }
             if let Some(found) = base.and_then(|base| item_under_root(store, self, base, &path)) {
                 paths.insert(path, found);
             }
@@ -2496,9 +2503,14 @@ fn install_body(
                     // The callee is resolved from the *declaring* crate's root, the
                     // same walk a local type takes: a path the dependency publishes
                     // is a name this crate does not share.
-                    let Some(def) = extern_fn_def(store, res, base.unwrap_or(CRATE_ROOT), path) else {
-                        return None;
+                    // A shipped function (`core::iter::once`) resolves through this
+                    // crate's floor; the declaring crate's root carries only scaffold
+                    // modules for shipped paths.
+                    let caller_root = match path.split("::").next() {
+                        Some("core" | "std" | "alloc") => CRATE_ROOT,
+                        _ => base.unwrap_or(CRATE_ROOT),
                     };
+                    let Some(def) = extern_fn_def(store, res, caller_root, path) else { return None };
                     let mut carried = Vec::with_capacity(args.len());
                     for arg in args {
                         let arg = match arg {
@@ -2568,6 +2580,7 @@ fn install_body(
                         Ty::App(app) => res.apps.get(app as usize).map(|(def, _)| *def)?,
                         _ => return None,
                     };
+                    let head = res.template_of(head);
                     let declared = res
                         .method(head, method)
                         .filter(|row| row.receiver.is_none() && row.trait_def.is_none())
@@ -11434,6 +11447,7 @@ fn names_a_result_in(ty: &busty_meta::MetaTy) -> bool {
         | busty_meta::MetaTy::Vec { elem }
         | busty_meta::MetaTy::Option { elem } => names_a_result_in(elem),
         busty_meta::MetaTy::Ptr { pointee, .. } => names_a_result_in(pointee),
+        busty_meta::MetaTy::App { args, .. } => args.iter().any(names_a_result_in),
         _ => false,
     }
 }
@@ -11454,6 +11468,7 @@ fn names_a_param_in(ty: &busty_meta::MetaTy) -> bool {
         | busty_meta::MetaTy::Vec { elem }
         | busty_meta::MetaTy::Option { elem } => names_a_param_in(elem),
         busty_meta::MetaTy::Ptr { pointee, .. } => names_a_param_in(pointee),
+        busty_meta::MetaTy::App { args, .. } => args.iter().any(names_a_param_in),
         _ => false,
     }
 }
@@ -13342,6 +13357,12 @@ fn walk_meta_paths(ty: &busty_meta::MetaTy, push: &mut impl FnMut(&str)) {
             walk_meta_paths(ok, push);
             walk_meta_paths(err, push);
         }
+        MetaTy::App { path, args } => {
+            push(path);
+            for arg in args {
+                walk_meta_paths(arg, push);
+            }
+        }
         _ => {}
     }
 }
@@ -13718,6 +13739,19 @@ pub fn carried_paths(krate: &busty_meta::MetaIndex) -> Vec<String> {
     out
 }
 
+/// Every type path the side body file names, for the same demand question
+/// [`carried_paths`] answers about the image: a shipped type a body's local
+/// mentions (`core::iter::Once<TokenTree>`) is not in the image's signatures, so
+/// a dependent that instantiates that body needs its module spliced even though
+/// nothing in the image names it.
+pub fn carried_body_paths(file: &busty_meta::BodyFile) -> Vec<String> {
+    let mut out = Vec::new();
+    for body in &file.bodies {
+        out.extend(body_own_paths(body));
+    }
+    out
+}
+
 /// The paths a [`busty_meta::MetaTy`] may need resolved through the floor: a type by
 /// value and the target of a reference. Every other spelling already resolves
 /// through the published surface the image carries.
@@ -13747,6 +13781,13 @@ fn shipped_paths_in(ty: &busty_meta::MetaTy) -> Vec<String> {
             paths
         }
         busty_meta::MetaTy::Ptr { pointee, .. } => shipped_paths_in(pointee),
+        busty_meta::MetaTy::App { path, args } => {
+            let mut paths = vec![path.clone()];
+            for arg in args {
+                paths.extend(shipped_paths_in(arg));
+            }
+            paths
+        }
         _ => Vec::new(),
     }
 }
@@ -13793,6 +13834,20 @@ fn resolve_meta_ty(
             None => FloatTy::from_name(name).map(Ty::Float),
         },
         MetaTy::Adt(path) => extern_adt(store, res, path, adts).map(Ty::Adt),
+        // A shipped generic application: the path names the template and the
+        // arguments travel beside it, so the dependent's instantiation is the one
+        // the library held rather than the bare template.
+        MetaTy::App { path, args } => {
+            let def = extern_adt(store, res, path, adts)?;
+            let mut resolved = Vec::with_capacity(args.len());
+            for arg in args {
+                resolved.push(resolve_meta_ty(store, res, arg, adts, opaques)?);
+            }
+            if res.params(def).is_empty() {
+                return Some(res.app(def, resolved));
+            }
+            res.instantiate(store, def, &resolved).map(Ty::Adt)
+        }
         // A position in the declaration the record describes: the instance's
         // argument, resolved where the instance is built.
         MetaTy::Param(at) => Some(Ty::Param(*at)),

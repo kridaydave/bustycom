@@ -393,6 +393,10 @@ pub enum MetaTy {
     /// itself, so a dependent substituting the instantiation normalises the
     /// projection to the concrete iterator's type.
     Assoc { self_ty: Box<MetaTy>, trait_path: String, name: String },
+    /// A shipped generic application: `core::iter::Once<TokenTree>`. A path alone
+    /// names the template, whose layout is nothing like the instantiation's, so the
+    /// arguments travel beside it and a dependent instantiates at them.
+    App { path: String, args: Vec<MetaTy> },
 }
 
 impl MetaTy {
@@ -427,6 +431,10 @@ impl MetaTy {
             MetaTy::CaptureRef(pointee) => format!("capref:{}", pointee.encode()),
             MetaTy::OwnEnv => "ownenv".to_owned(),
             MetaTy::Assoc { self_ty, trait_path, name } => format!("assoc:{trait_path}#{name}#{}", self_ty.encode()),
+            MetaTy::App { path, args } => {
+                let args: Vec<String> = args.iter().map(MetaTy::encode).collect();
+                format!("{path}<{}>", args.join(","))
+            }
         }
     }
 
@@ -554,6 +562,17 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
             if let Some(inner) = text.strip_prefix("Result<").and_then(|t| t.strip_suffix('>')) {
                 let (ok, err) = split_ty_pair(inner)?;
                 return Some(MetaTy::Result { ok: Box::new(decode_ty(ok)?), err: Box::new(decode_ty(err)?) });
+            }
+            if let Some(at) = text.find('<').filter(|_| text.ends_with('>')) {
+                let path = &text[..at];
+                let valid_path = !path.is_empty()
+                    && path.chars().all(|c| c.is_alphanumeric() || c == ':' || c == '_' || c == '{' || c == '}');
+                if valid_path {
+                    let args = decode_ty_list(&text[at + 1..text.len() - 1])?;
+                    if !args.is_empty() {
+                        return Some(MetaTy::App { path: path.to_owned(), args });
+                    }
+                }
             }
             // An ADT path: `a::B` or a bare `B` for a crate-root type. A token
             // with no `::` and no shape above is still a path — the writer only
@@ -2517,7 +2536,11 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// the environment, `closureenvval` for a closure value that carries one, and the
 /// place/assignment records a body's iterator loop and enum construction use
 /// (`len`, `index`, `aggregate`, `borrowp`).
-pub const BODY_MAGIC: &str = "BUSTYBODY14";
+///
+/// `BUSTYBODY15` adds the `App` type token (`core::iter::Once<TokenTree>`): a
+/// shipped generic application whose arguments travel with its path. A
+/// `BUSTYBODY14` file has no such token and reads unchanged.
+pub const BODY_MAGIC: &str = "BUSTYBODY15";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -2545,8 +2568,9 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 13] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 14] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY14", BodyVersion::Reads),
     ("BUSTYBODY13", BodyVersion::Reads),
     ("BUSTYBODY12", BodyVersion::Reads),
     ("BUSTYBODY11", BodyVersion::Reads),
@@ -4324,7 +4348,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY14\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY15\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());
@@ -4796,7 +4820,7 @@ return	copy	1
     /// reader has nothing to say about it.
     #[test]
     fn a_magic_the_table_does_not_name_is_corrupt() {
-        let text = "BUSTYBODY15\nbody\tf\t2\tu64\n";
+        let text = "BUSTYBODY16\nbody\tf\t2\tu64\n";
         assert!(matches!(read_bodies(text.as_bytes()), Err(MetaError::Corrupt)));
     }
 
@@ -5238,6 +5262,10 @@ return	copy	1
             MetaTy::Option { elem: Box::new(MetaTy::Adt("a::B".to_owned())) },
             MetaTy::Adt("a::B".to_owned()),
             MetaTy::Ref { path: "a::B".to_owned(), mutable: true },
+            MetaTy::App {
+                path: "core::iter::Once".to_owned(),
+                args: vec![MetaTy::Adt("quote::TokenTree".to_owned())],
+            },
         ];
         for ty in types {
             assert_eq!(MetaTy::decode(&ty.encode()), Some(ty.clone()), "encoding {}", ty.encode());

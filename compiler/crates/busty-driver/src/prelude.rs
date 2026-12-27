@@ -6902,24 +6902,40 @@ fn serves_of(name: &str) -> &'static [&'static str] {
 /// splices.
 pub fn carried_modules(externs: &busty_resolve::Externs) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
-    for (_, krate) in externs.crates.iter().chain(externs.reexported.iter()) {
-        for path in busty_resolve::carried_paths(krate) {
-            // Only a `core`/`std` path decides this. A dependency's own module
-            // (`dep::fs::Entry`) is a name this build binds through the image, not a
-            // fragment, and the two `std` modules whose fragments are not one answer
-            // — `alloc` is decided by [`ALLOC_CRATE_WORDS`] and `text` by its own
-            // criterion — are left to them.
-            let mut segments = path.split("::");
-            if !matches!(segments.next(), Some("core" | "std")) {
+    let mut note = |path: &str| {
+        // Only a `core`/`std` path decides this. A dependency's own module
+        // (`dep::fs::Entry`) is a name this build binds through the image, not a
+        // fragment, and the two `std` modules whose fragments are not one answer
+        // — `alloc` is decided by [`ALLOC_CRATE_WORDS`] and `text` by its own
+        // criterion — are left to them.
+        let mut segments = path.split("::");
+        if !matches!(segments.next(), Some("core" | "std")) {
+            return;
+        }
+        for segment in segments {
+            if segment == "iter" {
+                if !out.contains(&"iter") {
+                    out.push("iter");
+                }
                 continue;
             }
-            for segment in segments {
-                let Some(module) = DEMANDED.iter().find(|module| **module == segment) else { continue };
-                if matches!(*module, "text" | "alloc") || out.contains(module) {
-                    continue;
-                }
-                out.push(*module);
+            let Some(module) = DEMANDED.iter().find(|module| **module == segment) else { continue };
+            if matches!(*module, "text" | "alloc") || out.contains(module) {
+                continue;
             }
+            out.push(*module);
+        }
+    };
+    for (_, krate) in externs.crates.iter().chain(externs.reexported.iter()) {
+        for path in busty_resolve::carried_paths(krate) {
+            note(&path);
+        }
+    }
+    for file in externs.body_files.values() {
+        let Ok(bytes) = std::fs::read(file) else { continue };
+        let Ok(bodies) = busty_meta::read_bodies(&bytes) else { continue };
+        for path in busty_resolve::carried_body_paths(&bodies) {
+            note(&path);
         }
     }
     out
@@ -9944,6 +9960,12 @@ fn meta_ty_paths<'a>(ty: &'a busty_meta::MetaTy, note: &mut impl FnMut(&'a str))
         MetaTy::Result { ok, err } => {
             meta_ty_paths(ok, note);
             meta_ty_paths(err, note);
+        }
+        MetaTy::App { path, args } => {
+            note(path);
+            for arg in args {
+                meta_ty_paths(arg, note);
+            }
         }
         _ => {}
     }

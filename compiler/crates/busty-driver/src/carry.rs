@@ -180,6 +180,30 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
             let base = self.spell(row.self_ty)?;
             return Some(busty_meta::MetaTy::Assoc { self_ty: Box::new(base), trait_path, name });
         }
+        // A shipped generic application: the template's path plus the arguments
+        // it was instantiated at. `Once<TokenTree>` is the shape quote's
+        // `TokenStreamExt::append` body holds, and the path alone would name the
+        // template whose layout is nothing like the instantiation's.
+        if let Ty::App(id) = ty {
+            let (def, args) = self.res.apps.get(id as usize).map(|(def, args)| (*def, args.clone()))?;
+            let path = (self.type_name)(def).or_else(|| (self.name)(def))?;
+            let args = args.iter().map(|arg| self.spell(*arg)).collect::<Option<Vec<_>>>()?;
+            return (!args.is_empty()).then_some(busty_meta::MetaTy::App { path, args });
+        }
+        if let Ty::Adt(def) = ty {
+            if let Some(row) = self.res.instance(def) {
+                let is_result = self.store.prelude.is_some_and(|prelude| prelude.result == row.template);
+                if !is_result {
+                    if let Some(path) = (self.type_name)(row.template).or_else(|| (self.name)(row.template)) {
+                        if let Some(args) = row.args.iter().map(|arg| self.spell(*arg)).collect::<Option<Vec<_>>>() {
+                            if !args.is_empty() {
+                                return Some(busty_meta::MetaTy::App { path, args });
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // A **generic application** the image has no spelling for is not its
         // template's path: `Once<u64>` and `Map<Once<u64>, {closure}>` are stored as
         // the template plus an instance row, and a record writing `Once` alone would
@@ -1565,6 +1589,9 @@ fn instantiate_body(
                 let Some(head) = receiver_head(store, dispatch) else {
                     return Err(format!("a method of `{}`, a type this build cannot key a method table by", dispatch.name()));
                 };
+                // A settled instantiation's methods live on its template: `RcVec<TokenTree>`
+                // is the instance def and `RcVec` is the row the method table is keyed by.
+                let head = res.template_of(head);
                 let Some((declared, provided)) = res.method(head, method).map(|row| (row.def, row.trait_def.is_some())) else {
                     return Err(format!("a method `{method}` of `{}` in the crate that declared it", dispatch.name()));
                 };
