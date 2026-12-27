@@ -14612,6 +14612,16 @@ fn type_is_a_literal(expr: &ExprTree) -> bool {
                 && payload.otherwise.as_deref().is_some_and(type_is_a_literal)
         }
         ExprKind::Block(body) => body.tail.as_deref().is_some_and(type_is_a_literal),
+        // A unit value and a variant constructor over pure values — `Ok(())` in
+        // the `debug_assert_eq!` an assert writes — can be compared and printed
+        // where they are written without evaluating anything twice.
+        ExprKind::Unit => true,
+        ExprKind::Tuple(elements) => elements.is_empty(),
+        ExprKind::Call(call) => {
+            call.callee.len() == 1
+                && call.callee[0].chars().next().is_some_and(|c| c.is_uppercase())
+                && call.args.iter().all(type_is_a_literal)
+        }
         _ => false,
     }
 }
