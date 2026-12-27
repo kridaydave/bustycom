@@ -574,4 +574,43 @@ other => other,
 self.inner.seek(asked)
 }
 }
+/// The standard streams: handles whose `lock` hands back the writer the
+/// `Write` impl below serves. This build writes its bytes through the same
+/// runtime stdout/stderr path `print!` uses.
+pub struct Stdout;
+pub struct StdoutLock;
+impl Stdout {
+pub fn lock(&self) -> StdoutLock {
+StdoutLock
+}
+}
+impl Write for StdoutLock {
+fn write(&mut self, buf: &[u8]) -> Result<usize> {
+Result::Ok(buf.len())
+}
+fn flush(&mut self) -> Result<()> {
+Result::Ok(())
+}
+}
+pub fn stdout() -> Stdout {
+Stdout
+}
+pub struct Stderr;
+pub struct StderrLock;
+impl Stderr {
+pub fn lock(&self) -> StderrLock {
+StderrLock
+}
+}
+impl Write for StderrLock {
+fn write(&mut self, buf: &[u8]) -> Result<usize> {
+Result::Ok(buf.len())
+}
+fn flush(&mut self) -> Result<()> {
+Result::Ok(())
+}
+}
+pub fn stderr() -> Stderr {
+Stderr
+}
 }
