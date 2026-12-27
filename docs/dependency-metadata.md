@@ -15,12 +15,12 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA23`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA24`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA23
+BUSTYMETA24
 crate	helper
 fn	poke	busty_helper_<hash>_1425		i64	unsafe
 method	Point	new	busty_helper_<hash>_1427	-		i64,i64	Point	safe
@@ -471,7 +471,10 @@ makes a `for` loop's element type or a `?` conversion's error type nameable.
 
 The block's own `params` are not carried: an impl that declares parameters is a body a
 dependent's instantiation would have to be produced from, which this image does not do,
-so such an impl is not written at all. A `trait-impl` row whose self type or trait the
+so such an impl is not written at all. One generic impl leaves a marker instead: a
+blanket `PartialEq<T: ?Sized + AsRef<str>>` for a type writes `text-eq	<self>`, so a
+dependent can compare the value with text through its `Display` text (`proc-macro2`'s
+`Ident` compared with `&str`). A `trait-impl` row whose self type or trait the
 image does not name is likewise absent — a retained method row is still answerable by
 trait and self type, and an obligation through it is refused rather than answered with
 a body this crate cannot run.

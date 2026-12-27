@@ -10338,7 +10338,32 @@ fn metadata_image(
     // and their symbols are not this crate's.
     let mut spelled_impls: Vec<SpelledImpl> = Vec::new();
     for header in &res.impls {
-        if !res.params(header.def).is_empty() || shipped_def(store, preludes, header.def) {
+        if !res.params(header.def).is_empty() {
+            // A blanket `impl<T: ?Sized + AsRef<str>> PartialEq<T> for Ident` does
+            // not cross as an impl (its body is generic), but a dependent comparing
+            // the value with `&str` needs to know the promise exists: the record
+            // names the self type so the dependent can compare through its Display.
+            let is_text_eq = header.trait_def.is_some_and(|trait_def| {
+                res.trait_of(trait_def).is_some_and(|decl| decl.builtin && decl.name == "PartialEq")
+            }) && res.params(header.def).len() == 1
+                && matches!(header.trait_args(), [Ty::Param(_)])
+                && res.params(header.def).first().is_some_and(|param| {
+                    res.param_bounds(param).iter().any(|(bound, args)| {
+                        res.trait_of(*bound).is_some_and(|decl| decl.name == "AsRef")
+                            && matches!(args, [Ty::Str | Ty::StrPointee])
+                    })
+                });
+
+            if is_text_eq && !shipped_def(store, preludes, header.def) {
+                if let Some(name) = self_token(header.self_ty) {
+                    if !index.text_eq.contains(&name) {
+                        index.text_eq.push(name);
+                    }
+                }
+            }
+            continue;
+        }
+        if shipped_def(store, preludes, header.def) {
             continue;
         }
         let Some(trait_def) = header.trait_def else { continue };

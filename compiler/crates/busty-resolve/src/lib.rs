@@ -1838,6 +1838,12 @@ pub struct DeclaredGenerics {
     pub required: usize,
 }
 
+/// Marks a `Ty::ArrayParam` whose `param` is an **open generic const variable**
+/// (a `GenVar` index in the checker's table) rather than a declaration parameter:
+/// the call instantiation of `fn f<const N: usize>() -> [T; N]` carries its length
+/// this way until the expected type binds it.
+pub const OPEN_CONST_PARAM: u32 = 1 << 31;
+
 /// The crate's tables, empty. `Default` is here for the tests below and for any
 /// caller that has nothing to register yet: a row is added by the pass that reads
 /// it, so an empty bag is a state the type already had — it just had no name.
@@ -1986,6 +1992,9 @@ pub struct Resolution {
     /// The impls a dependency's image carries with none of their methods, for the
     /// same reason: the only row that could name one is in the other crate.
     pub foreign_impl_heads: Vec<ForeignImplHead>,
+    /// A dependency's types that carry a blanket `PartialEq<T: ?Sized + AsRef<str>>`
+    /// impl; comparing one with text is comparing its `Display` text.
+    pub text_eq_types: Vec<DefId>,
     /// The items of the shipped `core::fmt` floor, for the formatting dispatch.
     pub builtins: Builtins,
     /// The crate's `fn main`, when it has one.
@@ -5526,6 +5535,10 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 match args.get(param as usize).copied() {
                     Some(Ty::Const(len)) => Ty::Array { elem, len },
                     Some(Ty::ConstParam(index)) => Ty::ArrayParam { elem, param: index },
+                    // A call's fresh argument for a const parameter: keep the
+                    // length open in the checker's variable table (`OPEN_CONST_PARAM`)
+                    // so an expected array length can bind it.
+                    Some(Ty::GenVar(var)) => Ty::ArrayParam { elem, param: OPEN_CONST_PARAM | var },
                     _ => Ty::ArrayParam { elem, param },
                 }
             }
@@ -12804,6 +12817,13 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 });
             }
         }
+        for self_ty in &krate.text_eq {
+            if let Some(Ty::Adt(def)) = extern_self_ty(store, res, root, self_ty, &adts) {
+                if !res.text_eq_types.contains(&def) {
+                    res.text_eq_types.push(def);
+                }
+            }
+        }
         for method in &krate.trait_methods {
             // A **declaration's own** method: `impl_ix` `-` and the self type written
             // `Self`. The image writes these in the declaration's order, which is the
@@ -13724,6 +13744,7 @@ fn carried_types<'a>(krate: &'a busty_meta::MetaIndex) -> (Vec<&'a busty_meta::M
     carried.extend(krate.trait_methods.iter().map(|method| method.self_ty.as_str()));
     carried.extend(krate.assoc_consts.iter().map(|constant| constant.ty.as_str()));
     carried.extend(krate.trait_impls.iter().map(|item| item.self_ty.as_str()));
+    carried.extend(krate.text_eq.iter().map(String::as_str));
     (written, carried)
 }
 
@@ -16613,6 +16634,7 @@ pub fn register(
         generic_fns: Vec::new(),
         scope_param_bounds: Vec::new(),
         foreign_impl_heads: Vec::new(),
+        text_eq_types: Vec::new(),
         ambiguous: Vec::new(),
         glob_variants: Vec::new(),
         variant_imports: Vec::new(),

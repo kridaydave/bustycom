@@ -48,6 +48,12 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA24` adds one record, `text-eq`: a type whose crate carries a blanket
+/// `impl<T: ?Sized + AsRef<str>> PartialEq<T>` (`proc-macro2`'s `Ident`). A dependent
+/// can then compare the value with text through its `Display` text, where the
+/// generic impl's body cannot cross. A `BUSTYMETA23` reader meets an unknown
+/// record and refuses the image rather than guessing.
+///
 /// `BUSTYMETA23` widens what a `trait-impl` and a `trait-method` record's **self type**
 /// may spell: an impl written on a **trait object** crosses as `dyn <trait path>` with
 /// the `+ Send`/`+ Sync` markers the header wrote (`impl Display for dyn Expected +
@@ -265,7 +271,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA23";
+pub const MAGIC: &str = "BUSTYMETA24";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -1457,6 +1463,9 @@ pub struct MetaIndex {
     /// The trait impls themselves: the row an obligation is answered from. The
     /// order is the image's, and a `trait-method` row names its impl by index.
     pub trait_impls: Vec<MetaImpl>,
+    /// Types whose crate carries a blanket `PartialEq<T: ?Sized + AsRef<str>>` impl:
+    /// comparing the value with text is comparing its `Display` text.
+    pub text_eq: Vec<String>,
     /// The associated constants of the types this image carries, inherent and
     /// through a carried trait, with the scalar each folded to.
     pub assoc_consts: Vec<MetaAssocConst>,
@@ -1731,6 +1740,11 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
                 .collect::<Vec<_>>()
                 .join("|"),
         );
+        out.push('\n');
+    }
+    for self_ty in &index.text_eq {
+        out.push_str("text-eq\t");
+        out.push_str(self_ty);
         out.push('\n');
     }
     for method in &index.trait_methods {
@@ -2103,6 +2117,10 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                         .collect::<Result<Vec<_>, _>>()?,
                 };
                 index.trait_impls.push(MetaImpl { trait_path: trait_path.to_owned(), self_ty: self_ty.to_owned(), trait_args, assoc });
+            }
+            Some("text-eq") => {
+                let self_ty = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                index.text_eq.push(self_ty.to_owned());
             }
             Some("trait-method") => {
                 let impl_ix = match parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))? {

@@ -7329,6 +7329,16 @@ impl<'a> Checker<'a> {
                 Some(elem) => Ty::Option { elem },
                 None => ty,
             },
+            Ty::ArrayParam { elem, param } if param & busty_resolve::OPEN_CONST_PARAM != 0 => {
+                let var = param & !busty_resolve::OPEN_CONST_PARAM;
+                match self.generic.get(var as usize).and_then(|(bound, _)| *bound) {
+                    Some(Ty::Const(len)) => {
+                        let elem = self.slot_now(elem).unwrap_or(elem);
+                        Ty::Array { elem, len }
+                    }
+                    _ => ty,
+                }
+            }
             other => other,
         }
     }
@@ -8386,6 +8396,24 @@ impl<'a> Checker<'a> {
                     self.unify(*left, *right)?;
                 }
                 Some(a)
+            }
+            // An open const length from a call instantiation meets an expected
+            // array length: `fn f<const N: usize>() -> [T; N]` in a position that
+            // wants `[T; 3]` binds `N = 3`.
+            (Ty::ArrayParam { elem: x, param }, Ty::Array { elem: y, len })
+            | (Ty::Array { elem: y, len }, Ty::ArrayParam { elem: x, param })
+                if param & busty_resolve::OPEN_CONST_PARAM != 0 =>
+            {
+                let var = param & !busty_resolve::OPEN_CONST_PARAM;
+                let elem = self.unify_elem(x, y)?;
+                match self.generic.get(var as usize).copied() {
+                    Some((None, _)) => {
+                        self.generic[var as usize].0 = Some(Ty::Const(len));
+                        Some(Ty::Array { elem, len })
+                    }
+                    Some((Some(Ty::Const(same)), _)) if same == len => Some(Ty::Array { elem, len }),
+                    _ => None,
+                }
             }
             // Two arrays agree when their element and length agree. Two slices agree
             // when their element does, and a `&mut [T]` where a `&[T]` is wanted is
@@ -14916,6 +14944,114 @@ self.is_place(base)
         )
     }
 
+    /// A foreign text-equality type (`proc_macro2::Ident`) on one side of a
+    /// comparison against a string, where that side is a place: the place is read
+    /// through its `Display` text without being moved, and the pair is compared byte
+    /// for byte the way `str`'s own `PartialEq` does.
+    fn text_eq_pair_comparison(
+        &mut self,
+        op: BinOp,
+        left: &ExprTree,
+        right: &ExprTree,
+        span: Span,
+    ) -> Option<Result<(Ty, TExprKind), ()>> {
+        let saved_moves = self.move_flags();
+        let saved_reads = self.param_reads.clone();
+        let made = self.text_eq_pair_comparison_inner(op, left, right, span);
+        self.restore_move_flags(&saved_moves);
+        self.param_reads = saved_reads;
+        made
+    }
+
+    fn text_eq_pair_comparison_inner(
+        &mut self,
+        op: BinOp,
+        left: &ExprTree,
+        right: &ExprTree,
+        span: Span,
+    ) -> Option<Result<(Ty, TExprKind), ()>> {
+        if !matches!(op, BinOp::Eq | BinOp::Ne) {
+            return None;
+        }
+        let (left_place, right_place) = (self.is_place(left), self.is_place(right));
+        if !left_place && !right_place {
+            return None;
+        }
+        let eq_on_left = if left_place && right_place {
+            let probe_mark = self.diags.checkpoint();
+            let left_ty = self.check_place(left).ok().map(|(_, ty)| self.representative(ty));
+            let right_ty = self.check_place(right).ok().map(|(_, ty)| self.representative(ty));
+            self.diags.rewind(probe_mark);
+            match (left_ty, right_ty) {
+                (Some(left_ty), Some(right_ty)) if self.is_text_eq_ty(left_ty) && self.is_str_or_string(right_ty) => true,
+                (Some(left_ty), Some(right_ty)) if self.is_text_eq_ty(right_ty) && self.is_str_or_string(left_ty) => false,
+                _ => return None,
+            }
+        } else {
+            left_place
+        };
+        let (eq_expr, text_expr) = match eq_on_left {
+            true => (left, right),
+            false => (right, left),
+        };
+        let mark = self.diags.checkpoint();
+        let (_, eq_ty) = match self.check_place(eq_expr) {
+            Ok(found) => found,
+            Err(()) => {
+                self.diags.rewind(mark);
+                return None;
+            }
+        };
+        if !self.is_text_eq_ty(eq_ty) {
+            self.diags.rewind(mark);
+            return None;
+        }
+        let other = if self.is_place(text_expr) {
+            match self.check_place(text_expr) {
+                Ok((place, ty)) if self.is_str_or_string(self.representative(ty)) => {
+                    TExpr { ty, span, kind: TExprKind::Read { place } }
+                }
+                _ => {
+                    self.diags.rewind(mark);
+                    return None;
+                }
+            }
+        } else {
+            match self.check_expr(text_expr, None) {
+                Ok(checked) if self.is_str_or_string(self.representative(checked.ty)) => checked,
+                _ => {
+                    self.diags.rewind(mark);
+                    return None;
+                }
+            }
+        };
+        let eq_view = match self.to_string_call(eq_expr, span) {
+            Ok(Some(string)) => match self.text_view(span, string) {
+                Some(view) => view,
+                None => {
+                    self.diags.rewind(mark);
+                    return None;
+                }
+            },
+            _ => {
+                self.diags.rewind(mark);
+                return None;
+            }
+        };
+        let other_view = match self.text_view(span, other) {
+            Some(view) => view,
+            None => {
+                self.diags.rewind(mark);
+                return None;
+            }
+        };
+        let (left_view, right_view) = match eq_on_left {
+            true => (eq_view, other_view),
+            false => (other_view, eq_view),
+        };
+        Some(Ok(self.text_comparison(op, left_view, right_view, span)))
+    }
+
     /// A comparison of two text operands where exactly one side is a place
     /// (`a.name == "keepme"`): the place side is borrowed, the other is a value.
     /// `None` when neither side is a place, or when the pair is not a text pair,
@@ -16660,6 +16796,9 @@ self.is_place(base)
         // rather than reading them — so a comparison does not move what it looks
         // at, which is what rustc's `==` does with two structs.
         if op.is_comparison() {
+            if let Some(made) = self.text_eq_pair_comparison(op, left, right, span) {
+                return made;
+            }
             if let Some(made) = self.place_comparison(op, left, right, span) {
                 return made;
             }
@@ -16952,6 +17091,12 @@ self.is_place(base)
                 ComparisonOperand::Value(right.clone(), right_ty),
                 span,
             ) {
+                return made;
+            }
+        }
+        if op.is_comparison() {
+            if let Some(made) = self.text_eq_comparison(op, left_ty, right_ty, left_tree, right_tree, &left, &right, span) {
+                self.restore_read_operands([&left, &right], saved_moves.as_deref());
                 return made;
             }
         }
@@ -21107,6 +21252,83 @@ self.is_place(base)
             Ty::Ref { def, .. } => self.is_text_def(def),
             _ => false,
         }
+    }
+
+    /// Whether a dependency's image promises `PartialEq<T: ?Sized + AsRef<str>>` for
+    /// `ty` — proc-macro2's `Ident`, whose crate cannot carry the generic impl's body
+    /// but whose Display text is the thing the impl compares.
+    fn is_text_eq_ty(&self, ty: Ty) -> bool {
+        match self.representative(ty) {
+            Ty::Adt(def) => self.res.text_eq_types.contains(&def),
+            Ty::Ref { def, .. } => self.res.text_eq_types.contains(&def),
+            _ => false,
+        }
+    }
+
+    /// A foreign type with a blanket `PartialEq<T: AsRef<str>>` compared with text:
+    /// the pair rustc's generic impl admits, compared through the value's `Display`
+    /// text (`Ident::to_string()`), because the blanket impl's body cannot cross as
+    /// a carried generic body.
+    fn text_eq_comparison(
+        &mut self,
+        op: BinOp,
+        left_ty: Ty,
+        right_ty: Ty,
+        left_tree: &ExprTree,
+        right_tree: &ExprTree,
+        left: &TExpr,
+        right: &TExpr,
+        span: Span,
+    ) -> Option<Result<(Ty, TExprKind), ()>> {
+        let left_eq = self.is_text_eq_ty(left_ty);
+        let right_eq = self.is_text_eq_ty(right_ty);
+        let left_text = self.is_str_or_string(left_ty);
+        let right_text = self.is_str_or_string(right_ty);
+        if !((left_eq && right_text) || (right_eq && left_text)) {
+            return None;
+        }
+        if !matches!(op, BinOp::Eq | BinOp::Ne) {
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "an ordering comparison between `{}` and `{}` (this build compares a foreign text-equality type for equality only)",
+                    self.shown(left_ty),
+                    self.shown(right_ty)
+                ),
+            );
+            return Some(Err(()));
+        }
+        let left_view = if left_eq {
+            let string = match self.to_string_call(left_tree, span) {
+                Ok(Some(string)) => string,
+                Ok(None) => return None,
+                Err(()) => return Some(Err(())),
+            };
+            self.text_view(span, string)?
+        } else {
+            match self.text_view(span, left.clone()) {
+                Some(view) => view,
+                None => return None,
+            }
+        };
+        let right_view = if right_eq {
+            let string = match self.to_string_call(right_tree, span) {
+                Ok(Some(string)) => string,
+                Ok(None) => return None,
+                Err(()) => return Some(Err(())),
+            };
+            match self.text_view(span, string) {
+                Some(view) => view,
+                None => return None,
+            }
+        } else {
+            match self.text_view(span, right.clone()) {
+                Some(view) => view,
+                None => return None,
+            }
+        };
+        Some(Ok(self.text_comparison(op, left_view, right_view, span)))
     }
 
     /// The place a receiver's own text lives in, for a view that borrows it: a
@@ -34993,7 +35215,7 @@ self.is_place(base)
         // Only an *open* payload takes the position's type — a payload that
         // settled on its own is not the position's to rewrite.
         let mut ty = self.expect(span, value_ty, None)?;
-        if matches!(ty, Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)) {
+        if matches!(ty, Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_) | Ty::ArrayParam { .. }) {
             if let Some(want) = expected {
                 ty = self.expect(span, ty, Some(want))?;
             }
