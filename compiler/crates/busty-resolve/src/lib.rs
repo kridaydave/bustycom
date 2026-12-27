@@ -13384,6 +13384,12 @@ fn extern_trait_def(
     {
         return Some((trait_module, def));
     }
+    // An image whose trait path is the bare glue name (`Deref` for a private
+    // `{cow}::CowBytes`) reaches here when the dependent has not spliced
+    // `core::ops` yet; the language's own trait row exists all the same.
+    if matches!(trait_name, "Drop" | "Deref" | "DerefMut") {
+        return Some((trait_module, ensure_builtin_trait(store, res, trait_name)));
+    }
     if let Some(def) = operator_trait(store, res, trait_name) {
         return Some((trait_module, def));
     }
