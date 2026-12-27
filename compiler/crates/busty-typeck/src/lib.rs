@@ -41151,7 +41151,9 @@ self.is_place(base)
             Ty::Closure(id) => self.store.closures.get(id as usize).is_some_and(|row| row.captures.iter().any(|capture| capture.mutable)),
             _ => false,
         };
-        if declared_kind.or(instantiated_kind) == Some(CallKind::FnMut) || mutably_captures {
+        if declared_kind != Some(CallKind::FnOnce)
+            && (declared_kind.or(instantiated_kind) == Some(CallKind::FnMut) || mutably_captures)
+        {
             if let Some(local) = self.callee_place_binding(&callee.kind) {
                 let root = &self.locals[local as usize];
                 // A receiver is behind a reference: whether the call may write is
