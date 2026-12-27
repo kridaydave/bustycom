@@ -43809,6 +43809,10 @@ self.is_place(base)
         match self.representative(ty) {
             Ty::Ref { def, .. } => Ok((None, Ty::Adt(def))),
             Ty::AppRef { app, .. } => Ok((None, Ty::App(app))),
+            // `*r` where `r: &T` for an open parameter: the star names the
+            // parameter itself, so an abstract carried body can dereference its
+            // reference parameter (`(**self).to_tokens`).
+            Ty::ParamRef { index, .. } => Ok((None, Ty::Param(index))),
             // `*x` through a `&String`/`&Vec<T>`/`&Option<T>`: the reference this
             // build spells a written `&Container` with, whose pointee is the
             // container itself. The projection is the one MIR already carries for

@@ -1553,6 +1553,10 @@ pub fn generic_container_name(store: &Store, ty: Ty) -> Option<String> {
             Ty::Param(index) => Some(format!("Box<param:{index}>")),
             _ => None,
         },
+        // A generic impl keyed on a reference: `impl<T: ?Sized + ToTokens>
+        // ToTokens for &T`, whose bound makes `&X: ToTokens` follow from `X`.
+        Ty::ParamRef { index, mutable: false } => Some(format!("&param:{index}")),
+        Ty::ParamRef { index, mutable: true } => Some(format!("&mut param:{index}")),
         _ => None,
     }
 }
@@ -14243,6 +14247,13 @@ fn resolve_meta_ty(
             // after the `&`.
             let inner = busty_meta::MetaTy::decode(path)
                 .and_then(|ty| resolve_meta_ty(store, res, &ty, adts, opaques))?;
+            // A reference to a reference value is the `PrimRef` row the local
+            // checker builds for `&(&T)`, not a second `RefTo`.
+            if inner.is_reference()
+                && let Some(elem) = busty_store::ElemTy::of(store, inner)
+            {
+                return Some(Ty::PrimRef { elem, mutable: *mutable });
+            }
             Some(Ty::RefTo { pointee: store.intern_pointee(inner), mutable: *mutable })
         }
         MetaTy::Slice { elem, mutable } => {
