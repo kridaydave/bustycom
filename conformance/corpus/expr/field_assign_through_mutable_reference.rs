@@ -1,11 +1,10 @@
 // kind = "pass"
 // stdout = "2\n"
 // exit = 0
-//
+// ---
 // An assignment to a field of a call's answer that is a `&mut` reference:
 // `path.segments.last_mut().unwrap().arguments = parenthesized` in syn. The
 // reference is bound to the statement and the field is written through it.
-// ---
 struct Inner {
     a: u8,
 }
