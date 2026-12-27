@@ -5979,7 +5979,34 @@ fn stored_ty_to_meta(
             ok: Box::new(stored_ty_to_meta(res, store, ok, adt_name)?),
             err: Box::new(stored_ty_to_meta(res, store, err, adt_name)?),
         }),
-        None => ty_to_meta(ty, adt_name, store),
+        // The same spelling one container down: `Option<Result<char, &OsStr>>`
+        // is `ShortFlags::next_flag`'s return, and the old leaf path asked
+        // `ty_to_meta` for the element, which has no spelling for a Result.
+        None => match ty {
+            Ty::Option { elem } => Some(busty_meta::MetaTy::Option {
+                elem: Box::new(stored_ty_to_meta(res, store, elem.ty(store), adt_name)?),
+            }),
+            Ty::Vec { elem } => Some(busty_meta::MetaTy::Vec {
+                elem: Box::new(stored_ty_to_meta(res, store, elem.ty(store), adt_name)?),
+            }),
+            Ty::Slice { elem, mutable, raw: false } => Some(busty_meta::MetaTy::Slice {
+                elem: Box::new(stored_ty_to_meta(res, store, elem.ty(store), adt_name)?),
+                mutable,
+            }),
+            Ty::Array { elem, len } => Some(busty_meta::MetaTy::Array {
+                elem: Box::new(stored_ty_to_meta(res, store, elem.ty(store), adt_name)?),
+                len,
+            }),
+            Ty::ArrayParam { elem, param } => Some(busty_meta::MetaTy::ArrayParam {
+                elem: Box::new(stored_ty_to_meta(res, store, elem.ty(store), adt_name)?),
+                param,
+            }),
+            Ty::RawPtr { elem, mutable } => Some(busty_meta::MetaTy::Ptr {
+                mutable,
+                pointee: Box::new(stored_ty_to_meta(res, store, elem.ty(store), adt_name)?),
+            }),
+            _ => ty_to_meta(ty, adt_name, store),
+        },
     }
 }
 
@@ -6044,7 +6071,31 @@ fn spell_signature_ty(
                 ok: Box::new(spell_signature_ty(res, store, ok, adt_name, depth + 1)?),
                 err: Box::new(spell_signature_ty(res, store, err, adt_name, depth + 1)?),
             }),
-            None => ty_to_meta(ty, adt_name, store),
+            None => match ty {
+                Ty::Option { elem } => Some(busty_meta::MetaTy::Option {
+                    elem: Box::new(spell_signature_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
+                }),
+                Ty::Vec { elem } => Some(busty_meta::MetaTy::Vec {
+                    elem: Box::new(spell_signature_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
+                }),
+                Ty::Slice { elem, mutable, raw: false } => Some(busty_meta::MetaTy::Slice {
+                    elem: Box::new(spell_signature_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
+                    mutable,
+                }),
+                Ty::Array { elem, len } => Some(busty_meta::MetaTy::Array {
+                    elem: Box::new(spell_signature_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
+                    len,
+                }),
+                Ty::ArrayParam { elem, param } => Some(busty_meta::MetaTy::ArrayParam {
+                    elem: Box::new(spell_signature_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
+                    param,
+                }),
+                Ty::RawPtr { elem, mutable } => Some(busty_meta::MetaTy::Ptr {
+                    mutable,
+                    pointee: Box::new(spell_signature_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
+                }),
+                _ => ty_to_meta(ty, adt_name, store),
+            },
         },
     }
 }
