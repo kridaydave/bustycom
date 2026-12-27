@@ -6087,7 +6087,36 @@ fn publish_methods(
                 continue;
             }
             let item_path = format!("{type_path}::{}", method.name);
-            let own_params: Vec<Option<busty_meta::MetaTy>> = vec![None; res.params(method.def).len()];
+            let declared = res.params(method.def);
+            let own_params: Vec<Option<busty_meta::MetaTy>> = vec![None; declared.len()];
+            let own_bounds: Vec<Vec<busty_meta::MetaBound>> = declared
+                .iter()
+                .map(|param| {
+                    param
+                        .bounds
+                        .iter()
+                        .filter_map(|&trait_def| {
+                            let path = published_name(trait_def).or_else(|| res.item_path_of(store, trait_def))?;
+                            let args = param
+                                .applied
+                                .iter()
+                                .find(|(def, _)| *def == trait_def)
+                                .map(|(_, args)| args.iter().filter_map(|ty| ty_to_meta(*ty, &published_name, store)).collect::<Vec<_>>());
+                            let bindings = param
+                                .assoc
+                                .iter()
+                                .filter(|bound| bound.trait_def == trait_def)
+                                .filter_map(|bound| ty_to_meta(bound.ty, &published_name, store).map(|ty| (bound.name.clone(), ty)))
+                                .collect::<Vec<_>>();
+                            let args = match bindings.is_empty() {
+                                true => args,
+                                false => args.or(Some(Vec::new())),
+                            };
+                            Some(busty_meta::MetaBound { path, args, bindings })
+                        })
+                        .collect()
+                })
+                .collect();
             // A generic method is published only when its body crossed: a row
             // without a body would let a dependent write the call and fail at the
             // instantiation, which is a refusal about the wrong layer. Withheld by
@@ -6131,6 +6160,7 @@ fn publish_methods(
                 name: method.name.clone(),
                 symbol: busty_codegen::item_symbol(prefix, method.def),
                 type_params: own_params,
+                bounds: own_bounds,
                 receiver: match method.receiver {
                     Some(busty_syntax::ReceiverKind::Value) => busty_meta::MetaReceiver::Value,
                     Some(busty_syntax::ReceiverKind::Ref) => busty_meta::MetaReceiver::Ref,
