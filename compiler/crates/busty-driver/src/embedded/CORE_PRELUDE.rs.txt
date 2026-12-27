@@ -34,13 +34,22 @@ pub mod any {
 /// derived impls read the one field. `Debug` is rustc's field name and
 /// shape; the number it prints is this build's hash and not rustc's, so a
 /// program that prints one reads a different value here.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct TypeId {
 t: u64,
 }
 impl TypeId {
 pub fn of<T: ?Sized + 'static>() -> TypeId {
 TypeId { t: __busty_type_id::<T>() }
+}
+pub fn type_id_cmp_code(&self, other: &TypeId) -> i32 {
+if self.t < other.t {
+-1
+} else if self.t > other.t {
+1
+} else {
+0
+}
 }
 }
 fn __busty_type_id<T: ?Sized>() -> u64 {

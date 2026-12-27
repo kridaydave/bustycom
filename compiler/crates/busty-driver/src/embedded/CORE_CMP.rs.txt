@@ -100,3 +100,18 @@ v1
 }
 }
 }
+
+impl PartialOrd for crate::core::any::TypeId {
+fn partial_cmp(&self, other: &Self) -> Option<crate::core::cmp::Ordering> {
+Some(self.cmp(other))
+}
+}
+impl Ord for crate::core::any::TypeId {
+fn cmp(&self, other: &Self) -> crate::core::cmp::Ordering {
+match self.type_id_cmp_code(other) {
+-1 => crate::core::cmp::Ordering::Less,
+1 => crate::core::cmp::Ordering::Greater,
+_ => crate::core::cmp::Ordering::Equal,
+}
+}
+}
