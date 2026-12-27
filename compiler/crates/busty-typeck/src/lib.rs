@@ -55876,7 +55876,10 @@ self.function_item_of(segments)
                         // rule keeps it: see `Checker::materialised_locals`.
                         let holds_a_chain = place.projections.is_empty() && self.materialised_locals.contains(&place.local);
                         let outer = std::mem::replace(&mut self.assign_place, holds_a_chain);
+                        let saved_site = self.coerce_site;
+                        self.coerce_site = Some((value.span, CoercionSite::Let));
                         let value = self.check_expr(value, Some(place_ty));
+                        self.coerce_site = saved_site;
                         self.assign_place = outer;
                         let value = value?;
                         // The store is asked about after the value, because rustc
@@ -55892,10 +55895,7 @@ self.function_item_of(segments)
                         // it the one-word box is stored where the pair is expected,
                         // and every later read of the length reads whatever followed
                         // the address.
-                        let value = match self.unsizes_a_box(place_ty, value.ty) {
-                            true => self.coerce(span, place_ty, value)?,
-                            false => value,
-                        };
+                        let value = self.coerce_let(span, place_ty, value)?;
                         // `s.name = s.other` (and `s.name = s.name`): the write
                         // copies a value out of the very holder it writes into, so
                         // the old slot's release would free a buffer the new value
