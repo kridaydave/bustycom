@@ -723,6 +723,10 @@ pub enum TExprKind {
     /// is that promotion as a value, so the address a body takes is the same
     /// read-only address the static holding the same shape would point at.
     ConstData(busty_store::ConstData),
+    /// `T::NAME` where `T` is an open type parameter whose bound declares the
+    /// associated constant: the carried body resolves the value from the impl for
+    /// the concrete `T` at its instantiation.
+    AssocConst { self_ty: Ty, trait_def: DefId, name: String },
     /// `s.get(i)` / `s.get_unchecked(i)`: the address of `s[i]` without the panic
     /// a plain index makes. `checked` is whether an absent element is a `None`
     /// (`get`) or the caller has promised the index is in bounds
@@ -3238,7 +3242,7 @@ fn shift_block(block: &mut TBlock) {
 
 fn shift_expr(expr: &mut TExpr) {
     match &mut expr.kind {
-        TExprKind::ConstData(_) => {}
+        TExprKind::ConstData(_) | TExprKind::AssocConst { .. } => {}
         TExprKind::Local(local) => shift_local(local),
         TExprKind::Read { place }
         | TExprKind::Move { place }
@@ -10827,6 +10831,26 @@ impl<'a> Checker<'a> {
         if let Some(owner) = self.owner_trait {
             if let Some(trait_def) = self.res.assoc_declaring(owner, name) {
                 return self.assoc_binding_in(self_ty, trait_def, name, span);
+            }
+        }
+        // A parameter's own bound names the trait that declares the associated
+        // type: with the parameter still open (`I::Buffer` while a generic body
+        // is checked with its parameters in place of the arguments), the answer
+        // is the projection the instantiation later normalises, not a lookup on
+        // a type nothing settled yet.
+        if !self.res.is_closed(self_ty) {
+            if let Ty::Param(index) = self.representative(self_ty) {
+                let bounds: Vec<DefId> = self
+                    .res
+                    .params(self.param_owner)
+                    .get(index as usize)
+                    .map(|param| param.bounds.clone())
+                    .unwrap_or_default();
+                for bound in bounds {
+                    if let Some(trait_def) = self.res.assoc_declaring(bound, name) {
+                        return Some(self.res.projection(&mut self.store, self_ty, trait_def, name));
+                    }
+                }
             }
         }
         // No enclosing trait declares it, so any trait's binding answers.
@@ -22152,6 +22176,16 @@ self.is_place(base)
             return Err(());
         }
         let Some((_, ty, module, init)) = candidates.first().cloned() else {
+            let open_param = matches!(self.representative(base), Ty::Param(_));
+            if open_param {
+                if let Some((trait_def, ty)) = self.open_param_const(base, trait_def, name) {
+                    return Ok(Some(TExpr {
+                        ty,
+                        span,
+                        kind: TExprKind::AssocConst { self_ty: base, trait_def, name: name.to_owned() },
+                    }));
+                }
+            }
             return Ok(None);
         };
         let kind = match init {
@@ -22205,6 +22239,36 @@ self.is_place(base)
             }
         };
         Ok(Some(TExpr { ty, span, kind }))
+    }
+
+    /// The trait and type of an associated constant on an open type parameter:
+    /// the parameter's own bounds (or the trait a qualified path named) walk its
+    /// supertraits for a declaration of `name`.
+    fn open_param_const(&mut self, base: Ty, fixed: Option<DefId>, name: &str) -> Option<(DefId, Ty)> {
+        let Ty::Param(index) = self.representative(base) else { return None };
+        let mut stack: Vec<DefId> = match fixed {
+            Some(trait_def) => vec![trait_def],
+            None => self
+                .res
+                .params(self.param_owner)
+                .get(index as usize)
+                .map(|param| param.bounds.clone())
+                .unwrap_or_default(),
+        };
+        let mut seen: Vec<DefId> = Vec::new();
+        while let Some(def) = stack.pop() {
+            if seen.contains(&def) || seen.len() > 32 {
+                continue;
+            }
+            seen.push(def);
+            let Some(decl) = self.res.trait_of(def).cloned() else { continue };
+            if let Some(constant) = decl.consts.iter().find(|constant| constant.name == name) {
+                let ty = self.res.subst_shape(&mut *self.store, constant.ty, &[base]);
+                return Some((def, ty));
+            }
+            stack.extend(decl.supertraits.iter().map(|bound| bound.def));
+        }
+        None
     }
 
     /// `Vec::len(&v)`: a container called through its own name.
@@ -59338,6 +59402,7 @@ impl Finalize<'_> {
         }
         match &mut expr.kind {
             TExprKind::ConstData(_)
+            | TExprKind::AssocConst { .. }
             | TExprKind::Str(_)
             | TExprKind::Unit
             | TExprKind::VecClear(_)

@@ -101,6 +101,12 @@
       "reason": "the cross-crate generic trait method wall: `Deserialize::deserialize(d)` in serde_json resolves Self from the declared return type, finds serde_core's carried `()::deserialize` method row, and instantiates its method generic; the dependant's trait-projection signature and the unit self type cross. Measured +4,672 B against base 08dd1d40b (+4,608 .text, +64 .rodata), 576 B over the 4,096 B allowance after the merge of master (it read +4,352 B against 411a32a5b before it); the 1,024 B cap leaves room for a further base drift. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "fix/serde-json-deserialize-ufcs",
       "repay": "none claimed; the serde_json campaign absorbs the draw"
+    },
+    {
+      "bytes": 6144,
+      "reason": "carried generic trait bodies for the serde_json campaign: associated constants on open type parameters cross as a body record (`assocconst`, BUSTYBODY16), open projections of a parameter resolve through its bounds, raw pointers and references to an associated type spell as `MetaTy::Ptr` over the projection, carried casts cross (`cast`), never locals spell as unit, and `()::` self types parse back. Measured +9,248 B against base b62fa4f09 (+8,416 .text, +832 .rodata), 5,152 B over the 4,096 B allowance; the 6,144 B cap leaves room for a merged base drift. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "fix/param-assoc-projection",
+      "repay": "none claimed; the serde_json campaign absorbs the draw"
     }
   ]
 }
