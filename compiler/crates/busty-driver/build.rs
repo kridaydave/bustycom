@@ -34,7 +34,7 @@ const RUNTIMES: [&str; 2] = ["hashmap_runtime", "std_runtime"];
 /// The flags the runtimes are built with: `-fPIC` because they are linked into PIE
 /// executables, `-O2` because they are the hot leaves of the program's own work.
 /// They are the flags the link-time build used, so the objects are the same ones.
-const FLAGS: [&str; 4] = ["-Os", "-fPIC", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables"];
+const FLAGS: [&str; 2] = ["-O2", "-fPIC"];
 
 fn main() {
     for stem in RUNTIMES {
