@@ -4374,6 +4374,20 @@ fn report_unsized(diags: &mut Diags, span: Span, name: &str) {
     );
 }
 
+/// An open generic application in a call bound's signature is the same concrete
+/// type once the application is materialised. A closure parameter is a concrete
+/// `Adt`, so comparing it with the still-open `App` refused a `Result` item.
+fn materialise_bound_ty(store: &mut Store, res: &mut Resolution, ty: Ty) -> Ty {
+    if matches!(ty, Ty::App(_)) {
+        if let Some((template, args)) = res.decompose(ty) {
+            if let Some(def) = res.instantiate(store, template, &args) {
+                return Ty::Adt(def);
+            }
+        }
+    }
+    ty
+}
+
 /// The call-trait bounds an instantiation breaks, as a message and — when the
 /// failure is a closure whose own kind is too weak — the kind rustc names with its
 /// own code. Shared by the call site that checks a bound against the arguments it
@@ -4393,9 +4407,11 @@ fn call_bound_failure(
         }
         let mut want = FnSig { unsafety: bound.sig.unsafety, params: Vec::with_capacity(bound.sig.params.len()), ret: Ty::Unit };
         for ty in &bound.sig.params {
-            want.params.push(res.subst_ty(store, *ty, args)?);
+            let ty = res.subst_ty(store, *ty, args)?;
+            want.params.push(materialise_bound_ty(store, res, ty));
         }
-        want.ret = res.subst_ty(store, bound.sig.ret, args)?;
+        let ret = res.subst_ty(store, bound.sig.ret, args)?;
+        want.ret = materialise_bound_ty(store, res, ret);
         let (kind, have) = match arg {
             Ty::Closure(id) => match store.closures.get(id as usize) {
                 Some(row) => (row.kind, row.sig.clone()),
