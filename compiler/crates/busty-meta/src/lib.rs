@@ -2777,7 +2777,12 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// `BUSTYBODY15` adds the `App` type token (`core::iter::Once<TokenTree>`): a
 /// shipped generic application whose arguments travel with its path. A
 /// `BUSTYBODY14` file has no such token and reads unchanged.
-pub const BODY_MAGIC: &str = "BUSTYBODY15";
+///
+/// `BUSTYBODY16` adds `assocconst`: an associated constant read on an open type
+/// parameter inside a carried body (`I::MAX_STR_LEN`), resolved from the concrete
+/// impl at its instantiation. A `BUSTYBODY15` file has no such record and reads
+/// unchanged.
+pub const BODY_MAGIC: &str = "BUSTYBODY16";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -2805,8 +2810,9 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 14] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 15] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY15", BodyVersion::Reads),
     ("BUSTYBODY14", BodyVersion::Reads),
     ("BUSTYBODY13", BodyVersion::Reads),
     ("BUSTYBODY12", BodyVersion::Reads),
@@ -3016,6 +3022,13 @@ pub enum BodyOp {
     /// associated function — a method with no receiver (`FromIterator::from_iter`).
     /// It resolves to the impl `<self_ty> as <trait_path>` provides.
     TraitAssocCall { to: u32, trait_path: String, method: String, self_ty: MetaTy, type_args: Vec<MetaTy>, args: Vec<MetaOperand> },
+    /// `to = <trait_path>::<name>`: an associated constant of a type parameter
+    /// still open in the carried body, resolved to the concrete impl's value at
+    /// its instantiation.
+    AssocConst { to: u32, trait_path: String, name: String, self_ty: MetaTy, ty: MetaTy },
+    /// `to = value as <ty>`: a conversion the body wrote (`*mut u8 as *mut
+    /// I::Buffer`), carried as the conversion itself.
+    Cast { to: u32, value: MetaOperand, ty: MetaTy },
     /// `to = Vec::new()` at the element type the vector holds: the empty buffer a
     /// body that builds a collection starts from.
     VecNew { to: u32, elem: MetaTy },
@@ -3502,6 +3515,28 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&listed.join(","));
                     out.push('\n');
                 }
+                BodyOp::AssocConst { to, trait_path, name, self_ty, ty } => {
+                    out.push_str("assocconst\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(trait_path);
+                    out.push('\t');
+                    out.push_str(name);
+                    out.push('\t');
+                    out.push_str(&self_ty.encode());
+                    out.push('\t');
+                    out.push_str(&ty.encode());
+                    out.push('\n');
+                }
+                BodyOp::Cast { to, value, ty } => {
+                    out.push_str("cast\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&value.encode());
+                    out.push('\t');
+                    out.push_str(&ty.encode());
+                    out.push('\n');
+                }
                 BodyOp::VecNew { to, elem } => {
                     out.push_str("vecnew\t");
                     out.push_str(&to.to_string());
@@ -3697,6 +3732,8 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::ClosureCall { .. }
                 | BodyOp::AssocCall { .. }
                 | BodyOp::TraitAssocCall { .. }
+                | BodyOp::AssocConst { .. }
+                | BodyOp::Cast { .. }
                 | BodyOp::VecNew { .. }
                 | BodyOp::Push { .. }
                 | BodyOp::OptionSome { .. }
@@ -3756,6 +3793,8 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::ClosureCall { .. }
         | BodyOp::AssocCall { .. }
         | BodyOp::TraitAssocCall { .. }
+        | BodyOp::AssocConst { .. }
+        | BodyOp::Cast { .. }
         | BodyOp::VecNew { .. }
         | BodyOp::Push { .. }
         | BodyOp::OptionSome { .. }
@@ -3820,6 +3859,8 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::ClosureCall { .. }
                 | BodyOp::AssocCall { .. }
                 | BodyOp::TraitAssocCall { .. }
+                | BodyOp::AssocConst { .. }
+                | BodyOp::Cast { .. }
                 | BodyOp::VecNew { .. }
                 | BodyOp::Push { .. }
                 | BodyOp::OptionSome { .. }
@@ -4329,6 +4370,28 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::TraitAssocCall { to, trait_path, method, self_ty, type_args, args });
             }
+            Some("assocconst") => {
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let trait_path = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
+                let name = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
+                let self_ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::AssocConst { to, trait_path, name, self_ty, ty });
+            }
+            Some("cast") => {
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let value = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::Cast { to, value, ty });
+            }
             Some("vecnew") => {
                 let to = parts
                     .next()
@@ -4585,7 +4648,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY15\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY16\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());

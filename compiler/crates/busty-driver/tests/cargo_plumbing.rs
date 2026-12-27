@@ -1570,21 +1570,15 @@ fn a_withheld_method_of_a_dependency_is_refused_by_name() {
 }
 
 /// A **generic method of a carried trait impl**: `impl Extend<u8> for S` writes
-/// `extend<I: IntoIterator<Item = u8>>`. The impl crosses as a `trait-impl` record,
-/// so `S: Extend<u8>` holds and rustc resolves the call — and the method declares a
-/// type parameter of its own, so no `trait-method` row can name the body it runs.
+/// `extend<I: IntoIterator<Item = u8>>`. The impl crosses as a `trait-impl`
+/// record and the generic body crosses too, so both spellings instantiate it
+/// and print what rustc prints.
 ///
-/// Both spellings used to be `E0599`: `no method named `extend` found for struct
-/// `S`` and `no function or associated item named `extend` found`. That sentence
-/// sends a reader to check a name the dependency exports and the impl carries. This
-/// is `quote`'s first wall (`tokens.extend(…)` at `to_tokens.rs:275`, over
-/// `impl Extend<TokenTree> for TokenStream`).
-///
-/// The last half is the control that keeps the sentence honest: a name `Extend` does
-/// not declare is still rustc's `E0599`, because the trait is what the refusal names
-/// and `extnd` is not one of its methods.
+/// The control keeps the sentence honest: a name `Extend` does not declare is
+/// still rustc's `E0599`, because the trait is what the refusal names and
+/// `extnd` is not one of its methods.
 #[test]
-fn a_generic_trait_method_of_a_dependency_is_refused_by_name() {
+fn a_generic_trait_method_of_a_dependency_carries_its_body() {
     let dir = scratch("generic-trait-method");
     compile_dependency(
         &dir,
@@ -1594,39 +1588,17 @@ fn a_generic_trait_method_of_a_dependency_is_refused_by_name() {
          }\n\
          impl S { pub fn count(&self) -> u8 { self.0 } }\n",
     );
-    // The sentence moved one layer down when a generic method's **own** type
-    // parameters began to cross: the row exists now, and what is missing is the
-    // body — so the refusal says so, and quotes the statement that stopped it
-    // (`a `for` loop over `{type parameter}`, or the ambiguity below). Asserting the
-    // prefix rather than one body's reason keeps this about the mechanism.
-    let sentence = "exports `S::extend`, which is a generic item whose side body file carries no body for it: ";
     for (what, source) in [
-        ("a method call", "fn main() { let mut s = dep::S(1); s.extend(vec![1u8, 2u8]); }\n"),
-        ("a path call", "fn main() { let mut s = dep::S(1); dep::S::extend(&mut s, vec![1u8, 2u8]); }\n"),
+        ("a method call", "fn main() { let mut s = dep::S(1); s.extend(vec![1u8, 2u8]); println!(\"{}\", s.count()); }\n"),
+        (
+            "a path call",
+            "fn main() { let mut s = dep::S(1); dep::S::extend(&mut s, vec![1u8, 2u8]); println!(\"{}\", s.count()); }\n",
+        ),
     ] {
         let (code, stderr) = compile_dependent(&dir, source);
-        assert_ne!(code, Some(0), "{what} is not answerable across the boundary:\n{stderr}");
-        assert!(stderr.contains("error[BUSTY002]"), "{what} is a named refusal:\n{stderr}");
-        assert!(stderr.contains(sentence), "{what} names the method, the type, the trait and the crate:\n{stderr}");
-        // The claim is a **by-name refusal**, so it is read as one rather than by what
-        // the text lacks: the first error line is that diagnostic, in full, and its
-        // reason is the statement that stopped the abstract check. A chain over a
-        // parameter puts its own wall inside that reason (`no method named \`count\`
-        // found for {associated type}`), so an absence check on the whole of stderr
-        // would forbid the very sentence this test exists to allow.
-        let first_error =
-            stderr.lines().find(|line| line.starts_with("error[")).unwrap_or_else(|| panic!("{what} reports an error:\n{stderr}"));
-        let named = "error[BUSTY002]: `dep` exports `S::extend`, which is a generic item whose side body file carries no body for it: ";
-        assert!(first_error.starts_with(named), "{what} names the method, the type, the trait and the crate:\n{stderr}");
-        let reason = &first_error[named.len()..];
-        assert!(
-            reason.len() > 20 && !reason.starts_with("no method named `extend`"),
-            "{what} names the statement that stopped it, and never claims `extend` is missing:\n{stderr}"
-        );
-        assert!(
-            !stderr.contains("no function or associated item named"),
-            "{what} does not claim the associated item is missing:\n{stderr}"
-        );
+        assert_eq!(code, Some(0), "{what} runs its carried body:\n{stderr}");
+        let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "3\n", "{what} prints what rustc prints");
     }
     let (code, stderr) = compile_dependent(&dir, "fn main() { let mut s = dep::S(1); s.extnd(vec![1u8]); }\n");
     assert_ne!(code, Some(0), "a name `Extend` does not declare is still a refusal:\n{stderr}");
@@ -1635,8 +1607,6 @@ fn a_generic_trait_method_of_a_dependency_is_refused_by_name() {
         "and it is rustc's own sentence, because the trait does not declare the name:\n{stderr}"
     );
     assert!(!stderr.contains("BUSTY002"), "with no mechanism named for it:\n{stderr}");
-    let (code, stderr) = compile_dependent(&dir, "fn main() { let mut s = dep::S(1); s.extend(vec![1u8, 2u8]); println!(\"{}\", s.count()); }\n");
-    assert_ne!(code, Some(0), "the wall is the call into the impl, not the method beside it:\n{stderr}");
     let (code, stderr) = compile_dependent(&dir, "fn main() { let s = dep::S(1); println!(\"{}\", s.count()); }\n");
     assert_eq!(code, Some(0), "a method the image carries still resolves:\n{stderr}");
     let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
