@@ -4905,6 +4905,14 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         self.instantiated_from.get(&def).copied()
     }
 
+    /// Whether `template` is the floor's `Cow`. The shipped table can still be
+    /// empty when an instantiation is built, so the declaration's own name and
+    /// floor root are the fallback; both answers name the same definition.
+    fn names_the_cow(&self, store: &Store, template: DefId) -> bool {
+        self.builtins.cow == Some(template)
+            || (store.def_name(template) == Some("Cow") && self.is_floor(self.module_of(template)))
+    }
+
     /// The instantiation the checker has minted for `(template, args)`, if it has
     /// minted one. A body that names a generic method at a concrete self type —
     /// a container printing its element through the element's own `Debug` — has
@@ -9977,11 +9985,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 self.result_instances.insert(clone, (template, *ok, *err));
             }
         }
-        if args.len() == 1
-            && args[0].is_text()
-            && (self.builtins.cow == Some(template)
-                || (store.def_name(template) == Some("Cow") && self.is_floor(self.module_of(template))))
-        {
+        if args.len() == 1 && args[0].is_text() && self.names_the_cow(store, template) {
             self.cow_str_instances.push(clone);
         }
         // An instantiation of an intrinsic is the same primitive under a new def:
@@ -10034,7 +10038,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             def_kind::STRUCT | def_kind::UNION | def_kind::ENUM => {
                 let adt = self.adt(template)?.clone();
                 let mut variants = Vec::with_capacity(adt.variants.len());
-                let cow_owned = (self.builtins.cow == Some(template) && args.len() == 1).then(|| match args[0] {
+                let cow_owned = (self.names_the_cow(store, template) && args.len() == 1).then(|| match args[0] {
                     Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. } => Ty::Vec { elem: ElemTy::Int(IntTy::U8) },
                     Ty::Str | Ty::StrPointee => Ty::String,
                     other => other,
