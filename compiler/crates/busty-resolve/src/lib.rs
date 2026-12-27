@@ -4762,7 +4762,6 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             | Ty::BoxUnsized(_)
             | Ty::BoxSlice { .. }
             | Ty::BoxStr => false,
-            Ty::Dyn { row, .. } => !row.owned(),
             // The text family shares one head, so the head cannot answer this: `&str`
             // is a copyable pair and the bare `str` is unsized and never a value —
             // rustc's E0277 for `fn f<T: Copy>(x: &T)` given a `&str` is about the
