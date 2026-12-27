@@ -6238,18 +6238,14 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 return true;
             }
         }
-        let mut module = self.modules.get(from);
-        while let Some(row) = module {
-            if row
-                .types
-                .iter()
-                .any(|name| name.def == trait_def && name.owner.is_none_or(|at| self.owner_reaches(owner, at)))
-            {
-                return true;
-            }
-            module = row.parent.and_then(|parent| self.modules.get(parent));
-        }
-        false
+        // Only the module the call is written in: a `use` in a parent module is
+        // not inherited by its child, so a trait named there is not in scope here.
+        let Some(row) = self.modules.get(from) else {
+            return false;
+        };
+        row.types
+            .iter()
+            .any(|name| name.def == trait_def && name.owner.is_none_or(|at| self.owner_reaches(owner, at)))
     }
 
     /// Whether `module` is the shipped `alloc` surface — `__busty_alloc_crate` — or
