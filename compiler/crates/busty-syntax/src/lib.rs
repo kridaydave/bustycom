@@ -12226,29 +12226,41 @@ impl BuiltinExpansion {
         let mut stmts = Vec::with_capacity(body.stmts.len());
         for stmt in &body.stmts {
             match &stmt.form {
-                StmtForm::Let(payload) => stmts.push(StmtTree {
-                    span: stmt.span,
-                    form: StmtForm::Let(Box::new(LetStmt {
+                StmtForm::Let(payload) => {
+                    let mut ty = payload.ty.clone();
+                    if let Some(written) = ty.as_mut() {
+                        self.expand_one_type(written, stmt.span, diags, depth);
+                    }
+                    stmts.push(StmtTree {
+                        span: stmt.span,
+                        form: StmtForm::Let(Box::new(LetStmt {
     is_const: payload.is_const,
-                        name: payload.name.clone(),
-                        name_span: payload.name_span,
-                        mutable: payload.mutable,
-                        ty: payload.ty.clone(),
-                        init: payload.init.as_ref().map(|init| self.expr(init, diags, failed, depth)),
-                    })),
-                }),
-                StmtForm::LetPat(payload) => stmts.push(StmtTree {
-                    span: stmt.span,
-                    form: StmtForm::LetPat(Box::new(LetPatStmt {
-                        pattern: self.pattern(&payload.pattern, diags, failed, depth),
-                        ty: payload.ty.clone(),
-                        init: self.expr(&payload.init, diags, failed, depth),
-                        otherwise: payload
-                            .otherwise
-                            .as_ref()
-                            .map(|block| self.expr(block, diags, failed, depth)),
-                    })),
-                }),
+                            name: payload.name.clone(),
+                            name_span: payload.name_span,
+                            mutable: payload.mutable,
+                            ty,
+                            init: payload.init.as_ref().map(|init| self.expr(init, diags, failed, depth)),
+                        })),
+                    })
+                }
+                StmtForm::LetPat(payload) => {
+                    let mut ty = payload.ty.clone();
+                    if let Some(written) = ty.as_mut() {
+                        self.expand_one_type(written, stmt.span, diags, depth);
+                    }
+                    stmts.push(StmtTree {
+                        span: stmt.span,
+                        form: StmtForm::LetPat(Box::new(LetPatStmt {
+                            pattern: self.pattern(&payload.pattern, diags, failed, depth),
+                            ty,
+                            init: self.expr(&payload.init, diags, failed, depth),
+                            otherwise: payload
+                                .otherwise
+                                .as_ref()
+                                .map(|block| self.expr(block, diags, failed, depth)),
+                        })),
+                    })
+                }
                 // A macro call that *is* a statement: its expansion may be one
                 // statement or several, so it is spliced rather than kept whole.
                 StmtForm::Expr(call @ ExprTree { kind: ExprKind::Macro(_), .. }) => {
