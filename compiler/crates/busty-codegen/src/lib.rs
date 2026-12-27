@@ -8831,16 +8831,13 @@ pub(crate) fn emit_drop(
         // written — and one nothing constructs, because `Box::from(&[T])` copies a
         // borrowed slice and refuses an element whose bytes are not its to copy.
         Ty::BoxSlice { elem } => {
-            if needs_glue(item, elem_ty(item, elem)) {
-                return Err(format!(
-                    "{CODEGEN_REFUSAL}a `Box` of a slice whose element owns storage (`Box<[{}]>`): this build frees the block but has no release for its elements",
-                    elem.name()
-                ));
-            }
+            let element_ty = elem_ty(item, elem);
             let pair = temps.next();
             crate::text::w(format_args!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"), ir);
             let data = temps.next();
             crate::text::w(format_args!("  %{data} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"), ir);
+            let len = temps.next();
+            crate::text::w(format_args!("  %{len} = extractvalue {{ ptr, i64 }} %{pair}, 1\n"), ir);
             // The one word a cut leaves is the block's address, and the zeroes
             // name no block: the release of that is the null branch.
             let gone = temps.next();
@@ -8848,6 +8845,33 @@ pub(crate) fn emit_drop(
             let live = temps.next();
             let done = temps.next();
             { crate::text::w(format_args!("  br i1 %{}, label %{}, label %{}\n{}:\n", gone, done, live, live), ir); };
+            if sequence_element_glue(item, element_ty) {
+                let cursor = temps.slot("i64");
+                { crate::text::w(format_args!("  store i64 0, ptr %{}\n", cursor), ir); };
+                let cursor = irwrite::ssa(&cursor);
+                let head = temps.next();
+                let body = temps.next();
+                let after = temps.next();
+                { crate::text::w(format_args!("  br label %{}\n{}:\n", head, head), ir); };
+                let at = temps.next();
+                irwrite::load_ty(ir, &at, "i64", &cursor);
+                let has = temps.next();
+                { crate::text::w(format_args!("  %{} = icmp ult i64 %{}, %{}\n", has, at, len), ir); };
+                { crate::text::w(format_args!("  br i1 %{}, label %{}, label %{}\n{}:\n", has, body, after, body), ir); };
+                let element = match item.llvm(element_ty).as_str() {
+                    "void" => data.clone(),
+                    shape => {
+                        let address = temps.next();
+                        { crate::text::w(format_args!("  %{} = getelementptr inbounds {}, ptr %{}, i64 %{}\n", address, shape, data, at), ir); };
+                        irwrite::ssa(&address)
+                    }
+                };
+                let next = temps.next();
+                { crate::text::w(format_args!("  %{} = add i64 %{}, 1\n", next, at), ir); };
+                { crate::text::w(format_args!("  store i64 %{}, ptr {}\n", next, cursor), ir); };
+                emit_drop(item, element_ty, element, temps, ir, glues)?;
+                { crate::text::w(format_args!("  br label %{}\n{}:\n", head, after), ir); };
+            }
             { crate::text::w(format_args!("  call void @free(ptr %{})\n", data), ir); };
             { crate::text::w(format_args!("  br label %{}\n{}:\n", done, done), ir); };
         }
