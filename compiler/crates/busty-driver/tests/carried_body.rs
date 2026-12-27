@@ -208,7 +208,7 @@ pub struct Wall(pub u64);
 
 impl core::iter::Extend<u8> for Wall {
     fn extend<I: IntoIterator<Item = u8>>(&mut self, items: I) {
-        for item in items { self.0 += item as u64; }
+        for item in items { let _neg = -(item as i64); self.0 += item as u64; }
     }
 }
 ";
@@ -695,7 +695,7 @@ fn a_generic_methods_body_that_cannot_carry_is_withheld_by_name() {
         "the refusal names the item, the crate and the layer:\n{stderr}"
     );
     assert!(
-        stderr.contains("an rvalue of shape cast"),
+        stderr.contains("an rvalue of shape unary"),
         "and the statement of the body that stopped it:\n{stderr}"
     );
 }
