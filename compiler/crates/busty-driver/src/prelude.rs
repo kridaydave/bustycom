@@ -158,15 +158,17 @@ fn for_each_kept_line(text: &str, mut keep: impl FnMut(&str)) {
 /// every crate rather than on demand: the names a demand scan would read are the
 /// method's own (`new`, `as_str`), which every crate writes for its own types.
 
-pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
-    ("", ALWAYS_0),
-    ("cmp", CMP_REEXPORT),
-    ("", ALWAYS_1),
-    ("ops", OPS_REEXPORT),
-    ("", ALWAYS_2),
-    ("mem", MEM_REEXPORT),
-    ("", ALWAYS_3),
-    ("", ASSOC_VALUES),
+pub(crate) fn fragments() -> &'static [(&'static str, &'static str)] {
+    static CELL: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| vec![
+    ("", ALWAYS_0()),
+    ("cmp", CMP_REEXPORT()),
+    ("", ALWAYS_1()),
+    ("ops", OPS_REEXPORT()),
+    ("", ALWAYS_2()),
+    ("mem", MEM_REEXPORT()),
+    ("", ALWAYS_3()),
+    ("", ASSOC_VALUES()),
     // sync
     ("sync", FRAG_00_SYNC),
     // cell
@@ -230,7 +232,9 @@ pub(crate) const FRAGMENTS: &[(&str, &str)] = &[
     ("core_num_ops", FRAG_19_CORE_NUM_OPS),
     ("net", FRAG_20_NET),
 
-];
+    ])
+    .as_slice()
+}
 
 /// The line that closes the surface's one `pub mod std`: spliced last, after the
 /// demand-only modules and the `arch` re-export.
@@ -287,25 +291,25 @@ pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool, with_p
     // the unstripped length would hold a block a quarter larger than the copy it
     // fills, and that slack is resident for the whole compile.
     let wanted = |name: &str| name.is_empty() || demanded.contains(&name);
-    let total = FRAGMENTS.iter().filter(|(name, _)| wanted(name)).map(|(_, body)| without_comment_lines_len(body)).sum::<usize>()
-        + if with_arch { without_comment_lines_len(STD_ARCH) } else { 0 }
-        + if with_ptr { without_comment_lines_len(STD_PTR) } else { 0 }
-        + if with_prim_mods { without_comment_lines_len(STD_PRIM_MODULES) } else { 0 }
+    let total = fragments().iter().filter(|(name, _)| wanted(name)).map(|(_, body)| without_comment_lines_len(body)).sum::<usize>()
+        + if with_arch { without_comment_lines_len(STD_ARCH()) } else { 0 }
+        + if with_ptr { without_comment_lines_len(STD_PTR()) } else { 0 }
+        + if with_prim_mods { without_comment_lines_len(STD_PRIM_MODULES()) } else { 0 }
         + without_comment_lines_len(STD_CLOSE);
     into.reserve(total);
-    for (name, body) in FRAGMENTS {
+    for (name, body) in fragments() {
         if wanted(name) {
             push_without_comment_lines(into, body);
         }
     }
     if with_arch {
-        push_without_comment_lines(into, STD_ARCH);
+        push_without_comment_lines(into, STD_ARCH());
     }
     if with_ptr {
-        push_without_comment_lines(into, STD_PTR);
+        push_without_comment_lines(into, STD_PTR());
     }
     if with_prim_mods {
-        push_without_comment_lines(into, STD_PRIM_MODULES);
+        push_without_comment_lines(into, STD_PRIM_MODULES());
     }
     push_without_comment_lines(into, STD_CLOSE);
 }
@@ -324,7 +328,7 @@ pub fn source(demanded: &[&str]) -> String {
 /// identifiers are matched against must not depend on the demand set, because a
 /// name this build declares is a name a program is allowed to write.
 pub fn every_fragment() -> impl Iterator<Item = &'static str> {
-    FRAGMENTS.iter().map(|(_, body)| *body)
+    fragments().iter().map(|(_, body)| *body)
 }
 
 /// What a fragment offers a crate: the types and free functions its own text
@@ -509,7 +513,7 @@ pub fn carried_proc_macro(externs: &busty_resolve::Externs) -> bool {
 /// that direction, because the opposite mistake — skipping a module a program
 /// names — turns a program that would have compiled into one that cannot resolve.
 pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<&'static str> {
-    let mut kept: Vec<&'static str> = FRAGMENTS
+    let mut kept: Vec<&'static str> = fragments()
         .iter()
         // Two fragments are not decided by the names their text declares:
         //
@@ -559,12 +563,12 @@ pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<
     // it lives in `pipeline`'s floor — so the names that keep them are read from
     // that text, and a kept fragment that names one (`ffi`'s `OsString::cmp`
     // answers `core::cmp::Ordering`) keeps it the same way.
-    for (module, body) in SMALL_MODULE_ITEMS {
-        if kept.contains(module) {
+    for (module, body) in small_module_items() {
+        if kept.contains(&module) {
             continue;
         }
         let written = declared_names(body).iter().any(|declared| words.contains(declared));
-        let named = FRAGMENTS
+        let named = fragments()
             .iter()
             .filter(|(name, _)| name.is_empty() || kept.contains(name))
             .any(|(_, body)| names_module(body, module));
@@ -594,11 +598,11 @@ pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<
     }
     loop {
         let mut grew = false;
-        for (name, body) in FRAGMENTS {
+        for (name, body) in fragments() {
             if !(name.is_empty() || kept.contains(name)) {
                 continue;
             }
-            for (other, _) in FRAGMENTS {
+            for (other, _) in fragments() {
                 if other.is_empty() || kept.contains(other) || !names_module(body, other) {
                     continue;
                 }
@@ -623,7 +627,7 @@ pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<
 /// its module under another name is not a second list to keep in step.
 pub fn omitted(demanded: &[&str]) -> Vec<(&'static str, &'static str)> {
     let mut out: Vec<(&'static str, &'static str)> = Vec::new();
-    for (name, body) in FRAGMENTS {
+    for (name, body) in fragments() {
         if name.is_empty() || demanded.contains(name) {
             continue;
         }
@@ -833,11 +837,13 @@ pub struct SmallModules {
 }
 
 /// The names that keep each module, read from `pipeline`'s copy of it.
-const SMALL_MODULE_ITEMS: &[(&str, &str)] = &[
-    ("mem", crate::pipeline::CORE_MEM),
-    ("cmp", crate::pipeline::CORE_CMP),
-    ("ops", crate::pipeline::CORE_OPS),
-];
+fn small_module_items() -> [(&'static str, &'static str); 3] {
+    [
+        ("mem", crate::pipeline::CORE_MEM()),
+        ("cmp", crate::pipeline::CORE_CMP()),
+        ("ops", crate::pipeline::CORE_OPS()),
+    ]
+}
 
 /// Whether any of these texts writes a range (`..`): a `for` loop over a range
 /// *value* reaches `impl IntoIterator for Range<T>`, which lives in `core::ops`,
@@ -935,7 +941,7 @@ pub fn floor_text_reaches_scalar_rows(text: &str) -> bool {
 /// or not it ever writes `default`. Closing the demand set over the floor alone
 /// leaves exactly this hole, so the closure reads both sets.
 pub fn fragment_bodies_reach_scalar_rows(demanded: &[&'static str]) -> bool {
-    FRAGMENTS
+    fragments()
         .iter()
         .filter(|(name, _)| name.is_empty() || demanded.contains(name))
         .any(|(_, body)| floor_body_reaches_scalar_rows(body))
@@ -959,7 +965,7 @@ pub fn names_words<'a>(texts: impl Iterator<Item = &'a str>, keys: &'static [&'s
 /// `default` still type-checks that body when it calls `take`, so the demand for the
 /// rows has to flow from the *spliced text*, not only from the crate's words.
 pub fn floor_body_reaches_scalar_rows(body: &str) -> bool {
-    let keys = declared_row_names(crate::pipeline::CORE_SCALAR_ROWS);
+    let keys = declared_row_names(crate::pipeline::CORE_SCALAR_ROWS());
     if keys.is_empty() {
         return false;
     }
@@ -1040,7 +1046,7 @@ fn calls_a_scalar(line: &str, key: &str) -> bool {
 /// call they could answer. Eager in the safe direction: a crate with a local
 /// called `hash` keeps them, which costs memory and never costs a resolution.
 pub fn names_scalar_rows<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
-    let keys = declared_row_names(crate::pipeline::CORE_SCALAR_ROWS);
+    let keys = declared_row_names(crate::pipeline::CORE_SCALAR_ROWS());
     let mut words: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
     for text in texts {
         collect_words(text, &mut words);
@@ -1080,7 +1086,7 @@ pub fn names_atomic<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
 /// `std::cmp::Ordering` is a different type with the same name, and a crate that
 /// writes that one alone needs no atomic.
 fn atomic_names() -> Vec<&'static str> {
-    FRAGMENTS
+    fragments()
         .iter()
         .filter(|(module, _)| *module == "sync")
         .flat_map(|(_, body)| declared_names(body))
@@ -1173,7 +1179,7 @@ pub fn names_hasher<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
         collect_words(text, &mut words);
     }
     HASHER_WORDS.iter().any(|name| words.contains(name))
-        || FRAGMENTS
+        || fragments()
             .iter()
             .filter(|(module, _)| *module == "collections")
             .flat_map(|(_, body)| declared_names(body))
@@ -1694,8 +1700,8 @@ pub const PROC_MACRO_ANSWER_CAPACITY: usize = 65535;
 /// program sees identical to the one rustc gives it.
 pub fn proc_macro_surface(build: bool) -> &'static str {
     match build {
-        true => PROC_MACRO_CRATE_BUILD,
-        false => PROC_MACRO_CRATE,
+        true => PROC_MACRO_CRATE_BUILD(),
+        false => PROC_MACRO_CRATE(),
     }
 }
 
@@ -1945,7 +1951,7 @@ pub fn image_demand(externs: &busty_resolve::Externs) -> Vec<&'static str> {
     }
     let mut out: Vec<&'static str> = Vec::new();
     for module in modules {
-        for (name, _) in FRAGMENTS {
+        for (name, _) in fragments() {
             if !name.is_empty() && *name == module && !out.contains(name) {
                 out.push(name);
             }
@@ -2772,7 +2778,7 @@ mod tests {
     /// covered the same day rather than by a second transcription in a test.
     #[test]
     fn the_std_num_reexport_binds_every_nonzero_width() {
-        let (_, num) = FRAGMENTS.iter().find(|(name, _)| *name == "num").expect("the `std::num` fragment");
+        let (_, num) = fragments().iter().find(|(name, _)| *name == "num").expect("the `std::num` fragment");
         let bound: Vec<&str> = num
             .lines()
             .map(str::trim_start)
@@ -2781,7 +2787,7 @@ mod tests {
             .collect();
         assert!(bound.contains(&"Wrapping"), "the re-export line was not read at all: {bound:?}");
 
-        let widths: Vec<&str> = crate::pipeline::CORE_NUM
+        let widths: Vec<&str> = crate::pipeline::CORE_NUM()
             .lines()
             .map(str::trim_start)
             .skip_while(|line| !line.starts_with("nonzero_integers! {"))
@@ -2805,7 +2811,7 @@ mod tests {
     fn names_scalar_rows_reads_the_names_its_rows_answer() {
         // The keys come out of the text, so a row added to the block is a key the
         // same day: `Clone`, `Default` and `Hash` are the three trait positions.
-        let keys = declared_row_names(crate::pipeline::CORE_SCALAR_ROWS);
+        let keys = declared_row_names(crate::pipeline::CORE_SCALAR_ROWS());
         for key in ["Clone", "Default", "Hash", "clone", "default", "hash"] {
             assert!(keys.contains(&key), "the scalar rows define `{key}` and it is not a key");
         }
@@ -3014,9 +3020,9 @@ mod tests {
     #[test]
     fn every_demand_name_is_a_fragment_and_every_fragment_says_whether_it_is_demanded() {
         for name in DEMANDED {
-            assert!(FRAGMENTS.iter().any(|(fragment, _)| *fragment == name), "`{name}` names no fragment");
+            assert!(fragments().iter().any(|(fragment, _)| *fragment == name), "`{name}` names no fragment");
         }
-        for (name, _) in FRAGMENTS {
+        for (name, _) in fragments() {
             assert!(
                 name.is_empty() || DEMANDED.contains(name),
                 "fragment `{name}` is neither always-on nor in the demand list"
@@ -3027,7 +3033,7 @@ mod tests {
         // against a name the tree does not have — and the resolver would never see
         // the module it left out.
         for name in DEMANDED {
-            let body = FRAGMENTS.iter().find(|(fragment, _)| *fragment == name).expect("checked above").1;
+            let body = fragments().iter().find(|(fragment, _)| *fragment == name).expect("checked above").1;
             // `text` is the one fragment whose demand name is not its module's: `str` is
             // a word every crate writes, so the flag is `text` while `omitted` records the
             // module the text declares, which is the resolver's question.

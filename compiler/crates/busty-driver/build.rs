@@ -34,9 +34,10 @@ const RUNTIMES: [&str; 2] = ["hashmap_runtime", "std_runtime"];
 /// The flags the runtimes are built with: `-fPIC` because they are linked into PIE
 /// executables, `-O2` because they are the hot leaves of the program's own work.
 /// They are the flags the link-time build used, so the objects are the same ones.
-const FLAGS: [&str; 2] = ["-O2", "-fPIC"];
+const FLAGS: [&str; 4] = ["-Oz", "-fPIC", "-fno-asynchronous-unwind-tables", "-fno-ident"];
 
 fn main() {
+    println!("cargo:rustc-link-arg-bin=bustc=-Wl,--icf=all");
     for stem in RUNTIMES {
         println!("cargo:rerun-if-changed=src/{stem}.c");
     }
@@ -71,6 +72,13 @@ fn main() {
     }
     std::fs::write(out_dir.join("runtime_provenance.rs"), provenance)
         .unwrap_or_else(|e| panic!("could not write the runtime provenance: {e}"));
+    for stem in RUNTIMES {
+        let object = std::fs::read(out_dir.join(format!("{stem}.o")))
+            .unwrap_or_else(|e| panic!("could not read {stem}.o: {e}"));
+        let packed = pack_bytes(&object);
+        std::fs::write(out_dir.join(format!("{stem}.o.packed")), &packed)
+            .unwrap_or_else(|e| panic!("could not write {stem}.o.packed: {e}"));
+    }
     embedded_texts(&src_dir, &out_dir);
 }
 
@@ -101,12 +109,22 @@ fn embedded_texts(src_dir: &Path, out_dir: &Path) {
     for (name, path) in files {
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("could not read {}: {e}", path.display()));
-        let stripped = strip_comment_lines(&text);
-        std::fs::write(out_dir.join(format!("{name}.txt")), &stripped)
-            .unwrap_or_else(|e| panic!("could not write {name}.txt: {e}"));
-        module.push_str(&format!(
-            "pub static {name}: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/{name}.txt\"));\n"
-        ));
+        let stripped = minify_rust(&strip_comment_lines(&text));
+        if name.starts_with("FRAG_") {
+            std::fs::write(out_dir.join(format!("{name}.txt")), &stripped)
+                .unwrap_or_else(|e| panic!("could not write {name}.txt: {e}"));
+            module.push_str(&format!(
+                "pub static {name}: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/{name}.txt\"));\n"
+            ));
+        } else {
+            let packed = pack_bytes(stripped.as_bytes());
+            std::fs::write(out_dir.join(format!("{name}.packed")), &packed)
+                .unwrap_or_else(|e| panic!("could not write {name}.packed: {e}"));
+            module.push_str(&format!(
+                "static {name}_PACKED: LazyText = LazyText::new(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{name}.packed\")));\n\
+                 pub fn {name}() -> &'static str {{ {name}_PACKED.get() }}\n"
+            ));
+        }
     }
     std::fs::write(out_dir.join("embedded_text.rs"), module)
         .unwrap_or_else(|e| panic!("could not write embedded_text.rs: {e}"));
@@ -255,4 +273,244 @@ fn compile(program: &str, words: &[String], src_dir: &Path, out_dir: &Path, stem
             source.display()
         );
     }
+}
+
+
+const PACK_WINDOW: usize = 4095;
+const PACK_MIN: usize = 3;
+const PACK_MAX: usize = 18;
+
+struct BitWriter {
+    out: Vec<u8>,
+    acc: u32,
+    bits: u32,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self { out: Vec::new(), acc: 0, bits: 0 }
+    }
+
+    fn write(&mut self, value: u32, width: u32) {
+        self.acc |= value << self.bits;
+        self.bits += width;
+        while self.bits >= 8 {
+            self.out.push((self.acc & 0xff) as u8);
+            self.acc >>= 8;
+            self.bits -= 8;
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.bits > 0 {
+            self.out.push((self.acc & 0xff) as u8);
+        }
+        self.out
+    }
+}
+
+/// Pack bytes with a 4 KiB LZSS window, prefixed by the original length as a
+/// little-endian u32 so the driver can size the output before decoding.
+fn pack_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    let n = bytes.len();
+    let hash = |i: usize| -> usize {
+        (((bytes[i] as usize) << 10) ^ ((bytes[i + 1] as usize) << 5) ^ (bytes[i + 2] as usize))
+            & 0x7fff
+    };
+    let mut head = vec![-1i32; 1 << 15];
+    let mut prev = vec![-1i32; n];
+    let insert = |i: usize, head: &mut Vec<i32>, prev: &mut Vec<i32>| {
+        if i + PACK_MIN <= n {
+            let h = hash(i);
+            prev[i] = head[h];
+            head[h] = i as i32;
+        }
+    };
+    let mut writer = BitWriter::new();
+    let mut i = 0;
+    while i < n {
+        let mut best_len = 0;
+        let mut best_off = 0;
+        if i + PACK_MIN <= n {
+            let mut p = head[hash(i)];
+            let mut tries = 0;
+            while p >= 0 && tries < 32 {
+                let dist = i - p as usize;
+                if dist > PACK_WINDOW {
+                    break;
+                }
+                let mut l = 0;
+                while l < PACK_MAX && i + l < n && bytes[p as usize + l] == bytes[i + l] {
+                    l += 1;
+                }
+                if l > best_len {
+                    best_len = l;
+                    best_off = dist;
+                    if l == PACK_MAX {
+                        break;
+                    }
+                }
+                p = prev[p as usize];
+                tries += 1;
+            }
+        }
+        if best_len >= PACK_MIN {
+            writer.write(1, 1);
+            writer.write(best_off as u32, 12);
+            writer.write((best_len - PACK_MIN) as u32, 4);
+            for k in 0..best_len {
+                insert(i + k, &mut head, &mut prev);
+            }
+            i += best_len;
+        } else {
+            writer.write(0, 1);
+            writer.write(bytes[i] as u32, 8);
+            insert(i, &mut head, &mut prev);
+            i += 1;
+        }
+    }
+    out.extend_from_slice(&writer.finish());
+    out
+}
+
+fn minify_rust(text: &str) -> String {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut out = String::with_capacity(n);
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
+    let op = |c: u8| matches!(c, b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'!' | b'=' | b'<' | b'>' | b':' | b'.' | b'?' | b'#');
+    let mut i = 0;
+    while i < n {
+        let c = b[i];
+        // Raw string literal, with or without a `b` prefix.
+        let raw_start = if c == b'r' { Some(i + 1) } else if c == b'b' && i + 1 < n && b[i + 1] == b'r' { Some(i + 2) } else { None };
+        if let Some(mut k) = raw_start {
+            let mut hashes = 0;
+            while k < n && b[k] == b'#' {
+                hashes += 1;
+                k += 1;
+            }
+            if k < n && b[k] == b'"' {
+                k += 1;
+                loop {
+                    if k >= n {
+                        break;
+                    }
+                    if b[k] == b'"' && (0..hashes).all(|h| k + 1 + h < n && b[k + 1 + h] == b'#') {
+                        k += 1 + hashes;
+                        break;
+                    }
+                    k += 1;
+                }
+                out.push_str(&text[i..k]);
+                i = k;
+                continue;
+            }
+        }
+        if c == b'"' {
+            let start = i;
+            i += 1;
+            while i < n {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&text[start..i.min(n)]);
+            continue;
+        }
+        if c == b'\'' {
+            let mut k = i + 1;
+            let mut is_char = false;
+            if k < n && b[k] == b'\\' {
+                k += 1;
+                let mut depth = 0usize;
+                while k < n {
+                    if b[k] == b'{' {
+                        depth += 1;
+                    } else if b[k] == b'}' {
+                        depth = depth.saturating_sub(1);
+                    } else if b[k] == b'\'' && depth == 0 {
+                        k += 1;
+                        is_char = true;
+                        break;
+                    }
+                    k += 1;
+                }
+            } else if k + 1 < n && b[k + 1] == b'\'' && b[k] != b'\'' {
+                k += 2;
+                is_char = true;
+            }
+            if is_char {
+                out.push_str(&text[i..k]);
+                i = k;
+                continue;
+            }
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if c == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            let end = text[i..].find('\n').map(|x| i + x).unwrap_or(n);
+            out.push_str(&text[i..end]);
+            out.push('\n');
+            i = if end < n { end + 1 } else { n };
+            continue;
+        }
+        if c == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            let mut k = i + 2;
+            while k + 1 < n && !(b[k] == b'*' && b[k + 1] == b'/') {
+                k += 1;
+            }
+            let end = (k + 2).min(n);
+            out.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        if c.is_ascii_whitespace() {
+            let mut k = i;
+            let mut newline = false;
+            while k < n && b[k].is_ascii_whitespace() {
+                if b[k] == b'\n' {
+                    newline = true;
+                }
+                k += 1;
+            }
+            if newline {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            } else {
+                let prev = out.as_bytes().last().copied().unwrap_or(0);
+                let next = if k < n { b[k] } else { 0 };
+                let punct = |c: u8| matches!(c, b'(' | b')' | b'[' | b']' | b';' | b':' | b'=' | b'<' | b'>');
+                let keep = (prev == b')' && next == b'-')
+                    || (prev == b':' && next == b'?')
+                    || prev == b'>';
+                if (punct(prev) || punct(next)) && !keep {
+                    // no space beside a delimiter
+                } else {
+                    out.push(' ');
+                }
+            }
+            i = k;
+            continue;
+        }
+        if c < 0x80 {
+            out.push(c as char);
+            i += 1;
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
