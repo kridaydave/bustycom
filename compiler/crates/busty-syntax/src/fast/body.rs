@@ -822,9 +822,15 @@ impl<'a> Parser<'a> {
                 None if field_base_is_index(&lhs) => {
                     ExprKind::Unsupported("an assignment to a field of an indexed value (`a[i].f = …`)".to_owned())
                 }
-                None if matches!(lhs.kind, ExprKind::Field(_)) => {
-                    ExprKind::Unsupported("an assignment to a field of a temporary (`make().n = 2`)".to_owned())
-                }
+                None => match &lhs.kind {
+                    ExprKind::Field(field) => ExprKind::FieldAssign(Box::new(crate::FieldAssignExpr {
+                        base: field.base.clone(),
+                        field: field.field.clone(),
+                        field_span: field.field_span,
+                        value: Box::new(value),
+                    })),
+                    _ => ExprKind::NotAValue,
+                },
                 None => ExprKind::NotAValue,
             },
         };

@@ -55810,6 +55810,85 @@ self.function_item_of(segments)
                 let value = self.check_expr(value, Some(elem.ty(self.store)))?;
                 (Ty::Unit, TExprKind::IndexAssign { base, index: Box::new(index), value: Box::new(value) })
             }
+            ExprKind::FieldAssign(payload) => {
+                let busty_syntax::FieldAssignExpr { base, field, field_span, value } = &**payload;
+                let base_expr = self.check_expr(base, None)?;
+                let behind_address = matches!(
+                    self.representative(base_expr.ty),
+                    Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. } | Ty::PrimRef { .. } | Ty::Box(_)
+                );
+                if !behind_address {
+                    refusal(self.diags, span, "an assignment to a field of a temporary (`make().n = 2`)");
+                    return Err(());
+                }
+                let local = self.fresh_literal_local(base_expr.ty, span);
+                let mut projections = Vec::new();
+                let mut ty = self.representative(base_expr.ty);
+                let mut through_shared = false;
+                let mut through_deref = false;
+                while !self.ty_declares_field(ty, field) {
+                    match ty {
+                        Ty::Ref { def, mutable } => {
+                            through_shared |= !mutable;
+                            through_deref = true;
+                            projections.push(TProjection::Deref);
+                            ty = Ty::Adt(def);
+                        }
+                        Ty::AppRef { app, mutable } => {
+                            through_shared |= !mutable;
+                            through_deref = true;
+                            projections.push(TProjection::Deref);
+                            ty = Ty::App(app);
+                        }
+                        Ty::RefTo { pointee, mutable } => {
+                            through_shared |= !mutable;
+                            through_deref = true;
+                            projections.push(TProjection::Deref);
+                            let Some(inner) = self.store.pointee_of(pointee) else { break };
+                            ty = self.representative(inner);
+                        }
+                        Ty::PrimRef { elem, mutable } => {
+                            through_shared |= !mutable;
+                            through_deref = true;
+                            projections.push(TProjection::Deref);
+                            ty = self.representative(elem.ty(self.store));
+                        }
+                        Ty::Box(id) => {
+                            through_deref = true;
+                            projections.push(TProjection::Deref);
+                            let Some(inner) = self.store.pointee_of(id) else { break };
+                            ty = self.representative(inner);
+                        }
+                        _ => break,
+                    }
+                }
+                if through_shared {
+                    self.diags.error(
+                        Code::BORROW_AS_MUTABLE,
+                        span,
+                        "cannot assign to a field through a shared reference".to_owned(),
+                    );
+                    return Err(());
+                }
+                let (index, field_ty) = self.field_of(self.representative(ty), field, *field_span)?;
+                projections.push(TProjection::Field(index));
+                let place = TPlace { local, projections };
+                let written = self.check_expr(value, Some(field_ty))?;
+                let written = self.coerce(span, field_ty, written)?;
+                let assign = TExpr {
+                    ty: Ty::Unit,
+                    span,
+                    kind: TExprKind::Assign { place, value: Box::new(written) },
+                };
+                let _ = through_deref;
+                let block = TBlock {
+                    stmts: vec![TStmt::Let { local, init: Some(base_expr) }],
+                    tail: Some(Box::new(assign)),
+                    ty: Ty::Unit,
+                    diverges: false,
+                };
+                return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::Block(block) });
+            }
             ExprKind::StructLit(payload) => {
                 let StructLitExpr { path, fields, type_args, rest, .. } = &**payload;
 {
@@ -60213,6 +60292,10 @@ out.push(segments.join("::"))
             // qualified path names a type and an item rather than a local.
             // A byte-string literal names nothing: its bytes are the value.
             ExprKind::ByteStr(_) => {}
+            ExprKind::FieldAssign(payload) => {
+                payload.base.collect(out);
+                payload.value.collect(out);
+            }
             ExprKind::Panic { .. }
             | ExprKind::QualifiedPath(_)
             | ExprKind::Int { .. }
