@@ -2641,9 +2641,6 @@ match name.as_str() {
             }
             return Ok(None);
         };
-        if busty_syntax::names_a_hole(one) {
-            return Ok(None);
-        }
         match self.ty_of(one, span) {
             Some(ty) => Ok(Some(ty)),
             None => Err(()),
@@ -3654,11 +3651,24 @@ match name.as_str() {
     }
 
     fn collect_from_iter(&mut self, target: Ty, item: ElemTy, span: Span) -> Option<(Ty, busty_resolve::Method, Vec<Ty>)> {
+        let item_ty = item.ty(self.store);
+        // `collect::<FlatSet<_>>()`: the hole is the collection's element, and
+        // the chain's item is what it becomes. Instantiate the target at that
+        // item so its `FromIterator` impl is the one the collection checks.
+        let mut target = target;
+        if !self.res.is_closed(target) {
+            if let Some((template, args)) = self.res.decompose(target) {
+                if args.len() == 1 && matches!(args[0], Ty::GenVar(_)) {
+                    if let Some(def) = self.res.instantiate(&mut *self.store, template, &[item_ty]) {
+                        target = Ty::Adt(def);
+                    }
+                }
+            }
+        }
         if matches!(target, Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)) || !self.res.is_closed(target) {
             return None;
         }
         let trait_def = self.res.prelude_trait_def(&mut *self.store, "FromIterator")?;
-        let item_ty = item.ty(self.store);
         if !self.res.implements_args(self.store, target, trait_def, &[item_ty], &[], &[]) {
             return None;
         }
