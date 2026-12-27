@@ -24827,8 +24827,12 @@ self.is_place(base)
         // An impl written `for str` answers every way of holding a `str`: rustc's
         // `impl` on the pointee is found by a `&str` receiver and by a `&mut str`
         // one alike. Both sides are compared at the pointee, which is the type the
-        // impl is for.
-        let ty = self.pointee_head(ty);
+        // impl is for — but a blanket `impl<I>` is for the receiver as written
+        // (`&str`, not `str`), so its own bounds see the reference.
+        let ty = match method.self_ty {
+            Ty::Param(_) => ty,
+            _ => self.pointee_head(ty),
+        };
         if method.impl_params().is_empty() {
             // An impl with no parameters is one type, and it applies to that type
             // and no other: `impl Show for Wrap<bool>` is not a candidate for a
@@ -24993,6 +24997,9 @@ self.is_place(base)
             return elem_ok && len_ok;
         }
         let expected = self.res.subst_shape(&mut *self.store, self_ty, vars);
+        if matches!(self_ty, Ty::Param(_)) {
+            return self.unify(receiver, expected).is_some();
+        }
         let expected = self.pointee_head(expected);
         self.unify(self.pointee_head(receiver), expected).is_some()
     }
@@ -32700,6 +32707,7 @@ self.is_place(base)
             // method's own `&self`/`&mut self` borrow is a reborrow through it, so
             // nothing is written to the binding and it need not be `mut`.
             Ty::Str | Ty::StrMut => match kind {
+                busty_syntax::ReceiverKind::Value if matches!(receiver_ty, Ty::Str) => (receiver_expr, None),
                 busty_syntax::ReceiverKind::Value => {
                     self.diags.error(
                         Code::MOVE_OUT_OF_REF,
