@@ -416,7 +416,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::BoxUnsize { value: operand, .. }
                     | Rvalue::VecFromSlice(operand)
                     | Rvalue::MakeDyn { value: operand, .. } => vec![operand],
-                    Rvalue::CStrBox(_) | Rvalue::StrBox(_) | Rvalue::StrIntoBytes(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) => Vec::new(),
+                    Rvalue::CStrBox(_) | Rvalue::StrBox(_) | Rvalue::VecBox(_) | Rvalue::StrIntoBytes(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) => Vec::new(),
                     Rvalue::Binary(_, left, right) => vec![left, right],
                     // An address can also be a call's argument, which is how a
                     // function item is passed to a `fn(..)` parameter.
@@ -3591,6 +3591,28 @@ impl LlvmBackend {
                         let length = temps.next();
                         irwrite::load_ty(&mut ir, &length, "i64", &irwrite::ssa(&length_at));
                         crate::text::w(format_args!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr {pointer}\n"), ir);
+                        let first = temps.next();
+                        crate::text::w(format_args!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{data}, 0\n"), ir);
+                        let pair = temps.next();
+                        crate::text::w(format_args!("  %{pair} = insertvalue {{ ptr, i64 }} %{first}, i64 %{length}, 1\n"), ir);
+                        crate::text::w(format_args!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0), ir);
+                    }
+                    // `Vec::into_boxed_slice`: the vector's three words become the
+                    // pair the boxed slice holds, and the vector is emptied so one
+                    // block has one owner. A capacity beyond the length is simply
+                    // dropped with the block; `free` does not need the size.
+                    Rvalue::VecBox(place) => {
+                        let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        if !matches!(ty, Ty::Vec { .. }) {
+                            return Err(format!("a boxed slice from a `{}`, which holds no vector", ty.name()));
+                        }
+                        let words = temps.next();
+                        crate::text::w(format_args!("  %{words} = load {{ ptr, i64, i64 }}, ptr {pointer}\n"), ir);
+                        crate::text::w(format_args!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr {pointer}\n"), ir);
+                        let data = temps.next();
+                        crate::text::w(format_args!("  %{data} = extractvalue {{ ptr, i64, i64 }} %{words}, 0\n"), ir);
+                        let length = temps.next();
+                        crate::text::w(format_args!("  %{length} = extractvalue {{ ptr, i64, i64 }} %{words}, 1\n"), ir);
                         let first = temps.next();
                         crate::text::w(format_args!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{data}, 0\n"), ir);
                         let pair = temps.next();

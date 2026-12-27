@@ -1449,6 +1449,9 @@ pub enum TExprKind {
     /// are emptied in the same step so one block has one owner and nothing is
     /// copied. The same move `CStrBox` makes, without the terminator.
     StrBox { place: TPlace },
+    /// `Vec::into_boxed_slice`: the vector's three words become the pair the
+    /// boxed slice holds, emptied out of the vector so one block has one owner.
+    VecBox { place: TPlace },
     /// `String::into_bytes(self) -> Vec<u8>`: the string's buffer, length and
     /// capacity are the three words a `Vec<u8>` is, so the vector is the string's
     /// own header moved out — nothing is copied and the string's emptied words
@@ -3231,6 +3234,7 @@ fn shift_expr(expr: &mut TExpr) {
         | TExprKind::Borrow { place, .. }
         | TExprKind::CStrBox { place }
         | TExprKind::StrBox { place }
+        | TExprKind::VecBox { place }
         | TExprKind::StrIntoBytes { place }
         | TExprKind::CStrRef { place }
         | TExprKind::CStrBytes { place } => shift_place(place),
@@ -27738,6 +27742,20 @@ self.is_place(base)
                             }),
                         });
                     }
+                }
+                if name == "into_boxed_slice" && args.is_empty() && type_args.is_empty() {
+                    let Some(place) = crate::iter::sequence_place(&receiver_expr) else {
+                        refusal(
+                            self.diags,
+                            span,
+                            "`into_boxed_slice` on a vector whose buffer has no place to move from (bind it to a `let` first)",
+                        );
+                        return Err(());
+                    };
+                    let ty = Ty::BoxSlice { elem };
+                    let kind = TExprKind::VecBox { place };
+                    let ty = self.expect(span, ty, expected)?;
+                    return Ok(TExpr { ty, span, kind });
                 }
                 // `[u8]`'s byte-run tests reach a vector through `Deref<Target = [T]>`.
                 if let ("starts_with" | "ends_with", 1) = (name, args.len()) {
@@ -58320,6 +58338,7 @@ impl Finalize<'_> {
             | TExprKind::Char(_)
             | TExprKind::CStrBox { .. }
             | TExprKind::StrBox { .. }
+            | TExprKind::VecBox { .. }
             | TExprKind::StrIntoBytes { .. }
             | TExprKind::CStrRef { .. }
             | TExprKind::CStrBytes { .. } => {}
