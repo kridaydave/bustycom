@@ -1540,6 +1540,19 @@ fn container_elem_ty(pointees: &[Ty], elem: ElemTy) -> Option<Ty> {
 /// T` answers a receiver of any type) and wrong for a container template: an impl
 /// of `Vec<T>` cannot answer a `FlatMap`, and counting it as though it could made
 /// a bare template name (`FlatMap::default`, with one impl of its own) report two.
+/// The MetaTy spelling of a generic impl's container self type, when its element
+/// is one of the impl's parameters: `Option<param:0>`, `Vec<param:0>`. `None`
+/// for any other shape. This is the string the image writes in a
+/// `generic-trait-method` row and the prefix the side body file keys by, so the
+/// writer and the reader agree on one spelling.
+pub fn generic_container_name(ty: Ty) -> Option<String> {
+    match ty {
+        Ty::Option { elem: ElemTy::Param(index) } => Some(format!("Option<param:{index}>")),
+        Ty::Vec { elem: ElemTy::Param(index) } => Some(format!("Vec<param:{index}>")),
+        _ => None,
+    }
+}
+
 fn blanket_reaches(written: Ty, reached: Ty) -> bool {
     let Some(written) = open_container(written) else { return true };
     match container_kind(reached) {
@@ -3076,6 +3089,16 @@ fn spell_internal_roots(mut path: String) -> String {
                 continue;
             }
             let head = self.head(method.self_ty);
+            // A generic impl keyed on a container over its parameters:
+            // `impl<T: ToTokens> ToTokens for Option<T>`. Its self type has no
+            // declared path of its own, so the body is filed under the spelling
+            // the image's own `self_ty` field uses — `Option<param:0>`.
+            if let Some(spelled) = generic_container_name(head) {
+                if !self.params(method.impl_def).is_empty() {
+                    out.push((method.def, format!("{spelled}::{}", method.name), head));
+                }
+                continue;
+            }
             let Ty::Adt(self_def) = head else { continue };
             let private_type = self.body_path(store, self_def).is_some_and(|path| path.contains('{'));
             if !matches!(method.vis, busty_syntax::Vis::Public) && !private_type {
@@ -11601,6 +11624,10 @@ fn extern_receiver_ty(store: &mut Store, self_ty: Ty, kind: ReceiverKind) -> Opt
         (Ty::DynPointee { def, row: packed }, _) => Some(Ty::Dyn { def, row: ObjectRow::of(packed.args(), mutable, false, packed.markers()) }),
         (Ty::StrPointee, ReceiverKind::Ref) => Some(Ty::Str),
         (Ty::StrPointee, _) => Some(Ty::StrMut),
+        // A generic impl keyed on a container — `impl<T> Trait for Option<T>` —
+        // borrows its receiver the way a local one does: the `RefTo` row a written
+        // `&Option<T>` resolves to.
+        (ty, _) if reference_pointee(ty) => Some(Ty::RefTo { pointee: store.intern_pointee(ty), mutable }),
         (ty, _) => ElemTy::of(store, ty)
             .filter(|elem| matches!(elem, ElemTy::Str | ElemTy::String) || elem.ty(store) == ty)
             .map(|elem| Ty::PrimRef { elem, mutable }),
@@ -12946,6 +12973,157 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 derived: false,
             });
         }
+        // A generic impl keyed on a container over its parameters — `impl<T:
+        // ToTokens> ToTokens for Option<T>` — crosses as its header and its
+        // methods, with each method's body in the side file. Its parameters carry
+        // the bounds the block wrote, so an obligation on the instantiated
+        // container is checked from them (`Option<WhereClause>: ToTokens` from
+        // `WhereClause: ToTokens`).
+        let mut generic_impl_defs: Vec<Option<DefId>> = Vec::with_capacity(krate.generic_impls.len());
+        for item in &krate.generic_impls {
+            let resolved = (|| {
+                let self_ty = resolve_meta_ty(store, res, &item.self_ty, &adts, &mut opaques)?;
+                let (_, trait_def) = extern_trait_def(store, res, root, &item.trait_path)?;
+                let mut trait_args = Vec::with_capacity(item.trait_args.len());
+                for arg in &item.trait_args {
+                    trait_args.push(resolve_meta_ty(store, res, arg, &adts, &mut opaques)?);
+                }
+                let mut assoc = Vec::with_capacity(item.assoc.len());
+                for (name, ty) in &item.assoc {
+                    assoc.push((name.clone(), resolve_meta_ty(store, res, ty, &adts, &mut opaques)?));
+                }
+                let mut params = Vec::with_capacity(item.bounds.len());
+                for (at, list) in item.bounds.iter().enumerate() {
+                    let mut bounds = Vec::new();
+                    let mut applied = Vec::new();
+                    for bound in list {
+                        let (_, def) = extern_trait_def(store, res, root, &bound.path)?;
+                        bounds.push(def);
+                        if let Some(args) = &bound.args {
+                            let mut resolved = Vec::with_capacity(args.len());
+                            for arg in args {
+                                resolved.push(resolve_meta_ty(store, res, arg, &adts, &mut opaques)?);
+                            }
+                            if !resolved.is_empty() {
+                                applied.push((def, resolved));
+                            }
+                        }
+                    }
+                    params.push(GenericParam {
+                        name: format!("T{at}"),
+                        bounds,
+                        markers: Vec::new(),
+                        call: None,
+                        assoc: Vec::new(),
+                        applied,
+                        higher_ranked: Vec::new(),
+                        subject: Vec::new(),
+                        is_const: false,
+                        const_ty: None,
+                        default: None,
+                        span: Span::DUMMY,
+                    });
+                }
+                Some((self_ty, trait_def, trait_args, assoc, params))
+            })();
+            let Some((self_ty, trait_def, trait_args, assoc, params)) = resolved else {
+                generic_impl_defs.push(None);
+                continue;
+            };
+            let def = push_extern_def(store, &format!("generic-impl#{}", item.trait_path), def_kind::IMPL);
+            generic_impl_defs.push(Some(def));
+            res.push_params(def, params.clone());
+            res.push_impl(ImplHeader {
+                def,
+                trait_def: Some(trait_def),
+                trait_lifetime_specific: None,
+                self_ty,
+                span: Span::DUMMY,
+                unsized_self: None,
+                lists: impl_lists(params, trait_args, assoc, Vec::new()),
+                derived: false,
+            });
+        }
+        for method in &krate.generic_trait_methods {
+            let Some(self_ty) = busty_meta::MetaTy::decode(&method.self_ty)
+                .and_then(|ty| resolve_meta_ty(store, res, &ty, &adts, &mut opaques))
+            else {
+                withhold_unspellable(
+                    diags,
+                    &mut unspellable,
+                    &krate.name,
+                    format!("{}::{}", method.self_ty, method.name),
+                    method.self_ty.clone(),
+                );
+                continue;
+            };
+            let Some((trait_module, trait_def)) = extern_trait_def(store, res, root, &method.trait_path) else {
+                continue;
+            };
+            let receiver = match method.receiver {
+                busty_meta::MetaReceiver::Value => Some(ReceiverKind::Value),
+                busty_meta::MetaReceiver::Ref => Some(ReceiverKind::Ref),
+                busty_meta::MetaReceiver::MutRef => Some(ReceiverKind::MutRef),
+                busty_meta::MetaReceiver::None => None,
+            };
+            let def = push_extern_def(store, &method.name, def_kind::FN);
+            let impl_def = method.impl_ix.and_then(|ix| generic_impl_defs.get(ix).copied().flatten()).unwrap_or(def);
+            let (params, ret) = match extern_sig(store, res, &adts, &mut opaques, &method.params, &method.ret) {
+                Ok(sig) => sig,
+                Err(_) => {
+                    withhold_unspellable(
+                        diags,
+                        &mut unspellable,
+                        &krate.name,
+                        format!("{}::{}", method.self_ty, method.name),
+                        method.self_ty.clone(),
+                    );
+                    continue;
+                }
+            };
+            let mut params = params;
+            if let Some(kind) = receiver {
+                let Some(receiver_ty) = extern_receiver_ty(store, self_ty, kind) else {
+                    diags.error(
+                        Code::UNSUPPORTED,
+                        Span::DUMMY,
+                        format!(
+                            "the metadata of `{}` gives `{}::{}` a receiver this build cannot spell",
+                            krate.name, method.self_ty, method.name
+                        ),
+                    );
+                    continue;
+                };
+                params.insert(0, receiver_ty);
+            }
+            let sig = FnSig { unsafety: false, params, ret };
+            res.sigs.push(def, sig.clone());
+            let impl_params = res.params(impl_def).to_vec();
+            let own = extern_method_params(store, res, &adts, &mut opaques, &method.type_params);
+            let display = format!("{}::{}", method.self_ty, method.name);
+            // Its body is the dependency's own generic code: it is not in the
+            // dependency's object, so the instantiation emits a clone from the
+            // side file under this crate's symbol.
+            res.carried_sources.insert(def, (krate.name.clone(), carried_key(&display, &method.symbol), display));
+            res.push_params(def, impl_params.iter().cloned().chain(own.iter().cloned()).collect());
+            if method.unsafety {
+                store.defs[def as usize].sig |= busty_store::def_sig::UNSAFE;
+            }
+            res.push_method(Method {
+                self_ty,
+                impl_def,
+                self_def: def,
+                vis: Vis::Public,
+                at: trait_module,
+                params: boxed_method_params(impl_params, own),
+                trait_def: Some(trait_def),
+                name: method.name.clone(),
+                def,
+                receiver,
+                sig,
+                provided: None,
+            });
+        }
         for method in &krate.trait_methods {
             // A **declaration's own** method: `impl_ix` `-` and the self type written
             // `Self`. The image writes these in the declaration's order, which is the
@@ -13488,7 +13666,9 @@ fn walk_op_paths(op: &busty_meta::BodyOp, walk: &mut impl FnMut(&busty_meta::Met
 fn walk_meta_paths(ty: &busty_meta::MetaTy, push: &mut impl FnMut(&str)) {
     use busty_meta::MetaTy;
     match ty {
-        MetaTy::Adt(path) | MetaTy::Ref { path, .. } => push(path),
+        MetaTy::Adt(path) => push(path),
+        MetaTy::Ref { path, .. } if !path.starts_with("param:") => push(path),
+        MetaTy::Ref { .. } => {}
         MetaTy::Array { elem, .. }
         | MetaTy::ArrayParam { elem, .. }
         | MetaTy::Slice { elem, .. }
@@ -13907,6 +14087,7 @@ pub fn carried_body_paths(file: &busty_meta::BodyFile) -> Vec<String> {
 fn shipped_paths_in(ty: &busty_meta::MetaTy) -> Vec<String> {
     match ty {
         busty_meta::MetaTy::Adt(path) => vec![path.clone()],
+        busty_meta::MetaTy::Ref { path, .. } if path.starts_with("param:") => Vec::new(),
         busty_meta::MetaTy::Ref { path, .. } => vec![path.clone()],
         // A shipped type inside a container is the same shipped type and crosses
         // by the same path: `Vec<OsString>` in a private field is written as
@@ -14013,7 +14194,22 @@ fn resolve_meta_ty(
         // A position in the declaration the record describes: the instance's
         // argument, resolved where the instance is built.
         MetaTy::Param(at) => Some(Ty::Param(*at)),
-        MetaTy::Ref { path, mutable } => extern_adt(store, res, path, adts).map(|def| Ty::Ref { def, mutable: *mutable }),
+        // `&param:<pos>`: the borrow of a declaration's parameter a carried body
+        // holds (`impl<T> Trait for Option<T>`'s `&self` pattern binding).
+        MetaTy::Ref { path, mutable } => {
+            if let Some(index) = path.strip_prefix("param:").and_then(|text| text.parse::<u32>().ok()) {
+                return Some(Ty::ParamRef { index, mutable: *mutable });
+            }
+            if let Some(def) = extern_adt(store, res, path, adts) {
+                return Some(Ty::Ref { def, mutable: *mutable });
+            }
+            // A reference to a builtin container: `&Option<T>` and `&Vec<T>` are
+            // `RefTo` rows, and the image writes the pointee's own type spelling
+            // after the `&`.
+            let inner = busty_meta::MetaTy::decode(path)
+                .and_then(|ty| resolve_meta_ty(store, res, &ty, adts, opaques))?;
+            Some(Ty::RefTo { pointee: store.intern_pointee(inner), mutable: *mutable })
+        }
         MetaTy::Slice { elem, mutable } => {
             Some(Ty::Slice { elem: resolve_elem_ty(store, res, elem, adts, opaques)?, mutable: *mutable, raw: false })
         }

@@ -15,12 +15,12 @@ format to be useful: cargo hands the dependent the artifact the first invocation
 wrote, so this compiler writes its own image beside that artifact and reads it
 back.
 
-The image is `BUSTYMETA25`, line-oriented text. Text because a reader has to be
+The image is `BUSTYMETA26`, line-oriented text. Text because a reader has to be
 readable when it goes wrong: a build that cannot read a dependency names the
 record it stopped at, and a byte dump names nothing.
 
 ```
-BUSTYMETA25
+BUSTYMETA26
 crate	helper
 fn	poke	busty_helper_<hash>_1425		i64	unsafe
 method	Point	new	busty_helper_<hash>_1427	-		i64,i64	Point	safe
@@ -475,17 +475,33 @@ selects by the source type (`impl From<A> for B` answers `B: From<A>` and not
 is the binding a projection reads (`type Item = u8`, `type Err = ()`), and it is what
 makes a `for` loop's element type or a `?` conversion's error type nameable.
 
-The block's own `params` are not carried: an impl that declares parameters is a body a
-dependent's instantiation would have to be produced from, which this image does not do,
-so such an impl is not written at all. One generic impl leaves a marker instead: a
-blanket `PartialEq<T: ?Sized + AsRef<str>>` for a type writes `text-eq	<self>`, so a
-dependent can compare the value with text through its `Display` text (`proc-macro2`'s
-`Ident` compared with `&str`). And a generic impl whose self type is its single parameter
-writes `blanket	<trait>	<args>	<bounds>`: a dependent satisfies `X: Trait` from the
-listed bounds (`impl<T: ?Sized + ToTokens> Spanned for T` lets `syn`'s `Type` be `Spanned`). A `trait-impl` row whose self type or trait the
-image does not name is likewise absent — a retained method row is still answerable by
-trait and self type, and an obligation through it is refused rather than answered with
-a body this crate cannot run.
+The block's own `params` are not carried on a `trait-impl` row: an impl that declares
+parameters is a body a dependent's instantiation would have to be produced from, which
+this image did not do, so such an impl was not written at all. One generic impl leaves a
+marker instead: a blanket `PartialEq<T: ?Sized + AsRef<str>>` for a type writes
+`text-eq	<self>`, so a dependent can compare the value with text through its `Display`
+text (`proc-macro2`'s `Ident` compared with `&str`). And a generic impl whose self type is
+its single parameter writes `blanket	<trait>	<args>	<bounds>`: a dependent satisfies
+`X: Trait` from the listed bounds (`impl<T: ?Sized + ToTokens> Spanned for T` lets `syn`'s
+`Type` be `Spanned`). A `trait-impl` row whose self type or trait the image does not name
+is likewise absent — a retained method row is still answerable by trait and self type, and
+an obligation through it is refused rather than answered with a body this crate cannot run.
+
+**Since `BUSTYMETA26` a generic impl keyed on a container crosses with its methods**
+and each method's body in the side file: `quote`'s
+`impl<T: ToTokens> ToTokens for Option<T>` is the shape `syn` needs. The header writes
+`generic-impl	<trait>	<self>	<args>	<assoc>	<bounds>` where the self type carries
+`param:<pos>` (`Option<param:0>`) and the bounds are the parameter's, `;`-separated per
+parameter with `|` between bounds. Its methods are `generic-trait-method` rows with the
+same shape as a `trait-method` row, their `impl_ix` naming the `generic-impl` record,
+and the method's body is filed under `<self>::<name>#<symbol>` like a generic
+function's (`Option<param:0>::to_tokens#...`). A dependent registers the impl with its
+parameter and bounds, so `Option<X>: Trait` is answered by `X: Trait`, and a call on
+the container selects the method row, instantiates the carried body at the concrete
+argument and emits the clone under its own symbol. An impl whose body the side file
+could not carry is withheld by name and the dependent keeps its refusal. A reference to
+a declaration's parameter crosses as `&param:<pos>` and a reference to a container as
+`&<the container's spelling>`, because a carried body's receiver local has that type.
 
 An impl's **method** rows hang off the impl record, so a projection or a vtable reaches
 the body through the impl it selected — the same wiring a local `impl` has.

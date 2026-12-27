@@ -11913,6 +11913,7 @@ self.is_place(base)
             let borrows_before = self.shared_borrows.len();
             let muts_before = self.mut_borrows.len();
             let elements_before = self.element_borrows.len();
+            let place_borrows_before = self.borrows.len();
             let checked = match self.check_stmt(stmt) {
                 Ok(checked) => checked,
                 Err(()) => {
@@ -11923,6 +11924,15 @@ self.is_place(base)
                 }
             };
             self.bind_borrow_holder(stmt, &checked, borrows_before, muts_before, elements_before);
+            // A borrow a statement takes and does not store in a `let` ends with
+            // that statement: `Path::parse_rest(input, &mut expr.path); expr.path`
+            // does not hold `expr.path` borrowed into the next statement, and a
+            // conflict is a question about two live borrows, not about two
+            // statements in one block. A `let` keeps its borrow for the block
+            // (the holder's life is not walked).
+            if !matches!(stmt.form, StmtForm::Let(_) | StmtForm::LetPat(_)) {
+                self.borrows.truncate(place_borrows_before);
+            }
             if self.stmt_diverges(&checked) {
                 diverged = true;
             }
@@ -30363,6 +30373,35 @@ self.is_place(base)
                             default: Box::new(default),
                             f: Box::new(f),
                         },
+                    });
+                }
+                // `o.map_or_else(d, f)`: `map_or` with the default built on the
+                // `None` arm alone. It is the composition `map(f)` then
+                // `unwrap_or_else(d)`: the payload is transformed where there is
+                // one and the default closure runs only where there is not.
+                if let ("map_or_else", 2) = (name, args.len()) {
+                    self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
+                    let elem_ty = elem.ty(self.store);
+                    let fresh = self.fresh_generic(span);
+                    let hint = FnSig { unsafety: false, params: Vec::new(), ret: fresh };
+                    let default = self.callable_argument(&args[0], &hint, true)?;
+                    let dsig = self.callable_sig_with_args(&default, span, 0)?;
+                    if !self.expr_diverges(&default) {
+                        let _ = self.expect(span, dsig.ret, Some(fresh))?;
+                    }
+                    let (f, sig) = self.one_argument_closure(&args[1], elem_ty, fresh, span, true)?;
+                    let out_ty = self.expect(span, sig.ret, Some(fresh))?;
+                    let out_ty = self.payload_instantiation(out_ty, span);
+                    let mapped_ty = self.option_map_result_ty(out_ty, span, sig.ret)?;
+                    let mapped = TExpr {
+                        ty: mapped_ty,
+                        span,
+                        kind: TExprKind::OptionMap { option: Box::new(receiver_expr), f: Box::new(f) },
+                    };
+                    return Ok(TExpr {
+                        ty: out_ty,
+                        span,
+                        kind: TExprKind::OptionUnwrapOrElse { option: Box::new(mapped), closure: Box::new(default) },
                     });
                 }
                 // `o.map(f)`: `Some(f(payload))` where there is a payload.
@@ -53677,6 +53716,31 @@ self.function_item_of(segments)
                         // `use a::E::*;` makes a bare `V` a value of `E`, under the
                         // same rules the qualified spelling follows.
                         self.unit_variant_value(variant_enum, variant, &name, span)?
+                    } else if let Some(def) = self.lookup_value(&name).filter(|def| self.res.sig(*def).is_some()) {
+                        // `let f = helper;` — a function item used as a value. Its
+                        // type is the function's own and its value is its address.
+                        // `helper::<T>` names one instantiation of a generic one: the
+                        // written arguments settle every parameter, and that
+                        // instantiation is a def whose address this is. With no
+                        // turbofish the position is what names it, and a position that
+                        // pins none is rustc's `type annotations needed` rather than a
+                        // value this build invents.
+                        if !type_args.is_empty() {
+                            let Some(clone) = self.instantiate_value_item(def, type_args, &name, span) else { return Err(()) };
+                            (Ty::FnItem(clone), TExprKind::FnItem(clone))
+                        } else if self.res.params(def).is_empty() {
+                            (Ty::FnItem(def), TExprKind::FnItem(def))
+                        } else {
+                            match self.instantiated_fn_item(def, expected, span) {
+                                Ok(Some(clone)) => (Ty::FnItem(clone), TExprKind::FnItem(clone)),
+                                Ok(None) => {
+                                    let params = self.params_named(def);
+                                    refusal_unpinned(self.diags, span, &name, &params);
+                                    return Err(());
+                                }
+                                Err(()) => return Err(()),
+                            }
+                        }
                     } else if let Some(adt_def) = self.lookup_type(&name) {
                         // A name in the type namespace with no value under it in
                         // value position is rustc's E0423 whatever the type is:
@@ -53766,31 +53830,6 @@ self.function_item_of(segments)
                             self.res.app(adt_def, inst.clone())
                         };
                         (ty, TExprKind::Struct { def: adt_def, inst, variant: None, fields: Vec::new() })
-                    } else if let Some(def) = self.lookup_value(&name).filter(|def| self.res.sig(*def).is_some()) {
-                        // `let f = helper;` — a function item used as a value. Its
-                        // type is the function's own and its value is its address.
-                        // `helper::<T>` names one instantiation of a generic one: the
-                        // written arguments settle every parameter, and that
-                        // instantiation is a def whose address this is. With no
-                        // turbofish the position is what names it, and a position that
-                        // pins none is rustc's `type annotations needed` rather than a
-                        // value this build invents.
-                        if !type_args.is_empty() {
-                            let Some(clone) = self.instantiate_value_item(def, type_args, &name, span) else { return Err(()) };
-                            (Ty::FnItem(clone), TExprKind::FnItem(clone))
-                        } else if self.res.params(def).is_empty() {
-                            (Ty::FnItem(def), TExprKind::FnItem(def))
-                        } else {
-                            match self.instantiated_fn_item(def, expected, span) {
-                                Ok(Some(clone)) => (Ty::FnItem(clone), TExprKind::FnItem(clone)),
-                                Ok(None) => {
-                                    let params = self.params_named(def);
-                                    refusal_unpinned(self.diags, span, &name, &params);
-                                    return Err(());
-                                }
-                                Err(()) => return Err(()),
-                            }
-                        }
                     } else if let Some(value) = self.const_param_value(&name) {
                         // `N` as a value: the instantiation's own constant, of the
                         // type the parameter declared (`usize` for a length,
@@ -54801,7 +54840,17 @@ self.function_item_of(segments)
                         // through that reference rather than a borrow of a temporary.
                         if !self.is_place(base) {
                             let mark = self.diags.checkpoint();
-                            if let Ok(value) = self.check_expr(base, None) {
+                            // The same place-read context the field read above
+                            // gives its base: `e.messages[0]` is an indexed place,
+                            // and reading it to borrow a field of it must not copy
+                            // the element out (`E0507`, or a second owner of what
+                            // the element owns). The index arm answers the element's
+                            // address (`IndexRef`) in this context, and the field
+                            // is borrowed where it lies.
+                            self.place_base += 1;
+                            let checked = self.check_expr(base, None);
+                            self.place_base -= 1;
+                            if let Ok(value) = checked {
                                 let value_ty = self.representative(value.ty);
                                 let target = match value_ty {
                                     Ty::Ref { def, mutable: only, .. } if only || !*mutable => Some(Ty::Adt(def)),
