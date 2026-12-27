@@ -83,6 +83,12 @@
       "reason": "capability landing naming its draw: the clap_builder ladder carried on this branch (Cow<str> metadata spelling, macro match-arm hygiene, trait-impl associated-type spelling, and the earlier member of the same ladder) measured +9,808 B against its base (+8,656 .text, +1,152 .rodata), 5,712 B over the 4,096 B landing allowance. The memory lane's 10x bar still held on every priced rung. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "typeck/vec-last-mut",
       "repay": "the next landing on the clap_builder ladder absorbs the draw"
+    },
+    {
+      "bytes": 5120,
+      "reason": "capability landing naming its draw: the clap_builder ladder on this branch (Result Copy deref, assert operand binding, Result equality, and nested Result metadata spelling) measured +9,056 B against its base (+8,736 .text, +320 .rodata), 4,960 B over the 4,096 B landing allowance. The memory lane's 10x bar held on every priced rung. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "clap/result-copy-deref",
+      "repay": "the next landing on the clap_builder ladder absorbs the draw"
     }
   ]
 }
