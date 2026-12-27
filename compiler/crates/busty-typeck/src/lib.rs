@@ -27460,6 +27460,30 @@ self.is_place(base)
                 }
             }
         }
+        // `s.eq_ignore_ascii_case(t)`: compare the two text views lowered to
+        // ASCII, which is the byte walk `str`'s own method uses.
+        if name == "eq_ignore_ascii_case" && args.len() == 1 && type_args.is_empty() {
+            let left = self.text_view(span, receiver_expr.clone());
+            if let Some(left) = left {
+                let right_arg = self.check_expr(&args[0], None)?;
+                if let Some(right) = self.text_view(span, right_arg) {
+                    let lower = |view: TExpr| TExpr {
+                        ty: Ty::String,
+                        span,
+                        kind: TExprKind::StrAsciiCase { value: Box::new(view), upper: false },
+                    };
+                    let view = |text: TExpr| TExpr {
+                        ty: Ty::Str,
+                        span,
+                        kind: TExprKind::StrViewOf { value: Box::new(text), field: None },
+                    };
+                    let left = view(lower(left));
+                    let right = view(lower(right));
+                    let (ty, kind) = self.text_comparison(BinOp::Eq, left, right, span);
+                    return Ok(TExpr { ty, span, kind });
+                }
+            }
+        }
         // `to_string_lossy` on an `OsStr`/`OsString`/`Path`/`PathBuf`: rustc's
         // `Cow<str>` borrowed half. Every `OsStr` here holds UTF-8 (the prelude's
         // own divergence), so the lossy half never happens and the answer is
