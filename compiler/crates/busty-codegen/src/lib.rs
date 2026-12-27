@@ -954,7 +954,7 @@ impl Glues {
 /// stack would end.
 fn release_can_panic(item: &CodegenItem<'_>, ty: Ty, seen: &mut Vec<DefId>) -> bool {
     match ty {
-        Ty::Dyn { owned: true, .. } => true,
+        Ty::Dyn { row, .. } if row.owned() => true,
         // A counted payload's destructor is the table's dropper, a `Drop::drop`
         // this crate did not write: the ask is the object's own.
         Ty::DynPointee { .. } => true,
@@ -7094,21 +7094,21 @@ fn type_id_spelling(item: &CodegenItem<'_>, ty: Ty, out: &mut String) -> Result<
             out.push_str(&item.symbol_at(def));
             out.push(')');
         }
-        Ty::Dyn { def, args, mutable, owned, markers } => {
+        Ty::Dyn { def, row } => {
             out.push_str("dyn(");
             out.push_str(&item.symbol_at(def));
             out.push(',');
-            out.push_str(if mutable { "mut" } else { "const" });
+            out.push_str(if row.mutable() { "mut" } else { "const" });
             out.push(',');
-            out.push_str(if owned { "owned" } else { "borrowed" });
+            out.push_str(if row.owned() { "owned" } else { "borrowed" });
             out.push(',');
             // The auto-trait bounds are part of the object's type: `Box<dyn Error +
             // Send>` and `Box<dyn Error + Send + Sync>` are two types in rustc and
             // must not share a `TypeId`.
-            out.push_str(&format!("{}", markers.bits()));
+            out.push_str(&format!("{}", row.markers().bits()));
             // The trait's positional arguments are part of the type as well:
             // `dyn IterTrait<'a, u8>` and `dyn IterTrait<'a, i32>` are two types.
-            if let Some(row) = args.checked_sub(1) {
+            if let Some(row) = row.args().checked_sub(1) {
                 if let Some(listed) = item.dyn_args.get(row as usize) {
                     for arg in listed.iter() {
                         out.push(',');
@@ -8599,7 +8599,7 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
         // An object that owns its value is released through the vtable's own drop
         // slot: the site does not know the concrete type, so the question "is there
         // anything to do" is answered by the table and not here.
-        Ty::Dyn { owned: true, .. } => true,
+        Ty::Dyn { row, .. } if row.owned() => true,
         // The same question for a counted handle's payload, which is the object
         // the handle's second word names a table for.
         Ty::DynPointee { .. } => true,
@@ -8906,7 +8906,7 @@ pub(crate) fn emit_drop(
         // move took out of it, which is what `Statement::Inert` writes — names no
         // allocation and no table, and reading the table first would call a null
         // table as a dropper. An owning box never holds a null address otherwise.
-        Ty::Dyn { owned: true, .. } => {
+        Ty::Dyn { row, .. } if row.owned() => {
             let pair = temps.next();
             crate::text::w(format_args!("  %{pair} = load {{ ptr, ptr }}, ptr {pointer}\n"), ir);
             let data = temps.next();
@@ -8925,7 +8925,7 @@ pub(crate) fn emit_drop(
             { crate::text::w(format_args!("  call void %{}(ptr noundef %{})\n", dropper, data), ir); };
             { crate::text::w(format_args!("  br label %{}\n{}:\n", done, done), ir); };
         }
-        Ty::Dyn { owned: false, .. } => {}
+        Ty::Dyn { .. } => {}
         // A trait object's value has no address of its own: the pair it sits in
         // names the block, and the release is the counted handle's, which reads the
         // concrete type's destructor out of the table it carries. A caller that
@@ -13056,8 +13056,8 @@ fn place_address(
                 // the object itself and moves no byte. Re-borrowing one
                 // (`&mut *boxed`) is the pair copied out, which is what
                 // `Rvalue::Borrow` below reads.
-                if let Ty::Dyn { def, args, markers, .. } = ty {
-                    ty = Ty::DynPointee { def, args, markers };
+                if let Ty::Dyn { def, row, .. } = ty {
+                    ty = Ty::DynPointee { def, row };
                     continue;
                 }
                 // A box of a type with no size is the same retype a boxed slice is:
@@ -13557,9 +13557,20 @@ fn cast_value(
         // two words — the value's address beside its table — so the cast moves
         // nothing, and a cast that *did* move something would be one of the two
         // words read as the other.
+        (Ty::Dyn { row: left, .. }, Ty::Dyn { row: right, .. }) if !left.owned() && !right.owned() => {
+            return Ok(text.to_owned())
+        }
         (
-            Ty::Dyn { owned: false, .. } | Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. },
-            Ty::Dyn { owned: false, .. } | Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. },
+            Ty::Dyn { row: left, .. },
+            Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. },
+        ) if !left.owned() => return Ok(text.to_owned()),
+        (
+            Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. },
+            Ty::Dyn { row: right, .. },
+        ) if !right.owned() => return Ok(text.to_owned()),
+        (
+            Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. },
+            Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. },
         ) => return Ok(text.to_owned()),
         // A raw pointer to an object cast to an integer is rustc's E0606, and the
         // checker refuses it; what is left here is the fat pointer's *data* word,
@@ -17266,7 +17277,7 @@ mod tests {
     fn a_dispatch_reads_a_slot_past_the_dropper_and_a_build_names_its_table() {
         let backend = backend();
         let mut mir = hello_mir();
-        mir.locals = vec![Ty::Dyn { def: 5, args: 0, mutable: false, owned: true, markers: Default::default() }, Ty::Int(IntTy::I64)];
+        mir.locals = vec![Ty::Dyn { def: 5, row: busty_store::ObjectRow::of(0, false, true, Default::default()) }, Ty::Int(IntTy::I64)];
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].statements.push(Statement::Assign(

@@ -1233,7 +1233,7 @@ impl<'a> Builder<'a> {
 /// box, not a pair a dereference of it is.
 fn is_object_pair(ty: Ty) -> bool {
     match ty {
-        Ty::Dyn { owned: false, .. } => true,
+        Ty::Dyn { row, .. } if !row.owned() => true,
         Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. } => true,
         _ => false,
     }
@@ -1258,7 +1258,8 @@ fn reads_through_a_reference(expr: &TExpr) -> bool {
 
 fn owns_something(store: &Store, ty: Ty) -> bool {
     match ty {
-        Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::BoxStr | Ty::Adt(_) | Ty::Array { .. } | Ty::Dyn { owned: true, .. } => true,
+        Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::BoxStr | Ty::Adt(_) | Ty::Array { .. } => true,
+        Ty::Dyn { row, .. } if row.owned() => true,
         // An `Option` owns what its payload owns: `Some(rc)` releases the handle
         // when the value goes, `None` releases nothing — the tag's business at
         // the drop site.
@@ -3035,7 +3036,7 @@ impl Builder<'_> {
             // this operand already is — the same two words. A `&mut dyn T` is the
             // same two words, and a shared borrow of it is a reborrow of the same
             // address and table.
-            Ty::Dyn { owned: false, .. } => return Ok(operand),
+            Ty::Dyn { row, .. } if !row.owned() => return Ok(operand),
             _ => return Err(()),
         };
         let local = match operand {
@@ -3454,7 +3455,7 @@ impl Builder<'_> {
             }
             _ => {
                 let value = self.lower_expr(expr)?;
-                if !matches!(expr.ty, Ty::Dyn { owned: true, .. }) {
+                if !matches!(expr.ty, Ty::Dyn { row, .. } if row.owned()) {
                     return Ok((value, None));
                 }
                 let temp = self.temp(expr.ty);
@@ -4100,7 +4101,7 @@ impl Builder<'_> {
     /// the dereference names, for `*expr` over a value.
     fn lower_object_pair(&mut self, expr: &TExpr) -> Result<(Operand, Option<Local>), ()> {
         let pair = match expr.ty {
-            Ty::DynPointee { def, args, markers } => Ty::Dyn { def, args, mutable: false, owned: false, markers },
+            Ty::DynPointee { def, row } => Ty::Dyn { def, row },
             other => other,
         };
         let temp = self.temp(pair);
@@ -4146,7 +4147,7 @@ impl Builder<'_> {
             match projection {
                 Projection::Deref => {
                     ty = match ty {
-                        Ty::Dyn { def, args, markers, .. } => Ty::DynPointee { def, args, markers },
+                        Ty::Dyn { def, row, .. } => Ty::DynPointee { def, row },
                         Ty::RefTo { pointee, .. } | Ty::Ptr(pointee) => match self.store.pointee_of(pointee) {
                             Some(inner) => inner,
                             None => return false,
@@ -4391,8 +4392,11 @@ impl Builder<'_> {
                     }
                     // The pair the pointer holds, read as a value of the
                     // two-word shape the object is.
-                    let Ty::DynPointee { def, args, markers } = receiver.ty else { return Err(()) };
-                    let pair = Ty::Dyn { def, args, mutable: autoref.unwrap_or(false), owned: false, markers };
+                    let Ty::DynPointee { def, row } = receiver.ty else { return Err(()) };
+                    let pair = Ty::Dyn {
+                        def,
+                        row: busty_store::ObjectRow::of(row.args(), autoref.unwrap_or(false), false, row.markers()),
+                    };
                     let temp = self.temp(pair);
                     self.assign(temp, Rvalue::Read(place));
                     Operand::Copy(temp)

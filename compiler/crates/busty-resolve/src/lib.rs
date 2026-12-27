@@ -60,7 +60,7 @@ use busty_span::{FileId, Footprint, Span};
 use busty_store::{
     BuiltinAdt, BuiltinKind,
     def_kind, AdtDef, AdtKind, AdtLayout, CallKind, DefId, DefRow, ElemTy, FieldDef, FieldVis, FloatTy, FnSig,
-    ImplRow, IntTy, Store, StrId, Ty,
+    ImplRow, IntTy, ObjectRow, Store, StrId, Ty,
     TyData, TyId, TyKind, VariantDef, VariantLayout,
 };
 use busty_syntax::{
@@ -1512,7 +1512,8 @@ fn open_head(head: Ty) -> bool {
 /// inline — the text box, the boxed slice and the owning trait object. Every
 /// question that treats a box as a box asks this rather than spelling the list.
 fn box_shaped(ty: Ty) -> bool {
-    matches!(ty, Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxStr | Ty::BoxSlice { .. } | Ty::Dyn { owned: true, .. })
+    matches!(ty, Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxStr | Ty::BoxSlice { .. })
+        || matches!(ty, Ty::Dyn { row, .. } if row.owned())
 }
 
 /// One element's type, read through the pointee table when the element is a
@@ -3852,18 +3853,18 @@ fn spell_internal_roots(mut path: String) -> String {
             // IterTrait<u8>` and `dyn IterTrait<i32>` are two types, and a
             // sentence that dropped the list would compare a program's type
             // against one it never wrote.
-            Ty::Dyn { def, args, mutable, owned, markers } => {
-                let trait_name = self.dyn_name_in(store, def, args);
-                let markers = markers.suffix();
-                match (owned, mutable) {
+            Ty::Dyn { def, row } => {
+                let trait_name = self.dyn_name_in(store, def, row.args());
+                let markers = row.markers().suffix();
+                match (row.owned(), row.mutable()) {
                     (true, _) => format!("Box<dyn {trait_name}{markers}>"),
                     (false, false) => format!("&dyn {trait_name}{markers}"),
                     (false, true) => format!("&mut dyn {trait_name}{markers}"),
                 }
             }
-            Ty::DynPointee { def, args, markers } => format!("dyn {}{}", self.dyn_name_in(store, def, args), markers.suffix()),
-            Ty::RawPtr { elem: ElemTy::Dyn { def, args, markers, .. }, mutable } => {
-                format!("*{} dyn {}{}", if mutable { "mut" } else { "const" }, self.dyn_name_in(store, def, args), markers.suffix())
+            Ty::DynPointee { def, row } => format!("dyn {}{}", self.dyn_name_in(store, def, row.args()), row.markers().suffix()),
+            Ty::RawPtr { elem: ElemTy::Dyn { def, markers, .. }, mutable } => {
+                format!("*{} dyn {}{}", if mutable { "mut" } else { "const" }, self.dyn_name_in(store, def, 0), markers.suffix())
             }
             Ty::Tuple(index) => match store.tuple_of(index) {
                 Some(elements) => {
@@ -3922,10 +3923,10 @@ fn spell_internal_roots(mut path: String) -> String {
             // A trait object is named by the trait it carries: `&dyn Error`, not
             // `&dyn {trait}`, because the trait is the whole of what the diagnostic
             // is telling a reader about.
-            Ty::Dyn { def, mutable, owned, markers, .. } => {
+            Ty::Dyn { def, row } => {
                 let trait_name = self.trait_name_of(def);
-                let markers = markers.suffix();
-                match (owned, mutable) {
+                let markers = row.markers().suffix();
+                match (row.owned(), row.mutable()) {
                     (true, _) => format!("Box<dyn {trait_name}{markers}>"),
                     (false, false) => format!("&dyn {trait_name}{markers}"),
                     (false, true) => format!("&mut dyn {trait_name}{markers}"),
@@ -3935,7 +3936,7 @@ fn spell_internal_roots(mut path: String) -> String {
             // `let d: dyn T = s;` is rustc's `expected `dyn T``, and without this
             // arm the sentence fell through to `Ty::name`, which has no store and
             // can only spell `dyn {trait}`.
-            Ty::DynPointee { def, markers, .. } => format!("dyn {}{}", self.trait_name_of(def), markers.suffix()),
+            Ty::DynPointee { def, row } => format!("dyn {}{}", self.trait_name_of(def), row.markers().suffix()),
             // A raw pointer to a trait object is spelled by its pointee, and the
             // pointee is the object type: the element's own name would read
             // `*const &dyn T`, which is a pointer to a *reference* — a type no
@@ -4709,8 +4710,8 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             | Ty::Box(_)
             | Ty::BoxUnsized(_)
             | Ty::BoxSlice { .. }
-            | Ty::BoxStr
-            | Ty::Dyn { owned: true, .. } => false,
+            | Ty::BoxStr => false,
+            Ty::Dyn { row, .. } => !row.owned(),
             // The text family shares one head, so the head cannot answer this: `&str`
             // is a copyable pair and the bare `str` is unsized and never a value —
             // rustc's E0277 for `fn f<T: Copy>(x: &T)` given a `&str` is about the
@@ -4735,8 +4736,8 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             | Ty::ParamRef { .. }
             | Ty::GenRef { .. }
             | Ty::AssocRef { .. }
-            | Ty::Slice { .. }
-            | Ty::Dyn { owned: false, .. } => !ty.is_exclusive_borrow(),
+            | Ty::Slice { .. } => !ty.is_exclusive_borrow(),
+            Ty::Dyn { row, .. } => !row.owned() && !ty.is_exclusive_borrow(),
             // An `Option<&T>` is the `&T` it holds beside a tag, so the mutable
             // spelling takes the same answer; a raw pointer stays `Copy` either way,
             // because rustc's builtin impl covers `*const T` and `*mut T`.
@@ -5680,15 +5681,15 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // A trait object's positional arguments substitute like an applied
             // struct's: `dyn IterTrait<'a, T>` in a return position is the
             // instantiation at the argument the call settled.
-            Ty::Dyn { def, args: row, mutable, owned, markers } => {
-                let listed = store.dyn_args_of(row).to_vec();
+            Ty::Dyn { def, row: packed } => {
+                let listed = store.dyn_args_of(packed.args()).to_vec();
                 let mapped: Vec<Ty> = listed.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
-                Ty::Dyn { def, args: store.intern_dyn_args(&mapped), mutable, owned, markers }
+                Ty::Dyn { def, row: ObjectRow::of(store.intern_dyn_args(&mapped), packed.mutable(), packed.owned(), packed.markers()) }
             }
-            Ty::DynPointee { def, args: row, markers } => {
-                let listed = store.dyn_args_of(row).to_vec();
+            Ty::DynPointee { def, row: packed } => {
+                let listed = store.dyn_args_of(packed.args()).to_vec();
                 let mapped: Vec<Ty> = listed.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
-                Ty::DynPointee { def, args: store.intern_dyn_args(&mapped), markers }
+                Ty::DynPointee { def, row: ObjectRow::of(store.intern_dyn_args(&mapped), false, false, packed.markers()) }
             }
             // `Closure` is one row per closure expression; `GenVar`/`GenRef` are the
             // checker's own open variables, settled by unification rather than by an
@@ -5749,13 +5750,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 Some(arg) => self.elem_of(store, arg).unwrap_or(elem),
                 None => elem,
             },
-            // A trait object as an element carries the trait's positional
-            // arguments, and they substitute the same way its `Ty::Dyn` does.
-            ElemTy::Dyn { def, args: row, mutable, owned, markers } => {
-                let listed = store.dyn_args_of(row).to_vec();
-                let mapped: Vec<Ty> = listed.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
-                ElemTy::Dyn { def, args: store.intern_dyn_args(&mapped), mutable, owned, markers }
-            }
+            // An element object row carries the object's flags and no positional
+            // arguments, so there is nothing in it to substitute.
+            ElemTy::Dyn { .. } => elem,
             ElemTy::Adt(def) => match self.instance(def).cloned() {
                 Some(row) => {
                     let mapped: Vec<Ty> = row.args.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
@@ -5829,7 +5826,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // filed under the object type, and a call's receiver names the reference to
             // it: rustc autoderefs the receiver to the object before it looks a method
             // up, and the two meet here.
-            Ty::Dyn { def, args, markers, .. } => Ty::DynPointee { def, args, markers },
+            Ty::Dyn { def, row } => Ty::DynPointee { def, row },
             Ty::Adt(def) => match self.instance(def) {
                 Some(row) => Ty::Adt(row.template),
                 None => ty,
@@ -5862,7 +5859,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // line above states for `str`. A boxed object is *not*: `Box<dyn T>` is
             // askable about its own impls only, which is why rustc refuses
             // `Box<dyn T>: Display` for a `dyn T` that has one.
-            Ty::Dyn { def, args, owned: false, markers, .. } => Ty::DynPointee { def, args, markers },
+            Ty::Dyn { def, row } if !row.owned() => Ty::DynPointee { def, row },
             other => other,
         }
     }
@@ -6729,9 +6726,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // wrote on a supertrait, instantiated at the object's arguments:
         // `dyn Counted<i64>` is an `Iterator` whose `Item` is `i64` because the
         // declaration says `Counted<T>: Iterator<Item = T>`.
-        if let Ty::DynPointee { def: object, args: object_args, .. } = self_ty {
+        if let Ty::DynPointee { def: object, row } = self_ty {
             if let Some(trait_def) = trait_def {
-                if let Some(ty) = self.dyn_decl_binding(store, object, object_args, Some(trait_def), name) {
+                if let Some(ty) = self.dyn_decl_binding(store, object, row.args(), Some(trait_def), name) {
                     return vec![ty];
                 }
             }
@@ -6858,82 +6855,71 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         None
     }
 
+    /// Every bound the object's supertrait closure writes, breadth first, with the
+    /// arguments and associated-type bindings it wrote substituted at `[Self = the
+    /// object, ...its positional arguments]`. One walk, for the two questions asked
+    /// of it: the arguments a declaring trait is instantiated at, and the binding
+    /// it promises for a name.
+    fn dyn_supertrait_bounds(&mut self, store: &mut Store, object: DefId, args: u32) -> Vec<(DefId, Vec<Ty>, Vec<(String, Ty)>)> {
+        let listed = store.dyn_args_of(args).to_vec();
+        let mut subst = Vec::with_capacity(listed.len() + 1);
+        subst.push(Ty::DynPointee { def: object, row: ObjectRow::of(args, false, false, busty_store::AutoTraits::default()) });
+        subst.extend(listed);
+        let mut out = Vec::new();
+        let mut seen: Vec<DefId> = vec![object];
+        let mut frontier: Vec<DefId> = vec![object];
+        while !frontier.is_empty() {
+            let mut next: Vec<DefId> = Vec::new();
+            for at in frontier {
+                let Some(declared) = self.trait_of(at).cloned() else { continue };
+                for sup in &declared.supertraits {
+                    if seen.contains(&sup.def) {
+                        continue;
+                    }
+                    seen.push(sup.def);
+                    next.push(sup.def);
+                    let written = sup.args.clone().unwrap_or_default();
+                    let mapped: Vec<Ty> = written.iter().filter_map(|arg| self.subst_ty(store, *arg, &subst)).collect();
+                    let bindings: Vec<(String, Ty)> = sup
+                        .bindings
+                        .iter()
+                        .filter_map(|(name, ty)| self.subst_ty(store, *ty, &subst).map(|ty| (name.clone(), ty)))
+                        .collect();
+                    out.push((sup.def, mapped, bindings));
+                }
+            }
+            frontier = next;
+        }
+        out
+    }
+
     /// The type arguments an object's table asks `declaring` at: the object's
     /// own for the trait it names, and the supertrait bound's written arguments
-    /// (substituted with `Self` and the object's own) for a supertrait.
+    /// for a supertrait.
     pub fn dyn_trait_args_for(&mut self, store: &mut Store, object: DefId, object_args: u32, declaring: DefId) -> Option<Vec<Ty>> {
         if declaring == object {
             return Some(store.dyn_args_of(object_args).to_vec());
         }
-        let listed = store.dyn_args_of(object_args).to_vec();
-        let mut subst = Vec::with_capacity(listed.len() + 1);
-        subst.push(Ty::DynPointee { def: object, args: object_args, markers: busty_store::AutoTraits::default() });
-        subst.extend(listed);
-        let mut seen: Vec<DefId> = vec![object];
-        let mut frontier: Vec<DefId> = vec![object];
-        while !frontier.is_empty() {
-            let mut next: Vec<DefId> = Vec::new();
-            for at in frontier {
-                let Some(declared) = self.trait_of(at).cloned() else { continue };
-                for sup in &declared.supertraits {
-                    if sup.def == declaring {
-                        let args = sup.args.clone().unwrap_or_default();
-                        let mut out = Vec::with_capacity(args.len());
-                        for arg in args {
-                            out.push(self.subst_ty(store, arg, &subst)?);
-                        }
-                        return Some(out);
-                    }
-                    if seen.contains(&sup.def) {
-                        continue;
-                    }
-                    seen.push(sup.def);
-                    next.push(sup.def);
-                }
-            }
-            frontier = next;
-        }
-        None
+        self.dyn_supertrait_bounds(store, object, object_args)
+            .into_iter()
+            .find(|(def, _, _)| *def == declaring)
+            .map(|(_, args, _)| args)
     }
 
     /// The binding a trait object's own declaration promises for `name`, at the
     /// object's positional arguments: `trait IterTrait<'a, T>: Iterator<Item =
-    /// &'a T>` answers `Item` for `dyn IterTrait<'a, u8>` with `&u8`, and the
-    /// binding is read off the supertrait closure — breadth first, so the trait
-    /// written closest answers first — and substituted with `Self` and the
-    /// object's arguments.
+    /// &'a T>` answers `Item` for `dyn IterTrait<'a, u8>` with `&u8`.
     pub fn dyn_decl_binding(&mut self, store: &mut Store, object: DefId, args: u32, trait_def: Option<DefId>, name: &str) -> Option<Ty> {
-        let listed = store.dyn_args_of(args).to_vec();
-        let mut subst = Vec::with_capacity(listed.len() + 1);
-        subst.push(Ty::DynPointee { def: object, args, markers: busty_store::AutoTraits::default() });
-        subst.extend(listed);
-        let mut seen: Vec<DefId> = vec![object];
-        let mut frontier: Vec<DefId> = vec![object];
-        while !frontier.is_empty() {
-            let mut next: Vec<DefId> = Vec::new();
-            for at in frontier {
-                let Some(declared) = self.trait_of(at).cloned() else { continue };
-                for sup in &declared.supertraits {
-                    if seen.contains(&sup.def) {
-                        continue;
-                    }
-                    let promised = match trait_def {
-                        Some(trait_def) => sup.def == trait_def || self.implies(sup.def, trait_def),
-                        None => true,
-                    };
-                    if promised && sup.bindings.iter().any(|(bound, _)| bound == name)
-                    {
-                        let (_, written) = sup.bindings.iter().find(|(bound, _)| bound == name)?;
-                        let written = *written;
-                        return self.subst_ty(store, written, &subst);
-                    }
-                    seen.push(sup.def);
-                    next.push(sup.def);
-                }
+        self.dyn_supertrait_bounds(store, object, args).into_iter().find_map(|(def, _, bindings)| {
+            let promised = match trait_def {
+                Some(trait_def) => def == trait_def || self.implies(def, trait_def),
+                None => true,
+            };
+            if !promised {
+                return None;
             }
-            frontier = next;
-        }
-        None
+            bindings.into_iter().find(|(bound, _)| bound == name).map(|(_, ty)| ty)
+        })
     }
 
     /// The binding the impl that answers `self_ty: trait_def<args>` gave `name`,
@@ -6951,8 +6937,8 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     pub fn assoc_binding_for(&mut self, store: &mut Store, self_ty: Ty, trait_def: DefId, args: &[Ty], name: &str) -> Option<Ty> {
         // A trait object's associated type is the binding its declaration wrote on
         // a supertrait, instantiated at the object's own arguments.
-        if let Ty::DynPointee { def: object, args: object_args, .. } = self_ty {
-            if let Some(ty) = self.dyn_decl_binding(store, object, object_args, Some(trait_def), name) {
+        if let Ty::DynPointee { def: object, row } = self_ty {
+            if let Some(ty) = self.dyn_decl_binding(store, object, row.args(), Some(trait_def), name) {
                 return Some(ty);
             }
         }
@@ -7534,11 +7520,13 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                             target,
                             Ty::Slice { elem: asked, mutable: false, raw: false } | Ty::SlicePointee { elem: asked } if elem == asked
                         ),
-                        Ty::Dyn { def, args, markers, owned: true, .. } => match target {
-                            Ty::Dyn { def: want, args: want_args, owned: false, markers: want_markers, .. } => {
-                                want == def && want_args == args && want_markers == markers
+                        Ty::Dyn { def, row } if row.owned() => match target {
+                            Ty::Dyn { def: want, row: want_row } if !want_row.owned() => {
+                                want == def && want_row.args() == row.args() && want_row.markers() == row.markers()
                             }
-                            Ty::DynPointee { def: want, args: want_args, markers: want_markers } => want == def && want_args == args && want_markers == markers,
+                            Ty::DynPointee { def: want, row: want_row } => {
+                                want == def && want_row.args() == row.args() && want_row.markers() == row.markers()
+                            }
                             _ => false,
                         },
                         _ => false,
@@ -8572,7 +8560,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     // written `&T` binds there is the unsized `str` itself.
                     Ty::Str if !mutable => Ty::StrPointee,
                     Ty::StrMut if mutable => Ty::StrPointee,
-                    Ty::Dyn { def, args, owned: false, markers, .. } if !mutable => Ty::DynPointee { def, args, markers },
+                    Ty::Dyn { def, row } if !row.owned() && !mutable => Ty::DynPointee { def, row },
                     _ => return false,
                 };
                 match binds.get_mut(index as usize) {
@@ -9602,10 +9590,8 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 // impossible, and every `Box<dyn Error>` coercion in its crate
                 // report a definition "that is not a function or a type this build
                 // instantiates".
-                if let ElemTy::Dyn { def, args: row, mutable, owned, markers } = elem {
-                    let listed = store.dyn_args_of(row).to_vec();
-                    let mapped = self.subst_all(store, &listed, args)?;
-                    return Some(Ty::Option { elem: ElemTy::Dyn { def, args: store.intern_dyn_args(&mapped), mutable, owned, markers } });
+                if matches!(elem, ElemTy::Dyn { .. }) {
+                    return Some(ty);
                 }
                 let inner = self.subst_ty(store, elem.ty(store), args)?;
                 match inner {
@@ -9684,15 +9670,17 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // its type names: `Box<NoDrop<dyn IterTrait<'a, T>>>` in a trait's
             // declaration is that instantiation at whatever the impl was asked
             // for, exactly as an applied struct's arguments substitute.
-            Ty::Dyn { def, args: row, mutable, owned, markers } => {
-                let listed = store.dyn_args_of(row).to_vec();
+            Ty::Dyn { def, row: packed } => {
+                let listed = store.dyn_args_of(packed.args()).to_vec();
                 let mapped = self.subst_all(store, &listed, args)?;
-                Some(Ty::Dyn { def, args: store.intern_dyn_args(&mapped), mutable, owned, markers })
+                let row = ObjectRow::of(store.intern_dyn_args(&mapped), packed.mutable(), packed.owned(), packed.markers());
+                Some(Ty::Dyn { def, row })
             }
-            Ty::DynPointee { def, args: row, markers } => {
-                let listed = store.dyn_args_of(row).to_vec();
+            Ty::DynPointee { def, row: packed } => {
+                let listed = store.dyn_args_of(packed.args()).to_vec();
                 let mapped = self.subst_all(store, &listed, args)?;
-                Some(Ty::DynPointee { def, args: store.intern_dyn_args(&mapped), markers })
+                let row = ObjectRow::of(store.intern_dyn_args(&mapped), false, false, packed.markers());
+                Some(Ty::DynPointee { def, row })
             }
             other => Some(other),
         }
@@ -10398,7 +10386,7 @@ fn object_type(
 ) -> Result<Option<Ty>, ()> {
     let busty_syntax::TySrc::Dyn { path, args, bounds, bindings } = src else { return Ok(None) };
     match dyn_object(store, res, module, path, args, bounds, bindings, scope, what, span, diags) {
-        Some((def, args, markers)) => Ok(Some(Ty::DynPointee { def, args, markers })),
+        Some((def, args, markers)) => Ok(Some(Ty::DynPointee { def, row: ObjectRow::of(args, false, false, markers) })),
         None => Err(()),
     }
 }
@@ -10481,7 +10469,7 @@ fn box_pointee(pointees: &[Ty], ty: Ty) -> Option<Ty> {
         Ty::Box(row) | Ty::BoxUnsized(row) => pointees.get(row as usize).copied(),
         Ty::BoxSlice { elem } => Some(Ty::Slice { elem, mutable: false, raw: false }),
         Ty::BoxStr => Some(Ty::StrPointee),
-        Ty::Dyn { def, args, markers, owned: true, .. } => Some(Ty::DynPointee { def, args, markers }),
+        Ty::Dyn { def, row } if row.owned() => Some(Ty::DynPointee { def, row }),
         _ => None,
     }
 }
@@ -10514,7 +10502,7 @@ fn ty_matched(res: &Resolution, ty: Ty) -> Ty {
         // way `&Pair` above matches an impl for `Pair`: `impl Display for dyn
         // Expected` is what a `&dyn Expected` value is formatted through. A
         // `Box<dyn Trait>` is left as itself, so that impl does not answer it.
-        Ty::Dyn { def, args, owned: false, markers, .. } => Ty::DynPointee { def, args, markers },
+        Ty::Dyn { def, row } if !row.owned() => Ty::DynPointee { def, row },
         other => {
             let _ = res;
             other
@@ -10697,7 +10685,9 @@ pub fn option_payload(store: &mut Store, inner: Ty) -> Option<Ty> {
         // is the object's own two words beside the tag, so it is `Ty::Option` and
         // never the one-word `OptRef` a `Box`-shaped payload is. This is the shape
         // an error chain's `next` field holds.
-        Ty::Dyn { def, args, mutable, owned, markers } => Some(Ty::Option { elem: ElemTy::Dyn { def, args, mutable, owned, markers } }),
+        Ty::Dyn { def, row } => Some(Ty::Option {
+            elem: ElemTy::Dyn { def, mutable: row.mutable(), owned: row.owned(), markers: row.markers() },
+        }),
         // `Option<&[T]>`: a reference to a slice of any element is the same two
         // words the `&[u8]` row above is — a data pointer beside a length — with
         // the slice in a row of its own so a payload that reads back out names the
@@ -11503,7 +11493,7 @@ fn extern_receiver_ty(store: &mut Store, self_ty: Ty, kind: ReceiverKind) -> Opt
         // `&self` on an object type is the reference to it: `impl Display for dyn
         // Expected` writes `fn fmt(&self, …)`, and the receiver a dependent's call
         // hands over is the `&dyn Expected` value — the same two words.
-        (Ty::DynPointee { def, args, markers }, _) => Some(Ty::Dyn { def, args, mutable, owned: false, markers }),
+        (Ty::DynPointee { def, row: packed }, _) => Some(Ty::Dyn { def, row: ObjectRow::of(packed.args(), mutable, false, packed.markers()) }),
         (Ty::StrPointee, ReceiverKind::Ref) => Some(Ty::Str),
         (Ty::StrPointee, _) => Some(Ty::StrMut),
         (ty, _) => ElemTy::of(store, ty)
@@ -13202,7 +13192,7 @@ fn extern_self_ty(
         for marker in parts {
             markers = markers.union(busty_store::AutoTraits::named(marker)?);
         }
-        return Some(Ty::DynPointee { def, args: 0, markers });
+        return Some(Ty::DynPointee { def, row: ObjectRow::default() });
     }
     match token {
         "str" => Some(Ty::StrPointee),
@@ -18204,7 +18194,8 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
             // `Option<Vec<T>>` was accepted where rustc answers E0204 — two owners
             // of one block, released twice. The box is the element this unit
             // added; the other three were already wrong here.
-            ElemTy::Box(_) | ElemTy::String | ElemTy::Vec(_) | ElemTy::Dyn { owned: true, .. } => FieldCopy::NotCopy,
+            ElemTy::Box(_) | ElemTy::String | ElemTy::Vec(_) => FieldCopy::NotCopy,
+            ElemTy::Dyn { owned: true, .. } => FieldCopy::NotCopy,
             // A container element is `Copy` exactly when its own element is, which
             // is what `Option<Option<String>>` needs and the arm above cannot see.
             ElemTy::Option(_) | ElemTy::Array(_) => copyable_field(store, res, def, elem.ty(store), args, params),
@@ -18212,7 +18203,7 @@ fn copyable_field(store: &Store, res: &Resolution, def: DefId, ty: Ty, args: &[T
         },
         // A trait object is unsized behind its pointer: an owning one is a box by
         // another name, and a borrow of one is a borrow.
-        Ty::Dyn { owned: true, .. } => FieldCopy::NotCopy,
+        Ty::Dyn { row, .. } if row.owned() => FieldCopy::NotCopy,
         Ty::Dyn { .. } => FieldCopy::Copy,
         Ty::String | Ty::Vec { .. } | Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::Closure(_) | Ty::Ptr(_) => FieldCopy::NotCopy,
         // A tuple is `Copy` when each of its members is, which is rustc's builtin
@@ -19947,7 +19938,7 @@ fn arg_of(
         TySrc::Dyn { path, args, bounds, bindings } => {
             if slot.markers.iter().any(|marker| marker == "?Sized") {
                 let (def, args, markers) = dyn_object(store, res, module, path, args, bounds, bindings, scope, what, span, diags)?;
-                Some(Ty::DynPointee { def, args, markers })
+                Some(Ty::DynPointee { def, row: ObjectRow::of(args, false, false, markers) })
             } else {
                 diags.error(
                     Code::TRAIT_NOT_IMPLEMENTED,
@@ -21425,7 +21416,7 @@ fn ty_of(
                 };
             }
             let (def, args, markers) = dyn_object(store, res, module, path, trait_args, bounds, bindings, scope, what, span, diags)?;
-            Some(Ty::Dyn { def, args, mutable: false, owned: true, markers })
+            Some(Ty::Dyn { def, row: ObjectRow::of(args, false, true, markers) })
         }
         // `Box<T>`: one heap address owning a `T`. It is a type of the language
         // rather than of a prelude module, so the name is recognised here before a
@@ -21713,7 +21704,7 @@ fn ty_of(
         TySrc::Ref { mutable, of } if matches!(of.as_ref(), TySrc::Dyn { .. }) => {
             let TySrc::Dyn { path, args, bounds, bindings } = of.as_ref() else { unreachable!("guarded above") };
             let (def, args, markers) = dyn_object(store, res, module, path, args, bounds, bindings, scope, what, span, diags)?;
-            Some(Ty::Dyn { def, args, mutable: *mutable, owned: false, markers })
+            Some(Ty::Dyn { def, row: ObjectRow::of(args, *mutable, false, markers) })
         }
         TySrc::Ref { mutable: false, of } if matches!(of.as_ref(), TySrc::Str) => {
             Some(Ty::Str)
@@ -21756,9 +21747,10 @@ fn ty_of(
                 // `Ty::Str` is its own value spelling, and `referenced` already
                 // answers it — and neither does a raw fat pointer, which is a sized
                 // value of its own.
-                Some(value @ (Ty::Slice { raw: false, .. } | Ty::Dyn { owned: false, .. }))
-                    if spells_a_reference(of.as_ref()) =>
-                {
+                Some(value @ Ty::Slice { raw: false, .. }) if spells_a_reference(of.as_ref()) => {
+                    Some(Ty::RefTo { pointee: store.intern_pointee(value), mutable: *mutable })
+                }
+                Some(value @ Ty::Dyn { row, .. }) if !row.owned() && spells_a_reference(of.as_ref()) => {
                     Some(Ty::RefTo { pointee: store.intern_pointee(value), mutable: *mutable })
                 }
                 Some(reference) => Some(reference),
@@ -21784,7 +21776,7 @@ fn ty_of(
             let TySrc::Dyn { path, args, bounds, bindings } = of.as_ref() else { unreachable!("guarded above") };
             let (def, args, markers) = dyn_object(store, res, module, path, args, bounds, bindings, scope, what, span, diags)?;
             Some(Ty::RawPtr {
-                elem: ElemTy::Dyn { def, args, mutable: *mutable, owned: false, markers },
+                elem: ElemTy::Dyn { def, mutable: *mutable, owned: false, markers },
                 mutable: *mutable,
             })
         }
@@ -22003,7 +21995,7 @@ pub fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
         // reference to the value `&dyn Trait` — `&&dyn Trait` — is answered where
         // the value is known to be one: a written reference's pointee
         // (`spells_a_reference`) or a place borrow.
-        Ty::Dyn { def, args, owned: false, markers, .. } => Ty::Dyn { def, args, mutable, owned: false, markers },
+        Ty::Dyn { def, row: packed } if !packed.owned() => Ty::Dyn { def, row: ObjectRow::of(packed.args(), mutable, false, packed.markers()) },
         // The value spelling of a slice is the same fat pair: the unsized `[T]` a
         // `?Sized` parameter's argument list carries is `Ty::SlicePointee`, and a
         // `&T` at it is the pair above. This arm is the one a `&T` at a *written*
@@ -22012,7 +22004,7 @@ pub fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
         Ty::Slice { elem, raw: false, .. } => Ty::Slice { elem, mutable, raw: false },
         // The object *type* itself — `type Target = dyn Trait;` — and the
         // reference to it is the same fat pair a written `&dyn Trait` is.
-        Ty::DynPointee { def, args, markers } => Ty::Dyn { def, args, mutable, owned: false, markers },
+        Ty::DynPointee { def, row: packed } => Ty::Dyn { def, row: ObjectRow::of(packed.args(), mutable, false, packed.markers()) },
         // A unit value is sized and has no bytes, which is the same shape a
         // zero-sized struct has: the reference is one word over a pointee row the
         // backend sizes as a pointer and never addresses. It is the answer a `&U`
@@ -23600,8 +23592,7 @@ fn signature_of(
             | Ty::Slice { .. }
             | Ty::Str
             | Ty::StrMut
-            | Ty::Dyn { owned: false, .. }
-    );
+    ) || matches!(ret, Ty::Dyn { row, .. } if !row.owned());
     let self_borrows = matches!(f.receiver, Some(busty_syntax::ReceiverTree { kind: ReceiverKind::Ref | ReceiverKind::MutRef, .. }));
     // A parameter whose type *declares* a lifetime supplies a position even when
     // nothing is written at the use (`fn f(r: R<u32>) -> &u32` over `struct R<'a,
@@ -23750,7 +23741,7 @@ fn marker_on_text(marker: &str, ty: Ty) -> bool {
 /// nothing — `&dyn Trait: PartialEq` needs the object to be `PartialEq` and it is
 /// not.
 fn borrowed_object(ty: Ty) -> bool {
-    matches!(ty, Ty::Dyn { owned: false, mutable: false, .. })
+    matches!(ty, Ty::Dyn { row, .. } if !row.owned() && !row.mutable())
 }
 
 /// Whether rustc implements `From<from> for to` for two primitive types: the
@@ -24484,9 +24475,9 @@ fn local_type(res: &Resolution, store: &Store, ty: Ty) -> Option<String> {
             local_definition(res, def).then(|| res.adt_name(def).map(str::to_owned).unwrap_or_else(|| "{struct}".to_owned()))
         }
         Ty::DynPointee { def, .. } => (!foreign_trait(res, def)).then(|| format!("dyn {}", res.trait_name_of(def))),
-        Ty::Dyn { def, owned: true, .. } => (!foreign_trait(res, def)).then(|| format!("Box<dyn {}>", res.trait_name_of(def))),
-        Ty::Dyn { def, mutable, .. } => (!foreign_trait(res, def)).then(|| {
-            let borrow = if mutable { "&mut " } else { "&" };
+        Ty::Dyn { def, row } if row.owned() => (!foreign_trait(res, def)).then(|| format!("Box<dyn {}>", res.trait_name_of(def))),
+        Ty::Dyn { def, row } => (!foreign_trait(res, def)).then(|| {
+            let borrow = if row.mutable() { "&mut " } else { "&" };
             format!("{borrow}dyn {}", res.trait_name_of(def))
         }),
         // A reference whose pointee is itself a reference (`&&Local`) is a row of
@@ -24909,7 +24900,7 @@ fn register_impl(
             tree.self_ty_span,
             diags,
         )
-        .map(|(def, args, markers)| Ty::DynPointee { def, args, markers }),
+        .map(|(def, args, markers)| Ty::DynPointee { def, row: ObjectRow::of(args, false, false, markers) }),
         _ => ty_of(
             store,
             res,
@@ -25588,8 +25579,8 @@ fn register_impl(
                     // the two-word value a `&dyn Trait` parameter already is, so
                     // the receiver is that row and the body's `Expected::fmt(self,
                     // f)` dispatches through the table the caller's value carries.
-                    (ReceiverKind::Ref, Ty::DynPointee { def, args, markers }) => Ty::Dyn { def, args, mutable: false, owned: false, markers },
-                    (ReceiverKind::MutRef, Ty::DynPointee { def, args, markers }) => Ty::Dyn { def, args, mutable: true, owned: false, markers },
+                    (ReceiverKind::Ref, Ty::DynPointee { def, row: packed }) => Ty::Dyn { def, row: ObjectRow::of(packed.args(), false, false, packed.markers()) },
+                    (ReceiverKind::MutRef, Ty::DynPointee { def, row: packed }) => Ty::Dyn { def, row: ObjectRow::of(packed.args(), true, false, packed.markers()) },
                     (ReceiverKind::MutRef, Ty::StrPointee) => Ty::StrMut,
                     (ReceiverKind::MutRef, Ty::Str) | (ReceiverKind::MutRef, Ty::StrMut) => Ty::StrMut,
                     // `impl<K: Kernel> Carrier<K> for u64` with `fn carry(&self)`:
@@ -27758,10 +27749,10 @@ mod tests {
         let mut res = Resolution::default();
         res.traits.push(a_trait(7, "Measure"));
         let markers = busty_store::AutoTraits::default();
-        assert_eq!(res.ty_name(Ty::DynPointee { def: 7, args: 0, markers }), "dyn Measure");
-        assert_eq!(res.ty_name(Ty::Dyn { def: 7, args: 0, mutable: false, owned: false, markers }), "&dyn Measure");
-        assert_eq!(res.ty_name(Ty::Dyn { def: 7, args: 0, mutable: true, owned: false, markers }), "&mut dyn Measure");
-        assert_eq!(res.ty_name(Ty::Dyn { def: 7, args: 0, mutable: false, owned: true, markers }), "Box<dyn Measure>");
+        assert_eq!(res.ty_name(Ty::DynPointee { def: 7, row: ObjectRow::default() }), "dyn Measure");
+        assert_eq!(res.ty_name(Ty::Dyn { def: 7, row: ObjectRow::of(0, false, false, markers) }), "&dyn Measure");
+        assert_eq!(res.ty_name(Ty::Dyn { def: 7, row: ObjectRow::of(0, true, false, markers) }), "&mut dyn Measure");
+        assert_eq!(res.ty_name(Ty::Dyn { def: 7, row: ObjectRow::of(0, false, true, markers) }), "Box<dyn Measure>");
     }
 
     /// The orphan rule's two clauses over the shapes that are pure syntax.
@@ -27814,8 +27805,8 @@ mod tests {
             Ty::Ptr(0),
             Ty::FnPtr(0),
             Ty::FnItem(0),
-            Ty::Dyn { def: 7, args: 0, mutable: false, owned: false, markers },
-            Ty::DynPointee { def: 7, args: 0, markers },
+            Ty::Dyn { def: 7, row: ObjectRow::of(0, false, false, busty_store::AutoTraits::default()) },
+            Ty::DynPointee { def: 7, row: ObjectRow::default() },
         ] {
             assert!(res.is_closed(ty), "{ty:?} is settled");
         }
