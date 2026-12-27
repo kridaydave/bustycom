@@ -2011,7 +2011,8 @@ fn meta_ty_paths<'a>(ty: &'a busty_meta::MetaTy, note: &mut impl FnMut(&'a str))
     use busty_meta::MetaTy;
     match ty {
         MetaTy::Adt(path) => note(path),
-        MetaTy::Ref { path, .. } => note(path),
+        MetaTy::Ref { path, .. } if !path.starts_with("param:") => note(path),
+        MetaTy::Ref { .. } => {}
         MetaTy::Slice { elem, .. } | MetaTy::Array { elem, .. } | MetaTy::Vec { elem } | MetaTy::Option { elem } => {
             meta_ty_paths(elem, note)
         }

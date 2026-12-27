@@ -48,6 +48,14 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA26` adds two record kinds, `generic-impl` and `generic-trait-method`:
+/// a trait impl whose header declares type parameters and whose self type is a
+/// container built from them (`impl<T: ToTokens> ToTokens for Option<T>` in
+/// `quote`), with its bounds and the methods it writes. Their bodies are carried
+/// like a generic function's, under a key derived from the self type spelled with
+/// `param:<pos>` and the method's symbol. A `BUSTYMETA25` reader meets an unknown
+/// record and refuses the image rather than guessing.
+///
 /// `BUSTYMETA25` adds one record, `text-eq`: a type whose crate carries a blanket
 /// `impl<T: ?Sized + AsRef<str>> PartialEq<T>` (`proc-macro2`'s `Ident`). A dependent
 /// can then compare the value with text through its `Display` text, where the
@@ -279,7 +287,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA25";
+pub const MAGIC: &str = "BUSTYMETA26";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -1472,6 +1480,25 @@ pub struct MetaBlanket {
     pub bounds: Vec<MetaBound>,
 }
 
+/// A generic impl keyed on a container built from its parameters:
+/// `impl<T: ToTokens> ToTokens for Option<T>`. Unlike [`MetaBlanket`] its self
+/// type is not the parameter itself but a shape over it, and the block's methods
+/// are carried as [`MetaTraitMethod`] rows in `MetaIndex::generic_trait_methods`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaGenericImpl {
+    /// The trait's public path, exactly as its `trait` record spells it.
+    pub trait_path: String,
+    /// The type the impl is for, spelled with `param:<pos>` for its parameters:
+    /// `Option<param:0>`.
+    pub self_ty: MetaTy,
+    pub trait_args: Vec<MetaTy>,
+    /// The associated types the block binds, by the name it declares them under.
+    pub assoc: Vec<(String, MetaTy)>,
+    /// Bounds on each parameter of the impl, in declaration order. A parameter
+    /// with none is an empty entry, so the outer length is the parameter count.
+    pub bounds: Vec<Vec<MetaBound>>,
+}
+
 /// One dependency's decoded index: the items, types and impls a crate may refer
 /// to, resolved lazily by name path.
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -1494,6 +1521,11 @@ pub struct MetaIndex {
     pub text_eq: Vec<String>,
     /// Generic impls whose self type is their single parameter, by trait and bound.
     pub blanket_impls: Vec<MetaBlanket>,
+    /// Generic impls keyed on a container over their parameters; a
+    /// `generic-trait-method` row names its impl by index into this list.
+    pub generic_impls: Vec<MetaGenericImpl>,
+    /// The methods those impls write, with a body in the side file.
+    pub generic_trait_methods: Vec<MetaTraitMethod>,
     /// The associated constants of the types this image carries, inherent and
     /// through a carried trait, with the scalar each folded to.
     pub assoc_consts: Vec<MetaAssocConst>,
@@ -1551,6 +1583,11 @@ impl MetaIndex {
     /// the crate declares them.
     pub fn trait_methods_of<'a>(&'a self, self_ty: &'a str) -> impl Iterator<Item = &'a MetaTraitMethod> + 'a {
         self.trait_methods.iter().filter(move |method| method.self_ty == self_ty)
+    }
+
+    /// The generic impl's methods that hang off the spelled self type `self_ty`.
+    pub fn generic_trait_methods_of<'a>(&'a self, self_ty: &'a str) -> impl Iterator<Item = &'a MetaTraitMethod> + 'a {
+        self.generic_trait_methods.iter().filter(move |method| method.self_ty == self_ty)
     }
 
     /// The associated constants that hang off the type token `self_ty`, in the
@@ -1782,6 +1819,59 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&blanket.trait_args.iter().map(MetaTy::encode).collect::<Vec<_>>().join("|"));
         out.push('\t');
         out.push_str(&blanket.bounds.iter().map(MetaBound::encode).collect::<Vec<_>>().join("|"));
+        out.push('\n');
+    }
+    for item in &index.generic_impls {
+        out.push_str("generic-impl\t");
+        out.push_str(&item.trait_path);
+        out.push('\t');
+        out.push_str(&item.self_ty.encode());
+        out.push('\t');
+        out.push_str(&item.trait_args.iter().map(MetaTy::encode).collect::<Vec<_>>().join("|"));
+        out.push('\t');
+        out.push_str(
+            &item
+                .assoc
+                .iter()
+                .map(|(name, ty)| format!("{name}={}", ty.encode()))
+                .collect::<Vec<_>>()
+                .join("|"),
+        );
+        out.push('\t');
+        out.push_str(
+            &item
+                .bounds
+                .iter()
+                .map(|list| list.iter().map(MetaBound::encode).collect::<Vec<_>>().join("|"))
+                .collect::<Vec<_>>()
+                .join(";"),
+        );
+        out.push('\n');
+    }
+    for method in &index.generic_trait_methods {
+        out.push_str("generic-trait-method\t");
+        out.push_str(&match method.impl_ix {
+            Some(at) => at.to_string(),
+            None => "-".to_owned(),
+        });
+        out.push('\t');
+        out.push_str(&method.trait_path);
+        out.push('\t');
+        out.push_str(&method.self_ty);
+        out.push('\t');
+        out.push_str(&method.name);
+        out.push('\t');
+        out.push_str(&method.symbol);
+        out.push('\t');
+        out.push_str(&encode_type_params(&method.type_params));
+        out.push('\t');
+        out.push_str(method.receiver.encode());
+        out.push('\t');
+        out.push_str(&method.params.iter().map(MetaTy::encode).collect::<Vec<_>>().join(","));
+        out.push('\t');
+        out.push_str(&method.ret.encode());
+        out.push('\t');
+        out.push_str(if method.unsafety { "unsafe" } else { "safe" });
         out.push('\n');
     }
 
@@ -2177,6 +2267,79 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                         .collect::<Result<Vec<_>, _>>()?,
                 };
                 index.blanket_impls.push(MetaBlanket { trait_path: trait_path.to_owned(), trait_args, bounds });
+            }
+            Some("generic-impl") => {
+                let trait_path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let self_ty = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let trait_args = match parts.next().unwrap_or("") {
+                    "" => Vec::new(),
+                    text => text
+                        .split('|')
+                        .map(|arg| MetaTy::decode(arg).ok_or_else(|| MetaError::Record(line.to_owned())))
+                        .collect::<Result<Vec<_>, _>>()?,
+                };
+                let assoc = match parts.next().unwrap_or("") {
+                    "" => Vec::new(),
+                    text => text
+                        .split('|')
+                        .map(|binding| match binding.split_once('=') {
+                            Some((name, ty)) => MetaTy::decode(ty)
+                                .map(|ty| (name.to_owned(), ty))
+                                .ok_or_else(|| MetaError::Record(line.to_owned())),
+                            None => Err(MetaError::Record(line.to_owned())),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                };
+                let bounds = match parts.next().unwrap_or("") {
+                    "" => Vec::new(),
+                    text => text
+                        .split(';')
+                        .map(|list| match list {
+                            "" => Ok(Vec::new()),
+                            text => text
+                                .split('|')
+                                .map(|bound| MetaBound::decode(bound).ok_or_else(|| MetaError::Record(line.to_owned())))
+                                .collect::<Result<Vec<_>, _>>(),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                };
+                index.generic_impls.push(MetaGenericImpl {
+                    trait_path: trait_path.to_owned(),
+                    self_ty: MetaTy::decode(self_ty).ok_or_else(|| MetaError::Record(line.to_owned()))?,
+                    trait_args,
+                    assoc,
+                    bounds,
+                });
+            }
+            Some("generic-trait-method") => {
+                let impl_ix = match parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))? {
+                    "-" => None,
+                    text => Some(text.parse::<usize>().map_err(|_| MetaError::Record(line.to_owned()))?),
+                };
+                let trait_path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let self_ty = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let name = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let symbol = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let type_params = decode_type_params(parts.next(), line)?;
+                let receiver = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let params = match parts.next().unwrap_or("") {
+                    "" => Vec::new(),
+                    text => decode_ty_list(text).ok_or_else(|| MetaError::Record(line.to_owned()))?,
+                };
+                let ret = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                index.generic_trait_methods.push(MetaTraitMethod {
+                    impl_ix,
+                    trait_path: trait_path.to_owned(),
+                    self_ty: self_ty.to_owned(),
+                    name: name.to_owned(),
+                    symbol: symbol.to_owned(),
+                    type_params,
+                    receiver: MetaReceiver::decode(receiver).ok_or_else(|| MetaError::Record(line.to_owned()))?,
+                    params,
+                    ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
+                    unsafety: read_safety(parts.next(), line)?,
+                    sized_self: false,
+                });
             }
             Some("trait-method") => {
                 let impl_ix = match parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))? {
@@ -5122,6 +5285,40 @@ return	copy	1
             "core::iter::Iterator"
         ]);
         assert_eq!(read.trait_impls_of("B").next().map(|item| item.trait_args.len()), Some(1));
+    }
+
+    #[test]
+    fn generic_container_impls_round_trip_with_bounds_and_methods() {
+        let mut index = MetaIndex { name: "quote".to_owned(), ..MetaIndex::default() };
+        index.generic_impls.push(MetaGenericImpl {
+            trait_path: "ToTokens".to_owned(),
+            self_ty: MetaTy::Option { elem: Box::new(MetaTy::Param(0)) },
+            trait_args: Vec::new(),
+            assoc: Vec::new(),
+            bounds: vec![vec![MetaBound {
+                path: "ToTokens".to_owned(),
+                args: Some(Vec::new()),
+                bindings: Vec::new(),
+            }]],
+        });
+        index.generic_trait_methods.push(MetaTraitMethod {
+            impl_ix: Some(0),
+            trait_path: "ToTokens".to_owned(),
+            self_ty: "Option<param:0>".to_owned(),
+            name: "to_tokens".to_owned(),
+            symbol: "busty_quote_1".to_owned(),
+            type_params: Vec::new(),
+            receiver: MetaReceiver::Ref,
+            params: vec![MetaTy::Ref { path: "TokenStream".to_owned(), mutable: true }],
+            ret: MetaTy::Unit,
+            unsafety: false,
+            sized_self: false,
+        });
+        let bytes = write_meta(&index);
+        let read = read_meta(&bytes).unwrap();
+        assert_eq!(read, index);
+        assert_eq!(read.generic_impls[0].self_ty.encode(), "Option<param:0>");
+        assert_eq!(read.generic_trait_methods_of("Option<param:0>").map(|row| row.name.as_str()).collect::<Vec<_>>(), ["to_tokens"]);
     }
 
     #[test]

@@ -5221,6 +5221,7 @@ fn metadata_image(
     // impls — `Clone for i8`, `ToOwned for String` — are the dependent's already,
     // and their symbols are not this crate's.
     let mut spelled_impls: Vec<SpelledImpl> = Vec::new();
+    let mut generic_spelled_impls: Vec<SpelledImpl> = Vec::new();
     let mut spelled_impl_keys: std::collections::HashSet<(String, String, String)> = std::collections::HashSet::new();
     for header in &res.impls {
         if !res.params(header.def).is_empty() {
@@ -5280,6 +5281,71 @@ fn metadata_image(
                             .collect::<Option<Vec<_>>>();
                         if let (Some(trait_args), Some(bounds)) = (trait_args, bounds) {
                             index.blanket_impls.push(busty_meta::MetaBlanket { trait_path, trait_args, bounds });
+                        }
+                    }
+                }
+            }
+            // A generic impl keyed on a container over its parameter —
+            // `impl<T: ToTokens> ToTokens for Option<T>` — crosses as its header
+            // and its methods, each method's body carried in the side file like a
+            // generic function's.
+            if res.params(header.def).len() == 1
+                && busty_resolve::generic_container_name(header.self_ty).is_some()
+                && !shipped_def(store, preludes, header.def)
+            {
+                if let Some(trait_def) = header.trait_def {
+                    let trait_path = match shipped_def(store, preludes, trait_def) {
+                        true => shipped_trait_path(trait_def),
+                        false => public_path(trait_def).or_else(|| res.publishable_path(store, trait_def)),
+                    };
+                    if let Some(trait_path) = trait_path {
+                        let spell = |ty: Ty| stored_ty_to_meta(res, store, ty, &published_name);
+                        let spelled = (|| {
+                            let self_meta = stored_ty_to_meta(res, store, header.self_ty, &published_name)?;
+                            let self_name = self_meta.encode();
+                            let trait_args =
+                                header.trait_args().iter().map(|ty| spell(*ty)).collect::<Option<Vec<_>>>()?;
+                            let assoc = header
+                                .assoc()
+                                .iter()
+                                .map(|(name, ty)| Some((name.clone(), spell(*ty)?)))
+                                .collect::<Option<Vec<_>>>()?;
+                            let mut bounds_groups = Vec::new();
+                            for param in res.params(header.def) {
+                                let mut list = Vec::new();
+                                for (bound, args) in res.param_bounds(param) {
+                                    let path = match shipped_def(store, preludes, bound) {
+                                        true => shipped_trait_path(bound),
+                                        false => public_path(bound).or_else(|| res.publishable_path(store, bound)),
+                                    }?;
+                                    let args = if args.is_empty() {
+                                        Some(Vec::new())
+                                    } else {
+                                        args.iter().map(|ty| spell(*ty)).collect::<Option<Vec<_>>>()
+                                    }?;
+                                    list.push(busty_meta::MetaBound { path, args: Some(args), bindings: Vec::new() });
+                                }
+                                bounds_groups.push(list);
+                            }
+                            Some((self_meta, self_name, trait_args, assoc, bounds_groups))
+                        })();
+                        if let Some((self_meta, self_name, trait_args, assoc, bounds)) = spelled {
+                            let record = index.generic_impls.len();
+                            index.generic_impls.push(busty_meta::MetaGenericImpl {
+                                trait_path: trait_path.clone(),
+                                self_ty: self_meta,
+                                trait_args,
+                                assoc,
+                                bounds,
+                            });
+                            generic_spelled_impls.push(SpelledImpl {
+                                def: header.def,
+                                trait_def,
+                                self_ty: header.self_ty,
+                                trait_path,
+                                self_name,
+                                record: Some(record),
+                            });
                         }
                     }
                 }
@@ -5402,6 +5468,61 @@ fn metadata_image(
                 unsafety: unsafe_def(store, method.def),
                 // An impl's method is a concrete body: `where Self: Sized` is a fact
                 // about the *declaration*, and it crosses on the declaration's row.
+                sized_self: false,
+            });
+        }
+    }
+    for SpelledImpl { def: impl_def, trait_def, self_ty, trait_path, self_name, record } in &generic_spelled_impls {
+        let rows: Vec<busty_resolve::Method> = res
+            .methods
+            .with_head(*self_ty)
+            .filter(|method| method.impl_def == *impl_def && method.trait_def == Some(*trait_def) && method.provided.is_none())
+            .cloned()
+            .collect();
+        let impl_param_count = res.params(*impl_def).len();
+        for method in rows {
+            let total = res.params(method.def).len();
+            let own_count = total.saturating_sub(impl_param_count);
+            let own_params: Vec<Option<busty_meta::MetaTy>> = vec![None; own_count];
+            let item_path = format!("{self_name}::{}", method.name);
+            let key = busty_resolve::carried_key(&item_path, &busty_codegen::item_symbol(&prefix, method.def));
+            if carried.body(&key).is_none() {
+                withhold_generic_method(&mut index, carried, &item_path, &key, diags);
+                continue;
+            }
+            let written = method.sig.params.iter().skip(usize::from(method.receiver.is_some())).copied().collect::<Vec<Ty>>();
+            let mut params = Vec::with_capacity(written.len());
+            let mut spelled = true;
+            for param in written {
+                match signature_ty(res, store, param, &published_name) {
+                    Some(meta) => params.push(meta),
+                    None => {
+                        spelled = false;
+                        break;
+                    }
+                }
+            }
+            let ret = signature_ty(res, store, method.sig.ret, &published_name);
+            let Some(ret) = ret.filter(|_| spelled) else {
+                withhold_trait_method(&mut index, diags, &method, self_name, res);
+                continue;
+            };
+            index.generic_trait_methods.push(busty_meta::MetaTraitMethod {
+                impl_ix: *record,
+                trait_path: trait_path.clone(),
+                self_ty: self_name.clone(),
+                name: method.name.clone(),
+                symbol: busty_codegen::item_symbol(&prefix, method.def),
+                type_params: own_params,
+                receiver: match method.receiver {
+                    Some(busty_syntax::ReceiverKind::Value) => busty_meta::MetaReceiver::Value,
+                    Some(busty_syntax::ReceiverKind::Ref) => busty_meta::MetaReceiver::Ref,
+                    Some(busty_syntax::ReceiverKind::MutRef) => busty_meta::MetaReceiver::MutRef,
+                    None => busty_meta::MetaReceiver::None,
+                },
+                params,
+                ret,
+                unsafety: unsafe_def(store, method.def),
                 sized_self: false,
             });
         }
@@ -6424,6 +6545,23 @@ fn ty_to_meta(
         // dependent's instantiation is held to the arguments it writes, and a
         // bound this image cannot judge would be a promise nothing keeps.
         Ty::Param(at) => Some(MetaTy::Param(at)),
+        // `&T` for a declaration's parameter: a carried generic body's borrow of
+        // its parameter (`&self` on `impl<T> Trait for Option<T>`) is a local of
+        // this shape, so the reference has to cross like any other type. The path
+        // is `param:<pos>` and the reader resolves it back to the same row.
+        Ty::ParamRef { index, mutable } => Some(MetaTy::Ref { path: format!("param:{index}"), mutable }),
+        // A reference to a builtin container is one of the types a carried body
+        // holds: `&self` on `impl<T> Trait for Option<T>` is a `RefTo` over
+        // `Option<param:0>`. The image spells references as `&<path>`, so the
+        // pointee's own spelling goes there and the reader rebuilds the `RefTo`.
+        Ty::RefTo { pointee, mutable } => {
+            let inner = *store.pointees.get(pointee as usize)?;
+            let spelled = ty_to_meta(inner, adt_name, store)?;
+            match spelled {
+                MetaTy::Adt(_) => None,
+                other => Some(MetaTy::Ref { path: other.encode(), mutable }),
+            }
+        }
         _ => None,
     }
 }
