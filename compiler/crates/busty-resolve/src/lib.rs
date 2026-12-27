@@ -6835,6 +6835,18 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 }
             }
         }
+        // A projection's associated binding comes from the bound its declaring
+        // trait wrote on that associated type: `<I as IntoIterator>::IntoIter` is
+        // an `Iterator` whose `Item` is `<I as IntoIterator>::Item`. Without this
+        // a bound on a generic impl parameter (`I: Iterator<Item = T>`) could not
+        // be settled by an argument whose type is that projection.
+        if let (Some(trait_def), Ty::Assoc(id) | Ty::AssocRef { assoc: id, .. }) = (trait_def, self_ty) {
+            if self.projection_row(id).is_some() {
+                if let Some(ty) = self.projection_decl_binding(store, self_ty, trait_def, name) {
+                    return vec![ty];
+                }
+            }
+        }
         // A trait object's associated type is the binding its own declaration
         // wrote on a supertrait, instantiated at the object's arguments:
         // `dyn Counted<i64>` is an `Iterator` whose `Item` is `i64` because the

@@ -28178,7 +28178,7 @@ self.is_place(base)
                     "push" => 1,
                     "len" | "capacity" | "pop" | "next_back" | "clear" | "is_empty" | "dedup" => 0,
                     "reserve" | "truncate" | "remove" | "retain" | "drain" => 1,
-                    "swap" | "insert" | "resize" => 2,
+                    "swap" | "insert" | "resize" | "splice" => 2,
                     _ => usize::MAX,
                 };
                 if arity != usize::MAX && arity != args.len() {
@@ -28533,6 +28533,114 @@ self.is_place(base)
                                 ty: taken_ty,
                                 diverges: false,
                             }),
+                        });
+                    }
+                    // `v.splice(range, items)`: remove the range and insert the
+                    // iterator's elements at its start. The removed elements are
+                    // dropped (the answer, a `Splice` iterator, is not read here).
+                    "splice" => {
+                        writer(self)?;
+                        let usize_ty = Ty::Int(IntTy::Usize);
+                        let (start, end) = match &args[0].kind {
+                            ExprKind::Range { start, end, inclusive } => {
+                                let start = match start {
+                                    Some(start) => {
+                                        let start = self.check_expr(start, Some(usize_ty))?;
+                                        self.coerce(span, usize_ty, start)?
+                                    }
+                                    None => TExpr { ty: usize_ty, span, kind: TExprKind::Int(0) },
+                                };
+                                let end = match end {
+                                    Some(end) => {
+                                        let end = self.check_expr(end, Some(usize_ty))?;
+                                        let end = self.coerce(span, usize_ty, end)?;
+                                        match inclusive {
+                                            true => TExpr {
+                                                ty: usize_ty,
+                                                span,
+                                                kind: TExprKind::Binary(BinOp::Add, Box::new(end), Box::new(TExpr { ty: usize_ty, span, kind: TExprKind::Int(1) })),
+                                            },
+                                            false => end,
+                                        }
+                                    }
+                                    None => TExpr {
+                                        ty: usize_ty,
+                                        span,
+                                        kind: TExprKind::Len(Box::new(through(&place, receiver_expr.ty))),
+                                    },
+                                };
+                                (start, end)
+                            }
+                            _ => {
+                                refusal(self.diags, span, "a `splice` of a range this build does not read here (write the range where the call is)");
+                                return Err(());
+                            }
+                        };
+                        let values = self.check_expr_temp_ok(&args[1], Some(Ty::Vec { elem }))?;
+                        let values_ty = Ty::Vec { elem };
+                        let vals = self.mint(values_ty, false, span);
+                        let mut stmts = vec![TStmt::Let { local: vals, init: Some(values) }];
+                        let removed_var = self.mint(usize_ty, false, span);
+                        let remove = TExpr {
+                            ty: elem.ty(self.store),
+                            span,
+                            kind: TExprKind::VecRemove { base: place.clone(), index: Box::new(start.clone()), elem },
+                        };
+                        stmts.push(TStmt::Expr(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::ForRange {
+                                label: None,
+                                var: removed_var,
+                                start: Box::new(start.clone()),
+                                end: Box::new(end),
+                                inclusive: false,
+                                reversed: false,
+                                body: TBlock { stmts: vec![TStmt::Expr(remove)], tail: None, ty: Ty::Unit, diverges: false },
+                            },
+                        }));
+                        let inserted_var = self.mint(usize_ty, false, span);
+                        let value = TExpr {
+                            ty: elem.ty(self.store),
+                            span,
+                            kind: TExprKind::VecRemove { base: TPlace { local: vals, projections: Vec::new() }, index: Box::new(TExpr { ty: usize_ty, span, kind: TExprKind::Int(0) }), elem },
+                        };
+                        let at = TExpr {
+                            ty: usize_ty,
+                            span,
+                            kind: TExprKind::Binary(
+                                BinOp::Add,
+                                Box::new(start),
+                                Box::new(TExpr { ty: usize_ty, span, kind: TExprKind::Local(inserted_var) }),
+                            ),
+                        };
+                        let insert = TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::VecInsert { base: place, index: Box::new(at), value: Box::new(value), elem },
+                        };
+                        let len = TExpr {
+                            ty: usize_ty,
+                            span,
+                            kind: TExprKind::Len(Box::new(TExpr { ty: values_ty, span, kind: TExprKind::Read { place: TPlace { local: vals, projections: Vec::new() } } })),
+                        };
+                        stmts.push(TStmt::Expr(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::ForRange {
+                                label: None,
+                                var: inserted_var,
+                                start: Box::new(TExpr { ty: usize_ty, span, kind: TExprKind::Int(0) }),
+                                end: Box::new(len),
+                                inclusive: false,
+                                reversed: false,
+                                body: TBlock { stmts: vec![TStmt::Expr(insert)], tail: None, ty: Ty::Unit, diverges: false },
+                            },
+                        }));
+                        return Ok(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::Block(TBlock { stmts, tail: None, ty: Ty::Unit, diverges: false }),
                         });
                     }
                     // `v.dedup()` compares neighbours, so it needs the element's

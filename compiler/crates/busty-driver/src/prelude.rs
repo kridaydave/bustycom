@@ -2290,7 +2290,7 @@ pub fn classify(
             res.lookup_value(store, module, name).map(|_| module)
         })
     };
-    let assoc_paths: [(&'static str, &'static str); 8] = [
+    let assoc_paths: [(&'static str, &'static str); 9] = [
         ("String", "new"),
         ("String", "as_str"),
         ("String", "into_boxed_str"),
@@ -2299,6 +2299,7 @@ pub fn classify(
         ("OsString", "as_os_str"),
         ("OsString", "into_boxed_os_str"),
         ("PathBuf", "into_boxed_path"),
+        ("Option", "unwrap"),
     ];
     let mut assoc_value_fns: Vec<(&'static str, &'static str, u32)> = Vec::new();
     for (kind, name) in assoc_paths {
