@@ -194,3 +194,49 @@ fn main() {
     assert_eq!(code, Some(0), "the program compiles and runs:\n{stderr}");
     assert_eq!(stdout, "7\n", "the carried boxed impl dispatched through its bound");
 }
+
+/// `impl<T: ?Sized + ToTokens> ToTokens for &T`: a generic impl keyed on a
+/// reference, whose bound makes `&X: ToTokens` follow from `X`.
+const REF_DEP: &str = "\
+pub trait Tok {
+    fn go(&self) -> u64;
+}
+
+impl<X: Tok + ?Sized> Tok for &X {
+    fn go(&self) -> u64 {
+        (**self).go()
+    }
+}
+";
+
+#[test]
+fn a_generic_reference_impl_crosses_and_runs() {
+    let dir = scratch("ref");
+    let out = dependency(&dir, REF_DEP);
+    let meta = std::fs::read(out.join("libdep.rmeta")).expect("the image");
+    let meta = String::from_utf8_lossy(&meta);
+    assert!(
+        meta.lines().any(|line| line.starts_with("generic-impl\tTok\t&param:0\t")),
+        "the reference impl header crosses:\n{meta}"
+    );
+    let app = "\
+use dep::Tok;
+
+struct Key(u64);
+
+impl Tok for Key {
+    fn go(&self) -> u64 {
+        self.0
+    }
+}
+
+fn main() {
+    let k = Key(7);
+    let r = &k;
+    println!(\"{}\", r.go());
+}
+";
+    let (code, stdout, stderr) = program(&dir, &out, app);
+    assert_eq!(code, Some(0), "the program compiles and runs:\n{stderr}");
+    assert_eq!(stdout, "7\n", "the carried reference impl dispatched through its bound");
+}
