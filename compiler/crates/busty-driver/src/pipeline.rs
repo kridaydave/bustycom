@@ -5181,7 +5181,7 @@ fn metadata_image(
     // impls — `Clone for i8`, `ToOwned for String` — are the dependent's already,
     // and their symbols are not this crate's.
     let mut spelled_impls: Vec<SpelledImpl> = Vec::new();
-    let mut spelled_impl_keys: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut spelled_impl_keys: std::collections::HashSet<(String, String, String)> = std::collections::HashSet::new();
     for header in &res.impls {
         if !res.params(header.def).is_empty() || shipped_def(store, preludes, header.def) {
             continue;
@@ -5203,30 +5203,36 @@ fn metadata_image(
             filed_traits.push((trait_def, path.clone()));
         }
         let Some(self_name) = self_token(header.self_ty) else { continue };
+        let spell = |ty: Ty| stored_ty_to_meta(res, store, ty, &published_name);
+        let trait_args = header
+            .trait_args()
+            .iter()
+            .map(|ty| spell(*ty))
+            .collect::<Option<Vec<_>>>();
+        let assoc = header
+            .assoc()
+            .iter()
+            .map(|(name, ty)| Some((name.clone(), spell(*ty)?)))
+            .collect::<Option<Vec<_>>>();
         // Two block-local types can carry one module path — serde's macro writes
         // an `EnumVisitor` inside two functions — and two trait-impl rows under
         // one path are two impls of one trait for one type to a dependent, which
         // coherence refuses. The dependent cannot name either type, so the first
-        // record is the whole surface.
-        if !spelled_impl_keys.insert((path.clone(), self_name.clone())) {
+        // record is the whole surface. The key keeps the trait's arguments:
+        // `From<Literal>` and `From<Ident>` are distinct impls for one self type.
+        let arg_key = trait_args.as_ref().map(|args| args.iter().map(|a| a.encode()).collect::<Vec<_>>().join(",")).unwrap_or_default();
+        if !spelled_impl_keys.insert((path.clone(), self_name.clone(), arg_key)) {
             continue;
         }
-        let spell = |ty: Ty| stored_ty_to_meta(res, store, ty, &published_name);
-        let record = header
-            .trait_args()
-            .iter()
-            .map(|ty| spell(*ty))
-            .collect::<Option<Vec<_>>>()
-            .zip(header.assoc().iter().map(|(name, ty)| Some((name.clone(), spell(*ty)?))).collect::<Option<Vec<_>>>())
-            .map(|(trait_args, assoc)| {
-                index.trait_impls.push(busty_meta::MetaImpl {
-                    trait_path: path.clone(),
-                    self_ty: self_name.clone(),
-                    trait_args,
-                    assoc,
-                });
-                index.trait_impls.len() - 1
+        let record = trait_args.zip(assoc).map(|(trait_args, assoc)| {
+            index.trait_impls.push(busty_meta::MetaImpl {
+                trait_path: path.clone(),
+                self_ty: self_name.clone(),
+                trait_args,
+                assoc,
             });
+            index.trait_impls.len() - 1
+        });
         spelled_impls.push(SpelledImpl { def: header.def, trait_def, self_ty: header.self_ty, trait_path: path, self_name, record });
     }
     for SpelledImpl { def: impl_def, trait_def, self_ty, trait_path, self_name, record } in &spelled_impls {
