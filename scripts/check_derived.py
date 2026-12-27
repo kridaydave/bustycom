@@ -383,7 +383,39 @@ def promoted_cases(changes):
     return rows(head) - rows(entry.get("base_text"))
 
 
-def judged(changes, publisher=False, master_push=False):
+def settled_pages(changes, root=ROOT):
+    """Pages in a measured group that already render what this change set's record holds.
+
+    A re-measurement moves rows without moving a total: the block the record renders is
+    byte-identical, so the writer commits the record alone (#1832) and the group read as
+    half a measurement. The page is still the record's own output — unchanged is not
+    hand-written. A page whose region is not the render is not settled, so the "page
+    alone" and "block edited by hand" refusals stand.
+    """
+    record = (changes.get("conformance/scoreboard.json") or {}).get("head_text")
+    if not record:
+        return set()
+    conformance = _script("conformance")
+    if conformance is None:
+        return set()
+    try:
+        expected = conformance.render(json.loads(record))
+    except Exception:
+        return set()
+    settled = set()
+    for path in PAGES:
+        try:
+            with open(os.path.join(root, path), encoding="utf-8") as f:
+                page = f.read()
+            start, end = conformance.block_of(page)
+        except Exception:
+            continue
+        if page[start:end].strip() == expected.strip():
+            settled.add(path)
+    return settled
+
+
+def judged(changes, publisher=False, master_push=False, settled=()):
     """The violations in one change set. Pure, so `--mutate` can feed it fictions.
 
     `changes` maps a path to `{"base_text": str|None, "head_text": str|None}`. A
@@ -415,6 +447,11 @@ def judged(changes, publisher=False, master_push=False):
     code is a branch's ordinary work, which its own branch rule allows, and naming the
     whole file refused it on master (#354). A hunk inside a region is the opposite case
     and is named by region, because that block is the publisher's output.
+
+    A page whose region did not move is still carried when it already renders what the
+    record in this change set holds (`settled_pages`): a re-measurement that moves a row
+    and no total commits the record alone, and refusing it made a legitimate landing red
+    on master (#1832).
     """
     problems = []
     if master_push:
@@ -434,10 +471,10 @@ def judged(changes, publisher=False, master_push=False):
             # the census floor is a measurement of its own, and a path outside every
             # group is only a measurement when the record's group is there — which is
             # what makes "the corpus floor alone" a hand edit and not a raise.
-            carried_groups = [group for group in MEASURED_GROUPS if group <= set(touched)]
+            carried_groups = [group for group in MEASURED_GROUPS if group <= (set(touched) | set(settled))]
             partial = {path for group in MEASURED_GROUPS
-                       if set(touched) & group and not group <= set(touched)
-                       for path in group - set(touched)}
+                       if (set(touched) | set(settled)) & group and not group <= (set(touched) | set(settled))
+                       for path in group - (set(touched) | set(settled))}
             missing = sorted(partial | (set() if carried_groups else MEASURED))
             if extra:
                 hand_edit = ""
@@ -1148,7 +1185,8 @@ def check(base=None, cwd=None, writer=False, master_push=False):
     # non-merge case's protection; a merge ref already reads its own `HEAD^1`.
     resolved = git("merge-base", resolved, "HEAD", cwd=root, check=False).stdout.strip() or resolved
     changes = change_set(resolved, cwd=root)
-    problems = judged(changes, publisher=writer, master_push=master_push)
+    problems = judged(changes, publisher=writer, master_push=master_push,
+                      settled=settled_pages(changes, root) if master_push else ())
     problems.extend(not_text_problems(changes, root))
     # A push carrying the publisher's files, and nothing else, is the publisher's own
     # change; this asks whether each of the five on the tree is what its generator
@@ -1731,11 +1769,15 @@ def mutate():
                                             "head_text": corpus_region.replace("\nx\n", "\ny\n")},
                "compiler/driver/src/main.rs": {"base_text": "fn old() {}\n", "head_text": "fn new() {}\n"}}),
          False, True),
+        ("a push carrying the record alone when its page already renders it", False,
+         {"conformance/scoreboard.json": published["conformance/scoreboard.json"]}, False, True,
+         {"README.md"}),
     ]
     results = []
     for name, expected, change, *rest in cases:
         problems = judged(change, publisher=bool(rest and rest[0]),
-                          master_push=bool(len(rest) > 1 and rest[1]))
+                          master_push=bool(len(rest) > 1 and rest[1]),
+                          settled=(rest[2] if len(rest) > 2 else ()))
         results.append({"rule": name, "expected": expected, "failed": bool(problems),
                         "ok": bool(problems) == expected, "problems": problems})
     # The binary rule is its own pass over a change set, so it gets its own fictions:

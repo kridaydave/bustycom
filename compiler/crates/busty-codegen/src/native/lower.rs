@@ -3493,7 +3493,7 @@ fn emit_call(ctx: &mut FnCtx, dest: Option<&str>, ret: &Ty, callee: &Callee, arg
             let gi: usize=g.parse().unwrap(); let reg=gp_regs[gi];
             ctx.load_val(aop,aty);
             if reg!=RAX { ctx.mov_to_reg(reg,RAX); }
-        } else if let Some(g)=cls.strip_prefix("aggptr") {
+        } else if let Some(g)=cls.strip_prefix("aggptr").filter(|g| g.bytes().all(|b| b.is_ascii_digit()) && !g.is_empty()) {
             let gi: usize=g.parse().unwrap(); let reg=gp_regs[gi];
             let o=ctx.tmp_off(arg_temps[i].unwrap());
             ctx.asm.lea_r64_mem(reg, Mem::BaseDisp(RBP,o));

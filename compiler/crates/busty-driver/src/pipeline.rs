@@ -4376,6 +4376,33 @@ struct SpelledImpl {
     record: Option<usize>,
 }
 
+/// Every local ADT a signature's type names, recursing into generic arguments and
+/// the container spellings a trait method returns.
+fn collect_signature_adts(res: &busty_resolve::Resolution, store: &Store, ty: Ty, out: &mut Vec<DefId>) {
+    match ty {
+        Ty::Adt(def) => {
+            if res.adt(def).is_some() && !out.contains(&def) {
+                out.push(def);
+            }
+            if let Some((_, args)) = res.decompose(ty) {
+                for arg in args {
+                    collect_signature_adts(res, store, arg, out);
+                }
+            }
+        }
+        Ty::Ref { def, .. } | Ty::PrimRef { elem: busty_store::ElemTy::Adt(def), .. } => {
+            if res.adt(def).is_some() && !out.contains(&def) {
+                out.push(def);
+            }
+        }
+        Ty::Option { elem } | Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } => {
+            collect_signature_adts(res, store, elem.ty(store), out);
+        }
+        Ty::RawPtr { elem, .. } => collect_signature_adts(res, store, elem.ty(store), out),
+        _ => {}
+    }
+}
+
 fn metadata_image(
     inv: &Invocation,
     store: &mut Store,
@@ -4611,6 +4638,32 @@ fn metadata_image(
     // type a dependent cannot see, and a body that borrows it then carries a
     // reference to one type and a field of another. Publishing the field under the
     // type's own unnameable path keeps the two the same type on both sides.
+    // A private-module type named only by a public trait method's signature —
+    // `clap_lex`'s `OsStrExt::split` returns `Split<'s, 'n>` from a private `ext`
+    // module — still has to cross so the dependent can call the method and walk
+    // the answer. It is carried under the braced path `publishable_path` gives,
+    // exactly like a type a carried body dispatches on.
+    let mut carried_private = carried_private.to_vec();
+    for method in res.methods.iter() {
+        if method.trait_def.is_none() {
+            continue;
+        }
+        let mut named = Vec::new();
+        for ty in method.sig.params.iter().copied().chain(std::iter::once(method.sig.ret)) {
+            collect_signature_adts(res, store, ty, &mut named);
+        }
+        for def in named {
+            if shipped_def(store, preludes, def)
+                || kept.iter().any(|(seen, _)| *seen == def)
+                || carried_private.iter().any(|(seen, _)| *seen == def)
+            {
+                continue;
+            }
+            if let Some(path) = res.publishable_path(store, def).filter(|path| path.contains('{')) {
+                carried_private.push((def, path));
+            }
+        }
+    }
     let private_path = |def: DefId| carried_private.iter().find(|(seen, _)| *seen == def).map(|(_, path)| path.clone());
     let published_name = |def: DefId| private_path(def).or_else(|| adt_name(def).or_else(|| shipped_name(def)));
     // Structs first: a function's signature is encoded against this list.
@@ -4631,7 +4684,7 @@ fn metadata_image(
     // writable in a dependent — braces cannot appear in an identifier — and a
     // dependent that never instantiates such a body never reads the record.
     let mut published_private: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for (def, path) in carried_private {
+    for (def, path) in &carried_private {
         // A generic type's template and its instantiation are two defs that spell
         // one braced path. Two records under one name leave the dependent's method
         // table attached to one def and its call resolving against the other; the
@@ -5168,6 +5221,7 @@ fn metadata_image(
     // impls — `Clone for i8`, `ToOwned for String` — are the dependent's already,
     // and their symbols are not this crate's.
     let mut spelled_impls: Vec<SpelledImpl> = Vec::new();
+    let mut spelled_impl_keys: std::collections::HashSet<(String, String, String)> = std::collections::HashSet::new();
     for header in &res.impls {
         if !res.params(header.def).is_empty() {
             // A blanket `impl<T: ?Sized + AsRef<str>> PartialEq<T> for Ident` does
@@ -5253,21 +5307,35 @@ fn metadata_image(
         }
         let Some(self_name) = self_token(header.self_ty) else { continue };
         let spell = |ty: Ty| stored_ty_to_meta(res, store, ty, &published_name);
-        let record = header
+        let trait_args = header
             .trait_args()
             .iter()
             .map(|ty| spell(*ty))
-            .collect::<Option<Vec<_>>>()
-            .zip(header.assoc().iter().map(|(name, ty)| Some((name.clone(), spell(*ty)?))).collect::<Option<Vec<_>>>())
-            .map(|(trait_args, assoc)| {
-                index.trait_impls.push(busty_meta::MetaImpl {
-                    trait_path: path.clone(),
-                    self_ty: self_name.clone(),
-                    trait_args,
-                    assoc,
-                });
-                index.trait_impls.len() - 1
+            .collect::<Option<Vec<_>>>();
+        let assoc = header
+            .assoc()
+            .iter()
+            .map(|(name, ty)| Some((name.clone(), spell(*ty)?)))
+            .collect::<Option<Vec<_>>>();
+        // Two block-local types can carry one module path — serde's macro writes
+        // an `EnumVisitor` inside two functions — and two trait-impl rows under
+        // one path are two impls of one trait for one type to a dependent, which
+        // coherence refuses. The dependent cannot name either type, so the first
+        // record is the whole surface. The key keeps the trait's arguments:
+        // `From<Literal>` and `From<Ident>` are distinct impls for one self type.
+        let arg_key = trait_args.as_ref().map(|args| args.iter().map(|a| a.encode()).collect::<Vec<_>>().join(",")).unwrap_or_default();
+        if !spelled_impl_keys.insert((path.clone(), self_name.clone(), arg_key)) {
+            continue;
+        }
+        let record = trait_args.zip(assoc).map(|(trait_args, assoc)| {
+            index.trait_impls.push(busty_meta::MetaImpl {
+                trait_path: path.clone(),
+                self_ty: self_name.clone(),
+                trait_args,
+                assoc,
             });
+            index.trait_impls.len() - 1
+        });
         spelled_impls.push(SpelledImpl { def: header.def, trait_def, self_ty: header.self_ty, trait_path: path, self_name, record });
     }
     for SpelledImpl { def: impl_def, trait_def, self_ty, trait_path, self_name, record } in &spelled_impls {
@@ -6082,7 +6150,37 @@ fn stored_ty_to_meta(
             ok: Box::new(stored_ty_to_meta(res, store, ok, adt_name)?),
             err: Box::new(stored_ty_to_meta(res, store, err, adt_name)?),
         }),
-        None => ty_to_meta(ty, adt_name, store),
+        // The same spelling one container down: `Option<Result<char, &OsStr>>`
+        // is `ShortFlags::next_flag`'s return, and the old leaf path asked
+        // `ty_to_meta` for the element, which has no spelling for a Result.
+        None => match ty {
+            Ty::OptRef { elem, mutable, raw } => Some(busty_meta::MetaTy::Option {
+                elem: Box::new(stored_ty_to_meta(res, store, Ty::optref_payload(elem, mutable, raw), adt_name)?),
+            }),
+            Ty::Option { elem } => Some(busty_meta::MetaTy::Option {
+                elem: Box::new(stored_ty_to_meta(res, store, elem.ty(store), adt_name)?),
+            }),
+            Ty::Vec { elem } => Some(busty_meta::MetaTy::Vec {
+                elem: Box::new(stored_ty_to_meta(res, store, elem.ty(store), adt_name)?),
+            }),
+            Ty::Slice { elem, mutable, raw: false } => Some(busty_meta::MetaTy::Slice {
+                elem: Box::new(stored_ty_to_meta(res, store, elem.ty(store), adt_name)?),
+                mutable,
+            }),
+            Ty::Array { elem, len } => Some(busty_meta::MetaTy::Array {
+                elem: Box::new(stored_ty_to_meta(res, store, elem.ty(store), adt_name)?),
+                len,
+            }),
+            Ty::ArrayParam { elem, param } => Some(busty_meta::MetaTy::ArrayParam {
+                elem: Box::new(stored_ty_to_meta(res, store, elem.ty(store), adt_name)?),
+                param,
+            }),
+            Ty::RawPtr { elem, mutable } => Some(busty_meta::MetaTy::Ptr {
+                mutable,
+                pointee: Box::new(stored_ty_to_meta(res, store, elem.ty(store), adt_name)?),
+            }),
+            _ => ty_to_meta(ty, adt_name, store),
+        },
     }
 }
 
@@ -6147,7 +6245,34 @@ fn spell_signature_ty(
                 ok: Box::new(spell_signature_ty(res, store, ok, adt_name, depth + 1)?),
                 err: Box::new(spell_signature_ty(res, store, err, adt_name, depth + 1)?),
             }),
-            None => ty_to_meta(ty, adt_name, store),
+            None => match ty {
+                Ty::OptRef { elem, mutable, raw } => Some(busty_meta::MetaTy::Option {
+                    elem: Box::new(spell_signature_ty(res, store, Ty::optref_payload(elem, mutable, raw), adt_name, depth + 1)?),
+                }),
+                Ty::Option { elem } => Some(busty_meta::MetaTy::Option {
+                    elem: Box::new(spell_signature_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
+                }),
+                Ty::Vec { elem } => Some(busty_meta::MetaTy::Vec {
+                    elem: Box::new(spell_signature_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
+                }),
+                Ty::Slice { elem, mutable, raw: false } => Some(busty_meta::MetaTy::Slice {
+                    elem: Box::new(spell_signature_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
+                    mutable,
+                }),
+                Ty::Array { elem, len } => Some(busty_meta::MetaTy::Array {
+                    elem: Box::new(spell_signature_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
+                    len,
+                }),
+                Ty::ArrayParam { elem, param } => Some(busty_meta::MetaTy::ArrayParam {
+                    elem: Box::new(spell_signature_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
+                    param,
+                }),
+                Ty::RawPtr { elem, mutable } => Some(busty_meta::MetaTy::Ptr {
+                    mutable,
+                    pointee: Box::new(spell_signature_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
+                }),
+                _ => ty_to_meta(ty, adt_name, store),
+            },
         },
     }
 }

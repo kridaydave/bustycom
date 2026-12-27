@@ -1311,6 +1311,8 @@ pub enum TExprKind {
     /// order. Its own shape for the same reason equality is: an unset tag has no
     /// payload to compare.
     OptionOrd { left: Box<TExpr>, right: Box<TExpr>, op: BinOp },
+    /// `a == b` / `a != b` on two `Result`s of the same payload types.
+    ResultEq { left: Box<TExpr>, right: Box<TExpr>, negated: bool },
     /// `for var in vec { body }`, by value: each element moves into the binding and
     /// the buffer goes back to the allocator when the loop ends.
     ForVec { var: LocalId, vec: Box<TExpr>, label: Option<String>, body: TBlock },
@@ -3608,7 +3610,9 @@ fn shift_expr(expr: &mut TExpr) {
         | TExprKind::OptionExpect { value, .. }
         | TExprKind::OptionUnwrapUnchecked { value }
         | TExprKind::ResultUnwrapUnchecked { value } => shift_expr(value),
-        TExprKind::OptionEq { left, right, .. } | TExprKind::OptionOrd { left, right, .. } => {
+        TExprKind::OptionEq { left, right, .. }
+        | TExprKind::OptionOrd { left, right, .. }
+        | TExprKind::ResultEq { left, right, .. } => {
             shift_expr(left);
             shift_expr(right);
         }
@@ -4375,6 +4379,20 @@ fn report_unsized(diags: &mut Diags, span: Span, name: &str) {
     );
 }
 
+/// An open generic application in a call bound's signature is the same concrete
+/// type once the application is materialised. A closure parameter is a concrete
+/// `Adt`, so comparing it with the still-open `App` refused a `Result` item.
+fn materialise_bound_ty(store: &mut Store, res: &mut Resolution, ty: Ty) -> Ty {
+    if matches!(ty, Ty::App(_)) {
+        if let Some((template, args)) = res.decompose(ty) {
+            if let Some(def) = res.instantiate(store, template, &args) {
+                return Ty::Adt(def);
+            }
+        }
+    }
+    ty
+}
+
 /// The call-trait bounds an instantiation breaks, as a message and — when the
 /// failure is a closure whose own kind is too weak — the kind rustc names with its
 /// own code. Shared by the call site that checks a bound against the arguments it
@@ -4394,9 +4412,11 @@ fn call_bound_failure(
         }
         let mut want = FnSig { unsafety: bound.sig.unsafety, params: Vec::with_capacity(bound.sig.params.len()), ret: Ty::Unit };
         for ty in &bound.sig.params {
-            want.params.push(res.subst_ty(store, *ty, args)?);
+            let ty = res.subst_ty(store, *ty, args)?;
+            want.params.push(materialise_bound_ty(store, res, ty));
         }
-        want.ret = res.subst_ty(store, bound.sig.ret, args)?;
+        let ret = res.subst_ty(store, bound.sig.ret, args)?;
+        want.ret = materialise_bound_ty(store, res, ret);
         let (kind, have) = match arg {
             Ty::Closure(id) => match store.closures.get(id as usize) {
                 Some(row) => (row.kind, row.sig.clone()),
@@ -8924,6 +8944,12 @@ impl<'a> Checker<'a> {
                 // referent to bind.
                 if let Ty::RefTo { pointee, .. } = self.representative(ty) {
                     let pointee = self.store.pointee_of(pointee).map(|inner| self.representative(inner));
+                    let expected_referent = self.referent_of(self.representative(expected), false);
+                    let inner_referent = pointee.and_then(|inner| self.referent_of(inner, false));
+                    let converts_borrow = match (expected_referent, inner_referent) {
+                        (Some(want), Some(got)) => self.unify(want, got).is_some(),
+                        _ => false,
+                    };
                     let converts = match (self.representative(expected), pointee) {
                         (Ty::Str | Ty::StrMut, Some(Ty::String)) => true,
                         // `&Box<str>` where a `&str` is wanted — `f.write_str(&self.sym)`:
@@ -8934,13 +8960,8 @@ impl<'a> Checker<'a> {
                         // coercion, which `coerce` builds by reading through the
                         // outer pointer, so the borrow keeps its own type here.
                         (Ty::Str, Some(Ty::Str)) => true,
-                        // `&&OsStr` where a `&OsStr` is wanted: the same deref
-                        // coercion, one pair of words deep. clap_builder writes it
-                        // as `impl From<&'_ &'static OsStr>` handing `name` — a
-                        // `&&OsStr` — to a `&OsStr` parameter.
-                        (Ty::Ref { def: want, mutable: false }, Some(Ty::Ref { def: got, mutable: false })) => {
-                            want == got && self.store.prelude.is_some_and(|prelude| want == prelude.os_str)
-                        }
+                        // `&&T` where a `&T` is wanted, for every referent.
+                        _ if converts_borrow => true,
                         // The slice's element is the callee's own open parameter in
                         // `fn first<T>(s: &[T])` called as `first(&v)`, so the two
                         // elements *unify* rather than comparing equal — and the
@@ -14189,6 +14210,41 @@ self.is_place(base)
                         _ => TExprKind::OptionOrd { left: Box::new(left), right: Box::new(right), op },
                     };
                     return Some(Ok((Ty::Bool, kind)));
+                }
+            }
+        }
+        // Two `Result`s of one pair of payload types compare by tag and then by
+        // the payload of the live variant, which is rustc's derived `PartialEq`.
+        // The payloads are read out of the value, so this is the copyable shape;
+        // a payload that owns a buffer still reaches its own impl below.
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            let result_parts = |ty: Ty| -> Option<(Ty, Ty)> {
+                let prelude = self.store.prelude?;
+                if let Some((template, args)) = self.res.decompose(ty) {
+                    if template == prelude.result && args.len() == 2 {
+                        return Some((args[0], args[1]));
+                    }
+                }
+                if let Ty::Adt(def) = ty {
+                    if let Some((template, ok, err)) = self.res.result_instance(def) {
+                        if template == prelude.result {
+                            return Some((ok, err));
+                        }
+                    }
+                }
+                None
+            };
+            if let (Some((left_ok, left_err)), Some((right_ok, right_err))) = (result_parts(left_ty), result_parts(right_ty)) {
+                if let (Some(ok), Some(err)) = (self.unify(left_ok, right_ok), self.unify(left_err, right_err)) {
+                    if self.res.is_copy(self.store, ok) && self.res.is_copy(self.store, err) {
+                        let result = self.representative(left_ty);
+                        let left = left.value(result, span);
+                        let right = right.value(result, span);
+                        return Some(Ok((
+                            Ty::Bool,
+                            TExprKind::ResultEq { left: Box::new(left), right: Box::new(right), negated: op == BinOp::Ne },
+                        )));
+                    }
                 }
             }
         }
@@ -20667,11 +20723,10 @@ self.is_place(base)
         // `&&OsStr` where a `&OsStr` is wanted: rustc's deref coercion. The outer
         // borrow is the address of the inner pair, so the answer is that pair read
         // where it lies — nothing is copied and nothing outlives its referent.
-        if let (Some(prelude), Ty::Ref { def: want, mutable: false }) = (self.store.prelude, self.representative(expected)) {
-            if want == prelude.os_str {
-                if let Ty::RefTo { pointee, mutable: false } = self.representative(found.ty) {
-                    let inner = self.store.pointee_of(pointee).map(|inner| self.representative(inner));
-                    if matches!(inner, Some(Ty::Ref { def, mutable: false }) if def == prelude.os_str) {
+        if let Some(want) = self.referent_of(self.representative(expected), false) {
+            if let Ty::RefTo { pointee, mutable: false } = self.representative(found.ty) {
+                if let Some(inner) = self.store.pointee_of(pointee) {
+                    if self.referent_of(inner, false).is_some_and(|got| self.unify(got, want).is_some()) {
                         let place = match &found.kind {
                             TExprKind::Borrow { place, .. } => Some(place.clone()),
                             TExprKind::Local(local) => Some(TPlace { local: *local, projections: vec![TProjection::Deref] }),
@@ -21635,6 +21690,11 @@ self.is_place(base)
                     kind: TExprKind::StrViewOf { value: Box::new(found), field: Some(0) },
                 }),
             },
+            // A second `OsStr`/`Path` def reaches a dependent through an
+            // imported image's `std::ffi` path; the name is the same text view.
+            Ty::Ref { def, mutable: false } if matches!(self.store.def_name(def), Some("OsStr" | "Path")) => {
+                Some(TExpr { ty: Ty::Str, ..found })
+            }
             // `&OsStr` *is* the text view: an address beside a length over the
             // bytes it names, so reading it as a `&str` is the type changing and
             // nothing else — the shape the `&mut str` arm above already answers
@@ -25531,6 +25591,12 @@ self.is_place(base)
             Ty::Unit => (Ty::Unit, TExprKind::Unit),
             Ty::Option { elem } => (Ty::Option { elem }, TExprKind::None { elem }),
             Ty::Vec { elem } => (Ty::Vec { elem }, TExprKind::VecNew { elem, capacity: None }),
+            // rustc has `impl Default for &OsStr` (the empty view), which
+            // `Option<&OsStr>::unwrap_or_default` asks for.
+            Ty::Ref { def, mutable: false } if self.store.prelude.is_some_and(|prelude| def == prelude.os_str) => (
+                Ty::Ref { def, mutable: false },
+                TExprKind::TextView(Box::new(TExpr { ty: Ty::Str, span, kind: TExprKind::Str(String::new()) })),
+            ),
             _ => return None,
         };
         Some(TExpr { ty, span, kind })
@@ -27402,7 +27468,18 @@ self.is_place(base)
                         let text = if matches!(text_receiver, Ty::Adt(def) if def == prelude.os_str || def == prelude.path) {
                             Some(TExpr { ty: Ty::Str, span, kind: TExprKind::TextView(Box::new(view_expr.clone())) })
                         } else {
-                            view_place.map(|base| TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base, bytes: false } })
+                            view_place
+                                .map(|base| TExpr { ty: Ty::Str, span, kind: TExprKind::StringView { base, bytes: false } })
+                                .or_else(|| {
+                                    // A reference produced by an expression (`…expect(..)`)
+                                    // is not a place this walk can name; the field view
+                                    // of the value reads the same String one deref in.
+                                    Some(TExpr {
+                                        ty: Ty::Str,
+                                        span,
+                                        kind: TExprKind::StrViewOf { value: Box::new(view_expr.clone()), field: Some(0) },
+                                    })
+                                })
                         };
                         if let Some(text) = text {
                             // The argument is the *unsized* `str`, the same one
@@ -30619,6 +30696,25 @@ self.is_place(base)
                             },
                         });
                     }
+                    // `o.filter(|v| ..)` on `Option<&T>`: the payload is the
+                    // reference the option holds, and the predicate reads it before
+                    // the same option is handed back.
+                    ("filter", 1) => {
+                        let payload = Ty::optref_payload(elem, mutable, raw);
+                        let seen = self.reference_of(payload, false);
+                        let hint = FnSig { unsafety: false, params: vec![seen], ret: Ty::Bool };
+                        let predicate = self.callable_argument(&args[0], &hint, true)?;
+                        let sig = self.callable_sig_with_args(&predicate, span, 1)?;
+                        if !self.expr_diverges(&predicate) {
+                            self.expect(span, seen, Some(sig.params[0]))?;
+                            self.expect(span, Ty::Bool, Some(sig.ret))?;
+                        }
+                        return Ok(TExpr {
+                            ty: Ty::OptRef { elem, mutable, raw },
+                            span,
+                            kind: TExprKind::OptionFilter { option: Box::new(receiver_expr), predicate: Box::new(predicate) },
+                        });
+                    }
                     // `o.map(f)` on `Option<&T>`: `Some(f(&payload))` where
                     // there is a payload — the same shape `Option::map` answers
                     // below, with the reference as the closure's parameter and
@@ -31654,6 +31750,28 @@ self.is_place(base)
                             receiver_expr = view;
                             receiver_local = None;
                             continue 'lookup;
+                        }
+                    }
+                    // `OsString`'s own `Deref<Target = OsStr>` is not a row this
+                    // build declares, so a trait method `clap_lex::OsStrExt`
+                    // implements for `OsStr` — `raw_val.contains(needle)` — is
+                    // looked up on the text view the same borrow answers. The
+                    // walk continues on `&OsStr`, where the method is a candidate.
+                    if let Some(prelude) = self.store.prelude {
+                        if matches!(self.representative(receiver_ty), Ty::Adt(def) if def == prelude.os_string) {
+                            if let Some(place) = self.receiver_place(&receiver_expr) {
+                                let borrowed = Ty::Ref { def: prelude.os_str, mutable: false };
+                                let text = self.text_pair_of(place, span);
+                                let view = TExpr { ty: borrowed, span, kind: TExprKind::TextView(Box::new(text)) };
+                                if deref_subject.is_none() {
+                                    deref_subject = Some(Ty::Adt(prelude.os_string));
+                                }
+                                receiver_ty = view.ty;
+                                probe_ty = view.ty;
+                                receiver_expr = view;
+                                receiver_local = None;
+                                continue 'lookup;
+                            }
                         }
                     }
                     // One `Deref`/`DerefMut` level: `w.method()` on a wrapper
@@ -36711,6 +36829,10 @@ self.is_place(base)
                 // arm, as in `clap_builder`'s `any_value_parser`).
                 None => match recv_ty {
                     Ty::Dyn { def, row } => Some(Ty::Dyn { def, row: ObjectRow::of(row.args(), false, false, row.markers()) }),
+                    // `name.as_ref()` where the position names no target: the
+                    // common `String -> &str` conversion, which `get(&name.as_ref())`
+                    // relies on before its key type settles.
+                    Ty::String => Some(Ty::Str),
                     _ => None,
                 },
             },
@@ -46963,9 +47085,16 @@ self.is_place(base)
                                 // reference the payload local is the tuple's
                                 // address, and an element that owns something is
                                 // a field of that borrow rather than a copy of it.
-                                let Ty::Tuple(tuple_index) = self.representative(payload) else {
-                                    refusal(self.diags, *tuple_span, "a tuple pattern against a non-tuple `Some` payload");
-                                    return Err(());
+                                let tuple_index = match self.representative(payload) {
+                                    Ty::Tuple(tuple_index) => tuple_index,
+                                    // `Some((a, b))` over `Option<&(A, B)>`: the
+                                    // payload is the tuple's address, and the
+                                    // pattern's elements are read through it.
+                                    Ty::PrimRef { elem: ElemTy::Tuple(tuple_index), .. } => tuple_index,
+                                    _ => {
+                                        refusal(self.diags, *tuple_span, "a tuple pattern against a non-tuple `Some` payload");
+                                        return Err(());
+                                    }
                                 };
                                 let members = self.store.tuple_of(tuple_index).map(|row| row.to_vec()).unwrap_or_default();
                                 if members.len() != elems.len() {
@@ -58971,7 +59100,9 @@ impl Finalize<'_> {
             | TExprKind::OptionExpect { value, .. }
             | TExprKind::OptionUnwrapUnchecked { value }
             | TExprKind::ResultUnwrapUnchecked { value } => self.expr(value, false),
-            TExprKind::OptionEq { left, right, .. } | TExprKind::OptionOrd { left, right, .. } => {
+            TExprKind::OptionEq { left, right, .. }
+            | TExprKind::OptionOrd { left, right, .. }
+            | TExprKind::ResultEq { left, right, .. } => {
                 self.expr(left, false);
                 self.expr(right, false);
             }

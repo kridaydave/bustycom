@@ -4797,6 +4797,14 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 Some(elements) => elements.iter().all(|member| self.is_copy(store, *member)),
                 None => false,
             },
+            // The floor's `Result`: rustc derives `Copy` on it when both payloads
+            // are `Copy`. A `Result` read as a value out of a reference is that
+            // copy, and without this answer a `debug_assert_eq!` on a Result
+            // refused its own operands as a move.
+            Ty::Adt(def) if self.result_instance(def).is_some() => match self.result_instance(def) {
+                Some((_, ok, err)) => self.is_copy(store, ok) && self.is_copy(store, err),
+                None => false,
+            },
             Ty::Adt(_) | Ty::App(_) => match (self.builtin_trait_def("Copy"), self.head(ty)) {
                 (Some(copy_marker), Ty::Adt(def)) => self.copies.contains(&def) && self.implements(store, ty, copy_marker),
                 _ => false,
@@ -13712,6 +13720,12 @@ fn extern_trait_def(
     {
         return Some((trait_module, def));
     }
+    // An image whose trait path is the bare glue name (`Deref` for a private
+    // `{cow}::CowBytes`) reaches here when the dependent has not spliced
+    // `core::ops` yet; the language's own trait row exists all the same.
+    if matches!(trait_name, "Drop" | "Deref" | "DerefMut") {
+        return Some((trait_module, ensure_builtin_trait(store, res, trait_name)));
+    }
     if let Some(def) = operator_trait(store, res, trait_name) {
         return Some((trait_module, def));
     }
@@ -14012,7 +14026,10 @@ fn resolve_meta_ty(
             Some(Ty::ArrayParam { elem: resolve_elem_ty(store, res, elem, adts, opaques)?, param: *param })
         }
         MetaTy::Vec { elem } => Some(Ty::Vec { elem: resolve_elem_ty(store, res, elem, adts, opaques)? }),
-        MetaTy::Option { elem } => Some(Ty::Option { elem: resolve_elem_ty(store, res, elem, adts, opaques)? }),
+        MetaTy::Option { elem } => {
+            let inner = resolve_meta_ty(store, res, elem, adts, opaques)?;
+            option_payload(store, inner)
+        }
         // The floor's `Result<A, B>`, by its two arguments. It is *instantiated*
         // rather than applied: a signature's type has to be the type the
         // dependency laid out — `Result<Num, String>` has the discriminant and the

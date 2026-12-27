@@ -1780,11 +1780,12 @@ match name.as_str() {
     /// `v.iter().skip(1)` already does over a sequence. anyhow's
     /// `Error::chain().skip(1)` is the shape (`src/fmt.rs:12`).
     ///
-    /// `None` when the type has no such impl, or when the name is a method the
-    /// type declares itself — an inherent `map` is the program's, not an
-    /// adapter's, and this arm runs before the ordinary lookup. The item has to
-    /// be something a slot can carry; one that is not is refused by name rather
-    /// than read as a missing method, because rustc resolves that call.
+    /// `None` when the type has no such impl, when the name is a method the type
+    /// declares itself — an inherent `map` is the program's, not an adapter's,
+    /// and this arm runs before the ordinary lookup — or when the item is not a
+    /// shape the chain's slot can carry. The last case leaves the call to the
+    /// ordinary trait-method lookup, where the trait's provided method (such as
+    /// `Iterator::any` over `Result<char, &OsStr>`) can still answer it.
     fn declared_iterator_elem(&mut self, ty: Ty, name: &str, span: Span) -> Result<Option<ElemTy>, ()> {
         // `rev` is not this path's. `rev_call`, below the adapter surface, builds
         // the `Rev<I>` value whose walk is the iterator's own `next_back` — the
@@ -1804,18 +1805,7 @@ match name.as_str() {
         let Some(item) = self.assoc_binding_in(ty, iterator, "Item", span) else { return Err(()) };
         match ElemTy::of(self.store, item) {
             Some(elem) => Ok(Some(elem)),
-            None => {
-                refusal(
-                    self.diags,
-                    span,
-                    &format!(
-                        "a chain over `{}`, whose item is `{}` (this build's chain holds an element a slot can carry)",
-                        self.shown(ty),
-                        self.shown(item)
-                    ),
-                );
-                Err(())
-            }
+            None => Ok(None),
         }
     }
 
@@ -2656,9 +2646,6 @@ match name.as_str() {
             }
             return Ok(None);
         };
-        if busty_syntax::names_a_hole(one) {
-            return Ok(None);
-        }
         match self.ty_of(one, span) {
             Some(ty) => Ok(Some(ty)),
             None => Err(()),
@@ -3669,11 +3656,24 @@ match name.as_str() {
     }
 
     fn collect_from_iter(&mut self, target: Ty, item: ElemTy, span: Span) -> Option<(Ty, busty_resolve::Method, Vec<Ty>)> {
+        let item_ty = item.ty(self.store);
+        // `collect::<FlatSet<_>>()`: the hole is the collection's element, and
+        // the chain's item is what it becomes. Instantiate the target at that
+        // item so its `FromIterator` impl is the one the collection checks.
+        let mut target = target;
+        if !self.res.is_closed(target) {
+            if let Some((template, args)) = self.res.decompose(target) {
+                if args.len() == 1 && matches!(args[0], Ty::GenVar(_)) {
+                    if let Some(def) = self.res.instantiate(&mut *self.store, template, &[item_ty]) {
+                        target = Ty::Adt(def);
+                    }
+                }
+            }
+        }
         if matches!(target, Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)) || !self.res.is_closed(target) {
             return None;
         }
         let trait_def = self.res.prelude_trait_def(&mut *self.store, "FromIterator")?;
-        let item_ty = item.ty(self.store);
         if !self.res.implements_args(self.store, target, trait_def, &[item_ty], &[], &[]) {
             return None;
         }
