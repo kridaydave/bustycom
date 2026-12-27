@@ -19952,7 +19952,11 @@ fn where_bounds(
         let mut applied = std::mem::take(&mut params[index].applied);
         let mut higher_ranked = std::mem::take(&mut params[index].higher_ranked);
         for bound in bounds {
-            apply_bound(
+            // One bound that cannot be read here — a type instantiation the field
+            // pass has not settled yet — must not drop the rest of the clause:
+            // `?Sized` written after it is what lets a `str` argument through.
+            let before = (bound_ids.clone(), markers.clone(), call.clone(), assoc.clone(), applied.clone(), higher_ranked.clone());
+            if apply_bound(
                 store,
                 res,
                 module,
@@ -19969,7 +19973,16 @@ fn where_bounds(
                 &mut applied,
                 &mut higher_ranked,
                 diags,
-            )?;
+            )
+            .is_none()
+            {
+                bound_ids = before.0;
+                markers = before.1;
+                call = before.2;
+                assoc = before.3;
+                applied = before.4;
+                higher_ranked = before.5;
+            }
         }
         params[index].bounds = bound_ids;
         params[index].markers = markers;
