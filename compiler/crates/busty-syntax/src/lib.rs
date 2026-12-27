@@ -2059,6 +2059,8 @@ pub enum ExprKind {
     /// `*p = …` needs a dereference this layer does not write, and is refused at
     /// the parser.
     Assign(Box<AssignExpr>),
+    /// `_ = value`: evaluate and discard, as `let _ = value` does.
+    Discard(Box<ExprTree>),
     /// A macro invocation as written, with its tokens parsed as far as they can
     /// be: a leading string literal is the format, the rest are arguments.
     ///
@@ -9197,6 +9199,9 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 place: Box::new(expr_tree(&unary.expr, lines, file)),
                 value: Box::new(expr_tree(value, lines, file)),
             },
+            (syn::Expr::Infer(_), value) => {
+                ExprKind::Discard(Box::new(expr_tree(value, lines, file)))
+            }
             _ => match place_tree(&assign.left, lines, file) {
                 Some(place) => ExprKind::Assign(Box::new(AssignExpr {
                     place,
@@ -11862,6 +11867,7 @@ impl BuiltinExpansion {
             | ExprKind::Continue { .. }
             | ExprKind::Unsupported(_)
             | ExprKind::NotAValue => keep(expr.kind.clone()),
+            ExprKind::Discard(value) => keep(ExprKind::Discard(Box::new(self.expr(value, diags, failed, depth)))),
             // An expansion's arguments were expanded before it was built, so the
             // pieces a `Fmt` holds are already final.
             ExprKind::Fmt(_) => keep(expr.kind.clone()),
@@ -14543,6 +14549,7 @@ fn kind_name(kind: &ExprKind) -> String {
         ExprKind::Macro(payload) => format!("the invocation of `{}!`", payload.path.join("::")),
         ExprKind::Unsupported(what) => what.clone(),
         ExprKind::NotAValue => "an assignment to a non-place".to_owned(),
+        ExprKind::Discard(_) => "a discard assignment".to_owned(),
         _ => "this expression".to_owned(),
     }
 }

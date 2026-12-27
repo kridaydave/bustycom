@@ -813,6 +813,7 @@ impl<'a> Parser<'a> {
                 ExprKind::IndexAssign { base: base.clone(), index: index.clone(), value: Box::new(value) }
             }
             ExprKind::Unary(UnOp::Deref, inner) => ExprKind::DerefAssign { place: inner.clone(), value: Box::new(value) },
+            ExprKind::Path(payload) if payload.segments.as_slice() == ["_"] => ExprKind::Discard(Box::new(value)),
             _ => match place_of(&lhs) {
                 Some(place) => ExprKind::Assign(Box::new(AssignExpr { place, compound: None, value: Box::new(value) })),
                 // As the syn path names them: a field of an indexed value, and a

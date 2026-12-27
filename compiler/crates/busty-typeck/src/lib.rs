@@ -47094,7 +47094,9 @@ self.is_place(base)
                             }
                         }
                     }
-                } else if path.len() > 1 {
+                } else if path.len() > 1
+                    && self.variant_path_of(path).is_none_or(|(owner, _)| owner != def)
+                {
                     let qualifier = &path[..path.len() - 1];
                     let named = self.try_type_path(qualifier, *path_span).map(|named| self.alias_head(named));
                     // `fmt::Result` is this build's nominal enum, but rustc's is
@@ -52292,6 +52294,33 @@ self.function_item_of(segments)
                     None => self.fresh_var(true),
                 };
                 (ty, TExprKind::Float(*value))
+            }
+            ExprKind::Discard(value) => {
+                // `_ = place` reads the place without moving or dropping it; only a
+                // value expression is evaluated and released.
+                if self.is_place(value) {
+                    let _ = self.check_place(value)?;
+                    (Ty::Unit, TExprKind::Block(TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false }))
+                } else {
+                    let checked = self.check_expr(value, None)?;
+                    let ty = checked.ty;
+                    let local = self.locals.len() as LocalId;
+                    self.locals.push(LocalDecl {
+                        name: String::new(),
+                        ty,
+                        mutable: false,
+                        param: false,
+                        span: value.span,
+                        scope: *self.scopes.last().unwrap_or(&0),
+                        moved: false,
+                        moved_paths: Vec::new(),
+                        init: true,
+                        assigned: true,
+                        untyped: false,
+                    });
+                    let stmts = vec![TStmt::Let { local, init: Some(checked) }];
+                    (Ty::Unit, TExprKind::Block(TBlock { stmts, tail: None, ty: Ty::Unit, diverges: false }))
+                }
             }
             ExprKind::Bool(value) => (Ty::Bool, TExprKind::Bool(*value)),
             ExprKind::Char(value) => (Ty::Char, TExprKind::Char(*value)),
@@ -59445,6 +59474,7 @@ out.push(segments.join("::"))
                     }
                 }
             }
+            ExprKind::Discard(value) => value.collect(out),
             ExprKind::Unary(_, inner) | ExprKind::Ref { inner, .. } | ExprKind::AddrOfRaw { inner, .. } => inner.collect(out),
             ExprKind::Binary(_, left, right) => {
                 left.collect(out);
