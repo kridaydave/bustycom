@@ -149,3 +149,48 @@ fn main() {
     assert_eq!(code, Some(0), "the program compiles and runs:\n{stderr}");
     assert_eq!(stdout, "7 0\n", "the carried impl method ran at the dependent's type");
 }
+
+/// `impl<T: ?Sized + ToTokens> ToTokens for Box<T>`: a generic impl keyed on a
+/// boxed parameter, whose method body re-dispatches through the bound.
+const BOX_DEP: &str = "\
+pub trait Tok {
+    fn go(&self) -> u64;
+}
+
+impl<X: Tok + ?Sized> Tok for Box<X> {
+    fn go(&self) -> u64 {
+        (**self).go()
+    }
+}
+";
+
+#[test]
+fn a_generic_box_impl_crosses_and_runs() {
+    let dir = scratch("box");
+    let out = dependency(&dir, BOX_DEP);
+    let meta = std::fs::read(out.join("libdep.rmeta")).expect("the image");
+    let meta = String::from_utf8_lossy(&meta);
+    assert!(
+        meta.lines().any(|line| line.starts_with("generic-impl\tTok\tBox<param:0>\t")),
+        "the boxed impl header crosses:\n{meta}"
+    );
+    let app = "\
+use dep::Tok;
+
+struct Key(u64);
+
+impl Tok for Key {
+    fn go(&self) -> u64 {
+        self.0
+    }
+}
+
+fn main() {
+    let b: Box<Key> = Box::new(Key(7));
+    println!(\"{}\", b.go());
+}
+";
+    let (code, stdout, stderr) = program(&dir, &out, app);
+    assert_eq!(code, Some(0), "the program compiles and runs:\n{stderr}");
+    assert_eq!(stdout, "7\n", "the carried boxed impl dispatched through its bound");
+}

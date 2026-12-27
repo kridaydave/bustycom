@@ -5298,7 +5298,7 @@ fn metadata_image(
             // and its methods, each method's body carried in the side file like a
             // generic function's.
             if res.params(header.def).len() == 1
-                && busty_resolve::generic_container_name(header.self_ty).is_some()
+                && busty_resolve::generic_container_name(store, header.self_ty).is_some()
                 && !shipped_def(store, preludes, header.def)
             {
                 if let Some(trait_def) = header.trait_def {
@@ -6568,6 +6568,12 @@ fn ty_to_meta(
         // dependent's instantiation is held to the arguments it writes, and a
         // bound this image cannot judge would be a promise nothing keeps.
         Ty::Param(at) => Some(MetaTy::Param(at)),
+        // `Box<T>`: the container spelling is its own path with the argument list,
+        // so an impl keyed on `Box<T>` and a signature naming one cross.
+        Ty::Box(row) => {
+            let inner = *store.pointees.get(row as usize)?;
+            Some(MetaTy::App { path: "Box".to_owned(), args: vec![ty_to_meta(inner, adt_name, store)?] })
+        }
         // `&T` for a declaration's parameter: a carried generic body's borrow of
         // its parameter (`&self` on `impl<T> Trait for Option<T>`) is a local of
         // this shape, so the reference has to cross like any other type. The path
