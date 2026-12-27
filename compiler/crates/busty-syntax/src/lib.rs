@@ -11601,6 +11601,7 @@ impl BuiltinExpansion {
                         // `stringify!(self)` for the keyword set, which is the shape
                         // that made this a parse error before the expansion ran.
                         || (path.len() == 1 && path[0] == "stringify")
+                        || (path.len() == 1 && path[0] == "matches")
                         || (path.len() == 1 && path[0] == "asm")
                         || (path.len() == 3
                             && (path[0] == "core" || path[0] == "std")
@@ -14304,14 +14305,20 @@ fn builtin_prelude_macro(
         // `matches!(value, pattern)`: a `match` with two arms, which is what the
         // standard definition expands to.
         "matches" => {
-            let parse = |input: syn::parse::ParseStream| -> syn::Result<(syn::Expr, syn::Pat)> {
+            let parse = |input: syn::parse::ParseStream| -> syn::Result<(syn::Expr, syn::Pat, Option<syn::Expr>)> {
                 let scrutinee = input.parse::<syn::Expr>()?;
                 input.parse::<syn::Token![,]>()?;
                 let pattern = syn::Pat::parse_multi(input)?;
-                Ok((scrutinee, pattern))
+                let guard = if input.peek(syn::Token![if]) {
+                    input.parse::<syn::Token![if]>()?;
+                    Some(input.parse::<syn::Expr>()?)
+                } else {
+                    None
+                };
+                Ok((scrutinee, pattern, guard))
             };
             let parsed = parse.parse2(tokens.clone());
-            let (scrutinee, pattern) = match parsed {
+            let (scrutinee, pattern, guard) = match parsed {
                 Ok(pair) => pair,
                 Err(err) => {
                     refuse(
@@ -14324,11 +14331,19 @@ fn builtin_prelude_macro(
             // Written out as source and parsed once: a pattern is not an expression
             // tree, and the two arms are exactly an `if`'s worth of `match` this
             // build already lowers to a switch.
-            let text = format!(
-                "match {} {{ {} => true, _ => false }}",
-                quote::quote!(#scrutinee),
-                quote::quote!(#pattern)
-            );
+            let text = match guard {
+                Some(guard) => format!(
+                    "match {} {{ {} if {} => true, _ => false }}",
+                    quote::quote!(#scrutinee),
+                    quote::quote!(#pattern),
+                    quote::quote!(#guard)
+                ),
+                None => format!(
+                    "match {} {{ {} => true, _ => false }}",
+                    quote::quote!(#scrutinee),
+                    quote::quote!(#pattern)
+                ),
+            };
             match syn::parse_str::<syn::Expr>(&text) {
                 Ok(expr) => Some(tree(&expr).kind),
                 Err(err) => {

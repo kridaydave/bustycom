@@ -1062,6 +1062,8 @@ pub enum TExprKind {
     OptionOkOrElse { option: Box<TExpr>, closure: Box<TExpr> },
     /// `r.and_then(f)`: `f(value)` where `Ok`, else the `Err` carried through.
     ResultAndThen { value: Box<TExpr>, f: Box<TExpr> },
+    /// `r.inspect_err(f)`: call `f` on the error by reference, return `r`.
+    ResultInspectErr { value: Box<TExpr>, f: Box<TExpr> },
     /// `r.unwrap_or_else(f)`: the `Ok` payload, or `f(error)`.
     ResultUnwrapOrElse { value: Box<TExpr>, f: Box<TExpr> },
     /// `r.unwrap_or(default)`: the `Ok` payload, or `default` when the `Result`
@@ -3696,7 +3698,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(default);
             shift_expr(f);
         }
-        TExprKind::ResultMap { value, f } | TExprKind::ResultMapErr { value, f } => {
+        TExprKind::ResultMap { value, f } | TExprKind::ResultMapErr { value, f } | TExprKind::ResultInspectErr { value, f } => {
             shift_expr(value);
             shift_expr(f);
         }
@@ -15138,7 +15140,26 @@ self.is_place(base)
         right: ComparisonOperand,
         span: Span,
     ) -> Option<Result<(Ty, TExprKind), ()>> {
-        let Some(kind) = sequence_kind(elem.ty(self.store)) else {
+        let nested = match self.representative(elem.ty(self.store)) {
+            Ty::Vec { elem: inner } => {
+                let inner_ty = self.representative(inner.ty(self.store));
+                let text = matches!(inner_ty, Ty::String)
+                    || self.store.prelude.is_some_and(|prelude| inner_ty == Ty::Adt(prelude.os_string));
+                let stride =
+                    busty_store::size_of(inner_ty, &self.res.layouts, &self.store.tuples, &self.store.pointees);
+                (text && stride == 24).then_some(4u8)
+            }
+            _ => None,
+        };
+        let kind = if nested.is_some() {
+            if !matches!(op, BinOp::Eq | BinOp::Ne) {
+                refusal(self.diags, span, "an ordering comparison between nested vectors");
+                return Some(Err(()));
+            }
+            4
+        } else if let Some(kind) = sequence_kind(elem.ty(self.store)) {
+            kind
+        } else {
             let what = match self.representative(container) {
                 Ty::Slice { .. } => "slices",
                 _ => "vectors",
@@ -28266,7 +28287,7 @@ self.is_place(base)
             // `Result::map` / `map_err`: the payload-transforming halves of the
             // `Result` surface, the same shape `Option::map` takes below. The
             // function is checked against the signature rustc's bound gives it.
-            _ if (name == "map" || name == "map_err" || name == "and_then" || name == "unwrap_or_else")
+            _ if (name == "map" || name == "map_err" || name == "and_then" || name == "unwrap_or_else" || name == "inspect_err")
                 && args.len() == 1
                 && self.store.prelude.is_some_and(|prelude| {
                     self.res.decompose(base_ty).is_some_and(|(template, params)| template == prelude.result && params.len() == 2)
@@ -28276,6 +28297,18 @@ self.is_place(base)
                 let Some((template, params)) = self.res.decompose(base_ty) else { return Err(()) };
                 if template == prelude.result && params.len() == 2 {
                     let (ok_ty, err_ty) = (params[0], params[1]);
+                    if name == "inspect_err" {
+                        let borrowed = self.reference_to_value(err_ty, false).unwrap_or(err_ty);
+                        let (f, sig) = self.one_argument_closure(&args[0], borrowed, Ty::Unit, span, true)?;
+                        if !self.expr_diverges(&f) {
+                            self.expect(span, Ty::Unit, Some(sig.ret))?;
+                        }
+                        return Ok(TExpr {
+                            ty: base_ty,
+                            span,
+                            kind: TExprKind::ResultInspectErr { value: Box::new(receiver_expr), f: Box::new(f) },
+                        });
+                    }
                     let seen = match name {
                         "map" | "and_then" => ok_ty,
                         _ => err_ty,
@@ -58257,7 +58290,7 @@ impl Finalize<'_> {
                 self.expr(option, false);
                 self.expr(f, false);
             }
-            TExprKind::ResultMap { value, f } | TExprKind::ResultMapErr { value, f } => {
+            TExprKind::ResultMap { value, f } | TExprKind::ResultMapErr { value, f } | TExprKind::ResultInspectErr { value, f } => {
                 self.expr(value, false);
                 self.expr(f, false);
             }
