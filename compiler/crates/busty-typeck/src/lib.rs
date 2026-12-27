@@ -10827,6 +10827,26 @@ impl<'a> Checker<'a> {
                 return self.assoc_binding_in(self_ty, trait_def, name, span);
             }
         }
+        // A parameter's own bound names the trait that declares the associated
+        // type: with the parameter still open (`I::Buffer` while a generic body
+        // is checked with its parameters in place of the arguments), the answer
+        // is the projection the instantiation later normalises, not a lookup on
+        // a type nothing settled yet.
+        if !self.res.is_closed(self_ty) {
+            if let Ty::Param(index) = self.representative(self_ty) {
+                let bounds: Vec<DefId> = self
+                    .res
+                    .params(self.param_owner)
+                    .get(index as usize)
+                    .map(|param| param.bounds.clone())
+                    .unwrap_or_default();
+                for bound in bounds {
+                    if let Some(trait_def) = self.res.assoc_declaring(bound, name) {
+                        return Some(self.res.projection(&mut self.store, self_ty, trait_def, name));
+                    }
+                }
+            }
+        }
         // No enclosing trait declares it, so any trait's binding answers.
         self.assoc_type_on(self_ty, name, span)
     }
