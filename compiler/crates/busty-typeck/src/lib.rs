@@ -21021,13 +21021,13 @@ self.is_place(base)
     fn text_kind_of(&self, ty: Ty) -> Option<(TextKind, bool)> {
         let prelude = self.store.prelude?;
         let kind = |def| {
-            if def == prelude.os_str {
+            if def == prelude.os_str || self.store.def_name(def) == Some("OsStr") {
                 Some(TextKind::OsStr)
-            } else if def == prelude.os_string {
+            } else if def == prelude.os_string || self.store.def_name(def) == Some("OsString") {
                 Some(TextKind::OsString)
-            } else if def == prelude.path {
+            } else if def == prelude.path || self.store.def_name(def) == Some("Path") {
                 Some(TextKind::Path)
-            } else if def == prelude.path_buf {
+            } else if def == prelude.path_buf || self.store.def_name(def) == Some("PathBuf") {
                 Some(TextKind::PathBuf)
             } else {
                 None
@@ -21128,8 +21128,10 @@ self.is_place(base)
 
     fn is_text_ty(&self, ty: Ty) -> bool {
         match self.representative(ty) {
-            Ty::Adt(def) => self.is_text_def(def),
-            Ty::Ref { def, .. } => self.is_text_def(def),
+            Ty::Adt(def) | Ty::Ref { def, .. } => {
+                self.is_text_def(def)
+                    || matches!(self.store.def_name(def), Some("OsStr" | "OsString" | "Path" | "PathBuf"))
+            }
             _ => false,
         }
     }
