@@ -39505,7 +39505,16 @@ self.is_place(base)
         let pair = self.open_loop_binding(&None, Ty::Tuple(row), span, false);
         let first_var = self.open_loop_binding(binding, first_ty, span, false);
         let second_var = self.open_loop_binding(second, second_ty, span, false);
-        self.item_views.push(second_var);
+        // Only a copy this build made where rustc hands a reference (`enumerate`'s
+        // element `T` standing for rustc's `&T`) is an item view. A pair whose
+        // second field is written as a reference already — `zip`'s `(char, &Span)` —
+        // holds that reference, and `*span` is an ordinary dereference.
+        if !matches!(
+            self.representative(second_ty),
+            Ty::Ref { .. } | Ty::PrimRef { .. } | Ty::AppRef { .. } | Ty::RefTo { .. }
+        ) {
+            self.item_views.push(second_var);
+        }
         let field = |at: u32, ty: Ty| TExpr {
             ty,
             span,
