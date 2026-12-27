@@ -25672,7 +25672,9 @@ self.is_place(base)
     /// path does, so they set the flag the value-position refusal keeps clear.
     fn check_receiver_borrowed(&mut self, receiver: &ExprTree, expected: Option<Ty>) -> Result<TExpr, ()> {
         let outer = std::mem::replace(&mut self.deref_reader, true);
+        self.receiver_borrow += 1;
         let checked = self.check_borrowed(receiver, expected);
+        self.receiver_borrow -= 1;
         self.deref_reader = outer;
         checked
     }
@@ -54504,7 +54506,7 @@ self.function_item_of(segments)
                         );
                         return Err(());
                     }
-                    if owns && !self.in_format_arg && self.place_behind_ref(&place).is_some() {
+                    if owns && !self.in_format_arg && self.receiver_borrow == 0 && self.place_behind_ref(&place).is_some() {
                         if !self.match_scrutinee {
                             self.diags.error(
                                 Code::MOVE_OUT_OF_REF,
