@@ -306,6 +306,7 @@ fn class_of(kind: &ExprKind) -> (&'static str, u64) {
         ExprKind::Panic { .. } => ("panic", 0),
         ExprKind::Unsupported(_) => ("unsupported", 0),
         ExprKind::NotAValue => ("not_a_value", 0),
+        ExprKind::Discard(_) => ("discard", 1),
     }
 }
 

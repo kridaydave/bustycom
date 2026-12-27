@@ -89,6 +89,12 @@
       "reason": "capability landing naming its draw: the clap_builder ladder on this branch (Cow<str> metadata spelling, macro match-arm hygiene, Result/Pareto fixes, Option & OsString admission, private Split publication, and the Result/Option equality work) measured +12,944 B against its base (+12,624 .text, +320 .rodata), 8,848 B over the 4,096 B landing allowance. The memory lane's 10x bar held on every priced rung. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "clap/result-copy-deref",
       "repay": "the next landing on the clap_builder ladder absorbs the draw"
+    },
+    {
+      "bytes": 40960,
+      "reason": "capability landing: syn stage 2 and the carried generic trait-method bodies. Measured +43,440 B against origin/master (43,248 text + 192 rodata) on this branch's memory lane; the draw is the generic trait-object arguments, the append_all body carry (for-loop over a type-parameter Iterator, private generic nested fns, assoc locals), projection/callable-bound normalisation, Vec-to-slice trait dispatch, and generic drop releases. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "bust-1039-dyn-generic-args-instantiate",
+      "repay": "none claimed; the next landing on this ladder absorbs the draw"
     }
   ]
 }

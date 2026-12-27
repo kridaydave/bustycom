@@ -2059,6 +2059,8 @@ pub enum ExprKind {
     /// `*p = …` needs a dereference this layer does not write, and is refused at
     /// the parser.
     Assign(Box<AssignExpr>),
+    /// `_ = value`: evaluate and discard, as `let _ = value` does.
+    Discard(Box<ExprTree>),
     /// A macro invocation as written, with its tokens parsed as far as they can
     /// be: a leading string literal is the format, the rest are arguments.
     ///
@@ -9197,6 +9199,9 @@ fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Exp
                 place: Box::new(expr_tree(&unary.expr, lines, file)),
                 value: Box::new(expr_tree(value, lines, file)),
             },
+            (syn::Expr::Infer(_), value) => {
+                ExprKind::Discard(Box::new(expr_tree(value, lines, file)))
+            }
             _ => match place_tree(&assign.left, lines, file) {
                 Some(place) => ExprKind::Assign(Box::new(AssignExpr {
                     place,
@@ -11684,10 +11689,14 @@ impl BuiltinExpansion {
             )),
             ExprKind::Call(payload) => {
                 let CallExpr { callee, callee_span, type_args, args } = &**payload;
+                let mut written = type_args.clone();
+                for ty in written.iter_mut() {
+                    self.expand_one_type(ty, *callee_span, diags, depth);
+                }
                 keep(ExprKind::Call(Box::new(CallExpr {
                 callee: callee.clone(),
                 callee_span: *callee_span,
-                type_args: type_args.clone(),
+                type_args: written,
                 args: args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect(),
             })))
             }
@@ -11773,10 +11782,14 @@ impl BuiltinExpansion {
             }
             ExprKind::MethodCall(payload) => {
                 let MethodCallExpr { receiver, name, name_span, type_args, args } = &**payload;
+                let mut written = type_args.clone();
+                for ty in written.iter_mut() {
+                    self.expand_one_type(ty, *name_span, diags, depth);
+                }
                 keep(ExprKind::MethodCall(Box::new(MethodCallExpr {
                 receiver: Box::new(self.expr(receiver, diags, failed, depth)),
                 name: name.clone(),
-                type_args: type_args.clone(),
+                type_args: written,
                 name_span: *name_span,
                 args: args.iter().map(|arg| self.expr(arg, diags, failed, depth)).collect(),
             })))
@@ -11831,9 +11844,11 @@ impl BuiltinExpansion {
             ExprKind::Unsafe(inner) => keep(ExprKind::Unsafe(Box::new(self.expr(inner, diags, failed, depth)))),
             ExprKind::Cast(payload) => {
                 let CastExpr { value, ty } = &**payload;
+                let mut written = ty.clone();
+                self.expand_one_type(&mut written, expr.span, diags, depth);
                 keep(ExprKind::Cast(Box::new(CastExpr {
                 value: Box::new(self.expr(value, diags, failed, depth)),
-                ty: ty.clone(),
+                ty: written,
             })))
             }
             ExprKind::Range { start, end, inclusive } => keep(ExprKind::Range {
@@ -11862,6 +11877,7 @@ impl BuiltinExpansion {
             | ExprKind::Continue { .. }
             | ExprKind::Unsupported(_)
             | ExprKind::NotAValue => keep(expr.kind.clone()),
+            ExprKind::Discard(value) => keep(ExprKind::Discard(Box::new(self.expr(value, diags, failed, depth)))),
             // An expansion's arguments were expanded before it was built, so the
             // pieces a `Fmt` holds are already final.
             ExprKind::Fmt(_) => keep(expr.kind.clone()),
@@ -12220,29 +12236,41 @@ impl BuiltinExpansion {
         let mut stmts = Vec::with_capacity(body.stmts.len());
         for stmt in &body.stmts {
             match &stmt.form {
-                StmtForm::Let(payload) => stmts.push(StmtTree {
-                    span: stmt.span,
-                    form: StmtForm::Let(Box::new(LetStmt {
+                StmtForm::Let(payload) => {
+                    let mut ty = payload.ty.clone();
+                    if let Some(written) = ty.as_mut() {
+                        self.expand_one_type(written, stmt.span, diags, depth);
+                    }
+                    stmts.push(StmtTree {
+                        span: stmt.span,
+                        form: StmtForm::Let(Box::new(LetStmt {
     is_const: payload.is_const,
-                        name: payload.name.clone(),
-                        name_span: payload.name_span,
-                        mutable: payload.mutable,
-                        ty: payload.ty.clone(),
-                        init: payload.init.as_ref().map(|init| self.expr(init, diags, failed, depth)),
-                    })),
-                }),
-                StmtForm::LetPat(payload) => stmts.push(StmtTree {
-                    span: stmt.span,
-                    form: StmtForm::LetPat(Box::new(LetPatStmt {
-                        pattern: self.pattern(&payload.pattern, diags, failed, depth),
-                        ty: payload.ty.clone(),
-                        init: self.expr(&payload.init, diags, failed, depth),
-                        otherwise: payload
-                            .otherwise
-                            .as_ref()
-                            .map(|block| self.expr(block, diags, failed, depth)),
-                    })),
-                }),
+                            name: payload.name.clone(),
+                            name_span: payload.name_span,
+                            mutable: payload.mutable,
+                            ty,
+                            init: payload.init.as_ref().map(|init| self.expr(init, diags, failed, depth)),
+                        })),
+                    })
+                }
+                StmtForm::LetPat(payload) => {
+                    let mut ty = payload.ty.clone();
+                    if let Some(written) = ty.as_mut() {
+                        self.expand_one_type(written, stmt.span, diags, depth);
+                    }
+                    stmts.push(StmtTree {
+                        span: stmt.span,
+                        form: StmtForm::LetPat(Box::new(LetPatStmt {
+                            pattern: self.pattern(&payload.pattern, diags, failed, depth),
+                            ty,
+                            init: self.expr(&payload.init, diags, failed, depth),
+                            otherwise: payload
+                                .otherwise
+                                .as_ref()
+                                .map(|block| self.expr(block, diags, failed, depth)),
+                        })),
+                    })
+                }
                 // A macro call that *is* a statement: its expansion may be one
                 // statement or several, so it is spliced rather than kept whole.
                 StmtForm::Expr(call @ ExprTree { kind: ExprKind::Macro(_), .. }) => {
@@ -14552,6 +14580,7 @@ fn kind_name(kind: &ExprKind) -> String {
         ExprKind::Macro(payload) => format!("the invocation of `{}!`", payload.path.join("::")),
         ExprKind::Unsupported(what) => what.clone(),
         ExprKind::NotAValue => "an assignment to a non-place".to_owned(),
+        ExprKind::Discard(_) => "a discard assignment".to_owned(),
         _ => "this expression".to_owned(),
     }
 }

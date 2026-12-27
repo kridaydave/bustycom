@@ -813,6 +813,7 @@ impl<'a> Parser<'a> {
                 ExprKind::IndexAssign { base: base.clone(), index: index.clone(), value: Box::new(value) }
             }
             ExprKind::Unary(UnOp::Deref, inner) => ExprKind::DerefAssign { place: inner.clone(), value: Box::new(value) },
+            ExprKind::Path(payload) if payload.segments.as_slice() == ["_"] => ExprKind::Discard(Box::new(value)),
             _ => match place_of(&lhs) {
                 Some(place) => ExprKind::Assign(Box::new(AssignExpr { place, compound: None, value: Box::new(value) })),
                 // As the syn path names them: a field of an indexed value, and a
@@ -2808,10 +2809,38 @@ impl<'a> Parser<'a> {
         if self.at_kw("dyn") {
             self.bump();
             let (segments, _l, _s) = self.pattern_path()?;
+            // `dyn IterTrait<'a, T, Item = &'a mut T>`: the trait's own argument
+            // list, lifetimes erased, type arguments read as types and an
+            // associated-type binding read as a name beside `=` — the same three
+            // the `syn` front end reads out of `PathArguments::AngleBracketed`.
+            let mut args = Vec::new();
+            let mut bindings = Vec::new();
+            if self.at_punct("<") {
+                self.bump();
+                while !self.at_close_angle() && !self.at_eof() {
+                    if self.cur().kind == Kind::Lifetime {
+                        self.bump();
+                    } else if self.cur().kind == Kind::Ident
+                        && self.tok(1).kind == Kind::Punct
+                        && self.text(self.tok(1)) == "="
+                    {
+                        let name = self.expect_ident()?.to_owned();
+                        self.bump();
+                        bindings.push((name, self.ty()?));
+                    } else if self.at_open(Delim::Brace) || self.starts_const_arg() {
+                        args.push(self.const_arg()?);
+                    } else {
+                        args.push(self.ty()?);
+                    }
+                    if !self.eat_punct(",") {
+                        break;
+                    }
+                }
+                self.expect_close_angle()?;
+            }
             // `dyn Trait + Send + 'a`: the bounds beside the object trait, read
-            // exactly as the `syn` front end reads them. `?Trait` and an argument
-            // list are the two shapes neither front end carries, and a `?` beside
-            // a bound is left for the `syn` fallback to refuse in one wording.
+            // exactly as the `syn` front end reads them. `?Trait` beside a bound
+            // is left for the `syn` fallback to refuse in one wording.
             let mut bounds = Vec::new();
             while self.at_punct("+") {
                 self.bump();
@@ -2830,7 +2859,7 @@ impl<'a> Parser<'a> {
                 let (path, _l, _s) = self.pattern_path()?;
                 bounds.push(DynBound::Trait(path));
             }
-            return Ok(TySrc::Dyn { path: segments, args: Vec::new(), bounds, bindings: Vec::new() });
+            return Ok(TySrc::Dyn { path: segments, args, bounds, bindings });
         }
         if self.at_kw("impl") {
             // One bare bound, as `dyn` reads one: a richer `impl Trait + …`

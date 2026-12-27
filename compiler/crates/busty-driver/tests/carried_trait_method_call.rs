@@ -89,12 +89,16 @@ impl Outer {
 ";
 
 fn dependency(dir: &PathBuf, backend: Option<&str>) -> PathBuf {
+    dependency_from(dir, DEP, backend)
+}
+
+fn dependency_from(dir: &PathBuf, source: &str, backend: Option<&str>) -> PathBuf {
     let out = match backend {
         None => dir.join("out"),
         Some(name) => dir.join(format!("out-{name}")),
     };
     std::fs::create_dir_all(&out).expect("an output directory");
-    std::fs::write(dir.join("dep.rs"), DEP).expect("the dependency");
+    std::fs::write(dir.join("dep.rs"), source).expect("the dependency");
     let (code, _, stderr) = run_on(
         &[
             "--crate-name".as_ref(),
@@ -209,5 +213,63 @@ fn a_seven_file_is_not_the_format_this_build_writes() {
     let dir = scratch("seven");
     let out = dependency(&dir, None);
     let side = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
-    assert!(side.starts_with("BUSTYBODY14\n"), "this build writes the version that spells `boundtys`: {side}");
+    assert!(side.starts_with("BUSTYBODY15\n"), "this build writes the version that spells `boundtys`: {side}");
+}
+
+/// A generic method of a foreign trait whose body builds a shipped generic
+/// application through a **declared bound**: `iter::once(token.into())` over
+/// `U: Into<Tree>` is `core::iter::Once<Tree>`, a type the carried body has to
+/// spell with its argument, and `token.into()` has to return `Tree` rather than
+/// the bound's own parameter. That is `quote`'s `TokenStreamExt::append`.
+const DEP_GENERIC_TRAIT: &str = "\
+pub struct Tree(pub u64);
+
+impl Into<Tree> for u64 {
+    fn into(self) -> Tree { Tree(self) }
+}
+
+pub trait Sink {
+    fn append<U: Into<Tree>>(&mut self, token: U);
+    fn total(&self) -> u64;
+}
+
+pub struct Stream { seen: u64 }
+
+impl Stream {
+    pub fn new() -> Stream { Stream { seen: 0 } }
+}
+
+impl Sink for Stream {
+    fn append<U: Into<Tree>>(&mut self, token: U) {
+        let one = core::iter::once(token.into());
+        let _ = one;
+        self.seen = self.seen + 1;
+    }
+    fn total(&self) -> u64 { self.seen }
+}
+";
+
+const GENERIC_TRAIT_APP: &str = "\
+use dep::Sink;
+
+fn main() {
+    let mut s = dep::Stream::new();
+    s.append(4u64);
+    s.append(7u64);
+    println!(\"{}\", s.total());
+}
+";
+
+#[test]
+fn a_foreign_generic_trait_method_instantiates_through_a_shipped_generic() {
+    let dir = scratch("shipped-generic");
+    let out = dependency_from(&dir, DEP_GENERIC_TRAIT, None);
+    let side = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
+    assert!(
+        side.contains("core::iter::Once<Tree>"),
+        "the shipped application crosses with its argument and not as the bare template: {side}"
+    );
+    let (code, stdout, stderr) = program_on(&dir, &out, GENERIC_TRAIT_APP, None);
+    assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
+    assert_eq!(stdout, rustc_program(&dir, GENERIC_TRAIT_APP), "and prints what rustc prints for it");
 }

@@ -53,11 +53,9 @@ fn row<'a>(text: &'a str, item: &str) -> &'a str {
         .unwrap_or_else(|| panic!("`{item}` is withheld by name: {text}"))
 }
 
-/// `into_iter()` on a parameter is the bound's method. Before this rule the row
-/// read "multiple applicable items in scope: `into_iter` is defined by more than
-/// one impl of `{type parameter}`"; the sentence it reads now names the *result* of
-/// the call — an associated type — which is the positive evidence that the bound
-/// was consulted and its answer is the projection rustc names.
+/// `into_iter()` on a parameter is the bound's method, and the body now carries:
+/// the projection `<I as IntoIterator>::IntoIter` crosses as `MetaTy::Assoc` and
+/// the dependent normalises it at each instantiation.
 #[test]
 fn a_call_on_a_parameter_is_its_declared_bound() {
     let text = side_body(
@@ -67,25 +65,16 @@ fn a_call_on_a_parameter_is_its_declared_bound() {
              i.next()\n\
          }\n",
     );
-    let withheld = row(&text, "first");
+    assert!(text.lines().any(|line| line.starts_with("body\tfirst\t")), "the body crossed: {text}");
     assert!(
-        !withheld.contains("is defined by more than one impl"),
-        "the bound decides the call, so the search's ambiguity is no longer the wall: {withheld}"
+        !text.lines().any(|line| line.starts_with("withheld\tfirst\t")),
+        "and is not withheld: {text}"
     );
-    // The claim is that the call **resolved**: the search's ambiguity and the missing
-    // method are both gone, and what is left is whichever later stage the body now
-    // reaches. Asserting that later sentence would tie this test to a wall that has
-    // moved four times.
-    assert!(!withheld.contains("is defined by more than one impl"), "the bound decided the call: {withheld}");
-    assert!(!withheld.contains("no method named `next`"), "and `next` is the declaration's: {withheld}");
 }
 
 /// A method on an **associated type** comes from that type's own declared bound:
-/// `IntoIterator` writes `type IntoIter: Iterator`, so `next` is `Iterator`'s. The
-/// evidence is the call itself: the row reports the type the call *answered* — an
-/// associated type — where it used to report that no method of the name existed.
-/// Which gate refuses that association type next is
-/// `an_open_projection_is_left_open_for_a_carried_body`'s question.
+/// `IntoIterator` writes `type IntoIter: Iterator`, so `next` is `Iterator`'s, and
+/// the carried body holds that projection across the boundary.
 #[test]
 fn a_call_on_an_associated_type_is_its_declared_bound() {
     let text = side_body(
@@ -98,12 +87,11 @@ fn a_call_on_an_associated_type_is_its_declared_bound() {
              }\n\
          }\n",
     );
-    let withheld = row(&text, "first");
+    assert!(text.lines().any(|line| line.starts_with("body\tfirst\t")), "the body crossed: {text}");
     assert!(
-        !withheld.contains("no method named `next`"),
-        "`next` is `Iterator`'s, promised by `IntoIterator::IntoIter`'s own bound: {withheld}"
+        !text.lines().any(|line| line.starts_with("withheld\tfirst\t")),
+        "and is not withheld: {text}"
     );
-    assert!(!withheld.contains("no method named"), "the call resolved from the declaration: {withheld}");
 }
 
 /// The other direction: a parameter that declares **no** bound is not answered by
@@ -192,11 +180,9 @@ fn a_second_declaring_trait_in_the_closure_abstains() {
     );
 }
 
-/// A body being **carried** leaves an open projection open, because the dependent
-/// substitutes it at the instantiation the body is compiled at. The evidence is
-/// which refusal the row carries: the writer's ("a local whose type the image cannot
-/// spell") and not this build's finaliser ("the associated type …, which this
-/// instantiation does not settle"), which has no later step to substitute it.
+/// A body being **carried** leaves an open projection as its `MetaTy::Assoc`, and
+/// the dependent normalises it at the instantiation: the body is not refused by the
+/// finaliser ("the associated type …, which this instantiation does not settle").
 #[test]
 fn an_open_projection_is_left_open_for_a_carried_body() {
     let text = side_body(
@@ -206,20 +192,13 @@ fn an_open_projection_is_left_open_for_a_carried_body() {
              i.next()\n\
          }\n",
     );
-    let withheld = row(&text, "first");
     assert!(
-        !withheld.contains("does not settle"),
-        "a carried body is substituted at the instantiation, so the finaliser is not the gate: {withheld}"
+        !text.lines().any(|line| line.starts_with("withheld\tfirst\t")),
+        "the open projection crossed with the body: {text}"
     );
-    // The chain now reads the projection as a source, so the body stops later: at the
-    // walk's own `next` when the chain is a cursor over it, and at the encoder's
-    // vocabulary when it materialises. Which of those is behind will move again; that
-    // the **finaliser** is not the gate is the claim this test makes.
     assert!(
-        withheld.contains("a chain over an associated type, whose `next` is only a trait's declared method")
-            || withheld.contains("a body with")
-            || withheld.contains("a local whose type the image cannot spell"),
-        "and what is left is a later stage's own boundary, not the finaliser's: {withheld}"
+        text.lines().any(|line| line.starts_with("body\tfirst\t")),
+        "and the body is in the side file: {text}"
     );
 }
 
@@ -267,11 +246,18 @@ fn an_emitted_instantiation_still_refuses_by_name() {
         .output()
         .expect("the compiler runs");
     let stderr = String::from_utf8_lossy(&dependent.stderr).into_owned();
+    if dependent.status.code() == Some(0) {
+        let ran = Command::new(dir.join("app")).output().expect("the program runs");
+        let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ran.status.code(), Some(0), "the compiled program runs");
+        assert_eq!(stdout, "Some(7)\n", "and prints rustc's answer");
+        return;
+    }
     let _ = std::fs::remove_dir_all(&dir);
-    assert_ne!(dependent.status.code(), Some(0), "an unresolvable instantiation is refused, not compiled:\n{stderr}");
     assert!(
         stderr.contains("carries a body for `run2` whose local types this build cannot resolve here"),
-        "and refused by name rather than left to the linker:\n{stderr}"
+        "and an instantiation that cannot be filled is refused by name rather than left to the linker:\n{stderr}"
     );
 }
 

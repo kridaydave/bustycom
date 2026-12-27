@@ -369,6 +369,7 @@ pub enum Rvalue {
     /// without copying. The string's three words are emptied in the same step, so
     /// the one block has one owner and no release runs over it.
     StrBox(Place),
+    VecBox(Place),
     /// `String::into_bytes(self)`: the string's three words — buffer, length,
     /// capacity — are the three words a `Vec<u8>` is, moved out where they sit.
     /// The string's header is emptied in the same step so the buffer has one
@@ -746,7 +747,7 @@ pub fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         | Rvalue::VecFromSlice(operand) => {
             vec![operand]
         }
-        Rvalue::CStrBox(_) | Rvalue::StrBox(_) | Rvalue::StrIntoBytes(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) => Vec::new(),
+        Rvalue::CStrBox(_) | Rvalue::StrBox(_) | Rvalue::VecBox(_) | Rvalue::StrIntoBytes(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) => Vec::new(),
         Rvalue::MakeDyn { value, .. } => vec![value],
         Rvalue::Cast { value, .. } => vec![value],
         Rvalue::ElementGet { index, .. } => vec![index],
@@ -1233,7 +1234,7 @@ impl<'a> Builder<'a> {
 /// box, not a pair a dereference of it is.
 fn is_object_pair(ty: Ty) -> bool {
     match ty {
-        Ty::Dyn { owned: false, .. } => true,
+        Ty::Dyn { row, .. } if !row.owned() => true,
         Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. } => true,
         _ => false,
     }
@@ -1258,7 +1259,8 @@ fn reads_through_a_reference(expr: &TExpr) -> bool {
 
 fn owns_something(store: &Store, ty: Ty) -> bool {
     match ty {
-        Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::BoxStr | Ty::Adt(_) | Ty::Array { .. } | Ty::Dyn { owned: true, .. } => true,
+        Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::BoxStr | Ty::Adt(_) | Ty::Array { .. } => true,
+        Ty::Dyn { row, .. } if row.owned() => true,
         // An `Option` owns what its payload owns: `Some(rc)` releases the handle
         // when the value goes, `None` releases nothing — the tag's business at
         // the drop site.
@@ -1282,7 +1284,7 @@ fn owns_something(store: &Store, ty: Ty) -> bool {
 /// already asks through its `Option` arm, so `option_owns` is not a third question
 /// here and the sites that used to spell all three out are asking this one.
 fn releases_on_drop(store: &Store, ty: Ty) -> bool {
-    owns_something(store, ty) || owns_buffer(ty) || matches!(ty, Ty::Assoc(_))
+    owns_something(store, ty) || owns_buffer(ty) || matches!(ty, Ty::Param(_) | Ty::Assoc(_))
 }
 
 /// Whether a type owns a buffer the runtime frees rather than one its own glue
@@ -3035,7 +3037,7 @@ impl Builder<'_> {
             // this operand already is — the same two words. A `&mut dyn T` is the
             // same two words, and a shared borrow of it is a reborrow of the same
             // address and table.
-            Ty::Dyn { owned: false, .. } => return Ok(operand),
+            Ty::Dyn { row, .. } if !row.owned() => return Ok(operand),
             _ => return Err(()),
         };
         let local = match operand {
@@ -3454,7 +3456,7 @@ impl Builder<'_> {
             }
             _ => {
                 let value = self.lower_expr(expr)?;
-                if !matches!(expr.ty, Ty::Dyn { owned: true, .. }) {
+                if !matches!(expr.ty, Ty::Dyn { row, .. } if row.owned()) {
                     return Ok((value, None));
                 }
                 let temp = self.temp(expr.ty);
@@ -3910,7 +3912,9 @@ impl Builder<'_> {
             self.drop_option_if_held(local, elem, flag);
             return;
         }
-        if !owns_something(self.store, ty) && !owns_buffer(ty) {
+        let parameter = (local.0 as usize) < self.mir.params as usize;
+        let open_may_own = matches!(ty, Ty::Assoc(_)) || (matches!(ty, Ty::Param(_)) && !parameter);
+        if !owns_something(self.store, ty) && !owns_buffer(ty) && !open_may_own {
             return;
         }
         let flag = self.flag_of(local);
@@ -4100,7 +4104,7 @@ impl Builder<'_> {
     /// the dereference names, for `*expr` over a value.
     fn lower_object_pair(&mut self, expr: &TExpr) -> Result<(Operand, Option<Local>), ()> {
         let pair = match expr.ty {
-            Ty::DynPointee { def, markers } => Ty::Dyn { def, mutable: false, owned: false, markers },
+            Ty::DynPointee { def, row } => Ty::Dyn { def, row },
             other => other,
         };
         let temp = self.temp(pair);
@@ -4146,7 +4150,7 @@ impl Builder<'_> {
             match projection {
                 Projection::Deref => {
                     ty = match ty {
-                        Ty::Dyn { def, markers, .. } => Ty::DynPointee { def, markers },
+                        Ty::Dyn { def, row, .. } => Ty::DynPointee { def, row },
                         Ty::RefTo { pointee, .. } | Ty::Ptr(pointee) => match self.store.pointee_of(pointee) {
                             Some(inner) => inner,
                             None => return false,
@@ -4391,8 +4395,11 @@ impl Builder<'_> {
                     }
                     // The pair the pointer holds, read as a value of the
                     // two-word shape the object is.
-                    let Ty::DynPointee { def, markers } = receiver.ty else { return Err(()) };
-                    let pair = Ty::Dyn { def, mutable: autoref.unwrap_or(false), owned: false, markers };
+                    let Ty::DynPointee { def, row } = receiver.ty else { return Err(()) };
+                    let pair = Ty::Dyn {
+                        def,
+                        row: busty_store::ObjectRow::of(row.args(), autoref.unwrap_or(false), false, row.markers()),
+                    };
                     let temp = self.temp(pair);
                     self.assign(temp, Rvalue::Read(place));
                     Operand::Copy(temp)
@@ -6725,6 +6732,12 @@ impl Builder<'_> {
                 let place = self.place(place);
                 let temp = self.temp(expr.ty);
                 self.assign(temp, Rvalue::StrBox(place));
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::VecBox { place } => {
+                let place = self.place(place);
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::VecBox(place));
                 Ok(Operand::Copy(temp))
             }
             // `String::into_bytes`: the string's three words, read as the
@@ -10853,7 +10866,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         | Rvalue::VecFromSlice(operand)
                         | Rvalue::MakeDyn { value: operand, .. } => read.extend(operand_local(operand)),
                         Rvalue::MakeStr(place) => read.push(place.local),
-                        Rvalue::CStrBox(place) | Rvalue::StrBox(place) | Rvalue::StrIntoBytes(place) | Rvalue::CStrRef(place) | Rvalue::CStrBytes(place) => read.push(place.local),
+                        Rvalue::CStrBox(place) | Rvalue::StrBox(place) | Rvalue::VecBox(place) | Rvalue::StrIntoBytes(place) | Rvalue::CStrRef(place) | Rvalue::CStrBytes(place) => read.push(place.local),
                         Rvalue::StrCharStep { base, .. } => read.push(base.local),
                         Rvalue::StringNew => {}
                         Rvalue::StringWithCapacity(cap) => read.extend(operand_local(cap)),

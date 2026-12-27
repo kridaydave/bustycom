@@ -169,16 +169,36 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
         // published path travel with it, so a dependent rebuilds the projection
         // and an instantiation normalises it to the concrete type.
         if let Ty::Assoc(id) = ty {
-            let row = self.res.projection_row(id)?;
-            let trait_path = self
-                .res
-                .published_traits
-                .get(&row.trait_def)
-                .cloned()
-                .or_else(|| self.res.publishable_path(self.store, row.trait_def))?;
-            let name = self.store.get_str(row.name)?.to_owned();
-            let base = self.spell(row.self_ty)?;
-            return Some(busty_meta::MetaTy::Assoc { self_ty: Box::new(base), trait_path, name });
+            return self.spell_assoc(id);
+        }
+        // `Iterator::next`'s answer over an open parameter: `Option<{associated
+        // type}>`, the shape the loop's desugaring holds between turns.
+        if let Ty::Option { elem: busty_store::ElemTy::Assoc(id) } = ty {
+            return Some(busty_meta::MetaTy::Option { elem: Box::new(self.spell_assoc(id)?) });
+        }
+        // A shipped generic application: the template's path plus the arguments
+        // it was instantiated at. `Once<TokenTree>` is the shape quote's
+        // `TokenStreamExt::append` body holds, and the path alone would name the
+        // template whose layout is nothing like the instantiation's.
+        if let Ty::App(id) = ty {
+            let (def, args) = self.res.apps.get(id as usize).map(|(def, args)| (*def, args.clone()))?;
+            let path = (self.type_name)(def).or_else(|| (self.name)(def))?;
+            let args = args.iter().map(|arg| self.spell(*arg)).collect::<Option<Vec<_>>>()?;
+            return (!args.is_empty()).then_some(busty_meta::MetaTy::App { path, args });
+        }
+        if let Ty::Adt(def) = ty {
+            if let Some(row) = self.res.instance(def) {
+                let is_result = self.store.prelude.is_some_and(|prelude| prelude.result == row.template);
+                if !is_result {
+                    if let Some(path) = (self.type_name)(row.template).or_else(|| (self.name)(row.template)) {
+                        if let Some(args) = row.args.iter().map(|arg| self.spell(*arg)).collect::<Option<Vec<_>>>() {
+                            if !args.is_empty() {
+                                return Some(busty_meta::MetaTy::App { path, args });
+                            }
+                        }
+                    }
+                }
+            }
         }
         // A **generic application** the image has no spelling for is not its
         // template's path: `Once<u64>` and `Map<Once<u64>, {closure}>` are stored as
@@ -203,6 +223,19 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
             _ => return false,
         };
         !self.res.params(def).is_empty()
+    }
+
+    fn spell_assoc(&self, id: u32) -> Option<busty_meta::MetaTy> {
+        let row = self.res.projection_row(id)?;
+        let trait_path = self
+            .res
+            .published_traits
+            .get(&row.trait_def)
+            .cloned()
+            .or_else(|| self.res.publishable_path(self.store, row.trait_def))?;
+        let name = self.store.get_str(row.name)?.to_owned();
+        let base = self.spell(row.self_ty)?;
+        Some(busty_meta::MetaTy::Assoc { self_ty: Box::new(base), trait_path, name })
     }
 
     /// The index a statement's operand names after the folded locals are removed.
@@ -1342,10 +1375,21 @@ fn instantiate_body(
             // continues where it stopped in this frame too.
             busty_resolve::ImportedOp::Drop { from, deref, field, cursor } => {
                 let place = carried_place(*from, *deref, *field);
-                block.statements.push(match cursor {
+                let concrete = locals.get(*from as usize).copied().unwrap_or(Ty::Unit);
+                let drop = match cursor {
                     Some(cursor) => Statement::DropVec { base: place, from: Local(*cursor) },
+                    None if matches!(concrete, Ty::Vec { .. } | Ty::String) => {
+                        let at = locals.len() as u32;
+                        locals.push(Ty::Int(busty_store::IntTy::Usize));
+                        block.statements.push(Statement::Assign(
+                            Local(at),
+                            Rvalue::Use(Operand::Int(0, Ty::Int(busty_store::IntTy::Usize))),
+                        ));
+                        Statement::DropVec { base: place, from: Local(at) }
+                    }
                     None => Statement::Drop(place),
-                });
+                };
+                block.statements.push(drop);
             }
             // A method a declared bound promised: the instantiation is where the
             // type to dispatch at is known, so the callee is the impl's own function
@@ -1565,6 +1609,9 @@ fn instantiate_body(
                 let Some(head) = receiver_head(store, dispatch) else {
                     return Err(format!("a method of `{}`, a type this build cannot key a method table by", dispatch.name()));
                 };
+                // A settled instantiation's methods live on its template: `RcVec<TokenTree>`
+                // is the instance def and `RcVec` is the row the method table is keyed by.
+                let head = res.template_of(head);
                 let Some((declared, provided)) = res.method(head, method).map(|row| (row.def, row.trait_def.is_some())) else {
                     return Err(format!("a method `{method}` of `{}` in the crate that declared it", dispatch.name()));
                 };

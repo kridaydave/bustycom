@@ -757,7 +757,7 @@ impl<'a> Checker<'a> {
         // call is a type-level answer at this position, and the walk below is the
         // one that lowers a sequence.
         if name == "into_iter" {
-            if let Some(projected) = self.param_into_iter_projection(&receiver) {
+            if let Some(projected) = self.param_into_iter_projection(&receiver)? {
                 self.iter_no_args(args, span)?;
                 return Ok(Some(projected));
             }
@@ -1472,16 +1472,21 @@ match name.as_str() {
     /// a method's open check by construction (`open` requires `self_ty.is_none()`),
     /// and every body this exists for — `proc_macro2`'s `TokenStream::extend`,
     /// `TokenStream::from_iter` — is a method.
-    fn param_into_iter_projection(&mut self, receiver: &TExpr) -> Option<TExpr> {
-        let Ty::Param(index) = self.representative(receiver.ty) else { return None };
-        let param = self.res.params(self.param_owner).get(index as usize)?.clone();
-        let into_iterator = self.res.prelude_trait_def(&mut *self.store, "IntoIterator")?;
+    fn param_into_iter_projection(&mut self, receiver: &TExpr) -> Result<Option<TExpr>, ()> {
+        let Ty::Param(index) = self.representative(receiver.ty) else { return Ok(None) };
+        let Some(param) = self.res.params(self.param_owner).get(index as usize).cloned() else { return Ok(None) };
+        let Some(into_iterator) = self.res.prelude_trait_def(&mut *self.store, "IntoIterator") else { return Ok(None) };
         let declares = self.res.param_bounds(&param).into_iter().any(|(bound, _)| bound == into_iterator);
         if !declares {
-            return None;
+            return Ok(None);
+        }
+        // `into_iter` takes its receiver by value: the call spends the binding it
+        // names, exactly as a by-value method receiver does.
+        if let TExprKind::Local(local) = &receiver.kind {
+            self.move_out(*local, receiver.span)?;
         }
         let ty = self.res.projection_applied(&mut *self.store, receiver.ty, into_iterator, "IntoIter", None);
-        Some(TExpr { ty, span: receiver.span, kind: receiver.kind.clone() })
+        Ok(Some(TExpr { ty, span: receiver.span, kind: receiver.kind.clone() }))
     }
 
     /// Whether `ty` is one of rustc's iterators, which is what its blanket

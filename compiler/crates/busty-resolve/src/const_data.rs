@@ -1433,6 +1433,17 @@ fn adt_of_path(
         let def = ctx.self_def?;
         return res.adt(def).map(|_| (def, 0));
     }
+    // A type declared inside a body — syn's `Cursor::empty` writes its
+    // `struct UnsafeSyncEntry(Entry);` beside the `static` that names it — is
+    // no module's item, and the block-scoped table is where it is filed.
+    if let ([only], Some(owner)) = (segments, ctx.owner) {
+        let blocks: Vec<(busty_span::FileId, u32)> = ctx.block.into_iter().collect();
+        if let Some(def) = res.nested_name(store, ctx.module, only, Namespace::Type, owner, &blocks) {
+            if res.adt(def).is_some() {
+                return Some((def, 0));
+            }
+        }
+    }
     if let Ok(def) = res.item_path(store, ctx.module, segments, false, Namespace::Type, span) {
         if res.adt(def).is_some() {
             return Some((def, 0));

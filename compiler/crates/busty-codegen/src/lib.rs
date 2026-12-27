@@ -165,6 +165,10 @@ pub struct CodegenItem<'a> {
     /// the rows this module's body builds are emitted here; a module that drops an
     /// object loads slot 0 out of the value's own second word.
     pub vtables: &'a [busty_store::VTableRow],
+    /// Every trait object's positional type arguments, by the row a `Ty::Dyn`
+    /// carries: an object of a generic trait is a type of its own per
+    /// instantiation.
+    pub dyn_args: &'a [Box<[Ty]>],
     /// The prefix every symbol of this crate carries, which is what an address
     /// taken here is spelled with.
     pub prefix: &'a str,
@@ -412,7 +416,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::BoxUnsize { value: operand, .. }
                     | Rvalue::VecFromSlice(operand)
                     | Rvalue::MakeDyn { value: operand, .. } => vec![operand],
-                    Rvalue::CStrBox(_) | Rvalue::StrBox(_) | Rvalue::StrIntoBytes(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) => Vec::new(),
+                    Rvalue::CStrBox(_) | Rvalue::StrBox(_) | Rvalue::VecBox(_) | Rvalue::StrIntoBytes(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) => Vec::new(),
                     Rvalue::Binary(_, left, right) => vec![left, right],
                     // An address can also be a call's argument, which is how a
                     // function item is passed to a `fn(..)` parameter.
@@ -950,7 +954,7 @@ impl Glues {
 /// stack would end.
 fn release_can_panic(item: &CodegenItem<'_>, ty: Ty, seen: &mut Vec<DefId>) -> bool {
     match ty {
-        Ty::Dyn { owned: true, .. } => true,
+        Ty::Dyn { row, .. } if row.owned() => true,
         // A counted payload's destructor is the table's dropper, a `Drop::drop`
         // this crate did not write: the ask is the object's own.
         Ty::DynPointee { .. } => true,
@@ -2496,6 +2500,9 @@ impl LlvmBackend {
                     ty.is_some_and(|ty| needs_glue(item, ty))
                 }
                 Statement::Assign(_, Rvalue::Heap(_) | Rvalue::BoxSliceFrom(_) | Rvalue::VecFromSlice(_)) | Statement::FreeBox(_) => true,
+                // A release the carried body brings in frees a buffer with `free`,
+                // even when this module allocates nothing of its own.
+                Statement::DropVec { .. } | Statement::ReleaseVec { .. } => true,
                 _ => false,
             })
         });
@@ -3587,6 +3594,28 @@ impl LlvmBackend {
                         let length = temps.next();
                         irwrite::load_ty(&mut ir, &length, "i64", &irwrite::ssa(&length_at));
                         crate::text::w(format_args!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr {pointer}\n"), ir);
+                        let first = temps.next();
+                        crate::text::w(format_args!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{data}, 0\n"), ir);
+                        let pair = temps.next();
+                        crate::text::w(format_args!("  %{pair} = insertvalue {{ ptr, i64 }} %{first}, i64 %{length}, 1\n"), ir);
+                        crate::text::w(format_args!("  store {{ ptr, i64 }} %{pair}, ptr %l{}\n", dest.0), ir);
+                    }
+                    // `Vec::into_boxed_slice`: the vector's three words become the
+                    // pair the boxed slice holds, and the vector is emptied so one
+                    // block has one owner. A capacity beyond the length is simply
+                    // dropped with the block; `free` does not need the size.
+                    Rvalue::VecBox(place) => {
+                        let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;
+                        if !matches!(ty, Ty::Vec { .. }) {
+                            return Err(format!("a boxed slice from a `{}`, which holds no vector", ty.name()));
+                        }
+                        let words = temps.next();
+                        crate::text::w(format_args!("  %{words} = load {{ ptr, i64, i64 }}, ptr {pointer}\n"), ir);
+                        crate::text::w(format_args!("  store {{ ptr, i64, i64 }} zeroinitializer, ptr {pointer}\n"), ir);
+                        let data = temps.next();
+                        crate::text::w(format_args!("  %{data} = extractvalue {{ ptr, i64, i64 }} %{words}, 0\n"), ir);
+                        let length = temps.next();
+                        crate::text::w(format_args!("  %{length} = extractvalue {{ ptr, i64, i64 }} %{words}, 1\n"), ir);
                         let first = temps.next();
                         crate::text::w(format_args!("  %{first} = insertvalue {{ ptr, i64 }} zeroinitializer, ptr %{data}, 0\n"), ir);
                         let pair = temps.next();
@@ -7090,18 +7119,28 @@ fn type_id_spelling(item: &CodegenItem<'_>, ty: Ty, out: &mut String) -> Result<
             out.push_str(&item.symbol_at(def));
             out.push(')');
         }
-        Ty::Dyn { def, mutable, owned, markers } => {
+        Ty::Dyn { def, row } => {
             out.push_str("dyn(");
             out.push_str(&item.symbol_at(def));
             out.push(',');
-            out.push_str(if mutable { "mut" } else { "const" });
+            out.push_str(if row.mutable() { "mut" } else { "const" });
             out.push(',');
-            out.push_str(if owned { "owned" } else { "borrowed" });
+            out.push_str(if row.owned() { "owned" } else { "borrowed" });
             out.push(',');
             // The auto-trait bounds are part of the object's type: `Box<dyn Error +
             // Send>` and `Box<dyn Error + Send + Sync>` are two types in rustc and
             // must not share a `TypeId`.
-            out.push_str(&format!("{}", markers.bits()));
+            out.push_str(&format!("{}", row.markers().bits()));
+            // The trait's positional arguments are part of the type as well:
+            // `dyn IterTrait<'a, u8>` and `dyn IterTrait<'a, i32>` are two types.
+            if let Some(row) = row.args().checked_sub(1) {
+                if let Some(listed) = item.dyn_args.get(row as usize) {
+                    for arg in listed.iter() {
+                        out.push(',');
+                        type_id_spelling(item, *arg, out)?;
+                    }
+                }
+            }
             out.push(')');
         }
         Ty::RefTo { pointee, mutable } => {
@@ -8585,7 +8624,7 @@ fn needs_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
         // An object that owns its value is released through the vtable's own drop
         // slot: the site does not know the concrete type, so the question "is there
         // anything to do" is answered by the table and not here.
-        Ty::Dyn { owned: true, .. } => true,
+        Ty::Dyn { row, .. } if row.owned() => true,
         // The same question for a counted handle's payload, which is the object
         // the handle's second word names a table for.
         Ty::DynPointee { .. } => true,
@@ -8669,7 +8708,10 @@ fn sequence_element_glue(item: &CodegenItem<'_>, ty: Ty) -> bool {
 /// elements' glue through a call, and this language refuses an array whose element
 /// is a box.
 fn frees_heap_directly(ty: Ty) -> bool {
-    matches!(ty, Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxUnsized(_) | Ty::BoxStr)
+    matches!(
+        ty,
+        Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxUnsized(_) | Ty::BoxStr | Ty::Vec { .. } | Ty::String
+    )
 }
 
 /// The vtable rows this module's body builds, in the order it builds them and
@@ -8817,16 +8859,13 @@ pub(crate) fn emit_drop(
         // written — and one nothing constructs, because `Box::from(&[T])` copies a
         // borrowed slice and refuses an element whose bytes are not its to copy.
         Ty::BoxSlice { elem } => {
-            if needs_glue(item, elem_ty(item, elem)) {
-                return Err(format!(
-                    "{CODEGEN_REFUSAL}a `Box` of a slice whose element owns storage (`Box<[{}]>`): this build frees the block but has no release for its elements",
-                    elem.name()
-                ));
-            }
+            let element_ty = elem_ty(item, elem);
             let pair = temps.next();
             crate::text::w(format_args!("  %{pair} = load {{ ptr, i64 }}, ptr {pointer}\n"), ir);
             let data = temps.next();
             crate::text::w(format_args!("  %{data} = extractvalue {{ ptr, i64 }} %{pair}, 0\n"), ir);
+            let len = temps.next();
+            crate::text::w(format_args!("  %{len} = extractvalue {{ ptr, i64 }} %{pair}, 1\n"), ir);
             // The one word a cut leaves is the block's address, and the zeroes
             // name no block: the release of that is the null branch.
             let gone = temps.next();
@@ -8834,6 +8873,33 @@ pub(crate) fn emit_drop(
             let live = temps.next();
             let done = temps.next();
             { crate::text::w(format_args!("  br i1 %{}, label %{}, label %{}\n{}:\n", gone, done, live, live), ir); };
+            if sequence_element_glue(item, element_ty) {
+                let cursor = temps.slot("i64");
+                { crate::text::w(format_args!("  store i64 0, ptr %{}\n", cursor), ir); };
+                let cursor = irwrite::ssa(&cursor);
+                let head = temps.next();
+                let body = temps.next();
+                let after = temps.next();
+                { crate::text::w(format_args!("  br label %{}\n{}:\n", head, head), ir); };
+                let at = temps.next();
+                irwrite::load_ty(ir, &at, "i64", &cursor);
+                let has = temps.next();
+                { crate::text::w(format_args!("  %{} = icmp ult i64 %{}, %{}\n", has, at, len), ir); };
+                { crate::text::w(format_args!("  br i1 %{}, label %{}, label %{}\n{}:\n", has, body, after, body), ir); };
+                let element = match item.llvm(element_ty).as_str() {
+                    "void" => data.clone(),
+                    shape => {
+                        let address = temps.next();
+                        { crate::text::w(format_args!("  %{} = getelementptr inbounds {}, ptr %{}, i64 %{}\n", address, shape, data, at), ir); };
+                        irwrite::ssa(&address)
+                    }
+                };
+                let next = temps.next();
+                { crate::text::w(format_args!("  %{} = add i64 %{}, 1\n", next, at), ir); };
+                { crate::text::w(format_args!("  store i64 %{}, ptr {}\n", next, cursor), ir); };
+                emit_drop(item, element_ty, element, temps, ir, glues)?;
+                { crate::text::w(format_args!("  br label %{}\n{}:\n", head, after), ir); };
+            }
             { crate::text::w(format_args!("  call void @free(ptr %{})\n", data), ir); };
             { crate::text::w(format_args!("  br label %{}\n{}:\n", done, done), ir); };
         }
@@ -8892,7 +8958,7 @@ pub(crate) fn emit_drop(
         // move took out of it, which is what `Statement::Inert` writes — names no
         // allocation and no table, and reading the table first would call a null
         // table as a dropper. An owning box never holds a null address otherwise.
-        Ty::Dyn { owned: true, .. } => {
+        Ty::Dyn { row, .. } if row.owned() => {
             let pair = temps.next();
             crate::text::w(format_args!("  %{pair} = load {{ ptr, ptr }}, ptr {pointer}\n"), ir);
             let data = temps.next();
@@ -8911,7 +8977,7 @@ pub(crate) fn emit_drop(
             { crate::text::w(format_args!("  call void %{}(ptr noundef %{})\n", dropper, data), ir); };
             { crate::text::w(format_args!("  br label %{}\n{}:\n", done, done), ir); };
         }
-        Ty::Dyn { owned: false, .. } => {}
+        Ty::Dyn { .. } => {}
         // A trait object's value has no address of its own: the pair it sits in
         // names the block, and the release is the counted handle's, which reads the
         // concrete type's destructor out of the table it carries. A caller that
@@ -13042,8 +13108,8 @@ fn place_address(
                 // the object itself and moves no byte. Re-borrowing one
                 // (`&mut *boxed`) is the pair copied out, which is what
                 // `Rvalue::Borrow` below reads.
-                if let Ty::Dyn { def, markers, .. } = ty {
-                    ty = Ty::DynPointee { def, markers };
+                if let Ty::Dyn { def, row, .. } = ty {
+                    ty = Ty::DynPointee { def, row };
                     continue;
                 }
                 // A box of a type with no size is the same retype a boxed slice is:
@@ -13543,9 +13609,20 @@ fn cast_value(
         // two words — the value's address beside its table — so the cast moves
         // nothing, and a cast that *did* move something would be one of the two
         // words read as the other.
+        (Ty::Dyn { row: left, .. }, Ty::Dyn { row: right, .. }) if !left.owned() && !right.owned() => {
+            return Ok(text.to_owned())
+        }
         (
-            Ty::Dyn { owned: false, .. } | Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. },
-            Ty::Dyn { owned: false, .. } | Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. },
+            Ty::Dyn { row: left, .. },
+            Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. },
+        ) if !left.owned() => return Ok(text.to_owned()),
+        (
+            Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. },
+            Ty::Dyn { row: right, .. },
+        ) if !right.owned() => return Ok(text.to_owned()),
+        (
+            Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. },
+            Ty::RawPtr { elem: busty_store::ElemTy::Dyn { owned: false, .. }, .. },
         ) => return Ok(text.to_owned()),
         // A raw pointer to an object cast to an integer is rustc's E0606, and the
         // checker refuses it; what is left here is the fat pointer's *data* word,
@@ -16885,7 +16962,7 @@ mod tests {
             closures: &[],
             pointees: &[],
             fn_ptrs: &[],
-            vtables: &[],
+            vtables: &[], dyn_args: &[],
             tuples: &[],
             prefix: "busty_",
             intrinsics: empty_strings(),
@@ -17153,7 +17230,7 @@ mod tests {
     fn one_item_is_one_module_with_its_literal_and_its_call() {
         let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], dyn_args: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
         let text = backend.module_text(&item).expect("a module");
         // The label is a function of the bytes — `hello\n` and its terminator —
         // so it is the same name in every module that holds them.
@@ -17178,7 +17255,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
-        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
+        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], dyn_args: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
         assert!(text.contains("%l0 = alloca i32"), "{text}");
@@ -17199,7 +17276,7 @@ mod tests {
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
         let sigs: busty_resolve::Table<FnSig> = [(7u32, FnSig { unsafety: false, params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })].into_iter().collect();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], dyn_args: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
         assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
@@ -17234,7 +17311,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
+        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], dyn_args: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
         assert!(text.contains("%l0 = alloca %adt0"), "{text}");
@@ -17252,7 +17329,7 @@ mod tests {
     fn a_dispatch_reads_a_slot_past_the_dropper_and_a_build_names_its_table() {
         let backend = backend();
         let mut mir = hello_mir();
-        mir.locals = vec![Ty::Dyn { def: 5, mutable: false, owned: true, markers: Default::default() }, Ty::Int(IntTy::I64)];
+        mir.locals = vec![Ty::Dyn { def: 5, row: busty_store::ObjectRow::of(0, false, true, Default::default()) }, Ty::Int(IntTy::I64)];
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].statements.push(Statement::Assign(
@@ -17283,6 +17360,7 @@ mod tests {
             pointees: &[],
             fn_ptrs: &fn_ptrs,
             vtables: &vtables,
+            dyn_args: &[],
             tuples: &[],
             prefix: "busty_",
             intrinsics: empty_strings(),

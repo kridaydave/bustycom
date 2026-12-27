@@ -48,6 +48,14 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA25` adds one record, `text-eq`: a type whose crate carries a blanket
+/// `impl<T: ?Sized + AsRef<str>> PartialEq<T>` (`proc-macro2`'s `Ident`). A dependent
+/// can then compare the value with text through its `Display` text, where the
+/// generic impl's body cannot cross. A `BUSTYMETA24` reader meets an unknown
+/// record and refuses the image rather than guessing. It also adds the generic
+/// application token `App { path, args }` (`Once<TokenTree>`), carried body and
+/// all.
+///
 /// `BUSTYMETA24` adds the `Cow<str>` token: a signature whose return is an
 /// `impl Display` settled to `Cow<str>` crosses as a type the dependent can
 /// name and format. A `BUSTYMETA23` reader had no spelling for it, so the
@@ -271,7 +279,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA24";
+pub const MAGIC: &str = "BUSTYMETA25";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -404,6 +412,10 @@ pub enum MetaTy {
     /// itself, so a dependent substituting the instantiation normalises the
     /// projection to the concrete iterator's type.
     Assoc { self_ty: Box<MetaTy>, trait_path: String, name: String },
+    /// A shipped generic application: `core::iter::Once<TokenTree>`. A path alone
+    /// names the template, whose layout is nothing like the instantiation's, so the
+    /// arguments travel beside it and a dependent instantiates at them.
+    App { path: String, args: Vec<MetaTy> },
 }
 
 impl MetaTy {
@@ -439,6 +451,10 @@ impl MetaTy {
             MetaTy::CaptureRef(pointee) => format!("capref:{}", pointee.encode()),
             MetaTy::OwnEnv => "ownenv".to_owned(),
             MetaTy::Assoc { self_ty, trait_path, name } => format!("assoc:{trait_path}#{name}#{}", self_ty.encode()),
+            MetaTy::App { path, args } => {
+                let args: Vec<String> = args.iter().map(MetaTy::encode).collect();
+                format!("{path}<{}>", args.join(","))
+            }
         }
     }
 
@@ -569,6 +585,17 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
             }
             if text == "Cow<str>" {
                 return Some(MetaTy::CowStr);
+            }
+            if let Some(at) = text.find('<').filter(|_| text.ends_with('>')) {
+                let path = &text[..at];
+                let valid_path = !path.is_empty()
+                    && path.chars().all(|c| c.is_alphanumeric() || c == ':' || c == '_' || c == '{' || c == '}');
+                if valid_path {
+                    let args = decode_ty_list(&text[at + 1..text.len() - 1])?;
+                    if !args.is_empty() {
+                        return Some(MetaTy::App { path: path.to_owned(), args });
+                    }
+                }
             }
             // An ADT path: `a::B` or a bare `B` for a crate-root type. A token
             // with no `::` and no shape above is still a path — the writer only
@@ -1436,6 +1463,15 @@ pub struct MetaReexportCrate {
     pub krate: String,
 }
 
+/// A generic impl whose self type is its single parameter: `impl<T: ?Sized + B>
+/// Tr for T`. A dependent satisfies `X: Tr` from `X: B` through this record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaBlanket {
+    pub trait_path: String,
+    pub trait_args: Vec<MetaTy>,
+    pub bounds: Vec<MetaBound>,
+}
+
 /// One dependency's decoded index: the items, types and impls a crate may refer
 /// to, resolved lazily by name path.
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -1453,6 +1489,11 @@ pub struct MetaIndex {
     /// The trait impls themselves: the row an obligation is answered from. The
     /// order is the image's, and a `trait-method` row names its impl by index.
     pub trait_impls: Vec<MetaImpl>,
+    /// Types whose crate carries a blanket `PartialEq<T: ?Sized + AsRef<str>>` impl:
+    /// comparing the value with text is comparing its `Display` text.
+    pub text_eq: Vec<String>,
+    /// Generic impls whose self type is their single parameter, by trait and bound.
+    pub blanket_impls: Vec<MetaBlanket>,
     /// The associated constants of the types this image carries, inherent and
     /// through a carried trait, with the scalar each folded to.
     pub assoc_consts: Vec<MetaAssocConst>,
@@ -1729,6 +1770,21 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         );
         out.push('\n');
     }
+    for self_ty in &index.text_eq {
+        out.push_str("text-eq\t");
+        out.push_str(self_ty);
+        out.push('\n');
+    }
+    for blanket in &index.blanket_impls {
+        out.push_str("blanket\t");
+        out.push_str(&blanket.trait_path);
+        out.push('\t');
+        out.push_str(&blanket.trait_args.iter().map(MetaTy::encode).collect::<Vec<_>>().join("|"));
+        out.push('\t');
+        out.push_str(&blanket.bounds.iter().map(MetaBound::encode).collect::<Vec<_>>().join("|"));
+        out.push('\n');
+    }
+
     for method in &index.trait_methods {
         out.push_str("trait-method\t");
         // The impl record this method belongs to, by index. `-` is a method whose
@@ -2099,6 +2155,28 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                         .collect::<Result<Vec<_>, _>>()?,
                 };
                 index.trait_impls.push(MetaImpl { trait_path: trait_path.to_owned(), self_ty: self_ty.to_owned(), trait_args, assoc });
+            }
+            Some("text-eq") => {
+                let self_ty = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                index.text_eq.push(self_ty.to_owned());
+            }
+            Some("blanket") => {
+                let trait_path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let trait_args = match parts.next().unwrap_or("") {
+                    "" => Vec::new(),
+                    text => text
+                        .split('|')
+                        .map(|arg| MetaTy::decode(arg).ok_or_else(|| MetaError::Record(line.to_owned())))
+                        .collect::<Result<Vec<_>, _>>()?,
+                };
+                let bounds = match parts.next().unwrap_or("") {
+                    "" => Vec::new(),
+                    text => text
+                        .split('|')
+                        .map(|bound| MetaBound::decode(bound).ok_or_else(|| MetaError::Record(line.to_owned())))
+                        .collect::<Result<Vec<_>, _>>()?,
+                };
+                index.blanket_impls.push(MetaBlanket { trait_path: trait_path.to_owned(), trait_args, bounds });
             }
             Some("trait-method") => {
                 let impl_ix = match parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))? {
@@ -2532,7 +2610,11 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// the environment, `closureenvval` for a closure value that carries one, and the
 /// place/assignment records a body's iterator loop and enum construction use
 /// (`len`, `index`, `aggregate`, `borrowp`).
-pub const BODY_MAGIC: &str = "BUSTYBODY14";
+///
+/// `BUSTYBODY15` adds the `App` type token (`core::iter::Once<TokenTree>`): a
+/// shipped generic application whose arguments travel with its path. A
+/// `BUSTYBODY14` file has no such token and reads unchanged.
+pub const BODY_MAGIC: &str = "BUSTYBODY15";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -2560,8 +2642,9 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 13] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 14] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY14", BodyVersion::Reads),
     ("BUSTYBODY13", BodyVersion::Reads),
     ("BUSTYBODY12", BodyVersion::Reads),
     ("BUSTYBODY11", BodyVersion::Reads),
@@ -4339,7 +4422,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY14\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY15\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());
@@ -4811,7 +4894,7 @@ return	copy	1
     /// reader has nothing to say about it.
     #[test]
     fn a_magic_the_table_does_not_name_is_corrupt() {
-        let text = "BUSTYBODY15\nbody\tf\t2\tu64\n";
+        let text = "BUSTYBODY16\nbody\tf\t2\tu64\n";
         assert!(matches!(read_bodies(text.as_bytes()), Err(MetaError::Corrupt)));
     }
 
@@ -5254,6 +5337,10 @@ return	copy	1
             MetaTy::CowStr,
             MetaTy::Adt("a::B".to_owned()),
             MetaTy::Ref { path: "a::B".to_owned(), mutable: true },
+            MetaTy::App {
+                path: "core::iter::Once".to_owned(),
+                args: vec![MetaTy::Adt("quote::TokenTree".to_owned())],
+            },
         ];
         for ty in types {
             assert_eq!(MetaTy::decode(&ty.encode()), Some(ty.clone()), "encoding {}", ty.encode());

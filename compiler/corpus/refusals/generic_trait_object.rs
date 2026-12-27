@@ -1,7 +1,6 @@
-// A `dyn` object of a trait that takes a type parameter. `dyn Push<u8>` is
-// refused where its argument list is read; the bare name is the same mistake
-// from the other side, and it is rustc's E0107 rather than an object this build
-// would give the declaration's own method set.
+// A `dyn` object of a trait that takes a type parameter, written *without* its
+// argument: rustc's E0107. `dyn Push<u8>` itself is a trait object built at that
+// argument; the bare name is the same mistake from the other side.
 trait Push<T> {
     fn push(&mut self, value: T);
 }

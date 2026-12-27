@@ -1700,7 +1700,9 @@ impl ElemTy {
     /// word for the same reason.
     pub fn of_place(store: &mut Store, ty: Ty) -> Option<ElemTy> {
         match ty {
-            Ty::Dyn { def, mutable, owned: true, markers } => Some(ElemTy::Dyn { def, mutable, owned: true, markers }),
+            Ty::Dyn { def, row } if row.owned() && row.args() == 0 => {
+                Some(ElemTy::Dyn { def, mutable: row.mutable(), owned: true, markers: row.markers() })
+            }
             other => ElemTy::of(store, other),
         }
     }
@@ -1756,13 +1758,17 @@ impl ElemTy {
             // uses, and `elem_size` reads 16 through it. A sequence of them
             // releases nothing per element: the object it points at is the
             // borrower's.
-            Ty::Dyn { def, mutable, owned: false, markers } => Some(ElemTy::Dyn { def, mutable, owned: false, markers }),
+            Ty::Dyn { def, row } if !row.owned() && row.args() == 0 => {
+                Some(ElemTy::Dyn { def, mutable: row.mutable(), owned: false, markers: row.markers() })
+            }
             // The object *type* — `dyn Trait` with no value behind it, as
             // `Ref<'a, dyn StdError>` carries one — is the element a pointer to it
             // names, and that pointer is the same two-word pair: nothing holds one
             // inline, and a container whose element is this row is refused where it
             // is written (`Vec<dyn Trait>` is `E0277` at the argument).
-            Ty::DynPointee { def, markers } => Some(ElemTy::Dyn { def, mutable: false, owned: false, markers }),
+            Ty::DynPointee { def, row } if row.args() == 0 => {
+                Some(ElemTy::Dyn { def, mutable: false, owned: false, markers: row.markers() })
+            }
             // An *owning* object (`Box<dyn Trait>`) is still not an element: giving
             // one up releases the allocation behind it through the vtable, and a
             // container's element walk has no release to run. `Vec<Box<dyn E>>`
@@ -1809,7 +1815,7 @@ impl ElemTy {
             ElemTy::GenVar(index) => Ty::GenVar(index),
             ElemTy::Assoc(index) => Ty::Assoc(index),
             ElemTy::Param(index) => Ty::Param(index),
-            ElemTy::Dyn { def, mutable, owned, markers } => Ty::Dyn { def, mutable, owned, markers },
+            ElemTy::Dyn { def, mutable, owned, markers } => Ty::Dyn { def, row: ObjectRow::of(0, mutable, owned, markers) },
             ElemTy::FnPtr(index) => Ty::FnPtr(index),
         })
     }
@@ -1898,10 +1904,11 @@ impl ElemTy {
         // through its table, so an `Option` holding one is move-only for the same
         // reason a `Box` is. A nested option is out of line for its own reason: its
         // width is the payload's, and a reference to it is the row that names it.
-        matches!(
-            self,
-            ElemTy::String | ElemTy::Vec(_) | ElemTy::Option(_) | ElemTy::Dyn { owned: true, .. } | ElemTy::Box(_)
-        )
+        match self {
+            ElemTy::String | ElemTy::Vec(_) | ElemTy::Option(_) | ElemTy::Box(_) => true,
+            ElemTy::Dyn { owned, .. } => owned,
+            _ => false,
+        }
     }
 
     /// Whether the checker still has to settle this element.
@@ -2056,6 +2063,70 @@ fn is_scalar(ty: Ty) -> bool {
 /// `Ty::Array`'s payload wide enough to take `Ty` from 16 bytes to 24 on every
 /// local and every signature, which is a memory cost this compiler cannot pay for
 /// a set of flags.
+/// The packed description of a trait object: the row of its positional type
+/// arguments beside its mutability, ownership and auto-trait markers, in one
+/// word. `Ty` is the compiler's hottest value — a second word here took `Ty`
+/// from 16 bytes to 24 and `ElemTy` from 8 to 12, and the release image with
+/// them.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ObjectRow(std::num::NonZeroU32);
+
+impl Default for ObjectRow {
+    fn default() -> ObjectRow {
+        ObjectRow(std::num::NonZeroU32::MIN)
+    }
+}
+
+impl ObjectRow {
+    /// The row of [`Store::dyn_args`], in the low bits.
+    const ARGS: u32 = 0x03FF_FFFF;
+    const MUTABLE: u32 = 1 << 26;
+    const OWNED: u32 = 1 << 27;
+    const MARKERS: u32 = 28;
+
+    /// One object's arguments and flags. The word is stored plus one so that the
+    /// zero value stays free: the enum's tag rides in the niche it leaves, which
+    /// is what keeps [`Ty`] at 16 bytes.
+    #[inline]
+    pub fn of(args: u32, mutable: bool, owned: bool, markers: AutoTraits) -> ObjectRow {
+        let mut bits = args & Self::ARGS;
+        if mutable {
+            bits |= Self::MUTABLE;
+        }
+        if owned {
+            bits |= Self::OWNED;
+        }
+        bits |= (markers.bits() as u32) << Self::MARKERS;
+        ObjectRow(std::num::NonZeroU32::new(bits + 1).unwrap_or(std::num::NonZeroU32::MIN))
+    }
+
+    #[inline]
+    fn bits(self) -> u32 {
+        self.0.get() - 1
+    }
+
+    /// The row of the object's positional arguments in [`Store::dyn_args`].
+    #[inline]
+    pub fn args(self) -> u32 {
+        self.bits() & Self::ARGS
+    }
+
+    #[inline]
+    pub fn mutable(self) -> bool {
+        self.bits() & Self::MUTABLE != 0
+    }
+
+    #[inline]
+    pub fn owned(self) -> bool {
+        self.bits() & Self::OWNED != 0
+    }
+
+    #[inline]
+    pub fn markers(self) -> AutoTraits {
+        AutoTraits::from_bits(((self.bits() >> Self::MARKERS) & 7) as u8)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct AutoTraits(u8);
 
@@ -2084,6 +2155,11 @@ impl AutoTraits {
     /// The flags as one byte: the identity a `TypeId`'s spelling is built from.
     pub fn bits(self) -> u8 {
         self.0
+    }
+
+    /// The set those three bits name, for a reader that packed them.
+    pub fn from_bits(bits: u8) -> AutoTraits {
+        AutoTraits(bits & (Self::SEND | Self::SYNC | Self::UNPIN))
     }
 
     /// The marker a written bound names, if it is one. A qualified name is the
@@ -2357,7 +2433,7 @@ pub enum Ty {
     ///
     /// The vtable is this backend's own (see [`VTableRow`]); it is not rustc's
     /// and nothing outside this compiler reads one.
-    Dyn { def: DefId, mutable: bool, owned: bool, markers: AutoTraits },
+    Dyn { def: DefId, row: ObjectRow },
     /// `dyn Trait` itself — the object *type*, not a pointer to one. It is what a
     /// `Deref::Target` alias names (`type Target = dyn StdError + Send + Sync;`),
     /// what `&dyn`, `&mut dyn` and `Box<dyn>` point at, and the head of the three
@@ -2370,7 +2446,7 @@ pub enum Ty {
     /// unsized refusal instead of a number. It exists so a *reference* to the
     /// object type can be built from the type itself, which is the only way
     /// `&Self::Target` is spellable when `Target` is an alias for an object.
-    DynPointee { def: DefId, markers: AutoTraits },
+    DynPointee { def: DefId, row: ObjectRow },
     /// `&T` / `&mut T` where `T` is a type that is named but is not an `Adt`: a
     /// container (`&Vec<T>`, `&String`, `&Option<T>`), an instantiation with open
     /// arguments (`&Wrapper<?0>`) or an array. The index is the pointee's row in
@@ -2479,9 +2555,11 @@ impl Ty {
             // `ty_text`.
             Ty::RefTo { mutable: false, .. } => "&{struct}".to_owned(),
             Ty::RefTo { mutable: true, .. } => "&mut {struct}".to_owned(),
-            Ty::Dyn { mutable: false, owned: false, .. } => "&dyn {trait}".to_owned(),
-            Ty::Dyn { mutable: true, owned: false, .. } => "&mut dyn {trait}".to_owned(),
-            Ty::Dyn { owned: true, .. } => "Box<dyn {trait}>".to_owned(),
+            Ty::Dyn { row, .. } => match (row.owned(), row.mutable()) {
+                (true, _) => "Box<dyn {trait}>".to_owned(),
+                (false, true) => "&mut dyn {trait}".to_owned(),
+                (false, false) => "&dyn {trait}".to_owned(),
+            },
             // The object type itself has no *name* this method can spell — the
             // trait's name is a `Store` row, as for `Ty::Dyn` — but `dyn` is part
             // of the type's spelling and the placeholder is only the trait. A
@@ -2559,9 +2637,9 @@ impl Ty {
             // pointer is not a borrow at all — the two other spellings of one
             // (`Ty::RawPtr`, and `Ty::Slice` at `*const`) answer false here for
             // the same reason. The flag is what lets this arm say so.
-            | Ty::Slice { mutable, raw: false, .. }
-            | Ty::Dyn { owned: false, mutable, .. } => mutable,
+            | Ty::Slice { mutable, raw: false, .. } => mutable,
             Ty::StrMut => true,
+            Ty::Dyn { row, .. } => !row.owned() && row.mutable(),
             _ => false,
         }
     }
@@ -2769,8 +2847,13 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], poi
             // the one word every address of a place is; the element's `owned` word
             // is what tells the two apart (`ptr::addr_of!` of a `Box<dyn Trait>`
             // field is what needs it).
-            Some(Ty::Dyn { owned: true, .. }) => 8,
-            Some(Ty::Dyn { .. }) => 16,
+            Some(Ty::Dyn { row, .. }) => {
+                if row.owned() {
+                    8
+                } else {
+                    16
+                }
+            }
             Some(pointee) if no_size(pointee, layouts) => 16,
             _ => 8,
         },
@@ -3616,6 +3699,10 @@ pub struct Store {
     pub tuples: Vec<Box<[Ty]>>,
     /// Every vtable this crate's bodies build, by the row a `MakeDyn` names.
     pub vtables: Vec<VTableRow>,
+    /// Every trait object's positional type arguments, by the row a
+    /// [`Ty::Dyn`]'s `args` names. Row 0 is always the empty list, so an
+    /// argument-less object needs no row of its own.
+    pub dyn_args: Vec<Box<[Ty]>>,
     /// The prelude routines a call lowers to a kernel call, by the def the path
     /// named. Filled by the driver right after registration and read by MIR
     /// (which callee variant a call becomes) and codegen (which call it is).
@@ -3892,6 +3979,25 @@ impl Store {
         id
     }
 
+    /// The row of [`Store::dyn_args`] a trait object's positional arguments
+    /// name. The empty list is row 0, which every argument-less object names.
+    pub fn intern_dyn_args(&mut self, args: &[Ty]) -> u32 {
+        if args.is_empty() {
+            return 0;
+        }
+        if let Some(i) = self.dyn_args.iter().position(|row| &row[..] == args) {
+            return (i + 1) as u32;
+        }
+        self.dyn_args.push(args.to_vec().into_boxed_slice());
+        self.dyn_args.len() as u32
+    }
+
+    /// A trait object's positional arguments, by [`Ty::Dyn::args`]'s row.
+    pub fn dyn_args_of(&self, index: u32) -> &[Ty] {
+        let Some(i) = index.checked_sub(1) else { return &[] };
+        self.dyn_args.get(i as usize).map(|row| &row[..]).unwrap_or(&[])
+    }
+
     /// The index of a vtable row: the pair is interned, so one (concrete type,
     /// trait) pair is one table however many sites build it — two bodies that
     /// build the same object share the constant rather than emitting it twice.
@@ -4146,14 +4252,14 @@ mod tests {
     fn a_trait_object_is_named_with_its_dyn_keyword() {
         let markers = AutoTraits::default();
         let def: DefId = 0;
-        assert_eq!(Ty::DynPointee { def, markers }.name(), "dyn {trait}");
-        assert_eq!(Ty::Dyn { def, mutable: false, owned: false, markers }.name(), "&dyn {trait}");
-        assert_eq!(Ty::Dyn { def, mutable: true, owned: false, markers }.name(), "&mut dyn {trait}");
-        assert_eq!(Ty::Dyn { def, mutable: false, owned: true, markers }.name(), "Box<dyn {trait}>");
+        assert_eq!(Ty::DynPointee { def, row: ObjectRow::default() }.name(), "dyn {trait}");
+        assert_eq!(Ty::Dyn { def, row: ObjectRow::of(0, false, false, AutoTraits::default()) }.name(), "&dyn {trait}");
+        assert_eq!(Ty::Dyn { def, row: ObjectRow::of(0, true, false, AutoTraits::default()) }.name(), "&mut dyn {trait}");
+        assert_eq!(Ty::Dyn { def, row: ObjectRow::of(0, false, true, AutoTraits::default()) }.name(), "Box<dyn {trait}>");
         // A raw pointer to one names the object as its pointee, never the
         // reference the element's own spelling would give: `*const &dyn T` is a
         // pointer to a reference and a type no program writes.
-        let object = ElemTy::Dyn { def, mutable: false, owned: false, markers };
+        let object = ElemTy::Dyn { def, mutable: false, owned: false, markers: AutoTraits::default() };
         assert_eq!(Ty::RawPtr { elem: object, mutable: false }.name(), "*const dyn {trait}");
         assert_eq!(Ty::RawPtr { elem: object, mutable: true }.name(), "*mut dyn {trait}");
     }
