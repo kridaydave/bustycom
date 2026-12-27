@@ -4667,7 +4667,7 @@ fn metadata_image(
         }
     }
     let private_path = |def: DefId| carried_private.iter().find(|(seen, _)| *seen == def).map(|(_, path)| path.clone());
-    let published_name = |def: DefId| private_path(def).or_else(|| adt_name(def).or_else(|| shipped_name(def)));
+    let published_name = |def: DefId| adt_name(def).or_else(|| shipped_name(def)).or_else(|| private_path(def));
     // Structs first: a function's signature is encoded against this list.
     for (def, path) in &kept {
         if let Some(mut structure) = meta_struct_of(res, *def, path, &published_name, &*store) {
