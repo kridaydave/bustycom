@@ -28377,21 +28377,31 @@ self.is_place(base)
                         // signature's and what it names is the vector the elements
                         // come out of: the borrow's own check is the mutability one,
                         // asked of the place it names.
-                        let source = match &args[0].kind {
-                            ExprKind::Ref { mutable: true, inner } => (**inner).clone(),
+                        let (source, bound) = match &args[0].kind {
+                            ExprKind::Ref { mutable: true, inner } => ((**inner).clone(), None),
                             _ => {
-                                let found = self.check_expr(&args[0], None)?;
+                                let deref = ExprTree {
+                                    span: args[0].span,
+                                    kind: ExprKind::Unary(UnOp::Deref, Box::new(args[0].clone())),
+                                };
                                 let wanted = busty_resolve::referenced(self.store, Ty::Vec { elem }, true).unwrap_or(receiver_expr.ty);
-                                self.diags.error(
-                                    Code::TYPE_MISMATCH,
-                                    args[0].span,
-                                    format!("mismatched types: expected `{}`, found `{}`", self.shown(wanted), self.shown(found.ty)),
-                                );
-                                return Err(());
+                                let place = if self.is_place(&args[0]) {
+                                    let (mut place, ty) = self.check_place(&args[0])?;
+                                    self.expect(args[0].span, ty, Some(wanted))?;
+                                    place.projections.push(TProjection::Deref);
+                                    Some(place)
+                                } else {
+                                    let checked = self.check_expr(&args[0], None)?;
+                                    self.expect(args[0].span, checked.ty, Some(wanted))?;
+                                    None
+                                };
+                                (deref, place)
                             }
                         };
                         let mut stmts = Vec::new();
-                        let source_place = if self.is_place(&source) {
+                        let source_place = if let Some(place) = bound {
+                            place
+                        } else if self.is_place(&source) {
                             let (place, ty) = self.check_place(&source)?;
                             self.expect(source.span, ty, Some(Ty::Vec { elem }))?;
                             place
