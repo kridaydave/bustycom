@@ -1,0 +1,206 @@
+pub mod fs {
+use crate::std::io::Error;
+use crate::std::io::Read;
+use crate::std::io::Seek;
+use crate::std::io::SeekFrom;
+use crate::std::io::Write;
+use crate::std::result::Result;
+pub struct File {
+fd: i64,
+}
+/// The whole of a file as text: rustc's `fs::read_to_string`, whose path
+/// parameter here is the `&str` every other path-taking function in this
+/// module takes rather than rustc's `P: AsRef<Path>`.
+///
+/// The bytes are collected first and validated once, so a character split
+/// across two reads is a character and not an error — the difference between
+/// this and validating each buffer as it arrives.
+pub fn read_to_string(path: &str) -> Result<String, Error> {
+let mut file = match File::open(path) {
+Result::Ok(file) => file,
+Result::Err(error) => return Result::Err(error),
+};
+let mut bytes: Vec<u8> = Vec::new();
+let mut buffer = [0u8; 4096];
+loop {
+let count = match Read::read(&mut file, &mut buffer) {
+Result::Ok(count) => count,
+Result::Err(error) => return Result::Err(error),
+};
+if count == 0 {
+break;
+}
+let mut at = 0;
+while at < count {
+bytes.push(buffer[at]);
+at += 1;
+}
+}
+match String::from_utf8(bytes) {
+Result::Ok(text) => Result::Ok(text),
+Result::Err(_) => Result::Err(Error::from(crate::std::io::ErrorKind::InvalidData)),
+}
+}
+/// One `close`, on the descriptor a `File` owns. Declared and never
+/// compiled: a call to it is the backend's `close(2)`, and the value's
+/// destructor below is its only caller.
+fn __busty_close(fd: i64) {
+loop {}
+}
+/// A `File` gives its descriptor back when the value is dropped — at the
+/// end of the binding's scope, or at an explicit `drop`, never before the
+/// last `read`, `write` or `seek` that borrowed it. The one thing the type
+/// owns is that number, so the destructor is the whole of its release:
+/// nothing is buffered here (`write` is one `write(2)`) and there is no
+/// other resource to hand back.
+impl Drop for File {
+fn drop(&mut self) {
+__busty_close(self.fd)
+}
+}
+impl File {
+pub fn open(path: &str) -> Result<File, Error> {
+loop {}
+}
+pub fn create(path: &str) -> Result<File, Error> {
+loop {}
+}
+}
+// `read`, `write` and `seek` are the `io` traits' own, exactly as rustc's
+// are: a program that calls one imports the trait it comes from.
+impl Read for File {
+pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+loop {}
+}
+}
+impl Write for File {
+pub fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
+loop {}
+}
+/// A `File` here holds no userspace buffer: `write` is one `write(2)`
+/// straight to the descriptor, so there is nothing left to push and
+/// this answers what rustc's unbuffered file answers.
+pub fn flush(&mut self) -> Result<(), Error> {
+Result::Ok(())
+}
+}
+impl Seek for File {
+pub fn seek(&mut self, pos: SeekFrom) -> Result<u64, Error> {
+loop {}
+}
+}
+pub struct Metadata {
+len: u64,
+mode: u32,
+}
+impl Metadata {
+pub fn len(&self) -> u64 {
+loop {}
+}
+pub fn is_file(&self) -> bool {
+loop {}
+}
+pub fn is_dir(&self) -> bool {
+loop {}
+}
+}
+pub struct DirEntry {
+name: [u8; 256],
+}
+impl DirEntry {
+pub fn file_name(&self) -> &str {
+loop {}
+}
+}
+pub struct ReadDir {
+handle: i64,
+}
+/// A walk is one `opendir`, so it is one descriptor, and the descriptor is
+/// the value's: it goes back when the walk ends, however it ends — an
+/// exhausted directory, a `break`, a body that returns early, or a
+/// `ReadDir` nobody ever walked. `closedir` gives back the block `opendir`
+/// allocated as well as the descriptor; a `close(2)` on the same number
+/// would leak the block and is not what this runs.
+impl Drop for ReadDir {
+fn drop(&mut self) {
+__busty_dir_close(self.handle)
+}
+}
+pub fn metadata(path: &str) -> Result<Metadata, Error> {
+loop {}
+}
+pub fn create_dir(path: &str) -> Result<(), Error> {
+loop {}
+}
+pub fn create_dir_all(path: &str) -> Result<(), Error> {
+loop {}
+}
+/// `std::fs::remove_dir`: one `rmdir`, which fails on a directory that
+/// still holds entries — rustc's own contract, and why `remove_dir_all`
+/// below empties it first.
+pub fn remove_dir(path: &str) -> Result<(), Error> {
+loop {}
+}
+/// `std::fs::remove_dir_all`: every child removed first, then the
+/// directory itself. A missing path is `NotFound` and not a success, which
+/// is rustc's answer; rustc keeps removing after a failure and reports the
+/// first error, and this one stops at that error instead, which can only
+/// leave more behind, never less.
+pub fn remove_dir_all(path: &str) -> Result<(), Error> {
+let mut directories: Vec<String> = Vec::new();
+let mut files: Vec<String> = Vec::new();
+let mut pending: Vec<String> = Vec::new();
+pending.push(String::from(path));
+while let Some(directory) = pending.pop() {
+let entries = match read_dir(directory.as_str()) {
+Result::Ok(entries) => entries,
+Result::Err(err) => return Result::Err(err),
+};
+for entry in entries {
+let entry = match entry {
+Result::Ok(entry) => entry,
+Result::Err(err) => return Result::Err(err),
+};
+let child = crate::std::path::Path::new(directory.as_str()).join(entry.file_name());
+let text = match child.to_str() {
+Option::Some(text) => String::from(text),
+Option::None => String::from(directory.as_str()),
+};
+match child.is_dir() {
+true => pending.push(text),
+false => files.push(text),
+}
+}
+directories.push(directory);
+}
+for file in files {
+match remove_file(file.as_str()) {
+Result::Ok(_) => {}
+Result::Err(err) => return Result::Err(err),
+}
+}
+while let Some(directory) = directories.pop() {
+match remove_dir(directory.as_str()) {
+Result::Ok(_) => {}
+Result::Err(err) => return Result::Err(err),
+}
+}
+Result::Ok(())
+}
+pub fn remove_file(path: &str) -> Result<(), Error> {
+loop {}
+}
+pub fn write(path: &str, contents: &[u8]) -> Result<(), Error> {
+loop {}
+}
+pub fn read_dir(path: &str) -> Result<ReadDir, Error> {
+loop {}
+}
+/// The kernel call behind `ReadDir`'s destructor: one `closedir`, which
+/// gives back both the descriptor and the block `opendir` allocated. Not
+/// rustc's surface — no program names it, and a `Drop::drop` body is the
+/// only caller.
+pub fn __busty_dir_close(handle: i64) {
+loop {}
+}
+}

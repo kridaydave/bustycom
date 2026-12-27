@@ -1,0 +1,4 @@
+}
+/// `std::hint`: rustc re-exports `core::hint`, which is where this build
+/// declares `unreachable_unchecked`.
+pub use crate::core::hint;

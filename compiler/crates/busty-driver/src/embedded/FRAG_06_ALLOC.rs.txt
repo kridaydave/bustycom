@@ -1,0 +1,149 @@
+pub mod alloc {
+/// `std::alloc::Layout`: rustc declares it in `core::alloc` and re-exports
+/// it here and in `alloc::alloc`; this build declares it once, beside the
+/// allocator that allocates with it, so the three paths are one type.
+pub use crate::__busty_alloc_crate::alloc::Layout;
+pub mod borrow {
+use crate::std::result::Result;
+/// `alloc::borrow::Cow`: rustc's enum, two variants wide —
+/// `Borrowed(&'a B)` and `Owned(<B as ToOwned>::Owned)`. `B` is `str`
+/// in every use this build lays out, and the owned half is the
+/// `String` a `str` owns, so an owned `Cow` holds one buffer. The tag
+/// is the enum's own, which is what makes `Cow::Borrowed(s)` and
+/// `Cow::Owned(s)` patterns a crate can write.
+pub enum Cow<'a, B: ?Sized> {
+Borrowed(&'a B),
+Owned(String),
+}
+/// `Clone`: the borrowed variant copies its reference, the owned one its
+/// bytes. A kernel body, because the pattern that would write it —
+/// `match self { Cow::Borrowed(b) => b, ... }` — binds a payload through
+/// a reference, which this build refuses at the binding.
+impl<'a, B: ?Sized> Clone for Cow<'a, B> {
+fn clone(&self) -> Cow<'a, B> {
+__busty_cow_clone(self)
+}
+}
+fn __busty_cow_clone<'a, B: ?Sized>(each: &Cow<'a, B>) -> Cow<'a, B> {
+loop {}
+}
+/// `Display`: the text of whichever half is live, which is the view
+/// `as_ref` answers — a `Cow` is written as the string it borrows or
+/// owns, never as the enum. rustc declares this once over
+/// `B: Display + ToOwned + ?Sized`; the only `B` this build lays out is
+/// `str`, so the one instantiation is the whole of it and a `Cow` of
+/// anything else is a bound that fails rather than an answer invented.
+impl<'a> crate::core::fmt::Display for Cow<'a, str> {
+pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str(self.as_ref());
+crate::core::fmt::Result::Ok(())
+}
+}
+/// `Debug`: the text of whichever half is live, quoted and escaped the way a
+/// `&str` prints. rustc declares this once over `B: Debug + ToOwned + ?Sized`;
+/// this build lays out one `B`, so the row is `str`'s alone — the same
+/// narrowing, for the same reason, that `Display` above carries. clap_builder's
+/// `ErrorInner` holds a `Option<Cow<'static, str>>` in a `#[derive(Debug)]`
+/// struct, and without the row the derive's bound on the payload failed on a
+/// type rustc proves.
+impl<'a> crate::core::fmt::Debug for Cow<'a, str> {
+pub fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str_debug(self.as_ref().as_bytes());
+crate::core::fmt::Result::Ok(())
+}
+}
+/// `Deref`: the text of whichever half is live, the same view `as_ref`
+/// answers. `Target` is the unsized `str` — rustc's `Deref::Target` is
+/// `?Sized` — so `&**self` over a `Cow` is the `&str` rustc answers, and
+/// `Cow<str>`'s own methods are reached through this one level by the
+/// method lookup that walks a user `Deref`. rustc declares it over
+/// `B: ?Sized + ToOwned`; `str` and `[u8]` are the two `B` this build
+/// lays out, and each names its own row below because the owned half
+/// reads a `String` in one and a `Vec<u8>` in the other.
+impl<'a> crate::core::ops::Deref for Cow<'a, str> {
+type Target = str;
+fn deref(&self) -> &str {
+match self {
+Cow::Borrowed(text) => *text,
+Cow::Owned(text) => text.as_str(),
+}
+}
+}
+/// `Deref` for the byte `Cow`: the bytes of whichever half is live, which
+/// is the same two words the text row answers — a borrowed payload is the
+/// pair the variant holds, and an owned one is the `Vec<u8>`'s buffer. The
+/// row is rustc's `Deref for Cow<'_, [u8]>` and without it every method of
+/// `[u8]` is an `E0599` on the enum, which is not true about `Cow`.
+impl<'a> crate::core::ops::Deref for Cow<'a, [u8]> {
+type Target = [u8];
+fn deref(&self) -> &[u8] {
+match self {
+Cow::Borrowed(bytes) => bytes,
+Cow::Owned(bytes) => bytes.as_slice(),
+}
+}
+}
+/// `String::from_utf8_lossy`: the text of a byte string, with each byte
+/// sequence that is not UTF-8 replaced by `U+FFFD`. rustc answers
+/// `Cow::Borrowed` when the whole input is text and owns a copy only when
+/// it is not, and this body is that shape: the borrowed half is the
+/// validator's own view, so a valid input costs no copy.
+///
+/// The substitution is `Utf8Error`'s two numbers, which is the whole rule:
+/// `error_len = Some(n)` means the sequence that cannot be text claims `n`
+/// bytes and becomes one replacement, and `error_len = None` means the input
+/// ended inside a sequence that was well-formed so far, so the rest of it
+/// becomes one replacement. Answering the borrowed half for every input
+/// would be right on text and silently wrong on the only input this
+/// function exists for.
+pub fn from_utf8_lossy<'a>(bytes: &'a [u8]) -> Cow<'a, str> {
+match crate::std::str::from_utf8(bytes) {
+Ok(text) => Cow::Borrowed(text),
+Err(_) => {
+let mut out = String::with_capacity(bytes.len());
+let mut at = 0;
+while at < bytes.len() {
+match crate::std::str::from_utf8(&bytes[at..]) {
+Ok(text) => {
+out.push_str(text);
+at = bytes.len();
+}
+Err(error) => {
+let valid = error.valid_up_to();
+match crate::std::str::from_utf8(&bytes[at..at + valid]) {
+Ok(text) => out.push_str(text),
+Err(_) => {}
+}
+at = at + valid;
+let claimed = match error.error_len() {
+Some(n) => n,
+None => bytes.len() - at,
+};
+out.push('\u{fffd}');
+at = at + claimed;
+}
+}
+}
+Cow::Owned(out)
+}
+}
+}
+}
+}
+pub mod borrow {
+pub use crate::std::alloc::borrow::Cow;
+/// `std::borrow::ToOwned`: rustc's trait lives in `alloc::borrow` and is
+/// re-exported here, which is where a crate that writes
+/// `use std::borrow::ToOwned;` — serde_core does, at `de/impls.rs:1982` —
+/// reaches it. The trait is declared once, in `alloc::borrow`, so
+/// `std::borrow::ToOwned` and `alloc::borrow::ToOwned` are one trait.
+pub use crate::__busty_alloc_crate::borrow::ToOwned;
+/// `std::borrow::Borrow`, the same one-trait-two-paths arrangement
+/// `ToOwned` above has: declared in `alloc::borrow`, reached here.
+pub use crate::__busty_alloc_crate::borrow::Borrow;
+}
+/// `std::string`: the one item rustc re-exports from `alloc::string` into this
+/// module. `String` itself is a builtin of this build, reached by its own path.
+pub mod string {
+pub use crate::__busty_alloc_crate::string::ToString;
+}

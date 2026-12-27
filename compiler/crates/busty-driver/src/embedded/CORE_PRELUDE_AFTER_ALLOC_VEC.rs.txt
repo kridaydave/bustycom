@@ -1,0 +1,20 @@
+pub mod string {
+use crate::std::result::Result;
+/// `alloc::string::ToString`: declared with the blanket `Display` impl
+/// rustc gives it, so passing `ToString::to_string` as a function value
+/// (`arg.map(ToString::to_string)` in clap_builder) has a row to check
+/// against. The `&self` receiver on a type parameter is written here with
+/// the formatter's own sink, the same text a `.to_string()` call builds.
+pub trait ToString {
+fn to_string(&self) -> String;
+}
+impl<T: crate::core::fmt::Display + ?Sized> ToString for T {
+fn to_string(&self) -> String {
+super::fmt::format(format_args!("{}", self))
+}
+}
+/// The failure `String::from_utf8` answers with, declared in `core` so the type
+/// exists for every crate and reached here under the path rustc gives it.
+pub use crate::core::string_bytes::FromUtf8Error;
+}
+pub mod boxed {}

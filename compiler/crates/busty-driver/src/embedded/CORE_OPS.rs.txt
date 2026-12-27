@@ -1,0 +1,271 @@
+pub mod ops {
+// rustc's `Bound<T>` carries seven derives, and two of them are load-bearing
+// for a caller rather than for the range machinery: clap's
+// `RangedI64ValueParser` holds `(Bound<i64>, Bound<i64>)` in a struct that
+// derives `Copy` and `Debug`, so the field's own row is what decides whether
+// that struct copies at all. `Clone`, `Copy` and `Debug` are written out; the
+// four comparison and hashing derives rustc also gives it are left off, because
+// each is expanded here inside the floor where the crate's words cannot keep
+// `core::fmt`'s builders or `core::hash` spliced — the same reason
+// `ControlFlow` below carries four of its seven.
+#[derive(Clone, Copy, Debug)]
+pub enum Bound<T> {
+Included(T),
+Excluded(T),
+Unbounded,
+}
+// rustc's `Bound::<&T>::cloned`, what `clap_builder` builds on every `range(..)`
+// call (`value_parser.rs:1339`). `Clone`, not `Copy`: a `String` end.
+impl<T: Clone> Bound<&T> {
+pub fn cloned(self) -> Bound<T> {
+match self {
+Bound::Included(value) => Bound::Included((*value).clone()),
+Bound::Excluded(value) => Bound::Excluded((*value).clone()),
+Bound::Unbounded => Bound::Unbounded,
+}
+}
+}
+pub trait RangeBounds<T> {
+fn start_bound(&self) -> Bound<&T>;
+fn end_bound(&self) -> Bound<&T>;
+// rustc's `RangeBounds::contains`: `Unbounded` true on the side it leaves open,
+// `Included` `<=`, `Excluded` `<`. The item is the range's own `T` where rustc
+// takes a separate `U`, this build having no comparison across two types. The
+// ends are called by name: `self.start_bound()` in a default body is a call on
+// `Self`, and the pair below has two impls to answer it.
+fn contains(&self, item: &T) -> bool where T: PartialOrd + Copy {
+let after_start = match RangeBounds::start_bound(self) {
+Bound::Included(value) => *value <= *item,
+Bound::Excluded(value) => *value < *item,
+Bound::Unbounded => true,
+};
+let before_end = match RangeBounds::end_bound(self) {
+Bound::Included(value) => *item <= *value,
+Bound::Excluded(value) => *item < *value,
+Bound::Unbounded => true,
+};
+after_start && before_end
+}
+}
+pub struct Range<T> {
+pub start: T,
+pub end: T,
+}
+pub struct RangeFrom<T> {
+pub start: T,
+}
+pub struct RangeTo<T> {
+pub end: T,
+}
+pub struct RangeToInclusive<T> {
+pub end: T,
+}
+pub struct RangeInclusive<T> {
+start: T,
+end: T,
+exhausted: bool,
+}
+// The value half of `RangeInclusive`: rustc's own methods, over rustc's
+// own three fields. `start`/`end` answer the endpoints the literal was
+// written with, `is_empty` is rustc's `!(start <= end)` (not `start >
+// end`, because the two differ for a `NaN` and rustc's is the first), and
+// `contains` is the range check a kernel writes against a const bound —
+// `Float::FIXED_DEC_EXP.contains(&dec_exp)` in `zmij` is this one.
+//
+// The bound is `PartialOrd + Copy` where rustc's `contains` is generic
+// over the item's type too: this build has no generic comparison across
+// two different types, so `contains` takes `&T` and a range over a type
+// that is not `Copy` refuses at the bound rather than answering.
+//
+// `into_inner` is **not** here: its return is `(T, T)`, and a tuple of a
+// generic parameter comes back from an inherent method unsubstituted in
+// this build (`a` prints as `{type parameter}`), so declaring it would be
+// a method that type-checks and answers the wrong type. It stays absent
+// and is refused by its own name, which is the honest half of a
+// `RangeInclusive`.
+impl<T: PartialOrd + Copy> RangeInclusive<T> {
+pub fn start(&self) -> &T {
+&self.start
+}
+pub fn end(&self) -> &T {
+&self.end
+}
+pub fn is_empty(&self) -> bool {
+!(self.start <= self.end)
+}
+pub fn contains(&self, item: &T) -> bool {
+!self.is_empty() && self.start <= *item && *item <= self.end
+}
+}
+impl<T: Clone> Clone for RangeInclusive<T> {
+fn clone(&self) -> RangeInclusive<T> {
+RangeInclusive { start: self.start.clone(), end: self.end.clone(), exhausted: self.exhausted }
+}
+}
+pub struct RangeFull {}
+impl<T> RangeBounds<T> for Range<T> {
+fn start_bound(&self) -> Bound<&T> {
+Bound::Included(&self.start)
+}
+fn end_bound(&self) -> Bound<&T> {
+Bound::Excluded(&self.end)
+}
+}
+impl<T> RangeBounds<T> for RangeFrom<T> {
+fn start_bound(&self) -> Bound<&T> {
+Bound::Included(&self.start)
+}
+fn end_bound(&self) -> Bound<&T> {
+Bound::Unbounded
+}
+}
+impl<T> RangeBounds<T> for RangeTo<T> {
+fn start_bound(&self) -> Bound<&T> {
+Bound::Unbounded
+}
+fn end_bound(&self) -> Bound<&T> {
+Bound::Excluded(&self.end)
+}
+}
+impl<T> RangeBounds<T> for RangeToInclusive<T> {
+fn start_bound(&self) -> Bound<&T> {
+Bound::Unbounded
+}
+fn end_bound(&self) -> Bound<&T> {
+Bound::Included(&self.end)
+}
+}
+impl<T> RangeBounds<T> for RangeInclusive<T> {
+fn start_bound(&self) -> Bound<&T> {
+Bound::Included(&self.start)
+}
+fn end_bound(&self) -> Bound<&T> {
+Bound::Included(&self.end)
+}
+}
+/// The same bounds over endpoints that are *already* references —
+/// `&lo..=&hi`, a `RangeInclusive<&i64>` — which is rustc's
+/// `impl<T: ?Sized> RangeBounds<T> for RangeInclusive<&T>`.
+///
+/// The two rows do not overlap, and rustc's reason is the one here: reading
+/// this impl's `T` as the other's `T` would ask `T = &T`, a type with no
+/// solution. A range built from a caller's own bindings is how
+/// `clap_builder`'s `value_parser.rs:366` hands its bounds to a parser, and
+/// nothing in the general impl reaches it: there the payload *is* the item,
+/// so an `i64` endpoint is the only one that fits `RangeBounds<i64>`.
+///
+/// The body reads `self.start` rather than `&self.start` because the field
+/// is already the reference the bound wants — `Bound::Included(&self.start)`
+/// here would be a `&&T`, which is the wrong type and a second level of
+/// indirection.
+impl<T> RangeBounds<T> for RangeInclusive<&T> {
+fn start_bound(&self) -> Bound<&T> {
+Bound::Included(self.start)
+}
+fn end_bound(&self) -> Bound<&T> {
+Bound::Included(self.end)
+}
+}
+impl<T> RangeBounds<T> for RangeFull {
+fn start_bound(&self) -> Bound<&T> {
+Bound::Unbounded
+}
+fn end_bound(&self) -> Bound<&T> {
+Bound::Unbounded
+}
+}
+// The pair of bounds itself — what `clap_builder`'s `RangedI64ValueParser` holds
+// (`value_parser.rs:1333`). Each end answers the variant it already is, borrowed.
+// The same pair over endpoints that are *already* references, rustc's
+// `RangeBounds<T> for (Bound<&T>, Bound<&T>)` — the twin of the
+// `RangeInclusive<&T>` impl below, which states why they do not overlap.
+impl<T> RangeBounds<T> for (Bound<&T>, Bound<&T>) {
+fn start_bound(&self) -> Bound<&T> {
+match self.0 {
+Bound::Included(value) => Bound::Included(value),
+Bound::Excluded(value) => Bound::Excluded(value),
+Bound::Unbounded => Bound::Unbounded,
+}
+}
+fn end_bound(&self) -> Bound<&T> {
+match self.1 {
+Bound::Included(value) => Bound::Included(value),
+Bound::Excluded(value) => Bound::Excluded(value),
+Bound::Unbounded => Bound::Unbounded,
+}
+}
+// The body over this impl's payload, which is the reference itself.
+fn contains(&self, item: &T) -> bool where T: PartialOrd + Copy {
+let after_start = match self.0 {
+Bound::Included(value) => *value <= *item,
+Bound::Excluded(value) => *value < *item,
+Bound::Unbounded => true,
+};
+let before_end = match self.1 {
+Bound::Included(value) => *item <= *value,
+Bound::Excluded(value) => *item < *value,
+Bound::Unbounded => true,
+};
+after_start && before_end
+}
+}
+impl<T> RangeBounds<T> for (Bound<T>, Bound<T>) {
+fn start_bound(&self) -> Bound<&T> {
+match &self.0 {
+Bound::Included(value) => Bound::Included(value),
+Bound::Excluded(value) => Bound::Excluded(value),
+Bound::Unbounded => Bound::Unbounded,
+}
+}
+fn end_bound(&self) -> Bound<&T> {
+match &self.1 {
+Bound::Included(value) => Bound::Included(value),
+Bound::Excluded(value) => Bound::Excluded(value),
+Bound::Unbounded => Bound::Unbounded,
+}
+}
+}
+// `core::ops::Index`: the trait `x[i]` is lowered through. It is declared
+// rather than materialised as a row because its method is written with a
+// projection (`&Self::Output`), which is the shape a spliced declaration
+// answers and a row built from concrete types cannot: the operator rows have
+// no `Index`, and until this text landed an `impl core::ops::Index` was
+// refused by name.
+//
+// The bound is rustc's, `?Sized` on `Output` included: `clap_builder`
+// declares `type Output = Arg` and takes `&self`, which is the shape a
+// container writes, and `csv` declares `type Output = str` — an associated
+// type names a type, and only a place needs it sized. The relaxation is
+// recorded on the declaration and read where a binding is resolved, so a
+// binding under a `Sized` declaration still refuses. `x[i]` is lowered to
+// `Index::index(&x, i)` by the checker, and `&x[i]` is that call's own
+// reference rather than a borrow of a value.
+pub trait Index<Idx> {
+type Output: ?Sized;
+fn index(&self, index: Idx) -> &Self::Output;
+}
+// `core::ops::IndexMut`: the trait `x[i] = v` and `&mut x[i]` are written
+// through, declared beside `Index` and with rustc's supertrait because the
+// two are one obligation — an `impl IndexMut` that writes no `impl Index` is
+// the `E0277` rustc gives, not a program this build accepts. `syn` writes
+// `impl<T, P> IndexMut<usize> for Punctuated<T, P>`, and this is the wall it
+// met.
+pub trait IndexMut<Idx>: Index<Idx> {
+fn index_mut(&mut self, index: Idx) -> &mut Self::Output;
+}
+// `core::ops::ControlFlow`: rustc's two-variant enum, `Continue` first and
+// therefore tag 0 exactly as rustc's is. `syn`'s `classify.rs` answers one
+// from six walks of a path and matches on the two variants.
+//
+// Four of rustc's seven derives: `Clone`, `Copy`, `PartialEq` and `Eq` are
+// this build's own rows and need no module behind them. `Debug`, `Hash` and
+// the two ordering derives are rustc's too and are left off, because each is
+// expanded *here*, inside the floor, where the crate's words cannot keep
+// `core::fmt`'s builders or `core::hash` spliced — a program asking for one
+// is refused by name rather than answered with a body the floor cannot build.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ControlFlow<B, C = ()> {
+Continue(C),
+Break(B),
+}
+}

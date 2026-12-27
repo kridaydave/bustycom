@@ -1,0 +1,480 @@
+pub mod path {
+use crate::core::fmt;
+use crate::core::fmt::Debug;
+use crate::core::fmt::Display;
+use crate::std::ffi::OsString;
+/// A path, as `std::path::Path` is: a sequence of components over an OS
+/// string.
+///
+/// **It is unsized, as rustc's is.** A path's bytes belong to whoever made
+/// them — a literal, an `OsString`, a `PathBuf` — so the type has no body: a
+/// `&Path` is an address beside a length over UTF-8 bytes, the same two words a
+/// `&str` is, and `Path::new` **borrows** rather than copying. That is the rule
+/// `OsStr` already follows, and it is what lets `Path::new("literal")`,
+/// `Path::new(&some_os_string)` and clap_builder's
+/// `impl AsRef<Path> for OsStr { fn as_ref(&self) -> &Path { Path::new(self) } }`
+/// be the shapes rustc reads.
+///
+/// Every operation on it reads those two words through `__busty_text`, which the
+/// checker answers with the `&str` view of the same bytes, so every answer below
+/// is rustc's for a UTF-8 path — the corpus compares the two compilers' output on
+/// a table of edge cases. What still differs is ownership, and only where a
+/// borrow cannot be spelled: `parent` answers rustc's `Option<&Path>` and
+/// `file_name`/`extension`/`file_stem` its `Option<&OsStr>` (spelled
+/// `Option<&str>` here, the divergence `DirEntry::file_name` already carries),
+/// while `display` answers a `PathBuf` holding the same bytes where rustc answers
+/// its `Display` adapter — an unsized type cannot be a value, so the one
+/// printable this build can spell owns a copy of them.
+pub struct Path {
+_opaque: (),
+}
+/// An owned [`Path`]: the same text, held by the value.
+pub struct PathBuf {
+s: String,
+}
+/// The pair of words a `&Path` is, over text the caller owns: the one shape this
+/// build reads a call to for `Path::new`. The checker answers every call with the
+/// same two words retyped, so the declaration's body is never lowered — the
+/// `__busty_` name is what says a call to it that did reach the backend is this
+/// compiler's own defect and not a program's.
+fn __busty_path_view(value: &str) -> &Path {
+loop {}
+}
+impl Path {
+/// The text this path names: the two words the borrow *is*, read as the `&str`
+/// view over the same bytes. It is the one primitive every method below is
+/// written with — the pair has no field to read an unsized body out of — and the
+/// checker answers it, as it answers `OsStr`'s.
+fn __busty_text(&self) -> &str {
+loop {}
+}
+/// rustc's `Path::new<S: AsRef<OsStr> + ?Sized>(s: &S) -> &Path`: it **borrows**
+/// the bytes it is handed, and this build's `Path` is the borrowed form rustc's
+/// is, so the answer is that text under the type the signature promises. The
+/// checker reads the call (`busty_typeck`'s `Path::new` arm), because no body
+/// here can name the two words an unsized value's reference is.
+pub fn new(value: &str) -> &Path {
+__busty_path_view(value)
+}
+pub fn join(&self, other: &str) -> PathBuf {
+PathBuf { s: joined(self.__busty_text(), other) }
+}
+/// rustc's `Option<&Path>`, borrowed from this path: the text before the last
+/// component, and nothing for a root or for a path with no parent at all.
+pub fn parent(&self) -> Option<&Path> {
+let text = self.__busty_text();
+match parent_end(text) {
+Some(end) => Some(Path::new(text_between(text, 0, end))),
+None => None,
+}
+}
+/// rustc's `Option<&OsStr>`, borrowed from this path: the text of the
+/// last component, or nothing for `..`, `.` and `/`, whose last
+/// component is not a file name.
+pub fn file_name(&self) -> Option<&str> {
+let text = self.__busty_text();
+match last_component(text) {
+Some(part) => match part.kind == 0 {
+true => Some(text_between(text, part.start, part.end)),
+false => None,
+},
+None => None,
+}
+}
+/// rustc's `Option<&OsStr>`, borrowed: the text after the last `.` of
+/// the file name, nothing when there is no `.` or the only one is the
+/// name's first byte (`.hidden`), and nothing when the name is empty
+/// after the dot (`a.`) — which answers `Some("")`, as rustc does.
+pub fn extension(&self) -> Option<&str> {
+let text = self.__busty_text();
+match last_component(text) {
+Some(part) => match part.kind == 0 {
+true => match dot_in(text, part.start, part.end) {
+Some(dot) => Some(text_between(text, dot + 1, part.end)),
+None => None,
+},
+false => None,
+},
+None => None,
+}
+}
+/// rustc's `Option<&OsStr>`, borrowed: the file name without its
+/// extension, and the whole name when `extension` answers nothing —
+/// `.hidden` is its own stem.
+pub fn file_stem(&self) -> Option<&str> {
+let text = self.__busty_text();
+match last_component(text) {
+Some(part) => match part.kind == 0 {
+true => match dot_in(text, part.start, part.end) {
+Some(dot) => Some(text_between(text, part.start, dot)),
+None => Some(text_between(text, part.start, part.end)),
+},
+false => None,
+},
+None => None,
+}
+}
+/// What `{}` prints. rustc answers a `Display` adapter that borrows the
+/// path; here it is a `PathBuf` holding the same bytes, whose `Display` impl
+/// below writes them unchanged — an unsized path cannot be a value, so the
+/// adapter has nowhere to borrow into.
+pub fn display(&self) -> PathBuf {
+PathBuf { s: String::from(self.__busty_text()) }
+}
+/// rustc's rule, which this build copies byte for byte: the file
+/// name's extension is replaced, a path with no file name (`/`, `..`,
+/// `.`, the empty path) is answered unchanged, the separators after
+/// the last component are dropped, and an empty `extension` takes the
+/// dot with it (`foo.rs` → `foo`).
+pub fn with_extension(&self, extension: &str) -> PathBuf {
+PathBuf { s: with_extension(self.__busty_text(), extension) }
+}
+pub fn to_str(&self) -> Option<&str> {
+Some(self.__busty_text())
+}
+pub fn exists(&self) -> bool {
+__busty_path_exists(self.__busty_text())
+}
+pub fn is_dir(&self) -> bool {
+__busty_path_is_dir(self.__busty_text())
+}
+pub fn is_file(&self) -> bool {
+__busty_path_is_file(self.__busty_text())
+}
+}
+impl PathBuf {
+pub fn new() -> PathBuf {
+PathBuf { s: String::new() }
+}
+/// rustc's takes `impl AsRef<Path>` and appends it the way `join`
+/// does, in place: `b` absolute replaces the path, a separator goes
+/// between them when there is none, and nothing is trimmed.
+pub fn push(&mut self, other: &str) {
+self.s = joined(self.s.as_str(), other);
+}
+pub fn join(&self, other: &str) -> PathBuf {
+PathBuf { s: joined(self.s.as_str(), other) }
+}
+pub fn parent(&self) -> Option<PathBuf> {
+match parent_end(self.s.as_str()) {
+Some(end) => Some(PathBuf { s: segment(self.s.as_str(), 0, end) }),
+None => None,
+}
+}
+/// See [`Path::file_name`]: the same view, borrowed from this buffer.
+pub fn file_name(&self) -> Option<&str> {
+let text = self.s.as_str();
+match last_component(text) {
+Some(part) => match part.kind == 0 {
+true => Some(text_between(text, part.start, part.end)),
+false => None,
+},
+None => None,
+}
+}
+/// See [`Path::extension`]: the same view, borrowed from this buffer.
+pub fn extension(&self) -> Option<&str> {
+let text = self.s.as_str();
+match last_component(text) {
+Some(part) => match part.kind == 0 {
+true => match dot_in(text, part.start, part.end) {
+Some(dot) => Some(text_between(text, dot + 1, part.end)),
+None => None,
+},
+false => None,
+},
+None => None,
+}
+}
+/// See [`Path::file_stem`]: the same view, borrowed from this buffer.
+pub fn file_stem(&self) -> Option<&str> {
+let text = self.s.as_str();
+match last_component(text) {
+Some(part) => match part.kind == 0 {
+true => match dot_in(text, part.start, part.end) {
+Some(dot) => Some(text_between(text, part.start, dot)),
+None => Some(text_between(text, part.start, part.end)),
+},
+false => None,
+},
+None => None,
+}
+}
+pub fn display(&self) -> PathBuf {
+PathBuf { s: String::from(self.s.as_str()) }
+}
+/// See [`Path::with_extension`]: the same rule over the same text.
+pub fn with_extension(&self, extension: &str) -> PathBuf {
+PathBuf { s: with_extension(self.s.as_str(), extension) }
+}
+pub fn to_str(&self) -> Option<&str> {
+Some(self.s.as_str())
+}
+pub fn exists(&self) -> bool {
+__busty_path_exists(self.s.as_str())
+}
+pub fn is_dir(&self) -> bool {
+__busty_path_is_dir(self.s.as_str())
+}
+pub fn is_file(&self) -> bool {
+__busty_path_is_file(self.s.as_str())
+}
+}
+impl PartialEq for Path {
+pub fn eq(&self, other: &Path) -> bool {
+crate::std::ffi::eq(self.__busty_text(), other.__busty_text())
+}
+}
+impl Eq for Path {}
+impl PartialEq for PathBuf {
+pub fn eq(&self, other: &PathBuf) -> bool {
+crate::std::ffi::eq(self.s.as_str(), other.s.as_str())
+}
+}
+impl Eq for PathBuf {}
+impl Debug for Path {
+pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str_debug(self.__busty_text().as_bytes());
+fmt::Result::Ok(())
+}
+}
+impl Debug for PathBuf {
+pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str_debug(self.s.as_bytes());
+fmt::Result::Ok(())
+}
+}
+impl Display for Path {
+pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str(self.__busty_text());
+fmt::Result::Ok(())
+}
+}
+impl Display for PathBuf {
+pub fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str(self.s.as_str());
+fmt::Result::Ok(())
+}
+}
+impl From<&str> for PathBuf {
+pub fn from(value: &str) -> PathBuf {
+PathBuf { s: String::from(value) }
+}
+}
+/// rustc's `impl From<String> for PathBuf` and `impl From<OsString> for
+/// PathBuf`: the owned text becomes the path without a detour through a
+/// borrow. `serde_core`'s build script writes
+/// `PathBuf::from(env::var_os("OUT_DIR").unwrap())` and `csv` reads it, so the
+/// `OsString` row is what a dependent's build script needs to compile at all.
+impl From<String> for PathBuf {
+pub fn from(value: String) -> PathBuf {
+PathBuf { s: String::from(value.as_str()) }
+}
+}
+impl From<OsString> for PathBuf {
+pub fn from(value: OsString) -> PathBuf {
+    // The text is copied rather than the buffer moved: a value moved out of a
+    // parameter into a field is the shape this build's destructor does not yet
+    // prove, which is the limit `From<String> for OsString` names.
+    match value.to_str() {
+        Some(text) => PathBuf { s: String::from(text) },
+        None => PathBuf { s: String::new() },
+    }
+}
+}
+/// `Clone` for an owned path: rustc's is a copy of the buffer, and a builder
+/// that hands a path back to its caller clones it — clap_builder's
+/// `PathBufValueParser` clones the `PathBuf` its `Value` associated type names,
+/// which was `E0277` while no row here answered `PathBuf: Clone`.
+impl Clone for PathBuf {
+pub fn clone(&self) -> PathBuf {
+PathBuf { s: String::from(self.s.as_str()) }
+}
+}
+impl Clone for Box<Path> {
+pub fn clone(&self) -> Box<Path> {
+let path: &Path = self;
+PathBuf::from(path.__busty_text()).into_boxed_path()
+}
+}
+/// The path `a` with `b` appended, as `PathBuf::push` appends it: `b`
+/// absolute replaces `a`, a separator goes between them when `a` does not
+/// already end in one, and nothing is trimmed.
+fn joined(a: &str, b: &str) -> String {
+let bytes = b.as_bytes();
+if bytes.len() > 0 && bytes[0] == 47 {
+return String::from(b);
+}
+let mut out = String::new();
+out.push_str(a);
+if needs_separator(a) {
+out.push('/');
+}
+out.push_str(b);
+out
+}
+fn needs_separator(text: &str) -> bool {
+let bytes = text.as_bytes();
+bytes.len() > 0 && bytes[bytes.len() - 1] != 47
+}
+/// The bytes `text[start..end]` as a string. Every path this build carries
+/// is UTF-8, so the error arm is unreachable — it is written rather than
+/// unwrapped because `from_utf8` is the only way to build a `&str` from a
+/// slice here.
+fn segment(text: &str, start: usize, end: usize) -> String {
+let bytes = text.as_bytes();
+match crate::std::str::from_utf8(&bytes[start..end]) {
+Ok(view) => String::from(view),
+Err(_) => String::new(),
+}
+}
+/// The text `text[start..end]` itself, borrowed from `text`: the view
+/// `Path::file_name` and its two siblings answer. `from_utf8` hands back
+/// the slice's own pointer and length, so this points into `text`'s buffer
+/// and copies nothing — which is what makes the answer outlive the call.
+fn text_between(text: &str, start: usize, end: usize) -> &str {
+let bytes = text.as_bytes();
+match crate::std::str::from_utf8(&bytes[start..end]) {
+Ok(view) => view,
+Err(_) => "",
+}
+}
+/// One component of a path: which kind it is, and where its text is. A
+/// struct rather than a tuple because this build has no tuples.
+struct Component {
+/// `0` normal, `1` `..`, `2` the root.
+kind: u8,
+start: usize,
+end: usize,
+}
+/// The last component in `Components`' sense: separators are skipped, a
+/// `.` component is not a component at all, and the root of a rooted path
+/// is one.
+///
+/// `None` when the path is empty or holds only `.` components, which is
+/// where `Path::new(".").file_name()` answering nothing comes from.
+fn last_component(text: &str) -> Option<Component> {
+let bytes = text.as_bytes();
+let mut index = 0;
+let mut last: Option<Component> = None;
+if bytes.len() > 0 && bytes[0] == 47 {
+last = Some(Component { kind: 2, start: 0, end: 1 });
+while index < bytes.len() && bytes[index] == 47 {
+index = index + 1;
+}
+}
+while index < bytes.len() {
+let start = index;
+while index < bytes.len() && bytes[index] != 47 {
+index = index + 1;
+}
+let end = index;
+while index < bytes.len() && bytes[index] == 47 {
+index = index + 1;
+}
+if end - start == 1 && bytes[start] == 46 {
+continue;
+}
+let kind = match end - start == 2 && bytes[start] == 46 && bytes[start + 1] == 46 {
+true => 1,
+false => 0,
+};
+last = Some(Component { kind, start, end });
+}
+last
+}
+/// Where the parent's text ends, or `None` when there is no parent: the
+/// text before the last component, trimmed back over its own separators,
+/// and `/` when that leaves nothing on a rooted path. The root is the one
+/// component whose parent does not exist, and an empty path has none
+/// either.
+fn parent_end(text: &str) -> Option<usize> {
+let bytes = text.as_bytes();
+if bytes.len() == 0 {
+return None;
+}
+let rooted = bytes[0] == 47;
+match last_component(text) {
+None => match rooted {
+true => None,
+false => Some(0),
+},
+Some(part) => match part.kind == 2 {
+true => None,
+false => {
+let mut end = part.start;
+while end > 0 && bytes[end - 1] == 47 {
+end = end - 1;
+}
+if end == 0 && rooted {
+return Some(1);
+}
+Some(end)
+}
+},
+}
+}
+/// `text` with the last component's extension replaced, which is
+/// `Path::with_extension`. A path whose last component is not a file name
+/// (`/`, `..`, `.`, the empty path) has no extension to replace and is
+/// answered as written; otherwise everything up to the component, its
+/// stem, and `.` + `extension` when that is not empty — the separators
+/// after the component are dropped, so `foo/` becomes `foo.rs`.
+fn with_extension(text: &str, extension: &str) -> String {
+let part = match last_component(text) {
+Some(part) => part,
+None => return String::from(text),
+};
+if part.kind != 0 {
+return String::from(text);
+}
+let stem_end = match dot_in(text, part.start, part.end) {
+Some(dot) => dot,
+None => part.end,
+};
+let mut out = String::new();
+let prefix = segment(text, 0, part.start);
+out.push_str(prefix.as_str());
+let stem = segment(text, part.start, stem_end);
+out.push_str(stem.as_str());
+if extension.as_bytes().len() > 0 {
+out.push('.');
+out.push_str(extension);
+}
+out
+}
+/// The last `.` inside `text[start..end]`, or `None` when there is none or
+/// the only one is the component's first byte — which is what makes
+/// `.hidden` have no extension.
+fn dot_in(text: &str, start: usize, end: usize) -> Option<usize> {
+let bytes = text.as_bytes();
+let mut at = end;
+while at > start {
+at = at - 1;
+if bytes[at] == 46 {
+if at == start {
+return None;
+}
+return Some(at);
+}
+}
+None
+}
+// The three questions a path asks the file system, as `stat` answers them:
+// `exists` is "anything is there", and the other two read its `S_IFDIR`
+// and `S_IFREG` bits. A failing `stat` is `false` in all three, which is
+// rustc's answer for a path that is not there.
+fn __busty_path_exists(path: &str) -> bool {
+loop {}
+}
+fn __busty_path_is_dir(path: &str) -> bool {
+loop {}
+}
+fn __busty_path_is_file(path: &str) -> bool {
+loop {}
+}
+/// `PathBuf::into_boxed_path` as a value.
+pub fn __assoc_pathbuf_into_boxed_path(p: PathBuf) -> Box<Path> {
+p.into_boxed_path()
+}
+}

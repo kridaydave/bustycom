@@ -1,0 +1,4 @@
+pub mod std {
+// The `core::fmt` floor is its own synthesised source; a program reaches it
+// through `std::fmt` exactly as it reaches rustc's.
+pub use crate::core::fmt;

@@ -1,0 +1,50 @@
+/// `core::hint`: `unreachable_unchecked` is undefined behaviour in rustc,
+/// which is a promise this build cannot keep — the branch that calls it
+/// diverges here rather than falling through, so a program that reaches
+/// it stops instead of continuing on invented values.
+///
+/// `black_box` is rustc's identity the optimiser may not see through: rustc
+/// compiles it to an empty `asm!` barrier, so the value crosses unchanged and
+/// the optimiser may not assume where it came from or that it is unused. This
+/// build folds no expression across a call and hoists nothing out of a loop, so
+/// the barrier has nothing to stop and the honest body is the value itself —
+/// the observable semantics rustc gives (the argument returned, no side
+/// effects, any `T` including a reference or an `Option`) are what it must
+/// match, and an optimiser that could see through it is not one this build has.
+/// Generic in `T` for the same reason: a caller black-boxes a scalar, a
+/// reference and an `Option` alike, and a concrete signature would refuse two
+/// of the three.
+pub mod hint {
+pub unsafe fn unreachable_unchecked() -> ! {
+loop {}
+}
+pub fn black_box<T>(dummy: T) -> T {
+dummy
+}
+}
+// `core::cmp::Ordering`: the three answers a derived `Ord` gives. It is a
+// nominal enum of its own — `Less`, `Equal`, `Greater`, in the order rustc
+// declares them — so a `match` over one is a `match` over an ordinary enum.
+// Its discriminants are rustc's own rather than the variants' positions:
+// rustc declares `Less = -1, Equal = 0, Greater = 1` under `#[repr(i8)]`, and
+// a program reads them (`(1i32).cmp(&2) as i32` is `-1`), so an implicit
+// 0,1,2 here is a wrong value no refusal anywhere would catch. The width is
+// not written: `#[repr(i8)]` on this enum would say out loud that this build
+// keeps a machine-word tag, which is a warning on every comparison a crate
+// makes, and the width was already rustc's mismatch to notice in `size_of`.
+// `core::ops`: the range types and the bound that describes them.
+//
+// The operator traits are not written here — this build materialises one row
+// per operator on demand (`Add`, `Sub`, …) rather than declaring them — so
+// this module holds the range surface, which is ordinary Rust: a range is a
+// struct of two endpoints, and `RangeBounds` is the trait whose two methods
+// answer them as `Bound<&T>`.
+//
+// `Bound` is the enum rustc declares, in rustc's variant order, so a program
+// that matches on `start_bound()` reads the same three answers. `Unbounded`
+// is what `..`, `a..` and `..b` answer on the side they leave open.
+//
+// `RangeInclusive` keeps rustc's third field (`exhausted`) and its private
+// fields: a `for` loop over one toggles that flag in rustc, and this build
+// never iterates a range *value*, so the field is declared to make the layout
+// and the constructor's shape the same and is never read.

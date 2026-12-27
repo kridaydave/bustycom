@@ -1,0 +1,166 @@
+pub mod process {
+use crate::std::ffi::OsString;
+use crate::std::io::Error;
+use crate::std::result::Result;
+/// A child process, described before it is run: the program, its
+/// arguments and the environment variables it is given on top of the
+/// inherited one.
+///
+/// **What a failing spawn does here.** `output` cannot report a failure
+/// back from the child, because this build has no unwinding and no way to
+/// hand a value from the forked child to its parent: a program that cannot be
+/// executed — a path that is not there, a file that is not executable —
+/// ends the *child* with status 127 and empty streams, and `output`
+/// answers `Ok` with that status. rustc answers `Err` with the `ENOENT`
+/// and the caller never sees a child at all, so there is no status there to
+/// read. A build script that checks `output().is_ok()` therefore passes
+/// here where rustc fails, and one that only reads the exit code sees 127
+/// against rustc's panic on the `Err`.
+///
+/// An argument containing a NUL byte is another the two compilers answer
+/// differently: rustc refuses the call with `InvalidInput` and no child
+/// exists, and here the word is cut at its NUL and the child runs — the
+/// description is a C string, so the byte ends it. A build script that
+/// passes a path or a fragment it did not build itself should not.
+pub struct Command {
+spec: __ptr<Command>,
+}
+impl Command {
+pub fn new(program: &str) -> Command {
+loop {}
+}
+/// One argument. rustc's takes `&mut self` and answers `&mut Command`;
+/// this one does too, so `Command::new(p).arg(a).output()` and a
+/// statement-by-statement build both work.
+pub fn arg(&mut self, arg: &str) -> &mut Command {
+loop {}
+}
+/// Every argument in `args`, in order.
+///
+/// rustc's takes `I: IntoIterator<Item = S>` for any `S: AsRef<OsStr>`,
+/// which admits a borrowed slice of `&str` and an owned vector alike.
+/// This build lays a `&str` and an `OsString` out at different widths
+/// and has no `AsRef` dispatch to read an item with, so it declares the
+/// owned form: a `Vec<OsString>` or an array of them, consumed by value.
+/// A borrowed slice of `&str` is refused by name rather than answered
+/// with the wrong stride.
+pub fn args<I>(&mut self, args: I) -> &mut Command
+where
+I: IntoIterator<Item = OsString>,
+{
+loop {}
+}
+/// One environment variable, replacing any inherited value of that
+/// name. The child inherits everything else, which is what lets it
+/// find its own libraries and `PATH`.
+pub fn env(&mut self, key: &str, value: &str) -> &mut Command {
+loop {}
+}
+/// One variable the child must not inherit. Everything else is still
+/// inherited — `env_remove`'s own contract, and the one a build script
+/// clearing `RUSTC_BOOTSTRAP` for a probe relies on.
+pub fn env_remove(&mut self, key: &str) -> &mut Command {
+loop {}
+}
+/// Where the child's standard input comes from. rustc's takes
+/// `impl Into<Stdio>`; this build takes the [`Stdio`] value the three
+/// constructors answer.
+pub fn stdin(&mut self, cfg: Stdio) -> &mut Command {
+loop {}
+}
+/// Where the child's standard output goes.
+pub fn stdout(&mut self, cfg: Stdio) -> &mut Command {
+loop {}
+}
+/// Where the child's standard error goes.
+pub fn stderr(&mut self, cfg: Stdio) -> &mut Command {
+loop {}
+}
+/// Run the child, wait for it, and answer how it ended — without
+/// reading a stream, so a `piped()` stream a program set and `.status()`
+/// never drains is the same hazard here as rustc's: a child that fills
+/// the pipe waits.
+pub fn status(&mut self) -> Result<ExitStatus, Error> {
+loop {}
+}
+/// Run the child with stdout and stderr on pipes, read both to their
+/// end, reap it, and answer what it wrote and how it ended. Its stdin
+/// is `/dev/null`, as `std`'s `output` does, so a child that reads
+/// gets nothing rather than this process's own input.
+pub fn output(&mut self) -> Result<Output, Error> {
+loop {}
+}
+}
+/// One release of the description a `Command` owns: the block
+/// `Command::new` allocated, the program's copy and every argument and
+/// environment word appended to it. Declared and never compiled — a call
+/// to it is the backend's own set of `free`s, and the destructor below is
+/// its only caller.
+fn __busty_command_free(spec: __ptr<Command>) {
+loop {}
+}
+/// A `Command` gives its description back when the value is dropped. The
+/// description is one block per `Command` and one copy per word in it, so a
+/// program that builds a `Command` and runs it — or builds one and never
+/// runs it — keeps nothing after the binding ends. Before this existed
+/// nothing freed any of it: fifty `Command`s leaked 80.8 kB, and a loop of
+/// fifty thousand leaked eighty megabytes.
+impl Drop for Command {
+fn drop(&mut self) {
+__busty_command_free(self.spec)
+}
+}
+/// What a child wrote, and how it ended.
+pub struct Output {
+pub status: ExitStatus,
+pub stdout: Vec<u8>,
+pub stderr: Vec<u8>,
+}
+/// Where a child's stream goes: `inherit()` leaves it on this process's own
+/// file descriptor, `null()` opens `/dev/null`, and `piped()` gives the
+/// child a pipe (see [`Command::status`] for what reading it is worth here).
+///
+/// rustc's `Stdio` also carries a `File` or an existing `ChildStdout`; those
+/// three shapes are the whole of it in this build.
+pub enum Stdio {
+Inherit,
+Piped,
+Null,
+}
+impl Stdio {
+pub fn inherit() -> Stdio {
+Stdio::Inherit
+}
+pub fn piped() -> Stdio {
+Stdio::Piped
+}
+pub fn null() -> Stdio {
+Stdio::Null
+}
+}
+/// `process::exit`: end this process with `code`, after flushing the bytes
+/// this build's own sinks are holding. Not a panic's exit — the status is
+/// the caller's.
+pub fn exit(code: i32) -> ! {
+__busty_process_exit(code)
+}
+fn __busty_process_exit(code: i32) {
+loop {}
+}
+/// How a child ended: the wait status the kernel reported, read through
+/// [`code`] as the number a shell would see.
+pub struct ExitStatus {
+raw: i32,
+}
+impl ExitStatus {
+/// The code the child exited with, or `None` when a signal ended it —
+/// the same answer rustc's gives.
+pub fn code(&self) -> Option<i32> {
+loop {}
+}
+/// Whether it exited with 0.
+pub fn success(&self) -> bool {
+loop {}
+}
+}
+}
