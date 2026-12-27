@@ -8845,7 +8845,7 @@ impl<'a> Checker<'a> {
     /// recursion instead of reopening the hole.
     fn unsettled_element(&self, ty: Ty) -> bool {
         match self.representative(ty) {
-            Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } => {
+            Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } | Ty::OptRef { elem, .. } => {
                 self.names_open_parameter(elem.ty(self.store))
             }
             Ty::RefTo { pointee, .. } => {
@@ -8874,7 +8874,7 @@ impl<'a> Checker<'a> {
             // A type parameter, and the open variable an argument list that
             // named no argument leaves in its place: both are the signature's, and
             // neither is a type the program wrote.
-            Ty::Param(_) | Ty::GenVar(_) => true,
+            Ty::Param(_) | Ty::GenVar(_) | Ty::GenRef { .. } => true,
             Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } => {
                 self.names_open_parameter(elem.ty(self.store))
             }
@@ -20180,8 +20180,8 @@ self.is_place(base)
         // the caller's to settle. Neither refuses anything, so neither reports.
         let unconstrained = matches!(
             self.representative(want),
-            Ty::Never | Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)
-        );
+            Ty::Never | Ty::GenVar(_) | Ty::GenRef { .. } | Ty::IntVar(_) | Ty::FloatVar(_)
+        ) || self.names_open_parameter(want);
         if !unconstrained && self.walks_a_deref_chain(value.ty) {
             return self.mismatch(span, want, value.ty);
         }
