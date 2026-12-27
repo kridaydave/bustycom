@@ -48,6 +48,11 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA28` adds each `method` record's type-parameter bounds, so a
+/// dependent can infer a method parameter that appears only through another
+/// parameter's bound. A `BUSTYMETA27` reader meets an unknown field and refuses
+/// the image.
+///
 /// `BUSTYMETA27` adds the `insert` and `remove` body records a carried splice
 /// lowering emits. A `BUSTYMETA26` reader meets an unknown body token and refuses
 /// the image.
@@ -291,7 +296,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA27";
+pub const MAGIC: &str = "BUSTYMETA28";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -723,6 +728,10 @@ pub struct MetaMethod {
     /// A method in an `impl` that declares its own parameters is still withheld,
     /// because `param:0` would be ambiguous between the two lists.
     pub type_params: Vec<Option<MetaTy>>,
+    /// Each own type parameter's trait bounds, by the same position as
+    /// `type_params`: a method parameter that appears only in another one's bound
+    /// (`impl IntoIterator<Item = impl Into<OsString>>`) is inferred from it.
+    pub bounds: Vec<Vec<MetaBound>>,
     pub receiver: MetaReceiver,
     /// The parameters as written, receiver first when `receiver` is not `None`.
     pub params: Vec<MetaTy>,
@@ -1791,6 +1800,13 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&method.ret.encode());
         out.push('\t');
         out.push_str(if method.unsafety { "unsafe" } else { "safe" });
+        out.push('\t');
+        let groups: Vec<String> = method
+            .bounds
+            .iter()
+            .map(|list| list.iter().map(MetaBound::encode).collect::<Vec<_>>().join("|"))
+            .collect();
+        out.push_str(&groups.join(";"));
         out.push('\n');
     }
     for item in &index.trait_impls {
@@ -2198,15 +2214,32 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                     true => Vec::new(),
                     false => decode_ty_list(params).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                 };
+                let unsafety = read_safety(parts.next(), line)?;
+                let bounds = match parts.next().unwrap_or("") {
+                    "" => Vec::new(),
+                    text => text
+                        .split(';')
+                        .map(|group| {
+                            if group.is_empty() {
+                                return Ok(Vec::new());
+                            }
+                            group
+                                .split('|')
+                                .map(|bound| MetaBound::decode(bound).ok_or_else(|| MetaError::Record(line.to_owned())))
+                                .collect::<Result<Vec<_>, _>>()
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                };
                 index.methods.push(MetaMethod {
                     ty: ty.to_owned(),
                     name: name.to_owned(),
                     symbol: symbol.to_owned(),
                     type_params,
+                    bounds,
                     receiver: MetaReceiver::decode(receiver).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                     params,
                     ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
-                    unsafety: read_safety(parts.next(), line)?,
+                    unsafety,
                 });
             }
             Some("assoc-const") => {
@@ -3030,9 +3063,10 @@ pub enum BodyOp {
     /// `push <base>, <value>`: one item appended to a vector local.
     Push { base: u32, value: MetaOperand },
     /// `insert <base>, <index>, <value>`: an item inserted into a vector local.
-    VecInsert { base: u32, deref: bool, field: Option<u32>, index: MetaOperand, value: MetaOperand, elem: MetaTy },
+    /// `index` is a local, or `u32::MAX` for the constant zero.
+    VecInsert { base: u32, deref: bool, field: Option<u32>, index: u32, value: u32 },
     /// `to = remove <base>, <index>`: the item removed from a vector local.
-    VecRemove { to: u32, base: u32, deref: bool, field: Option<u32>, index: MetaOperand, elem: MetaTy },
+    VecRemove { to: u32, base: u32, deref: bool, field: Option<u32>, index: u32 },
     /// `to = <constant>`: a value a statement spells without a local — `let x = 5;`
     /// — or the value a **return** carries, which is what `return 7` is. It is the
     /// same operand an operator's constant side uses, so it keeps its type.
@@ -3528,20 +3562,18 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&value.encode());
                     out.push('\n');
                 }
-                BodyOp::VecInsert { base, deref, field, index, value, elem } => {
+                BodyOp::VecInsert { base, deref, field, index, value } => {
                     out.push_str("insert\t");
                     out.push_str(&base.to_string());
                     out.push('\t');
                     out.push_str(&place_text(*deref, *field));
                     out.push('\t');
-                    out.push_str(&index.encode());
+                    out.push_str(&index.to_string());
                     out.push('\t');
-                    out.push_str(&value.encode());
-                    out.push('\t');
-                    out.push_str(&elem.encode());
+                    out.push_str(&value.to_string());
                     out.push('\n');
                 }
-                BodyOp::VecRemove { to, base, deref, field, index, elem } => {
+                BodyOp::VecRemove { to, base, deref, field, index } => {
                     out.push_str("remove\t");
                     out.push_str(&to.to_string());
                     out.push('\t');
@@ -3549,9 +3581,7 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push('\t');
                     out.push_str(&place_text(*deref, *field));
                     out.push('\t');
-                    out.push_str(&index.encode());
-                    out.push('\t');
-                    out.push_str(&elem.encode());
+                    out.push_str(&index.to_string());
                     out.push('\n');
                 }
                 BodyOp::OptionSome { to, value } => {
@@ -4392,31 +4422,26 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 ops.push(BodyOp::Push { base, value });
             }
             Some("insert") => {
-                let base = parts
-                    .next()
-                    .and_then(|text| text.parse::<u32>().ok())
-                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let base = number(&mut parts)?;
                 let (deref, field) = read_place(parts.next().unwrap_or("-")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
-                let index = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
-                let value = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
-                let elem = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let index = number(&mut parts)?;
+                let value = number(&mut parts)?;
                 let (ops, _) = current(&mut open, one_block, line)?;
-                ops.push(BodyOp::VecInsert { base, deref, field, index, value, elem });
+                ops.push(BodyOp::VecInsert { base, deref, field, index, value });
             }
             Some("remove") => {
-                let to = parts
-                    .next()
-                    .and_then(|text| text.parse::<u32>().ok())
-                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
-                let base = parts
-                    .next()
-                    .and_then(|text| text.parse::<u32>().ok())
-                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let to = number(&mut parts)?;
+                let base = number(&mut parts)?;
                 let (deref, field) = read_place(parts.next().unwrap_or("-")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
-                let index = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
-                let elem = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let index = number(&mut parts)?;
                 let (ops, _) = current(&mut open, one_block, line)?;
-                ops.push(BodyOp::VecRemove { to, base, deref, field, index, elem });
+                ops.push(BodyOp::VecRemove { to, base, deref, field, index });
             }
             Some("assoccall") => {
                 let to = parts
@@ -5237,7 +5262,8 @@ return	copy	1
             name: "plain".to_owned(),
             symbol: "busty_dep_1".to_owned(),
             type_params: Vec::new(),
-            receiver: MetaReceiver::Ref,
+            bounds: Vec::new(),
+                    receiver: MetaReceiver::Ref,
             params: vec![MetaTy::Ref { path: "Tag".to_owned(), mutable: false }],
             ret: MetaTy::Unit,
             unsafety: false,
@@ -5434,7 +5460,8 @@ return	copy	1
             name: "new".to_owned(),
             symbol: "busty_dep_1".to_owned(),
             type_params: Vec::new(),
-            receiver: MetaReceiver::None,
+            bounds: Vec::new(),
+                    receiver: MetaReceiver::None,
             params: vec![MetaTy::Primitive("i64".to_owned()), MetaTy::Primitive("i64".to_owned())],
             ret: point.clone(),
             unsafety: false,
@@ -5444,7 +5471,8 @@ return	copy	1
             name: "sum".to_owned(),
             symbol: "busty_dep_2".to_owned(),
             type_params: Vec::new(),
-            receiver: MetaReceiver::Ref,
+            bounds: Vec::new(),
+                    receiver: MetaReceiver::Ref,
             params: vec![point_ref.clone()],
             ret: MetaTy::Primitive("i64".to_owned()),
             unsafety: false,
@@ -5454,7 +5482,8 @@ return	copy	1
             name: "shift".to_owned(),
             symbol: "busty_dep_3".to_owned(),
             type_params: Vec::new(),
-            receiver: MetaReceiver::MutRef,
+            bounds: Vec::new(),
+                    receiver: MetaReceiver::MutRef,
             params: vec![MetaTy::Ref { path: "Point".to_owned(), mutable: true }, MetaTy::Primitive("i64".to_owned())],
             ret: point.clone(),
             unsafety: false,
@@ -5467,7 +5496,8 @@ return	copy	1
             name: "abs".to_owned(),
             symbol: "busty_dep_4".to_owned(),
             type_params: Vec::new(),
-            receiver: MetaReceiver::None,
+            bounds: Vec::new(),
+                    receiver: MetaReceiver::None,
             params: vec![point.clone()],
             ret: point.clone(),
             unsafety: false,
@@ -5950,7 +5980,8 @@ return	copy	1
             name: "also_dangerous".to_owned(),
             symbol: "busty_dep_2".to_owned(),
             type_params: Vec::new(),
-            receiver: MetaReceiver::Ref,
+            bounds: Vec::new(),
+                    receiver: MetaReceiver::Ref,
             params: vec![MetaTy::Ref { path: "Point".to_owned(), mutable: false }],
             ret: MetaTy::Unit,
             unsafety: true,
