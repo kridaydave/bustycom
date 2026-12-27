@@ -6027,7 +6027,14 @@ impl Builder<'_> {
                         };
                         (elem, elem.ty(self.store), Some(borrowed_ty))
                     }
-                    Ty::OptRef { elem, mutable, raw } => (elem, Ty::optref_payload(elem, mutable, raw), None),
+                    Ty::OptRef { elem, mutable, raw } => {
+                        let payload_ty = Ty::optref_payload(elem, mutable, raw);
+                        let borrowed_ty = Ty::RefTo {
+                            pointee: self.store.pointees.iter().position(|inner| *inner == payload_ty).map(|at| at as u32).unwrap_or(0),
+                            mutable: false,
+                        };
+                        (elem, payload_ty, Some(borrowed_ty))
+                    }
                     _ => return Err(()),
                 };
                 let some_bb = self.new_block();

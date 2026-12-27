@@ -8882,6 +8882,12 @@ impl<'a> Checker<'a> {
                 // referent to bind.
                 if let Ty::RefTo { pointee, .. } = self.representative(ty) {
                     let pointee = self.store.pointee_of(pointee).map(|inner| self.representative(inner));
+                    let expected_referent = self.referent_of(self.representative(expected), false);
+                    let inner_referent = pointee.and_then(|inner| self.referent_of(inner, false));
+                    let converts_borrow = match (expected_referent, inner_referent) {
+                        (Some(want), Some(got)) => self.unify(want, got).is_some(),
+                        _ => false,
+                    };
                     let converts = match (self.representative(expected), pointee) {
                         (Ty::Str | Ty::StrMut, Some(Ty::String)) => true,
                         // `&Box<str>` where a `&str` is wanted — `f.write_str(&self.sym)`:
@@ -8892,13 +8898,8 @@ impl<'a> Checker<'a> {
                         // coercion, which `coerce` builds by reading through the
                         // outer pointer, so the borrow keeps its own type here.
                         (Ty::Str, Some(Ty::Str)) => true,
-                        // `&&OsStr` where a `&OsStr` is wanted: the same deref
-                        // coercion, one pair of words deep. clap_builder writes it
-                        // as `impl From<&'_ &'static OsStr>` handing `name` — a
-                        // `&&OsStr` — to a `&OsStr` parameter.
-                        (Ty::Ref { def: want, mutable: false }, Some(Ty::Ref { def: got, mutable: false })) => {
-                            want == got && self.store.prelude.is_some_and(|prelude| want == prelude.os_str)
-                        }
+                        // `&&T` where a `&T` is wanted, for every referent.
+                        _ if converts_borrow => true,
                         // The slice's element is the callee's own open parameter in
                         // `fn first<T>(s: &[T])` called as `first(&v)`, so the two
                         // elements *unify* rather than comparing equal — and the
@@ -20488,11 +20489,10 @@ self.is_place(base)
         // `&&OsStr` where a `&OsStr` is wanted: rustc's deref coercion. The outer
         // borrow is the address of the inner pair, so the answer is that pair read
         // where it lies — nothing is copied and nothing outlives its referent.
-        if let (Some(prelude), Ty::Ref { def: want, mutable: false }) = (self.store.prelude, self.representative(expected)) {
-            if want == prelude.os_str {
-                if let Ty::RefTo { pointee, mutable: false } = self.representative(found.ty) {
-                    let inner = self.store.pointee_of(pointee).map(|inner| self.representative(inner));
-                    if matches!(inner, Some(Ty::Ref { def, mutable: false }) if def == prelude.os_str) {
+        if let Some(want) = self.referent_of(self.representative(expected), false) {
+            if let Ty::RefTo { pointee, mutable: false } = self.representative(found.ty) {
+                if let Some(inner) = self.store.pointee_of(pointee) {
+                    if self.referent_of(inner, false).is_some_and(|got| self.unify(got, want).is_some()) {
                         let place = match &found.kind {
                             TExprKind::Borrow { place, .. } => Some(place.clone()),
                             TExprKind::Local(local) => Some(TPlace { local: *local, projections: vec![TProjection::Deref] }),
@@ -30230,7 +30230,8 @@ self.is_place(base)
                     // reference the option holds, and the predicate reads it before
                     // the same option is handed back.
                     ("filter", 1) => {
-                        let seen = Ty::optref_payload(elem, mutable, raw);
+                        let payload = Ty::optref_payload(elem, mutable, raw);
+                        let seen = self.reference_of(payload, false);
                         let hint = FnSig { unsafety: false, params: vec![seen], ret: Ty::Bool };
                         let predicate = self.callable_argument(&args[0], &hint, true)?;
                         let sig = self.callable_sig_with_args(&predicate, span, 1)?;
