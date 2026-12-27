@@ -3089,9 +3089,15 @@ fn resolve_elem_ty(
         ElemTy::GenVar(_) | ElemTy::IntVar(_) | ElemTy::FloatVar(_) => {
             let open = elem.ty(store);
             let settled = resolve_ty(store, res, open, vars, generic);
-            match ElemTy::of(store, settled) {
-                Some(settled) if !settled.is_open() => settled,
-                _ => elem,
+            match settled {
+                // `Option<Box<T>>`'s payload is a box row the element table
+                // spells by its own variant; `ElemTy::of` refuses a bare `Box`
+                // elsewhere, so the settled variable names it here.
+                Ty::Box(row) => ElemTy::Box(row),
+                other => match ElemTy::of(store, other) {
+                    Some(settled) if !settled.is_open() => settled,
+                    _ => elem,
+                },
             }
         }
         ElemTy::Adt(def) => match res.instance(def).map(|row| (row.template, row.args.to_vec())) {
@@ -5623,6 +5629,10 @@ struct Checker<'a> {
     /// nothing, and `let x = Default::default(); x + 1u8;` is `E0790` there while
     /// it compiles if the operator's unification is read as the settlement.
     named_settles: Vec<u32>,
+    /// Generic function items instantiated with open parameters for a bound to
+    /// settle: (span, name, parameter names, the parameter variables). One still
+    /// open at the body's end is the E0283 a value-position refusal gives.
+    unpinned_items: Vec<(Span, String, Vec<String>, Vec<u32>)>,
     /// The variables an operator settled, and nothing else did. An operator's
     /// unification is a width its operands are read at, so it settles a binding
     /// that no position names — `let x = Default::default(); x + 1u8;` is rustc's
@@ -6169,6 +6179,39 @@ pub fn check_body(
     let mut pending = std::mem::take(&mut checker.inner_closures);
     let vars = checker.vars.clone();
     let generic = std::mem::take(&mut checker.generic);
+    let unpinned = std::mem::take(&mut checker.unpinned_items);
+    let mut missing_unpinned = Vec::new();
+    for (span, name, params, indices) in unpinned {
+        let bound = |idx: u32| -> bool {
+            let mut cur = idx;
+            let mut steps = 0;
+            loop {
+                match generic.get(cur as usize).and_then(|(bound, _)| *bound) {
+                    Some(Ty::GenVar(next)) if next != cur && steps < 32 => {
+                        cur = next;
+                        steps += 1;
+                    }
+                    Some(Ty::IntVar(i)) => {
+                        return vars.get(i as usize).and_then(|cell| cell.bound).is_some();
+                    }
+                    Some(Ty::FloatVar(i)) => {
+                        return vars.get(i as usize).and_then(|cell| cell.bound).is_some();
+                    }
+                    Some(_) => return true,
+                    None => return false,
+                }
+            }
+        };
+        if indices.iter().any(|index| !bound(*index)) {
+            missing_unpinned.push((span, name, params));
+        }
+    }
+    if !missing_unpinned.is_empty() {
+        for (span, name, params) in missing_unpinned {
+            refusal_unpinned(diags, span, &name, &params);
+        }
+        return None;
+    }
     let deferred_none = std::mem::take(&mut checker.deferred_none);
     let deferred_vec = std::mem::take(&mut checker.deferred_vec);
     let deferred_map = std::mem::take(&mut checker.deferred_map);
@@ -6521,6 +6564,7 @@ impl<'a> Checker<'a> {
             deferred_lets: Vec::new(),
             deferred_just: None,
             named_settles: Vec::new(),
+            unpinned_items: Vec::new(),
             operand_settled: Vec::new(),
             fn_item_hint: None,
             param_reads: Vec::new(),
@@ -9149,8 +9193,16 @@ impl<'a> Checker<'a> {
             // A hand-written argument position coerces whatever the parameter is:
             // `unwrap_or(&self.name)` on an `Option<&str>` is rustc's `&*name`,
             // and [`Self::coerce_argument`] is what reports the mismatch when the
-            // chain ends nowhere.
-            CoercionSite::Argument => true,
+            // chain ends nowhere. The one pair that line keeps strict is `&str`
+            // at a plain `&[u8]`, which rustc refuses (E0308) unless the
+            // parameter's own signature names `AsRef<[u8]>` — `bytes_view_param`.
+            CoercionSite::Argument => {
+                let is_bytes_view = matches!(
+                    (self.representative(ty), self.representative(expected)),
+                    (Ty::Str, Ty::Slice { elem: ElemTy::Int(IntTy::U8), .. })
+                );
+                !is_bytes_view || self.bytes_view_param
+            }
         }
     }
 
@@ -19708,7 +19760,13 @@ self.is_place(base)
                         self.fn_item_hint = Some(hint.clone());
                     }
                     let mark = self.diags.checkpoint();
+                    // A call argument is a deref-coercion site too: `takes(r)` with
+                    // `r: &Box<A>` at a `&A` parameter is rustc's `&*r`, and the
+                    // strict check would refuse it before `coerce_argument` runs.
+                    let saved_site = self.coerce_site;
+                    self.coerce_site = Some((arg.span, CoercionSite::Argument));
                     let answer = self.check_expr(arg, Some(param));
+                    self.coerce_site = saved_site;
                     // A **borrow** at a parameter is a deref-coercion site: `&b`
                     // where `&A` is declared, with `b: B` and `impl Deref for B {
                     // type Target = A }`, is rustc's `&*b`, and the chain is the
@@ -21055,7 +21113,27 @@ self.is_place(base)
             // coercion chose, and the block's one owner becomes the object.
             _ => match self.counted_unsize(expected, found.ty) {
                 Some((trait_def, concrete)) => self.unsize(found, trait_def, concrete, expected, span),
-                None => Ok(found),
+                // Nothing above is a coercion: the two types must be the same,
+                // and unifying them is what settles the open argument a coercion
+                // position asks (`let x = Some(parse())` written into an
+                // `Option<Box<Expr>>` field). Answering the value unchanged left
+                // the field's type unchecked and the variable open into codegen.
+                None => {
+                    // A shape this seam does not coerce keeps the value it was
+                    // handed; only an `Option` whose payload is still an open
+                    // variable is settled here, which is what lets
+                    // `S { expr }` at `Option<Box<Expr>>` pin the `Some` payload.
+                    let open_option = matches!(
+                        self.representative(found.ty),
+                        Ty::Option { elem: ElemTy::GenVar(_) }
+                    );
+                    if open_option {
+                        if let Some(joined) = self.unify(expected, found.ty) {
+                            return Ok(TExpr { ty: joined, ..found });
+                        }
+                    }
+                    Ok(found)
+                },
             },
         }
     }
@@ -42147,6 +42225,7 @@ self.is_place(base)
             deferred_lets: Vec::new(),
             deferred_just: None,
             named_settles: Vec::new(),
+            unpinned_items: Vec::new(),
             operand_settled: Vec::new(),
             fn_item_hint: None,
             param_reads: self.param_reads.clone(),
@@ -42955,8 +43034,32 @@ self.is_place(base)
             params: sig.params.iter().map(|param| self.res.subst_shape(&mut *self.store, *param, &inst)).collect(),
             ret: self.res.subst_shape(&mut *self.store, sig.ret, &inst),
         };
-        let Some(pin) = expected.and_then(|ty| self.expected_sig(ty)).or_else(|| self.fn_item_hint.clone()) else {
-            return Ok(None);
+        let no_pin = expected.and_then(|ty| self.expected_sig(ty)).or_else(|| self.fn_item_hint.clone());
+        let Some(pin) = no_pin else {
+            // Nothing in the position pins the item's parameters. A declaration
+            // that gives every parameter a default takes them; otherwise the
+            // instantiation keeps one open variable per parameter, which the
+            // callee's bound settles (`Token![..=]` passed to `peek` gets
+            // `S = TokenMarker` from `F: FnOnce(TokenMarker) -> T`).
+            let settled: Vec<Ty> = if params.iter().all(|param| param.default.is_some()) {
+                params.iter().filter_map(|param| param.default).collect()
+            } else {
+                let vars: Vec<Ty> = params.iter().map(|_| self.fresh_generic(span)).collect();
+                let indices: Vec<u32> = vars
+                    .iter()
+                    .filter_map(|ty| match *ty {
+                        Ty::GenVar(index) => Some(index),
+                        _ => None,
+                    })
+                    .collect();
+                let name = self.store.def_name(def).unwrap_or("this function").to_owned();
+                self.unpinned_items.push((span, name, self.params_named(def), indices));
+                vars
+            };
+            return match self.instantiate_checked(def, &settled, span) {
+                Some(clone) => Ok(Some(clone)),
+                None => Err(()),
+            };
         };
         let same = pin.params.len() == shape.params.len()
             && shape.params.iter().zip(pin.params.iter()).all(|(got, want)| self.unify(*got, *want).is_some())
@@ -44228,19 +44331,32 @@ self.is_place(base)
             // exactly the case `Option::and_then(|s| Some(..))` reaches, and a
             // payload of a different type than the receiver's — `&str` in,
             // `bool` out — is the common shape rather than the exception.
+            let saved_moves = self.move_flags();
+            let saved_reads = self.param_reads.clone();
             let value = self.check_expr(&args[0], None)?;
             let value_ty = self.representative(value.ty);
             if matches!(value_ty, Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_)) {
-                // Still open (`Some(3)` under an open slot): bind the slot to an
-                // option of a fresh payload variable and settle the payload
-                // against it, which is where an integer literal takes its
-                // fallback width — rustc's own order.
-                let payload_ty = self.fresh_var(false);
-                let payload_var = match payload_ty { Ty::IntVar(i) => i, _ => 0 };
-                let _ = self.unify(open, Ty::Option { elem: ElemTy::IntVar(payload_var) });
+                // Still open (`Some(3)` under an open slot, or `|x| Some(x)` with
+                // a generic payload): the read is asked again against a payload
+                // variable, which is where an integer literal takes its fallback
+                // width — rustc's own order. The first read's move marks go back
+                // first so the second read does not see the value as already
+                // moved.
+                self.restore_move_flags(&saved_moves);
+                self.param_reads = saved_reads;
+                let payload_ty = match value_ty {
+                    Ty::GenVar(_) => self.fresh_generic(span),
+                    _ => self.fresh_var(false),
+                };
+                let open_elem = ElemTy::of(self.store, payload_ty).unwrap_or(ElemTy::Unit);
+                let _ = self.unify(open, Ty::Option { elem: open_elem });
+                let payload_ty = match payload_ty {
+                    Ty::GenVar(_) => payload_ty,
+                    _ => payload_ty,
+                };
                 let value = self.check_expr(&args[0], Some(payload_ty))?;
                 let settled = self.settled(value.ty);
-                let elem = ElemTy::of(self.store, settled).unwrap_or(ElemTy::IntVar(payload_var));
+                let elem = ElemTy::of(self.store, settled).unwrap_or(open_elem);
                 let _ = self.unify(open, Ty::Option { elem });
                 return Ok(TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::Some(Box::new(value)) });
             }
@@ -52968,6 +53084,99 @@ self.function_item_of(segments)
             }
             }
             ExprKind::DerefAssign { place, value } => {
+                // `*x.f = v` where `x` is a value rather than a place — a call
+                // returning `&mut (…, Box<T>)` (`prev.else_branch.as_mut().unwrap().1`
+                // in syn). The reference is bound to a temporary of the statement and
+                // the star writes through the field inside it: reading the field by
+                // value first would move the box out of the borrow (E0507).
+                if let ExprKind::Field(payload) = &place.kind {
+                    let FieldExpr { base, field, field_span } = &**payload;
+                    if !self.is_place(base) {
+                        let probe = self.probe_without_moving(|c| Ok(c.check_expr(base, None).ok().map(|e| e.ty))).ok().flatten();
+                        let behind = probe.is_some_and(|ty| {
+                            matches!(
+                                self.representative(ty),
+                                Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. } | Ty::PrimRef { .. }
+                            )
+                        });
+                        if behind {
+                            let base_expr = self.check_expr(base, None)?;
+                            let base_ty = self.representative(base_expr.ty);
+                            let pointee = match base_ty {
+                                Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+                                Ty::AppRef { app, .. } => Some(Ty::App(app)),
+                                Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
+                                Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
+                                _ => None,
+                            };
+                            let Some(pointee) = pointee else {
+                                self.diags.error(
+                                    Code::INVALID_DEREF,
+                                    span,
+                                    "type annotations needed: this dereference names no pointee",
+                                );
+                                return Err(());
+                            };
+                            let (index, field_ty) = self.field_of(self.representative(pointee), field, *field_span)?;
+                            let target = match self.representative(field_ty) {
+                                Ty::Box(id) => self.store.pointee_of(id).map(|ty| (ty, true)),
+                                Ty::RawPtr { elem, mutable } => {
+                                    if mutable {
+                                        self.require_unsafe(span, "a write through a raw pointer")?;
+                                    }
+                                    Some((elem.ty(self.store), mutable))
+                                }
+                                Ty::Ref { def, mutable } => Some((Ty::Adt(def), mutable)),
+                                Ty::RefTo { pointee, mutable } => self.store.pointee_of(pointee).map(|ty| (ty, mutable)),
+                                Ty::PrimRef { elem, mutable } => Some((elem.ty(self.store), mutable)),
+                                _ => {
+                                    self.diags.error(
+                                        Code::INVALID_DEREF,
+                                        span,
+                                        format!("type `{}` cannot be dereferenced", self.shown(self.representative(field_ty))),
+                                    );
+                                    return Err(());
+                                }
+                            };
+                            let Some((elem_ty, target_mutable)) = target else {
+                                self.diags.error(
+                                    Code::INVALID_DEREF,
+                                    span,
+                                    "type annotations needed: this dereference names no pointee",
+                                );
+                                return Err(());
+                            };
+                            if !target_mutable {
+                                self.diags.error(
+                                    Code::ASSIGN_TO_FROZEN,
+                                    span,
+                                    "cannot assign through a shared reference or a `*const` pointer".to_owned(),
+                                );
+                                return Err(());
+                            }
+                            let local = self.fresh_literal_local(base_expr.ty, span);
+                            let mut target_place = TPlace {
+                                local,
+                                projections: vec![TProjection::Deref, TProjection::Field(index), TProjection::Deref],
+                            };
+                            self.check_place_can_write(&target_place, span, false)?;
+                            let written = self.check_expr(value, Some(elem_ty))?;
+                            let written = self.coerce(span, elem_ty, written)?;
+                            let assign = TExpr {
+                                ty: Ty::Unit,
+                                span,
+                                kind: TExprKind::Assign { place: target_place, value: Box::new(written) },
+                            };
+                            let block = TBlock {
+                                stmts: vec![TStmt::Let { local, init: Some(base_expr) }],
+                                tail: Some(Box::new(assign)),
+                                ty: Ty::Unit,
+                                diverges: false,
+                            };
+                            return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::Block(block) });
+                        }
+                    }
+                }
                 // `*b = v` over a box is a store one projection into the box's own
                 // allocation, which is the place walk's write rather than a store
                 // through a pointer value.
@@ -53911,6 +54120,48 @@ self.function_item_of(segments)
                                 (checked.ty, checked.kind)
                             }
                         }
+                    } else if name == "Some" && self.res.lookup_value(self.store, self.module, "Some").is_none() {
+                        // `Some` used as a value — `Option::map(Some)` in syn — is
+                        // the prelude's one-field constructor as a function item.
+                        // Its signature is the one the position asked for, so the
+                        // payload is that argument type and the body is the call
+                        // the constructor makes.
+                        let hint = self.fn_item_hint.clone().or_else(|| expected.and_then(|ty| self.expected_sig(ty)));
+                        let Some(hint) = hint else {
+                            refusal_unpinned(self.diags, span, &name, &[]);
+                            return Err(());
+                        };
+                        if hint.params.len() != 1 {
+                            self.diags.error(
+                                Code::CLOSURE_WRONG_ARG_COUNT,
+                                span,
+                                format!("this function takes {} arguments but 1 was supplied", hint.params.len()),
+                            );
+                            return Err(());
+                        }
+                        let param = busty_syntax::ClosureParamTree {
+                            pattern: PatTree::Binding { name: "__a0".to_owned(), mutable: false, by_ref: None, span },
+                            ty: None,
+                            span,
+                        };
+                        let body = ExprTree {
+                            span,
+                            kind: ExprKind::Call(Box::new(CallExpr {
+                                callee: vec!["Some".to_owned()],
+                                callee_span: span,
+                                type_args: Vec::new(),
+                                args: vec![ExprTree {
+                                    span,
+                                    kind: ExprKind::Path(Box::new(PathExpr {
+                                        segments: vec!["__a0".to_owned()],
+                                        type_args: Vec::new(),
+                                        span,
+                                    })),
+                                }],
+                            })),
+                        };
+                        let closure = self.check_closure(span, &[param], &body, false, &None, Some(&hint))?;
+                        (closure.ty, closure.kind)
                     } else {
                         let local = self.local_of(&name, span)?;
                         // A capture read through the environment, cut when the read
@@ -57798,6 +58049,9 @@ impl Finalize<'_> {
         // falls back the way `resolve` does for the same variable.
         if let ElemTy::GenVar(_) = elem {
             let settled = self.resolve(elem.ty(self.store));
+            if let Ty::Box(row) = settled {
+                return ElemTy::Box(row);
+            }
             return match ElemTy::of(self.store, settled) {
                 Some(settled) if !settled.is_open() => settled,
                 _ => elem,

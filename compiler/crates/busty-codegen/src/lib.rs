@@ -142,6 +142,7 @@ impl<'a, V> IntoIterator for &'a ByDef<V> {
 /// crate's signatures (a call declares its callee, and a declaration is a type).
 pub struct CodegenItem<'a> {
     pub def: DefId,
+    pub def_name: &'a str,
     pub symbol: &'a str,
     pub mir: &'a MirBody,
     pub instances: &'a [Instance],
@@ -1696,9 +1697,15 @@ impl LlvmBackend {
         // open type. One that does is this compiler's own bug, and it is refused
         // here rather than emitted as the `i32` the type-name fallback would give:
         // a wrong type is a wrong program, and a listener is worth more than it.
-        for ty in &item.mir.locals {
+        for (at, ty) in item.mir.locals.iter().enumerate() {
             if is_open(*ty, item.pointees) {
-                return Err(format!("a body reached codegen with the open type `{}`, which no instantiation replaced", ty.name()));
+                return Err(format!(
+                    "a body (`{}`, def `{}`, local {at}) reached codegen with the open type `{}` ({:?}), which no instantiation replaced",
+                    item.symbol,
+                    item.def_name,
+                    ty.name(),
+                    ty
+                ));
             }
         }
         ir.clear();
@@ -16954,6 +16961,7 @@ mod tests {
     fn item_of<'a>(mir: &'a MirBody, sigs: &'a busty_resolve::Table<FnSig>) -> CodegenItem<'a> {
         CodegenItem {
             def: 0,
+            def_name: "test",
             symbol: "main",
             mir,
             instances: &[],
@@ -17230,7 +17238,7 @@ mod tests {
     fn one_item_is_one_module_with_its_literal_and_its_call() {
         let backend = backend();
         let mir = hello_mir();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], dyn_args: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
+        let item = CodegenItem { def: 0, def_name: "test", symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], dyn_args: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
         let text = backend.module_text(&item).expect("a module");
         // The label is a function of the bytes — `hello\n` and its terminator —
         // so it is the same name in every module that holds them.
@@ -17255,7 +17263,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(Some(Operand::Copy(Local(1)))));
-        let item = CodegenItem { def: 3, symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], dyn_args: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
+        let item = CodegenItem { def: 3, def_name: "test", symbol: "busty_3", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], dyn_args: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("define i64 @busty_3(i32 noundef %p0, i64 noundef %p1)"), "{text}");
         assert!(text.contains("%l0 = alloca i32"), "{text}");
@@ -17276,7 +17284,7 @@ mod tests {
         ));
         mir.blocks[0].terminator = Some(Terminator::Return(None));
         let sigs: busty_resolve::Table<FnSig> = [(7u32, FnSig { unsafety: false, params: vec![Ty::Int(IntTy::I32)], ret: Ty::Int(IntTy::I32) })].into_iter().collect();
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], dyn_args: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
+        let item = CodegenItem { def: 0, def_name: "test", symbol: "main", mir: &mir, instances: &[], sigs: &sigs, layouts: empty_layouts(), closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], dyn_args: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("declare i32 @hello_7(i32 noundef)"), "{text}");
         assert!(text.contains("call i32 @hello_7(i32 2)"), "{text}");
@@ -17311,7 +17319,7 @@ mod tests {
         mir.literals.clear();
         mir.blocks[0].statements.clear();
         mir.blocks[0].terminator = Some(Terminator::Return(None));
-        let item = CodegenItem { def: 0, symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], dyn_args: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
+        let item = CodegenItem { def: 0, def_name: "test", symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], dyn_args: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
         assert!(text.contains("%l0 = alloca %adt0"), "{text}");
@@ -17351,6 +17359,7 @@ mod tests {
         let drops: ByDef<DefId> = [(9, 44)].into_iter().collect();
         let item = CodegenItem {
             def: 0,
+            def_name: "test",
             symbol: "main",
             mir: &mir,
             instances: &[],

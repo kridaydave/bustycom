@@ -1545,10 +1545,14 @@ fn container_elem_ty(pointees: &[Ty], elem: ElemTy) -> Option<Ty> {
 /// for any other shape. This is the string the image writes in a
 /// `generic-trait-method` row and the prefix the side body file keys by, so the
 /// writer and the reader agree on one spelling.
-pub fn generic_container_name(ty: Ty) -> Option<String> {
+pub fn generic_container_name(store: &Store, ty: Ty) -> Option<String> {
     match ty {
         Ty::Option { elem: ElemTy::Param(index) } => Some(format!("Option<param:{index}>")),
         Ty::Vec { elem: ElemTy::Param(index) } => Some(format!("Vec<param:{index}>")),
+        Ty::Box(row) => match store.pointees.get(row as usize)? {
+            Ty::Param(index) => Some(format!("Box<param:{index}>")),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -2401,7 +2405,11 @@ impl Resolution {
             // declaring crate's root: `std::rc::Rc` is the floor's `Rc` (the one
             // with methods), while a scaffold module under the dependency's root is
             // only a name.
-            if matches!(path.split("::").next(), Some("core" | "std" | "alloc")) {
+            // Shipped crates resolve through this crate's own floor/splice, not
+            // the declaring crate's root: `proc_macro::Literal` is spliced under
+            // `__busty_proc_macro_crate` in the dependent, and the declaring
+            // crate's tree has no path for it.
+            if matches!(path.split("::").next(), Some("core" | "std" | "alloc" | "proc_macro")) {
                 continue;
             }
             if let Some(found) = base.and_then(|base| item_under_root(store, self, base, &path)) {
@@ -3093,7 +3101,7 @@ fn spell_internal_roots(mut path: String) -> String {
             // `impl<T: ToTokens> ToTokens for Option<T>`. Its self type has no
             // declared path of its own, so the body is filed under the spelling
             // the image's own `self_ty` field uses — `Option<param:0>`.
-            if let Some(spelled) = generic_container_name(head) {
+            if let Some(spelled) = generic_container_name(store, head) {
                 if !self.params(method.impl_def).is_empty() {
                     out.push((method.def, format!("{spelled}::{}", method.name), head));
                 }
@@ -11642,10 +11650,12 @@ fn extern_receiver_ty(store: &mut Store, self_ty: Ty, kind: ReceiverKind) -> Opt
         (Ty::DynPointee { def, row: packed }, _) => Some(Ty::Dyn { def, row: ObjectRow::of(packed.args(), mutable, false, packed.markers()) }),
         (Ty::StrPointee, ReceiverKind::Ref) => Some(Ty::Str),
         (Ty::StrPointee, _) => Some(Ty::StrMut),
-        // A generic impl keyed on a container — `impl<T> Trait for Option<T>` —
-        // borrows its receiver the way a local one does: the `RefTo` row a written
-        // `&Option<T>` resolves to.
-        (ty, _) if reference_pointee(ty) => Some(Ty::RefTo { pointee: store.intern_pointee(ty), mutable }),
+        // A generic impl keyed on a container — `impl<T> Trait for Option<T>`
+        // or `for Box<T>` — borrows its receiver the way a local one does: the
+        // `RefTo` row a written `&Option<T>` resolves to.
+        (ty, _) if reference_pointee(ty) || matches!(ty, Ty::Box(_)) => {
+            Some(Ty::RefTo { pointee: store.intern_pointee(ty), mutable })
+        }
         (ty, _) => ElemTy::of(store, ty)
             .filter(|elem| matches!(elem, ElemTy::Str | ElemTy::String) || elem.ty(store) == ty)
             .map(|elem| Ty::PrimRef { elem, mutable }),
@@ -13774,7 +13784,10 @@ fn extern_adt(
         Some(root) => root,
         None => res.child(store, CRATE_ROOT, &rewritten[0]).map(|child| child.module)?,
     };
-    if res.module(root).def.is_some() && !matches!(segments[0].as_str(), "core" | "std") {
+    if res.module(root).def.is_some()
+        && !matches!(segments[0].as_str(), "core" | "std")
+        && !matches!(rewritten[0].as_str(), "__busty_proc_macro_crate" | "__busty_alloc_crate")
+    {
         return None;
     }
     let found = res
@@ -14199,6 +14212,10 @@ fn resolve_meta_ty(
         // arguments travel beside it, so the dependent's instantiation is the one
         // the library held rather than the bare template.
         MetaTy::App { path, args } => {
+            if path == "Box" && args.len() == 1 {
+                let inner = resolve_meta_ty(store, res, &args[0], adts, opaques)?;
+                return Some(Ty::Box(store.intern_pointee(inner)));
+            }
             let def = extern_adt(store, res, path, adts)?;
             let mut resolved = Vec::with_capacity(args.len());
             for arg in args {

@@ -3041,7 +3041,7 @@ impl SynFrontend {
             }
             None => (syn::parse_str::<syn::Item>(text).ok()?, text),
         };
-        let positioned = OffsetLines { lines: LineIndex::new(anchored), base: piece.lo };
+        let positioned = OffsetLines { lines: LineIndex::new(anchored).with_cfg(self.cfg.clone()), base: piece.lo };
         // An `extern` block's declarations are items of their own, so the piece
         // reads as many items as the block declares — the same reading the
         // whole-file parse gives it.
@@ -7513,9 +7513,9 @@ fn qualified_path_src(path: &syn::ExprPath, cfg: Option<&CfgSet>) -> Option<(TyS
     }
     let trait_path = segments.iter().take(position).map(|segment| segment.ident.to_string()).collect();
     let self_ty = ty_src(&qself.ty, cfg);
-    if matches!(self_ty, TySrc::Unsupported(_)) {
-        return None;
-    }
+    // An `Unsupported` self type is kept rather than refusing the whole path:
+    // `Token![,]` in `<Token![,]>::default` is a type macro whose expansion is
+    // applied afterwards to the `QualifiedPath` expression's own type.
     Some((self_ty, trait_path, items))
 }
 
@@ -11872,11 +11872,15 @@ impl BuiltinExpansion {
             | ExprKind::Str(_)
             | ExprKind::Unit
             | ExprKind::Path(_)
-            | ExprKind::QualifiedPath(_)
             | ExprKind::Break { .. }
             | ExprKind::Continue { .. }
             | ExprKind::Unsupported(_)
             | ExprKind::NotAValue => keep(expr.kind.clone()),
+            ExprKind::QualifiedPath(p) => {
+                let mut p = (**p).clone();
+                self.expand_one_type(&mut p.self_ty, p.span, diags, depth);
+                keep(ExprKind::QualifiedPath(Box::new(p)))
+            }
             ExprKind::Discard(value) => keep(ExprKind::Discard(Box::new(self.expr(value, diags, failed, depth)))),
             // An expansion's arguments were expanded before it was built, so the
             // pieces a `Fmt` holds are already final.
@@ -15616,6 +15620,19 @@ mod tests {
             .expect("parses");
         let ItemData::Fn(f) = &parsed.items[0].data else { panic!("not a function") };
         assert_eq!(f.attrs.list.iter().map(|a| a.path.as_str()).collect::<Vec<_>>(), ["inline", "cold"]);
+    }
+
+    #[test]
+    fn a_cfg_gated_field_in_a_constant_struct_literal_is_kept_when_its_cfg_holds() {
+        let src = "struct S { #[cfg(feature = \"full\")] a: u8 }\nconst N: S = S { #[cfg(feature = \"full\")] a: 1 };";
+        let mut diags = Diags::new();
+        let parsed = SynFrontend::new(&["feature=\"full\"".to_owned()])
+            .parse_file(FileId(0), src, &mut diags)
+            .expect("parses");
+        let ItemData::Const(tree) = &parsed.items[1].data else { panic!("the constant") };
+        let value = tree.value.as_ref().expect("an initialiser");
+        let ExprKind::StructLit(literal) = &value.kind else { panic!("a struct literal") };
+        assert_eq!(literal.fields.len(), 1, "a #[cfg] field that holds is written");
     }
 
     #[test]
