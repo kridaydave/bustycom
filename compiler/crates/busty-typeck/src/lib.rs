@@ -23782,6 +23782,27 @@ self.is_place(base)
     /// payload's `&self` row is asked first, and `(&bag).into_iter()` is the
     /// reference's impl because that one takes `self`.
     fn applicable_method_of(&mut self, ty: Ty, name: &str, span: Span, needs_receiver: bool, shape: ReceiverShape) -> Lookup {
+        // For `&T`, rustc's first probe step holds both an impl for `&T` whose
+        // method takes `self` and the pointee's own inherent method taking `&self`;
+        // an inherent method wins that step. Asking the pointee's inherent method
+        // before a reference-by-value trait method keeps `input.parse()` on
+        // ParseBuffer's own `parse<T>` when the `Parser` trait's `parse(self, …)`
+        // is also in scope.
+        if shape == ReceiverShape::ByValue && needs_receiver {
+            let pointee = match self.representative(ty) {
+                Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+                Ty::AppRef { app, .. } => Some(Ty::App(app)),
+                Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
+                _ => None,
+            };
+            if let Some(pointee) = pointee {
+                if let Lookup::Found(method, _) = self.applicable_method_of(pointee, name, span, true, ReceiverShape::Borrow) {
+                    if method.trait_def.is_none() {
+                        return self.applicable_method_of(pointee, name, span, true, ReceiverShape::Borrow);
+                    }
+                }
+            }
+        }
         // A bound that stops *this* lookup, not one an earlier lookup met: the
         // candidates below may each be rejected for a different reason, and only
         // this question's answer is reported.
