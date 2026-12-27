@@ -14,4 +14,10 @@ Vec::new()
 pub fn __assoc_vec_as_slice<T>(v: &Vec<T>) -> &[T] {
 v.as_slice()
 }
+pub fn __assoc_option_unwrap<T>(value: Option<T>) -> T {
+match value {
+Some(v) => v,
+None => panic!("called `Option::unwrap()` on a `None` value"),
+}
+}
 }
