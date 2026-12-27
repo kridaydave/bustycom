@@ -95,6 +95,12 @@
       "reason": "capability landing: syn stage 2 and the carried generic trait-method bodies. Measured +43,440 B against origin/master (43,248 text + 192 rodata) on this branch's memory lane; the draw is the generic trait-object arguments, the append_all body carry (for-loop over a type-parameter Iterator, private generic nested fns, assoc locals), projection/callable-bound normalisation, Vec-to-slice trait dispatch, and generic drop releases. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "bust-1039-dyn-generic-args-instantiate",
       "repay": "none claimed; the next landing on this ladder absorbs the draw"
+    },
+    {
+      "bytes": 4096,
+      "reason": "the carry ladder's vector-mutation records: measured +7,248 B (+7,184 .text, +64 .rodata) against the base built from origin/master on the memory lane, 3,152 B over the 4,096 B allowance. The spend is `VecInsert`/`VecRemove` carrying a generic body's vector insert and remove across crates so `clap_lex::RawArgs::insert`'s splice lowering crosses. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "carry/vec-insert-remove",
+      "repay": "the next landing on the clap_builder ladder absorbs the draw"
     }
   ]
 }
