@@ -1655,12 +1655,12 @@ pub struct Session {
     /// the impl it generates inside the span of the item it derives for. The
     /// third field is the block an expansion declared the item in, when one did:
     /// that block's span, which is the only place the item's name means anything.
-    pub hoisted: Vec<(Span, (FileId, u32), Option<(FileId, u32)>)>,
+    pub hoisted: Vec<busty_resolve::HoistedItem>,
     /// The `use` declarations a body wrote or an arm expanded to, with the item and
     /// the block each belongs to: a block's imports are names the block's items see,
     /// and they are statements rather than items, so this is how they reach
     /// registration.
-    pub block_uses: Vec<(busty_syntax::UseLeaf, (FileId, u32), Option<(FileId, u32)>)>,
+    pub block_uses: Vec<(busty_syntax::UseLeaf, busty_resolve::ItemKey, Option<(FileId, u32)>)>,
     /// The boundary `BUSTY_STOP_AFTER` asked this run to stop at, as written.
     /// Resolved against [`StopBoundary`] before any phase runs, so an unknown
     /// name is refused rather than silently ignored.
@@ -9436,6 +9436,30 @@ fn parse_deferred_body(file: FileId, slice: &str, base: u32, cfgs: &busty_syntax
     Some(body)
 }
 
+/// The key registration names this item by: its span, its def kind and its name.
+/// A macro gives every item it produces one span, so kind and name pick one out.
+fn item_key_of(span: Span, item: &ItemTree) -> busty_resolve::ItemKey {
+    let (kind, name) = match &item.data {
+        ItemData::Fn(f) => (def_kind::FN, f.name.as_str()),
+        ItemData::Struct(t) => (def_kind::STRUCT, t.name.as_str()),
+        ItemData::Enum(t) => (def_kind::ENUM, t.name.as_str()),
+        ItemData::Trait(t) => (def_kind::TRAIT, t.name.as_str()),
+        ItemData::Impl(_) => (def_kind::IMPL, ""),
+        ItemData::Mod(t) => (def_kind::MOD, t.name.as_str()),
+        ItemData::Macro(n) => (def_kind::OTHER, n.as_str()),
+        ItemData::Const(t) => (def_kind::CONST, t.name.as_str()),
+        ItemData::TypeAlias(t) => (def_kind::ALIAS, t.name.as_str()),
+        ItemData::Union(t) => (def_kind::UNION, t.name.as_str()),
+        _ => (def_kind::OTHER, ""),
+    };
+    busty_resolve::ItemKey::new(span, kind, name)
+}
+
+/// The owner key of a method's body: its name span, kind and name.
+fn method_key(f: &busty_syntax::FnTree) -> busty_resolve::ItemKey {
+    busty_resolve::ItemKey::new(f.name_span, def_kind::METHOD, &f.name)
+}
+
 /// Hoist the items declared inside function bodies to the enclosing module,
 /// and record which body declared each of them.
 ///
@@ -9486,11 +9510,6 @@ fn hoist_nested_items(s: &mut Session, items: &mut Vec<ItemTree>) {
         let body = parse_deferred_body(span.file, &slice, span.lo, &s.cfgs, &mut scratch)?;
         Some((busty_syntax::nested_items_scoped(&body), busty_syntax::nested_uses_scoped(&body)))
     }
-    /// The def key lowering will write for an item: its own span, and for a method
-    /// its name's, because a method shares the `impl` block's span.
-    fn key(span: Span) -> (FileId, u32) {
-        (span.file, span.lo)
-    }
     fn block_key(block: Option<Span>) -> Option<(FileId, u32)> {
         block.map(|span| (span.file, span.lo))
     }
@@ -9500,7 +9519,7 @@ fn hoist_nested_items(s: &mut Session, items: &mut Vec<ItemTree>) {
     fn body_of(
         s: &mut Session,
         f: &mut busty_syntax::FnTree,
-        owner: (FileId, u32),
+        owner: &busty_resolve::ItemKey,
         out: &mut Vec<(ItemTree, Option<(FileId, u32)>)>,
     ) {
         let Some((nested, uses)) = nested_of(s, f) else { return };
@@ -9508,11 +9527,12 @@ fn hoist_nested_items(s: &mut Session, items: &mut Vec<ItemTree>) {
         // are names the block's *items* see too, and they are statements rather than
         // items, so registration never meets them any other way.
         for (leaf, block) in uses {
-            s.block_uses.push((leaf, owner, block_key(block)));
+            s.block_uses.push((leaf, owner.clone(), block_key(block)));
         }
         for (item, block) in nested {
             let block = block_key(block);
-            s.hoisted.push((item.span, owner, block));
+            let key = item_key_of(item.span, &item);
+            s.hoisted.push(busty_resolve::HoistedItem { span: item.span, key, owner: owner.clone(), block });
             out.push((item, block));
         }
     }
@@ -9521,17 +9541,19 @@ fn hoist_nested_items(s: &mut Session, items: &mut Vec<ItemTree>) {
     fn hoist_item(s: &mut Session, item: &mut ItemTree) -> Vec<ItemTree> {
         let scope = item.scope.clone();
         let mut found = Vec::new();
+        let item_owner = item_key_of(item.span, item);
         match &mut item.data {
-            ItemData::Fn(f) => body_of(s, f, key(item.span), &mut found),
+            ItemData::Fn(f) => body_of(s, f, &item_owner, &mut found),
             ItemData::Impl(tree) => {
                 for method in &mut tree.methods {
-                    body_of(s, method, key(method.name_span), &mut found);
+                    let owner = method_key(method);
+                    body_of(s, method, &owner, &mut found);
                 }
             }
             ItemData::Trait(tree) => {
                 for method in &mut tree.methods {
-                    let at = key(method.f.name_span);
-                    body_of(s, &mut method.f, at, &mut found);
+                    let owner = method_key(&method.f);
+                    body_of(s, &mut method.f, &owner, &mut found);
                 }
             }
             _ => return Vec::new(),
@@ -9605,13 +9627,16 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
                 }
         })
     }
-    /// The spans every item already in the list is keyed by. Built only once an
+    /// The keys every item already in the list is named by. Built only once an
     /// item has been found — the crate that declares none pays for no set at all,
     /// which is every crate whose bodies call no macro.
-    fn known(items: &[ItemTree]) -> HashSet<(FileId, u32)> {
+    fn identity(item: &ItemTree) -> busty_resolve::ItemKey {
+        item_key_of(item.span, item)
+    }
+    fn known(items: &[ItemTree]) -> HashSet<busty_resolve::ItemKey> {
         let mut out = HashSet::new();
         walk_items(items, &mut |item| {
-            out.insert((item.span.file, item.span.lo));
+            out.insert(identity(item));
         });
         out
     }
@@ -9621,9 +9646,9 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
     fn of_body(
         s: &mut Session,
         item: &ItemTree,
-        owner: (FileId, u32),
+        owner: &busty_resolve::ItemKey,
         f: &busty_syntax::FnTree,
-        seen: Option<&HashSet<(FileId, u32)>>,
+        seen: Option<&HashSet<busty_resolve::ItemKey>>,
     ) -> Vec<(ItemTree, Option<(FileId, u32)>)> {
         let mut owned = None;
         let body = match f.body_span {
@@ -9657,11 +9682,11 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
         // bound to the block, it was invisible to the items that body declares,
         // because their own scope starts at the method.
         for (leaf, block) in busty_syntax::nested_uses_scoped(body) {
-            s.block_uses.push((leaf, owner, block.map(|span| (span.file, span.lo))));
+            s.block_uses.push((leaf, owner.clone(), block.map(|span| (span.file, span.lo))));
         }
         busty_syntax::nested_items_scoped(body)
             .into_iter()
-            .filter(|(nested, _)| !seen.is_some_and(|seen| seen.contains(&(nested.span.file, nested.span.lo))))
+            .filter(|(nested, _)| !seen.is_some_and(|seen| seen.contains(&identity(nested))))
             .map(|(nested, block)| (nested, block.map(|span| (span.file, span.lo))))
             .collect()
     }
@@ -9671,30 +9696,35 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
     fn of_item(
         s: &mut Session,
         item: &ItemTree,
-        seen: Option<&HashSet<(FileId, u32)>>,
-    ) -> Vec<(ItemTree, (FileId, u32), Option<(FileId, u32)>)> {
+        seen: Option<&HashSet<busty_resolve::ItemKey>>,
+    ) -> Vec<(ItemTree, busty_resolve::ItemKey, Option<(FileId, u32)>)> {
         let mut out = Vec::new();
-        let mut take = |body: &busty_syntax::FnTree, owner: Span, out: &mut Vec<(ItemTree, (FileId, u32), Option<(FileId, u32)>)>| {
-            for (mut nested, block) in of_body(s, item, (owner.file, owner.lo), body, seen) {
+        let mut take = |body: &busty_syntax::FnTree, owner: &busty_resolve::ItemKey, out: &mut Vec<(ItemTree, busty_resolve::ItemKey, Option<(FileId, u32)>)>| {
+            for (mut nested, block) in of_body(s, item, owner, body, seen) {
                 // The declaring item's scope is the scope the declared one is in,
                 // for the same reason as in `hoist_item`: a macro call in its body
                 // resolves from that scope, not from the file it happens to be in.
                 if nested.scope.is_none() {
                     nested.scope = item.scope.clone();
                 }
-                out.push((nested, (owner.file, owner.lo), block));
+                out.push((nested, owner.clone(), block));
             }
         };
         match &item.data {
-            ItemData::Fn(f) => take(f, item.span, &mut out),
+            ItemData::Fn(f) => {
+                let owner = item_key_of(item.span, item);
+                take(f, &owner, &mut out);
+            }
             ItemData::Impl(tree) => {
                 for method in &tree.methods {
-                    take(method, method.name_span, &mut out);
+                    let owner = method_key(method);
+                    take(method, &owner, &mut out);
                 }
             }
             ItemData::Trait(tree) => {
                 for method in &tree.methods {
-                    take(&method.f, method.f.name_span, &mut out);
+                    let owner = method_key(&method.f);
+                    take(&method.f, &owner, &mut out);
                 }
             }
             _ => {}
@@ -9721,13 +9751,13 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
                 }
             }
         }
-        let mut seen: Option<HashSet<(FileId, u32)>> = None;
+        let mut seen: Option<HashSet<busty_resolve::ItemKey>> = None;
         // Only the items the last round hoisted can hold a body no earlier round
         // expanded, so each round reads the list past the last one's end: the first
         // round is the whole list, and every round after it is what it just added.
         let mut scanned = 0usize;
         for _ in 0..EXPANSION_HOIST_ROUNDS {
-            let mut found: Vec<(ItemTree, (FileId, u32), Option<(FileId, u32)>)> = Vec::new();
+            let mut found: Vec<(ItemTree, busty_resolve::ItemKey, Option<(FileId, u32)>)> = Vec::new();
             for item in items[scanned..].iter() {
                 found.extend(of_item(s, item, seen.as_ref()));
             }
@@ -9741,16 +9771,17 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
             // Read against the list, never against itself: two items one body declares
             // are two items, and only one already in the list is a second hoist.
             let seen = seen.get_or_insert_with(|| known(items));
-            found.retain(|(item, _, _)| !seen.contains(&(item.span.file, item.span.lo)));
+            found.retain(|(item, _, _)| !seen.contains(&identity(item)));
             for (item, _, _) in &found {
-                seen.insert((item.span.file, item.span.lo));
+                seen.insert(identity(item));
             }
             if found.is_empty() {
                 return;
             }
             let mut fresh = Vec::with_capacity(found.len());
             for (item, owner, block) in found {
-                s.hoisted.push((item.span, owner, block));
+                let key = item_key_of(item.span, &item);
+                s.hoisted.push(busty_resolve::HoistedItem { span: item.span, key, owner, block });
                 fresh.push(item);
             }
             if !expand_bodies(&mut fresh, &mut *s.expansion, &mut s.diags) {

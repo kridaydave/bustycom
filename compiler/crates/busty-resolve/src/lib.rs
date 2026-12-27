@@ -11119,32 +11119,78 @@ impl DefIndex {
     }
 }
 
+/// The identity of an item a def row was written for: its span, its def kind and
+/// its name. A macro expansion writes every item it produces at one span, so a
+/// span alone may name several items; the kind and name pick one out.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ItemKey {
+    pub file: FileId,
+    pub lo: u32,
+    pub kind: u8,
+    pub name: String,
+}
+
+impl ItemKey {
+    pub fn new(span: Span, kind: u8, name: &str) -> Self {
+        Self { file: span.file, lo: span.lo, kind, name: name.to_owned() }
+    }
+}
+
+/// One item a body declared, with the identity of the item that declared it and
+/// the block an expansion declared it in, when one did.
+#[derive(Clone)]
+pub struct HoistedItem {
+    pub span: Span,
+    pub key: ItemKey,
+    pub owner: ItemKey,
+    pub block: Option<(FileId, u32)>,
+}
+
+/// The key one def row is named by. An impl row has no name (`name` 0), and the
+/// empty name is what the item tree gives an impl too.
+fn row_key(store: &Store, row: &DefRow) -> ItemKey {
+    let name = match row.name {
+        0 => String::new(),
+        id => store.get_str(id).unwrap_or_default().to_owned(),
+    };
+    ItemKey { file: row.file, lo: row.span_lo, kind: row.kind, name }
+}
+
+/// Every def's identity in the store, first def wins when two share one.
+fn def_keys(store: &Store) -> HashMap<ItemKey, DefId> {
+    let mut out: HashMap<ItemKey, DefId> = HashMap::new();
+    for (def, row) in store.defs.iter().enumerate() {
+        out.entry(row_key(store, row)).or_insert(def as DefId);
+    }
+    out
+}
+
 /// The items a function body declared, and the item whose body declared each: the
-/// scope rustc gives a block's items. An item is paired by its own span, and a
+/// scope rustc gives a block's items. An item is paired by its own key, and a
 /// derive's impl — which no body wrote, but which is written *inside* the span of
 /// the item it derived for — is paired by containment.
 #[derive(Default)]
 struct Hoisted {
     items: Vec<(Span, DefId)>,
-    starts: HashMap<(FileId, u32), DefId>,
-    /// The block an expansion declared the item in, by the item's span: rustc's
+    starts: HashMap<ItemKey, DefId>,
+    /// The block an expansion declared the item in, by the item's key: rustc's
     /// block scope, which the item's owner cannot carry. A macro's expansion is
     /// a block at the invocation, and two invocations in one body are two
     /// blocks — a name one declared is not a name the other can see.
-    blocks: HashMap<(FileId, u32), (FileId, u32)>,
+    blocks: HashMap<ItemKey, (FileId, u32)>,
 }
 
 impl Hoisted {
     /// The block an expansion declared this item in, if one did.
-    fn block_of(&self, span: Span) -> Option<(FileId, u32)> {
-        self.blocks.get(&(span.file, span.lo)).copied()
+    fn block_of(&self, key: &ItemKey) -> Option<(FileId, u32)> {
+        self.blocks.get(key).copied()
     }
 
-    fn owner_of(&self, span: Span, inside: bool) -> Option<DefId> {
+    fn owner_of(&self, key: &ItemKey, span: Span, inside: bool) -> Option<DefId> {
         if self.items.is_empty() {
             return None;
         }
-        if let Some(owner) = self.starts.get(&(span.file, span.lo)) {
+        if let Some(owner) = self.starts.get(key) {
             return Some(*owner);
         }
         if !inside {
@@ -11156,7 +11202,12 @@ impl Hoisted {
         // inside their module's span and belong to the module, not the body.
         self.items
             .iter()
-            .filter(|(outer, _)| outer.file == span.file && outer.lo <= span.lo && span.hi() <= outer.hi())
+            .filter(|(outer, _)| {
+                outer.file == span.file
+                    && outer.lo <= span.lo
+                    && span.hi() <= outer.hi()
+                    && (outer.lo < span.lo || span.hi() < outer.hi())
+            })
             .min_by_key(|(outer, _)| outer.width)
             .map(|(_, owner)| *owner)
     }
@@ -11288,16 +11339,17 @@ fn register_items<'a>(
         // visiting items in the same order.
         let Some(def) = index.take(item.span, def_kind_of(item)) else { continue };
         res.places.push((def, module));
+        let Some(row) = store.defs.get(def as usize).cloned() else { continue };
+        let key = row_key(store, &row);
         // An item a body declared: its names belong to that body, not the module
         // (see [`Name::owner`]).
-        let owner = owners.owner_of(item.span, matches!(item.data, ItemData::Impl(_)));
+        let owner = owners.owner_of(&key, item.span, matches!(item.data, ItemData::Impl(_)));
         if let Some(owner) = owner {
             res.nested.insert(def, owner);
         }
-        if let Some(block) = owners.block_of(item.span) {
+        if let Some(block) = owners.block_of(&key) {
             res.block_scoped.insert(def, block);
         }
-        let Some(row) = store.defs.get(def as usize).cloned() else { continue };
         match (&item.data, row.kind) {
             (ItemData::Fn(f), def_kind::FN) => {
                 // An attribute on the function is decided here, once: what remains is
@@ -14476,18 +14528,17 @@ fn resolve_elem_ty(
 fn bind_block_imports(
     store: &mut Store,
     res: &mut Resolution,
-    leaves: &[(busty_syntax::UseLeaf, (FileId, u32), Option<(FileId, u32)>)],
+    leaves: &[(busty_syntax::UseLeaf, ItemKey, Option<(FileId, u32)>)],
 ) {
-    for (leaf, (owner_file, owner_lo), block) in leaves {
+    if leaves.is_empty() {
+        return;
+    }
+    let by_key = def_keys(store);
+    for (leaf, owner_key, block) in leaves {
         if leaf.glob {
             continue;
         }
-        let Some(owner) = store
-            .defs
-            .iter()
-            .position(|row| row.file == *owner_file && row.span_lo == *owner_lo)
-            .map(|def| def as DefId)
-        else {
+        let Some(owner) = by_key.get(owner_key).copied() else {
             continue;
         };
         let module = res.module_of(owner);
@@ -16952,26 +17003,23 @@ pub fn register(
     root: ParsedFile,
     const_fns: ConstFns,
     externs: &Externs,
-    hoisted: &[(Span, (FileId, u32), Option<(FileId, u32)>)],
-    block_uses: &[(busty_syntax::UseLeaf, (FileId, u32), Option<(FileId, u32)>)],
+    hoisted: &[HoistedItem],
+    block_uses: &[(busty_syntax::UseLeaf, ItemKey, Option<(FileId, u32)>)],
     diags: &mut Diags,
 ) -> Resolution {
     // The items a body declared — their span, and the def of the item that
-    // declared them: the driver read the bodies and knows which is which, and two
-    // items with one span cannot be told apart here either (`DefIndex::take`
-    // proves the same).
+    // declared them: the driver read the bodies and knows which is which. A
+    // macro writes every item it produces at one span, so the def is matched by
+    // the item's kind and name too.
     let mut owners = Hoisted::default();
     if !hoisted.is_empty() {
-        let mut by_span: HashMap<(FileId, u32), DefId> = HashMap::new();
-        for (def, row) in store.defs.iter().enumerate() {
-            by_span.entry((row.file, row.span_lo)).or_insert(def as DefId);
-        }
-        for (span, owner, block) in hoisted {
-            if let Some(def) = by_span.get(owner) {
-                owners.items.push((*span, *def));
-                owners.starts.insert((span.file, span.lo), *def);
-                if let Some(block) = block {
-                    owners.blocks.insert((span.file, span.lo), *block);
+        let by_key = def_keys(store);
+        for h in hoisted {
+            if let Some(owner) = by_key.get(&h.owner) {
+                owners.items.push((h.span, *owner));
+                owners.starts.insert(h.key.clone(), *owner);
+                if let Some(block) = h.block {
+                    owners.blocks.insert(h.key.clone(), block);
                 }
             }
         }
