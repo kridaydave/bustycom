@@ -349,6 +349,7 @@ comparison. Neither is a discovery.
 | `p_flatten_and_capture_receiver` | a closure calling a `&mut self` method on its capture, and `flatten` over a user type with its own `IntoIterator` — the two proc-macro2 `Extend` shapes on quote 1.0.47's ladder |
 | `p_btree_map_eq` | a `BTreeMap::eq` through a generic impl — serde_json 1.0.157's `self.map.eq(&other.map)` shape, where owned keys and enum values compare through their own `PartialEq` |
 | `p_any_value_parser_blanket_impl` | a blanket impl selected by an associated-type equality — `impl<T, P> AnyParser for P where T: Clone, P: Parser<Value = T>` reaches a concrete parser through its own `type Value = bool` and a generic parser through the parameter its header binds, then calls both through `&dyn AnyParser` |
+| `macro_hygiene` | a `match` arm a transcriber writes binds its names fresh, so a call site writing `value` still reads its own binding |
 
 <!-- /corpus:programs -->
 
