@@ -1755,16 +1755,6 @@ pub enum DeferredRecord {
 /// A method cannot declare a default (rustc forbids it), so the `Option` a record
 /// carries for a `fn` is only ever `None` here; it is spelled the same way so a
 /// reader has one rule.
-fn extern_method_params(
-    store: &mut Store,
-    res: &mut Resolution,
-    adts: &HashMap<String, DefId>,
-    opaques: &mut Opaques,
-    type_params: &[Option<busty_meta::MetaTy>],
-) -> Vec<GenericParam> {
-    extern_method_params_with_bounds(store, res, adts, opaques, type_params, &[], CRATE_ROOT)
-}
-
 fn extern_method_params_with_bounds(
     store: &mut Store,
     res: &mut Resolution,
@@ -10161,7 +10151,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     let trait_def = *trait_def;
                     let name = name.clone();
                     let impl_def = *impl_def;
-                    let own = extern_method_params(store, &mut *self, adts, &mut opaques, type_params);
+                    let own = extern_method_params_with_bounds(store, &mut *self, adts, &mut opaques, type_params, &[], CRATE_ROOT);
                     self.push_params(def, own.clone());
                     if own.is_empty() {
                         self.extern_symbols.push((def, symbol.clone()));
@@ -13218,7 +13208,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             let sig = FnSig { unsafety: false, params, ret };
             res.sigs.push(def, sig.clone());
             let impl_params = res.params(impl_def).to_vec();
-            let own = extern_method_params(store, res, &adts, &mut opaques, &method.type_params);
+            let own = extern_method_params_with_bounds(store, res, &adts, &mut opaques, &method.type_params, &[], CRATE_ROOT);
             let display = format!("{}::{}", method.self_ty, method.name);
             // Its body is the dependency's own generic code: it is not in the
             // dependency's object, so the instantiation emits a clone from the
@@ -13371,7 +13361,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             // body under its own symbol, exactly as it does for a named function,
             // and linking one by the dependency's name would be an undefined
             // reference.
-            let own = extern_method_params(store, res, &adts, &mut opaques, &method.type_params);
+            let own = extern_method_params_with_bounds(store, res, &adts, &mut opaques, &method.type_params, &[], CRATE_ROOT);
             if own.is_empty() {
                 res.extern_symbols.push((def, method.symbol.clone()));
             } else {
