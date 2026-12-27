@@ -1082,6 +1082,10 @@ pub enum ImportedOp {
     AssocConst { to: u32, trait_def: DefId, name: String, self_ty: Ty, ty: Ty },
     /// `to = value as <ty>`: a carried conversion.
     Cast { to: u32, value: ImportedOperand, ty: Ty },
+    /// `to = <intrinsic>(<args…>)`: a carried intrinsic call.
+    IntrinsicCall { to: u32, intrinsic: busty_store::Intrinsic, args: Vec<ImportedOperand> },
+    /// `to = <from> as &str`: a carried slice-to-text rename.
+    MakeStr { to: u32, from: u32, deref: bool, field: Option<u32> },
     /// `to = Vec::new()`: an empty vector at the element type.
     VecNew { to: u32, elem: Ty },
     /// `push <base>, <value>`: one item appended to a vector local.
@@ -2682,6 +2686,23 @@ fn install_body(
                     let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                     ops.push(ImportedOp::Cast { to: *to, value, ty })
                 }
+                busty_meta::BodyOp::IntrinsicCall { to, code, args } => {
+                    let intrinsic = busty_store::Intrinsic::from_code(*code)?;
+                    let mut carried = Vec::with_capacity(args.len());
+                    for arg in args {
+                        carried.push(match arg {
+                            busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Int { value, ty } => {
+                                let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                                ImportedOperand::Int { value: *value, ty }
+                            }
+                        });
+                    }
+                    ops.push(ImportedOp::IntrinsicCall { to: *to, intrinsic, args: carried })
+                }
+                busty_meta::BodyOp::MakeStr { to, from, deref, field } => {
+                    ops.push(ImportedOp::MakeStr { to: *to, from: *from, deref: *deref, field: *field })
+                }
                 busty_meta::BodyOp::VecNew { to, elem } => {
                     let Some(elem) = resolve_meta_ty(store, res, elem, &paths, opaques) else { return None };
                     ops.push(ImportedOp::VecNew { to: *to, elem })
@@ -2894,6 +2915,8 @@ fn install_body(
                 | busty_meta::BodyOp::TraitAssocCall { .. }
                 | busty_meta::BodyOp::AssocConst { .. }
                 | busty_meta::BodyOp::Cast { .. }
+                | busty_meta::BodyOp::IntrinsicCall { .. }
+                | busty_meta::BodyOp::MakeStr { .. }
                 | busty_meta::BodyOp::VecNew { .. }
                 | busty_meta::BodyOp::Push { .. }
                 | busty_meta::BodyOp::OptionSome { .. }

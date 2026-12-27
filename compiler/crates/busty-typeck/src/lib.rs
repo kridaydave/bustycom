@@ -38455,10 +38455,14 @@ self.is_place(base)
             kind: TExprKind::Cast { value: Box::new(origin), to: isize_ty },
         };
         let distance = TExpr { ty: isize_ty, span, kind: TExprKind::Binary(BinOp::Sub, Box::new(from), Box::new(to)) };
-        let stride = TExpr { ty: isize_ty, span, kind: TExprKind::Int(size as i128) };
-        let count = TExpr { ty: isize_ty, span, kind: TExprKind::Binary(BinOp::Div, Box::new(distance), Box::new(stride)) };
+        let kind = if size == 1 {
+            distance.kind
+        } else {
+            let stride = TExpr { ty: isize_ty, span, kind: TExprKind::Int(size as i128) };
+            TExprKind::Binary(BinOp::Div, Box::new(distance), Box::new(stride))
+        };
         let ty = self.expect(span, isize_ty, expected)?;
-        Ok(Some(TExpr { ty, span, kind: count.kind }))
+        Ok(Some(TExpr { ty, span, kind }))
     }
 
     /// `ptr.cast::<T>()`: the pointer value renamed to `T`'s — mutability kept,

@@ -107,6 +107,12 @@
       "reason": "carried generic trait bodies for the serde_json campaign: associated constants on open type parameters cross as a body record (`assocconst`, BUSTYBODY16), open projections of a parameter resolve through its bounds, raw pointers and references to an associated type spell as `MetaTy::Ptr` over the projection, carried casts cross (`cast`), never locals spell as unit, and `()::` self types parse back. Measured +9,248 B against base b62fa4f09 (+8,416 .text, +832 .rodata), 5,152 B over the 4,096 B allowance; the 6,144 B cap leaves room for a merged base drift. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "fix/param-assoc-projection",
       "repay": "none claimed; the serde_json campaign absorbs the draw"
+    },
+    {
+      "bytes": 1024,
+      "reason": "serde_json campaign wall for zmij::Buffer::format_finite: carried bodies now encode intrinsic calls (`intrinsic`, e.g. slice::from_raw_parts) and slice-to-text renames (`makestr`), and a one-byte `offset_from` drops its constant division while non-zero literal divisions cross. Measured +4,784 B against base 8f13fc8f6 (+4,656 .text, +128 .rodata), 688 B over the 4,096 B allowance; the 1,024 B cap leaves room for base drift. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "fix/offset-from-stride-one",
+      "repay": "none claimed; the serde_json campaign absorbs the draw"
     }
   ]
 }
