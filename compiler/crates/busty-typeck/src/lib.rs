@@ -36162,6 +36162,9 @@ self.is_place(base)
     /// convert. `expected` is the type the position wants, which settles an open
     /// payload (`let n: i64 = "42".parse()?`) and nothing else.
     fn check_try(&mut self, inner: &ExprTree, span: Span, expected: Option<Ty>) -> Result<TExpr, ()> {
+        if std::env::var("BUSTY_DBG").is_ok() {
+            eprintln!("DBG try expected={:?} ret={:?} prelude={:?}", expected.map(|t| self.representative(t)), self.representative(self.ret), self.store.prelude.map(|p| p.result));
+        }
         let expected_operand = match (expected.map(|ty| self.representative(ty)), self.store.prelude) {
             (Some(payload), Some(prelude)) if self.res.is_closed(payload) => match self.res.decompose(self.representative(self.ret)) {
                 Some((template, args)) if template == prelude.result && args.len() == 2 => {
@@ -36171,7 +36174,22 @@ self.is_place(base)
             },
             _ => None,
         };
-        let operand = self.check_expr(inner, expected_operand)?;
+        // The expected type is only a hint for an operand whose `Self` it
+        // settles: an operand that resolves on its own keeps its own
+        // diagnostics, so a clean probe decides whether to hand it over.
+        let operand = match expected_operand {
+            Some(exp) => {
+                let clean = self.probe_rolled_back(|c| {
+                    let before = c.diags.checkpoint().1;
+                    c.check_expr(inner, Some(exp)).is_ok() && c.diags.checkpoint().1 == before
+                });
+                match clean {
+                    true => self.check_expr(inner, Some(exp))?,
+                    false => self.check_expr(inner, None)?,
+                }
+            }
+            None => self.check_expr(inner, None)?,
+        };
         let ty = self.representative(operand.ty);
         let name = self.ty_text(ty);
         let not_a_result = |diags: &mut Diags| {
