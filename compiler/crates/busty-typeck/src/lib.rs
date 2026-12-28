@@ -24023,8 +24023,14 @@ self.is_place(base)
             };
             if let Some(bounds) = bounds {
                 if let busty_resolve::NearestDeclared::One(trait_def, _, _) = self.res.nearest_declared_method(&bounds, item) {
-                    if matches!(self.res.trait_member_receiver(self.store, trait_def, item), Some(Some(_))) {
-                        return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span, true, &[]);
+                    match self.res.trait_member_receiver(self.store, trait_def, item) {
+                        Some(Some(_)) => return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span, true, &[]),
+                        Some(None) if self.res.trait_name(self.store, trait_def) == "Deserialize" => {
+                            if let Some(call) = self.trait_decl_assoc_call(self_ty, trait_def, item, args, span, callee_span)? {
+                                return Ok(call);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
