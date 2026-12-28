@@ -3506,6 +3506,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             return finish(s, inv, input_path.as_deref());
         }
         let mut mir = mir;
+        for (_, closure_mir) in closure_bodies.iter_mut() {
+            instantiate_mir_calls(closure_mir, &mut s.store, &mut resolution);
+        }
+        instantiate_mir_calls(&mut mir, &mut s.store, &mut resolution);
         for ty in mir.locals.iter_mut() {
             *ty = settle_closed_app(&mut resolution, &mut s.store, *ty);
         }
@@ -7498,6 +7502,69 @@ fn report_missing_bounds(
 /// this pass, so a call from a call is monomorphised the same way. `false` when
 /// an instantiation's template has no body at all, which is this build's own
 /// defect and is reported here.
+fn operand_mir_ty(locals: &[Ty], operand: &busty_mir::Operand) -> Option<Ty> {
+    match operand {
+        busty_mir::Operand::Copy(local) => locals.get(local.0 as usize).copied(),
+        busty_mir::Operand::Int(_, ty) | busty_mir::Operand::Float(_, ty) => Some(*ty),
+        busty_mir::Operand::Bool(_) => Some(Ty::Bool),
+        busty_mir::Operand::Unit => Some(Ty::Unit),
+        _ => None,
+    }
+}
+
+fn infer_shape_into(res: &busty_resolve::Resolution, formal: Ty, actual: Ty, vars: &mut [Option<Ty>]) {
+    match formal {
+        Ty::Param(index) => {
+            if let Some(slot) = vars.get_mut(index as usize) {
+                if slot.is_none() {
+                    *slot = Some(actual);
+                }
+            }
+        }
+        Ty::ParamRef { index, .. } => {
+            if let Some(slot) = vars.get_mut(index as usize) {
+                if slot.is_none() {
+                    *slot = Some(actual);
+                }
+            }
+        }
+        _ => {
+            if let (Some((fdef, fargs)), Some((adef, aargs))) = (res.decompose(formal), res.decompose(actual)) {
+                if fdef == adef && fargs.len() == aargs.len() {
+                    for (f, a) in fargs.into_iter().zip(aargs) {
+                        infer_shape_into(res, f, a, vars);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn instantiate_mir_calls(mir: &mut busty_mir::MirBody, store: &mut Store, res: &mut busty_resolve::Resolution) {
+    let locals = mir.locals.clone();
+    for block in &mut mir.blocks {
+        for statement in &mut block.statements {
+            let busty_mir::Statement::Assign(_, busty_mir::Rvalue::Call { callee, args }) = statement else { continue };
+            let busty_mir::Callee::Func(def) = callee else { continue };
+            if res.instance(*def).is_some() || res.params(*def).is_empty() {
+                continue;
+            }
+            let Some(sig) = res.sig(*def).cloned() else { continue };
+            let mut vars = vec![None; res.params(*def).len()];
+            for (formal, arg) in sig.params.iter().zip(args.iter()) {
+                let Some(actual) = operand_mir_ty(&locals, arg) else { continue };
+                infer_shape_into(res, *formal, actual, &mut vars);
+            }
+            if vars.iter().all(|slot| slot.as_ref().is_some_and(|ty| res.is_closed(*ty))) {
+                let concrete: Vec<Ty> = vars.into_iter().flatten().collect();
+                if let Some(clone) = res.instantiate(store, *def, &concrete) {
+                    *def = clone;
+                }
+            }
+        }
+    }
+}
+
 fn queue_instances(
     s: &mut Session,
     resolution: &mut busty_resolve::Resolution,
