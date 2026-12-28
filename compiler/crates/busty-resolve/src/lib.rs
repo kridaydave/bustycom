@@ -8860,9 +8860,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 }
                 _ => false,
             },
-            Ty::Ref { def, mutable } => match actual {
-                Ty::Ref { def: theirs, mutable: mutability } if mutability == mutable => {
-                    self.match_template_in(pointees, Ty::Adt(def), Ty::Adt(theirs), binds, subst)
+            Ty::Ref { def, mutable } => match ref_pointee(pointees, actual) {
+                Some((mutability, theirs)) if mutability == mutable => {
+                    self.match_template_in(pointees, Ty::Adt(def), theirs, binds, subst)
                 }
                 _ => false,
             },
