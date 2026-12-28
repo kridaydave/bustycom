@@ -47880,6 +47880,29 @@ self.is_place(base)
         }
     }
 
+    /// A scalar `const` named in pattern position, by its folded value: rustc
+    /// reads the name in the value namespace before it binds, for `BB` and
+    /// `m::BB` alike.
+    fn constant_pattern(&mut self, path: &[String], span: Span) -> Option<TPat> {
+        let def = match path {
+            [name] => self.lookup_value(name)?,
+            _ => self.res.item_path(self.store, self.module, path, false, Namespace::Value, span).ok()?,
+        };
+        if self.store.defs.get(def as usize).map(|row| row.kind) != Some(busty_store::def_kind::CONST) {
+            return None;
+        }
+        let item = self.res.value_item(def)?;
+        if item.is_static {
+            return None;
+        }
+        let (module, ty, value) = (item.module, item.ty, item.value.clone());
+        match (self.representative(ty), busty_resolve::const_scalar_value(self.store, self.res, module, &value)) {
+            (Ty::Bool, busty_resolve::ScalarFold::Bool(value)) => Some(TPat::Bool(value)),
+            (Ty::Int(_) | Ty::Char, busty_resolve::ScalarFold::Int(value)) => Some(TPat::Int { value, span }),
+            _ => None,
+        }
+    }
+
     fn check_pattern(
         &mut self,
         pattern: &PatTree,
@@ -48086,6 +48109,11 @@ self.is_place(base)
                 // question is the same one a field or an element asks, and the
                 // answer is the same one — asked by `bare_item` and acted on by
                 // `bare_item_pattern`, whichever position the name was written in.
+                if written.is_none() && self.lookup_local(name).is_none() {
+                    if let Some(pattern) = self.constant_pattern(&[name.clone()], *span) {
+                        return Ok(pattern);
+                    }
+                }
                 if let Some(item) = self.bare_item(name, *mutable) {
                     return self.bare_item_pattern(
                         name,
@@ -48338,6 +48366,11 @@ self.is_place(base)
             }
             PatTree::Variant { path, path_span, args, parens, rest } => {
                 let name = path.last().cloned().unwrap_or_default();
+                if args.is_empty() && !*parens && rest.is_none() {
+                    if let Some(pattern) = self.constant_pattern(path, *path_span) {
+                        return Ok(pattern);
+                    }
+                }
                 // `Some(x)` and `None` against this build's own `Option`: a tag
                 // and a payload, not an `Adt`, so the variant machinery below does
                 // not describe them.
