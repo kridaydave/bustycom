@@ -24317,7 +24317,17 @@ self.is_place(base)
         let declared = FnSig { unsafety: false, params: method_params, ret };
         let mut all_params = self.res.params(trait_def).to_vec();
         all_params.extend(method.own_params.iter().cloned());
-        let hints = self.call_hints(&all_params, &declared, &trait_inst);
+        let hints: Vec<Option<FnSig>> = self
+            .call_hints(&all_params, &declared, &trait_inst)
+            .into_iter()
+            .map(|hint| {
+                hint.map(|sig| FnSig {
+                    unsafety: sig.unsafety,
+                    params: sig.params.into_iter().map(|param| self.projection(param)).collect(),
+                    ret: self.projection(sig.ret),
+                })
+            })
+            .collect();
         let checked = self.check_args(&declared, args, span, &hints, None)?;
         let sig = self.store.intern_fn_ptr(declared);
         Ok(Some(TExpr {
