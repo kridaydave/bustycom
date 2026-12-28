@@ -14155,7 +14155,10 @@ self.is_place(base)
             // Both sides behind a reference, which is what an enum's payload has
             // after a match through `&self`. `T == &T` is rustc's E0308 and is not
             // this path's business.
-            (Ty::Ref { def: a, .. }, Ty::Ref { def: b, .. }) => a == b,
+            (Ty::Ref { def: a, .. }, Ty::Ref { def: b, .. }) => a == b || self.operand_impl_exists(Ty::Adt(a), Ty::Adt(b)),
+            (Ty::Ref { def: a, .. }, Ty::PrimRef { elem, .. }) => {
+                self.operand_impl_exists(Ty::Adt(a), elem.ty(self.store))
+            }
             // An applied type (`Wrap<i64>` still open at the comparison) reads
             // as its template with its arguments, the instance def's shape:
             // comparable exactly when both sides name the same instantiation.
@@ -14785,6 +14788,7 @@ self.is_place(base)
             (Ty::Ref { def: a, .. }, Ty::Ref { def: b, .. }) if a == b => {
                 (Ty::Adt(a), Ty::Ref { def: a, mutable: false })
             }
+            (Ty::Ref { def: a, .. }, Ty::PrimRef { .. }) => (Ty::Adt(a), Ty::Ref { def: a, mutable: false }),
             _ => {
                 let (ldef, largs) = self.comparison_shape(left_ty)?;
                 let (rdef, rargs) = self.comparison_shape(right_ty)?;
@@ -14836,6 +14840,7 @@ self.is_place(base)
                 let operand = match right_ty {
                     Ty::Ref { def, .. } => Ty::Adt(def),
                     Ty::AppRef { app, .. } => Ty::App(app),
+                    Ty::PrimRef { elem, .. } => elem.ty(self.store),
                     other => other,
                 };
                 self.res.impl_method_for_operand_written(subject, trait_def, method, operand, operand_str)
