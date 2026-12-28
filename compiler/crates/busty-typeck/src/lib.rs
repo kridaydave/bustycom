@@ -25767,6 +25767,32 @@ self.is_place(base)
     /// for, and the element binds exactly as it does in an array of fixed length.
     /// Without this the impl registered and no call ever matched it.
     fn impl_shape_meets(&mut self, self_ty: Ty, receiver: Ty, vars: &mut [Ty], relaxed: bool) -> bool {
+        if let (Some((self_head, self_args)), Some((recv_head, recv_args))) =
+            (self.res.decompose(self_ty), self.res.decompose(self.representative(receiver)))
+        {
+            if self.res.template_of(self_head) == self.res.template_of(recv_head)
+                && self.store.def_name(self.res.template_of(self_head)) == Some("PhantomData")
+            {
+                if self_args.is_empty() && !vars.is_empty() && vars.len() == recv_args.len() {
+                    for (slot, actual) in vars.iter().zip(recv_args.iter()) {
+                        if self.unify(*slot, self.representative(*actual)).is_none() {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                if !self_args.is_empty() && self_args.len() == recv_args.len() {
+                    for (arg, actual) in self_args.iter().zip(recv_args.iter()) {
+                        let expected = self.res.subst_shape(&mut *self.store, *arg, vars);
+                        let expected = self.pointee_head(expected);
+                        if self.unify(self.pointee_head(self.representative(*actual)), expected).is_none() {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
         if let (Ty::ArrayParam { elem, param }, Ty::Array { elem: theirs, len }) = (self_ty, self.representative(receiver)) {
             let elem_ok = match elem {
                 ElemTy::Param(index) => match vars.get(index as usize) {
