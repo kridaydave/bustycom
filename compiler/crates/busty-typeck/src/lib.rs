@@ -24971,7 +24971,7 @@ self.is_place(base)
                     .filter_map(|name| self.res.prelude_trait_def(&mut *self.store, name))
                     .any(|trait_def| trait_def == entry.trait_def);
                 if iterating {
-                    return self.representative(entry.ty) == self.representative(item);
+                    return self.template_matches(item, entry.ty);
                 }
             }
             return false;
@@ -24983,10 +24983,27 @@ self.is_place(base)
         for name in ["IntoIterator", "Iterator"] {
             let Some(trait_def) = self.res.prelude_trait_def(self.store, name) else { continue };
             if let Some(written) = self.res.assoc_unique(&mut *self.store, arg_ty, trait_def, "Item") {
-                return self.representative(written) == self.representative(item);
+                return self.template_matches(item, written);
             }
         }
         false
+    }
+
+    /// Whether `actual` is what `template` stands for, reading a parameter of
+    /// the template as a position the argument fills: `Extend<Pair<T, P>>`'s
+    /// `Pair<param:0, param:1>` is the `Pair<u8, u8>` a concrete iterator yields.
+    fn template_matches(&self, template: Ty, actual: Ty) -> bool {
+        let template = self.representative(template);
+        let actual = self.representative(actual);
+        if matches!(template, Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_)) || template == actual {
+            return true;
+        }
+        match (self.res.decompose(template), self.res.decompose(actual)) {
+            (Some((td, ta)), Some((ad, aa))) => {
+                td == ad && ta.len() == aa.len() && ta.iter().zip(aa.iter()).all(|(t, a)| self.template_matches(*t, *a))
+            }
+            _ => false,
+        }
     }
 
     /// The item a type parameter *declares* it iterates: `I: IntoIterator<Item =
