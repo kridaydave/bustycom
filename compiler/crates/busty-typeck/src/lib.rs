@@ -17109,6 +17109,16 @@ self.is_place(base)
     ) -> Result<(Ty, TExprKind), ()> {
         let left_tree = left;
         let right_tree = right;
+        if op.is_comparison()
+            && matches!(left.kind, ExprKind::Index { .. })
+            && matches!(right.kind, ExprKind::Index { .. })
+        {
+            let borrow = |expr: &ExprTree| ExprTree {
+                span: expr.span,
+                kind: ExprKind::Ref { mutable: false, inner: Box::new(expr.clone()) },
+            };
+            return self.check_binary(op, &borrow(left), &borrow(right), span, expected);
+        }
         // Before the operands are read: an operator that reads a by-value type
         // parameter a second time, where the parameter declares no `Copy`.
         // A comparison of two places of one type this crate declares is that
