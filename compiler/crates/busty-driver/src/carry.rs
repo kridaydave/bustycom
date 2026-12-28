@@ -966,6 +966,7 @@ fn carried_operand<N: Fn(DefId) -> Option<String>>(
 ) -> Result<busty_meta::MetaOperand, String> {
     match operand {
         Operand::Copy(local) => Ok(busty_meta::MetaOperand::Local(ctx.at(local.0)?)),
+        Operand::Unit => Ok(busty_meta::MetaOperand::Unit),
         Operand::Int(value, ty) => {
             let Some(spelled) = ctx.spell(*ty) else {
                 return Err(format!("an operand of type `{}` that the image cannot spell", ty.name()));
@@ -1488,6 +1489,7 @@ fn instantiate_body(
                     carried.push(match arg {
                         busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
                         busty_resolve::ImportedOperand::Int { value, ty } => Operand::Int(*value, *ty),
+                        busty_resolve::ImportedOperand::Unit => Operand::Unit,
                     });
                 }
                 block.statements.push(Statement::Assign(
@@ -1499,6 +1501,7 @@ fn instantiate_body(
                 let operand = match value {
                     busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
                     busty_resolve::ImportedOperand::Int { value, ty } => Operand::Int(*value, *ty),
+                    busty_resolve::ImportedOperand::Unit => Operand::Unit,
                 };
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Cast { value: operand, to: *ty }));
             }
@@ -1688,6 +1691,7 @@ fn instantiate_body(
                             };
                             Operand::Int(*value, ty)
                         }
+                        busty_resolve::ImportedOperand::Unit => Operand::Unit,
                     });
                 }
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Call { callee: busty_mir::Callee::Func(callee), args: operands }));
@@ -1703,6 +1707,7 @@ fn instantiate_body(
                             };
                             Operand::Int(*value, ty)
                         }
+                        busty_resolve::ImportedOperand::Unit => Operand::Unit,
                     });
                 }
                 // A monomorphic callee is the def itself; a template is minted at
@@ -1783,6 +1788,7 @@ fn instantiate_body(
                             };
                             Operand::Int(*value, ty)
                         }
+                        busty_resolve::ImportedOperand::Unit => Operand::Unit,
                     });
                 }
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Call { callee: busty_mir::Callee::Func(callee), args: operands }));
@@ -1805,6 +1811,7 @@ fn instantiate_body(
                         };
                         Operand::Int(*value, ty)
                     }
+                    busty_resolve::ImportedOperand::Unit => Operand::Unit,
                 };
                 block.statements.push(Statement::Push { base: busty_mir::Place { local: Local(*base), projections: Vec::new() }, value });
             }
@@ -1899,6 +1906,7 @@ fn instantiate_body(
                             };
                             Operand::Int(*value, ty)
                         }
+                        busty_resolve::ImportedOperand::Unit => Operand::Unit,
                     });
                 }
                 block.statements.push(Statement::Assign(
@@ -1951,6 +1959,7 @@ fn instantiate_body(
                         };
                         Operand::Int(*value, ty)
                     }
+                    busty_resolve::ImportedOperand::Unit => Operand::Unit,
                 };
                 block.statements.push(Statement::Assign(
                     Local(*to),
@@ -1966,6 +1975,7 @@ fn instantiate_body(
                         };
                         Operand::Int(*value, ty)
                     }
+                    busty_resolve::ImportedOperand::Unit => Operand::Unit,
                 };
                 block.statements.push(Statement::Store { place: carried_place(*into, *deref, *field), value });
             }
@@ -1983,6 +1993,7 @@ fn instantiate_body(
                             };
                             Operand::Int(*value, ty)
                         }
+                        busty_resolve::ImportedOperand::Unit => Operand::Unit,
                     });
                 }
                 block.statements.push(Statement::Assign(
@@ -1999,6 +2010,7 @@ fn instantiate_body(
                         };
                         Operand::Int(*value, ty)
                     }
+                    busty_resolve::ImportedOperand::Unit => Operand::Unit,
                 };
                 block.statements.push(Statement::Push { base: carried_place(*base, *deref, *field), value });
             }
@@ -2049,6 +2061,7 @@ fn instantiate_body(
                             };
                             Operand::Int(*value, ty)
                         }
+                        busty_resolve::ImportedOperand::Unit => Operand::Unit,
                     });
                 }
                 block.statements.push(Statement::Assign(
@@ -2068,6 +2081,7 @@ fn instantiate_body(
                         };
                         Operand::Int(*value, ty)
                     }
+                    busty_resolve::ImportedOperand::Unit => Operand::Unit,
                 };
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::OptionSome(value)));
             }
@@ -2108,6 +2122,7 @@ fn instantiate_body(
                             };
                             Ok(Operand::Int(*value, ty))
                         }
+                        busty_resolve::ImportedOperand::Unit => Ok(Operand::Unit),
                     }
                 };
                 let (left, right) = (operand(left)?, operand(right)?);
@@ -2136,6 +2151,7 @@ fn instantiate_body(
         busty_resolve::ImportedTerm::Return(Some(busty_resolve::ImportedOperand::Local(from))) => {
             Terminator::Return(Some(Operand::Copy(Local(*from))))
         }
+        busty_resolve::ImportedTerm::Return(Some(busty_resolve::ImportedOperand::Unit)) => Terminator::Return(Some(Operand::Unit)),
         busty_resolve::ImportedTerm::Return(Some(busty_resolve::ImportedOperand::Int { value, ty })) => {
             let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
                 return Err(format!("a returned constant's type `{}` does not settle at this instantiation", ty.name()));
@@ -2500,6 +2516,7 @@ fn infer_method_type_args(
         let actual = match arg {
             busty_resolve::ImportedOperand::Local(local) => *locals.get(*local as usize)?,
             busty_resolve::ImportedOperand::Int { ty, .. } => *ty,
+            busty_resolve::ImportedOperand::Unit => Ty::Unit,
         };
         match *param {
             Ty::Param(index) if index >= own_offset => {

@@ -3165,6 +3165,7 @@ pub enum BodyOp {
 pub enum MetaOperand {
     Local(u32),
     Int { value: i128, ty: MetaTy },
+    Unit,
 }
 
 impl MetaOperand {
@@ -3174,6 +3175,7 @@ impl MetaOperand {
         match self {
             MetaOperand::Local(at) => format!("l{at}"),
             MetaOperand::Int { value, ty } => format!("i{value}:{}", ty.encode()),
+            MetaOperand::Unit => "u".to_owned(),
         }
     }
 
@@ -3185,6 +3187,7 @@ impl MetaOperand {
                 let (value, ty) = chars.as_str().split_once(':')?;
                 Some(MetaOperand::Int { value: value.parse().ok()?, ty: MetaTy::decode(ty)? })
             }
+            'u' if chars.as_str().is_empty() => Some(MetaOperand::Unit),
             _ => None,
         }
     }
