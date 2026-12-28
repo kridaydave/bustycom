@@ -5281,7 +5281,7 @@ fn metadata_image(
                         let spelled = (|| {
                             let self_meta = if phantom_over_param {
                                 let Ty::Adt(def) = header.self_ty else { return None };
-                                let path = res.item_path_of(store, def)?;
+                                let path = "core::marker::PhantomData".to_owned();
                                 busty_meta::MetaTy::App { path, args: vec![busty_meta::MetaTy::Param(0)] }
                             } else {
                                 stored_ty_to_meta(res, store, header.self_ty, &published_name)?
