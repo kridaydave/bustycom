@@ -20620,6 +20620,26 @@ self.is_place(base)
         };
         let mut current = self.referent_of(found.ty, false)?;
         for _ in 0..8 {
+            // A standard library smart pointer's own `Deref` is its word: the
+            // target sits behind the handle's second word, which the place
+            // projections already name.
+            if let Some((word, target)) = self.smart_pointer_word(current) {
+                place.projections.push(TProjection::Field(word));
+                place.projections.push(TProjection::Deref);
+                current = self.settled(target);
+                let reference = TExpr {
+                    ty: self.reference_of(current, mutable),
+                    span,
+                    kind: TExprKind::Borrow { place: place.clone(), mutable },
+                };
+                if self.settled(reference.ty) == self.settled(want) || self.unify(reference.ty, want).is_some() {
+                    return Some(reference);
+                }
+                if let Some(converted) = self.coerce_step(span, want, reference) {
+                    return Some(converted);
+                }
+                continue;
+            }
             // A `Deref` impl of the crate's own is a call: its answer is the
             // reference one `*` out, and the walk continues from the call.
             if self.has_user_deref(current, mutable) {
