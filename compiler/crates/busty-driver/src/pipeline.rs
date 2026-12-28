@@ -5050,10 +5050,10 @@ fn metadata_image(
                             let spelled = method
                                 .params
                                 .iter()
-                                .map(|param| ty_to_meta(*param, &published_name, store))
+                                .map(|param| declaration_ty(res, store, *param, &published_name, 0))
                                 .collect::<Option<Vec<_>>>();
                             let (Some(params), Some(ret)) =
-                                (spelled, ty_to_meta(method.ret, &published_name, store))
+                                (spelled, declaration_ty(res, store, method.ret, &published_name, 0))
                             else {
                                 // A signature the image cannot spell is one this row does
                                 // not carry: the dependent keeps the refusal it had, and
@@ -6303,6 +6303,67 @@ fn signature_ty(
     adt_name: &impl Fn(DefId) -> Option<String>,
 ) -> Option<busty_meta::MetaTy> {
     spell_signature_ty(res, store, ty, adt_name, 0)
+}
+
+/// A trait declaration's method signature, read without normalising projections:
+/// a declaration's `Self::Error` has no impl to bind it and crosses as the
+/// projection itself so a dependent can resolve it at each implementing type.
+fn declaration_ty(
+    res: &busty_resolve::Resolution,
+    store: &Store,
+    ty: Ty,
+    adt_name: &impl Fn(DefId) -> Option<String>,
+    depth: u32,
+) -> Option<busty_meta::MetaTy> {
+    if depth > 8 {
+        return None;
+    }
+    if let Ty::Assoc(id) = ty {
+        let row = res.projection_row(id)?;
+        let name = store.get_str(row.name)?.to_owned();
+        let trait_path = res.publishable_path(store, row.trait_def)?;
+        let self_ty = declaration_ty(res, store, row.self_ty, adt_name, depth + 1)?;
+        return Some(busty_meta::MetaTy::Assoc { self_ty: Box::new(self_ty), trait_path, name });
+    }
+    match result_operands(res, store, ty) {
+        Some((ok, err)) => Some(busty_meta::MetaTy::Result {
+            ok: Box::new(declaration_ty(res, store, ok, adt_name, depth + 1)?),
+            err: Box::new(declaration_ty(res, store, err, adt_name, depth + 1)?),
+        }),
+        None => match ty {
+            Ty::OptRef { elem, mutable, raw } => Some(busty_meta::MetaTy::Option {
+                elem: Box::new(declaration_ty(res, store, Ty::optref_payload(elem, mutable, raw), adt_name, depth + 1)?),
+            }),
+            Ty::Option { elem } => Some(busty_meta::MetaTy::Option {
+                elem: Box::new(declaration_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
+            }),
+            Ty::Vec { elem } => Some(busty_meta::MetaTy::Vec {
+                elem: Box::new(declaration_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
+            }),
+            Ty::Slice { elem, mutable, raw: false } => Some(busty_meta::MetaTy::Slice {
+                elem: Box::new(declaration_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
+                mutable,
+            }),
+            Ty::Array { elem, len } => Some(busty_meta::MetaTy::Array {
+                elem: Box::new(declaration_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
+                len,
+            }),
+            Ty::RawPtr { elem, mutable } => Some(busty_meta::MetaTy::Ptr {
+                mutable,
+                pointee: Box::new(declaration_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
+            }),
+            Ty::ParamRef { index, mutable } => Some(busty_meta::MetaTy::Ref { path: format!("param:{index}"), mutable }),
+            Ty::RefTo { pointee, mutable } => {
+                let inner = *store.pointees.get(pointee as usize)?;
+                let spelled = declaration_ty(res, store, inner, adt_name, depth + 1)?;
+                match spelled {
+                    busty_meta::MetaTy::Adt(_) => None,
+                    other => Some(busty_meta::MetaTy::Ref { path: other.encode(), mutable }),
+                }
+            }
+            _ => ty_to_meta(ty, adt_name, store),
+        },
+    }
 }
 
 /// A **stored** type as the image spells it: the type an alias's right-hand side
