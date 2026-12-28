@@ -1198,9 +1198,13 @@ fn encode_body_at<'a>(
         }
         let assoc_allowed = !matches!(ty, Ty::Assoc(_)) || nested || assoc_locals.get(at).copied().unwrap_or(false);
         let Some(spelled) = ctx.spell(*ty).filter(|_| assoc_allowed) else {
+            let extra = match ty {
+                Ty::Assoc(id) => format!(" row={:?} base_spell={:?}", ctx.res.projection_row(*id), ctx.res.projection_row(*id).map(|r| ctx.spell(r.self_ty))),
+                _ => String::new(),
+            };
             return Err(format!(
-                "a local whose type the image cannot spell (`{}`: a tuple, a `Box`, an associated type, a reference to a parameter or a type only the library can name)",
-                ty.name()
+                "a local whose type the image cannot spell (`{}`: a tuple, a `Box`, an associated type, a reference to a parameter or a type only the library can name) {:?}{}",
+                ty.name(), ty, extra
             ));
         };
         locals.push(spelled);
