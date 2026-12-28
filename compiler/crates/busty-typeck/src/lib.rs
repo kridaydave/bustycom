@@ -6516,7 +6516,12 @@ impl<'a> Checker<'a> {
         prelude: Vec<busty_span::FileId>,
         missing: &'a mut Vec<MissingBound>,
     ) -> Self {
-        let owner_trait = res.methods.iter().find(|method| method.def == owner).and_then(|method| method.trait_def);
+        let owner_trait = res
+            .methods
+            .iter()
+            .find(|method| method.def == owner)
+            .and_then(|method| method.trait_def)
+            .or_else(|| res.provided_bodies.get(&owner).copied());
         // A body checked at an instantiation reads its parameter names off the
         // template: the instance row carries the arguments, not the names.
         let param_owner = res.instantiation_of(owner).unwrap_or(owner);
@@ -23969,13 +23974,27 @@ self.is_place(base)
         let (receiver, bounds) = match self.representative(receiver.ty) {
             Ty::Param(index) => {
                 let Some(param) = self.res.params(self.param_owner).get(index as usize).cloned() else { return Ok(None) };
-                let bounds: Vec<(DefId, Vec<Ty>)> = self.res.param_bounds(&param).into_iter().map(|(bound, args)| (bound, args.to_vec())).collect();
+                let mut bounds: Vec<(DefId, Vec<Ty>)> = self.res.param_bounds(&param).into_iter().map(|(bound, args)| (bound, args.to_vec())).collect();
+                if index == 0 && self.res.provided_bodies.contains_key(&self.owner) {
+                    if let Some(trait_def) = self.owner_trait {
+                        if !bounds.iter().any(|(bound, _)| *bound == trait_def) {
+                            bounds.push((trait_def, Vec::new()));
+                        }
+                    }
+                }
                 (receiver, bounds)
             }
             Ty::ParamRef { index, .. } => {
                 let ty = Ty::Param(index);
                 let Some(param) = self.res.params(self.param_owner).get(index as usize).cloned() else { return Ok(None) };
-                let bounds: Vec<(DefId, Vec<Ty>)> = self.res.param_bounds(&param).into_iter().map(|(bound, args)| (bound, args.to_vec())).collect();
+                let mut bounds: Vec<(DefId, Vec<Ty>)> = self.res.param_bounds(&param).into_iter().map(|(bound, args)| (bound, args.to_vec())).collect();
+                if index == 0 && self.res.provided_bodies.contains_key(&self.owner) {
+                    if let Some(trait_def) = self.owner_trait {
+                        if !bounds.iter().any(|(bound, _)| *bound == trait_def) {
+                            bounds.push((trait_def, Vec::new()));
+                        }
+                    }
+                }
                 let deref = TExpr { ty, span: receiver.span, kind: TExprKind::Deref(Box::new(receiver)) };
                 (deref, bounds)
             }

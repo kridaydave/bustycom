@@ -5074,10 +5074,10 @@ fn metadata_image(
                                 trait_path: declared_path.clone(),
                                 self_ty: "Self".to_owned(),
                                 name: method.name.clone(),
-                                // The declaration's body is not this image's to name: a
-                                // provided method's template is instantiated at the
-                                // dependent, which this build does not do.
-                                symbol: "-".to_owned(),
+                                symbol: method
+                                    .default
+                                    .map(|def| busty_codegen::item_symbol(&prefix, def))
+                                    .unwrap_or_else(|| "-".to_owned()),
                                 receiver: match method.receiver {
                                     Some(busty_syntax::ReceiverKind::Value) => busty_meta::MetaReceiver::Value,
                                     Some(busty_syntax::ReceiverKind::Ref) => busty_meta::MetaReceiver::Ref,
@@ -6956,6 +6956,15 @@ fn carry_generic_bodies(
                     s.store.defs.get(*def as usize).map(|row| !floor.contains(&row.file)).unwrap_or(false)
                 })
                 .map(|(def, path, self_ty)| (def, path, Some(self_ty))),
+        )
+        .chain(
+            resolution
+                .public_generic_trait_defaults(&s.store)
+                .into_iter()
+                .filter(|(def, _)| {
+                    s.store.defs.get(*def as usize).map(|row| !floor.contains(&row.file)).unwrap_or(false)
+                })
+                .map(|(def, path)| (def, path, Some(Ty::Param(0)))),
         )
         .collect();
     let mut published: Vec<DefId> = candidates.iter().map(|(def, _, _)| *def).collect();

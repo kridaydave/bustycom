@@ -1022,6 +1022,8 @@ pub enum ImportedOp {
     Borrow { to: u32, from: u32, deref: bool, field: Option<u32> },
     /// `to = (*from).field`: a value read out of a projected place.
     Read { to: u32, from: u32, deref: bool, field: Option<u32> },
+    /// `to = *from`: read the value a pointer local addresses.
+    Deref { to: u32, from: u32 },
     /// `to = discriminant((*from).field)`: an enum's tag read out of a projected
     /// place, which is the first half of a `match` on an enum value.
     Disc { to: u32, from: u32, deref: bool, field: Option<u32> },
@@ -2585,6 +2587,7 @@ fn install_body(
                 busty_meta::BodyOp::Read { to, from, deref, field } => {
                     ops.push(ImportedOp::Read { to: *to, from: *from, deref: *deref, field: *field })
                 }
+                busty_meta::BodyOp::Deref { to, from } => ops.push(ImportedOp::Deref { to: *to, from: *from }),
                 busty_meta::BodyOp::Disc { to, from, deref, field } => {
                     ops.push(ImportedOp::Disc { to: *to, from: *from, deref: *deref, field: *field })
                 }
@@ -2949,6 +2952,7 @@ fn install_body(
             busty_meta::BodyTerm::Return(Some(
                 busty_meta::BodyOp::Borrow { .. }
                 | busty_meta::BodyOp::Read { .. }
+                | busty_meta::BodyOp::Deref { .. }
                 | busty_meta::BodyOp::Disc { .. }
                 | busty_meta::BodyOp::BoundCall { .. }
                 | busty_meta::BodyOp::BoundCallTys { .. }
@@ -3245,6 +3249,31 @@ fn spell_internal_roots(mut path: String) -> String {
                 continue;
             };
             out.push((method.def, format!("{path}::{}", method.name), head));
+        }
+        out
+    }
+
+    /// Every public generic trait's **provided** default method body, with the
+    /// path its side body is filed under. A dependent that implements the trait
+    /// without overriding the method runs this body at its own implementing type.
+    pub fn public_generic_trait_defaults(&self, store: &Store) -> Vec<(DefId, String)> {
+        let mut out = Vec::new();
+        for declared in &self.traits {
+            if declared.foreign.is_some() || !declared.methods_read {
+                continue;
+            }
+            let module = self.module_of(declared.def);
+            if !module_module_is_public(self, store, module) {
+                continue;
+            }
+            let Some(trait_path) = self.declared_path(store, declared.def) else { continue };
+            for method in &declared.methods {
+                let Some(def) = method.default else { continue };
+                if self.params(def).is_empty() {
+                    continue;
+                }
+                out.push((def, format!("{trait_path}::{}", method.name)));
+            }
         }
         out
     }
@@ -12979,7 +13008,9 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     span: Span::DUMMY,
                 };
                 let mut params = Vec::with_capacity(trait_item.params.len() + 1);
-                params.push(placeholder("Self".to_owned(), None, false));
+                let mut self_param = placeholder("Self".to_owned(), None, false);
+                self_param.markers.push("?Sized".to_owned());
+                params.push(self_param);
                 for (at, param) in trait_item.params.iter().enumerate() {
                     let default = param
                         .default
@@ -13427,18 +13458,53 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 };
                 if let (Some(params), Some(ret)) = (params, ret)
                     && let Some((_, trait_def)) = extern_trait_def(store, res, root, &method.trait_path)
-                    && let Some(declared) = res.traits.iter_mut().find(|declared| declared.def == trait_def)
                 {
-                    declared.declared_methods.push(TraitMethod {
-                        name: method.name.clone(),
-                        receiver,
-                        params,
-                        ret,
-                        own_params: Vec::new(),
-                        sized_self: method.sized_self,
-                        default: None,
-                        span: Span::DUMMY,
-                    });
+                    let provided = krate
+                        .traits
+                        .iter()
+                        .find(|trait_item| trait_item.path == method.trait_path)
+                        .is_some_and(|trait_item| trait_item.provided.iter().any(|name| name == &method.name));
+                    let mut default = None;
+                    if provided && method.symbol != "-" {
+                        let def = push_extern_def(store, &method.name, def_kind::FN);
+                        let receiver_ty = match receiver {
+                            Some(ReceiverKind::Value) => Some(Ty::Param(0)),
+                            Some(ReceiverKind::Ref) => Some(Ty::ParamRef { index: 0, mutable: false }),
+                            Some(ReceiverKind::MutRef) => Some(Ty::ParamRef { index: 0, mutable: true }),
+                            None => None,
+                        };
+                        let mut sig_params = Vec::with_capacity(params.len() + usize::from(receiver_ty.is_some()));
+                        sig_params.extend(receiver_ty);
+                        sig_params.extend(params.iter().copied());
+                        res.sigs.push(def, FnSig { unsafety: false, params: sig_params, ret });
+                        let mut method_params = res.params(trait_def).to_vec();
+                        let own = extern_method_params_with_bounds(
+                            store, res, &adts, &mut opaques, &method.type_params, &[], CRATE_ROOT,
+                        );
+                        method_params.extend(own);
+                        res.push_params(def, method_params);
+                        res.provided_bodies.insert(def, trait_def);
+                        let display = format!("{}::{}", method.trait_path, method.name);
+                        res.carried_sources.insert(
+                            def,
+                            (krate.name.clone(), carried_key(&display, &method.symbol), display),
+                        );
+                        default = Some(def);
+                    }
+                    if let Some(declared) = res.traits.iter_mut().find(|declared| declared.def == trait_def) {
+                        let row = TraitMethod {
+                            name: method.name.clone(),
+                            receiver,
+                            params,
+                            ret,
+                            own_params: Vec::new(),
+                            sized_self: method.sized_self,
+                            default,
+                            span: Span::DUMMY,
+                        };
+                        declared.declared_methods.push(row.clone());
+                        declared.methods.push(row);
+                    }
                 }
                 continue;
             }
