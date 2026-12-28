@@ -28342,6 +28342,45 @@ self.is_place(base)
                         kind: TExprKind::VecChain { first: Box::new(receiver_expr), second: Box::new(second) },
                     });
                 }
+                // `self.0[i].children.push(v)`: a field of an indexed element is
+                // written through the element's address, not a local projection
+                // chain. Build the mutable element borrow, then push on its field.
+                if name == "push" && args.len() == 1 {
+                    if let TExprKind::ReadField { base, deref: true, index: field } = &receiver_expr.kind {
+                        if let TExprKind::IndexRef { base: seq, index, .. } = &base.kind {
+                            let ref_ty = match base.ty {
+                                Ty::PrimRef { elem, .. } => Ty::PrimRef { elem, mutable: true },
+                                _ => return Err(refusal(self.diags, span, &format!("`push` on a `Vec` behind an index whose address this build cannot name"))),
+                            };
+                            let indexed = TExpr {
+                                ty: ref_ty,
+                                span,
+                                kind: TExprKind::IndexRef { base: seq.clone(), index: index.clone(), mutable: true },
+                            };
+                            let addr = self.mint(ref_ty, true, span);
+                            let value = self.check_expr(&args[0], Some(elem.ty(self.store)))?;
+                            let value = self.coerce(span, elem.ty(self.store), value)?;
+                            let push = TExpr {
+                                ty: Ty::Unit,
+                                span,
+                                kind: TExprKind::VecPush {
+                                    base: TPlace { local: addr, projections: vec![TProjection::Deref, TProjection::Field(*field)] },
+                                    value: Box::new(value),
+                                },
+                            };
+                            return Ok(TExpr {
+                                ty: Ty::Unit,
+                                span,
+                                kind: TExprKind::Block(TBlock {
+                                    stmts: vec![TStmt::Let { local: addr, init: Some(indexed) }],
+                                    tail: Some(Box::new(push)),
+                                    ty: Ty::Unit,
+                                    diverges: false,
+                                }),
+                            });
+                        }
+                    }
+                }
                 // A captured vector lives in the closure's environment, not in a
                 // frame slot of its own body: the same walk the path form takes.
                 let env_local = self.closure.as_ref().map(|closure| closure.env_local);
