@@ -10,6 +10,10 @@ struct NoDrop<T: ?Sized>(ManuallyDrop<T>);
 impl<T> NoDrop<T> {
     fn new(value: T) -> Self { NoDrop(ManuallyDrop::new(value)) }
 }
+impl<T: ?Sized> core::ops::Deref for NoDrop<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.0 }
+}
 trait Show { fn show(&self) -> i32; }
 struct Val(i32);
 impl Show for Val { fn show(&self) -> i32 { self.0 } }
