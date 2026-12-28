@@ -31641,6 +31641,27 @@ self.is_place(base)
                             },
                         });
                     }
+                    // `o.ok_or_else(|| ..)` on `Option<&T>`: the payload is the
+                    // reference the option holds, and the error is built only on
+                    // the empty arm.
+                    ("ok_or_else", 1) => {
+                        let Some(prelude) = self.store.prelude else { return Err(()) };
+                        let opt_ty = Ty::OptRef { elem, mutable, raw };
+                        self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, opt_ty, span)?;
+                        let elem_ty = Ty::optref_payload(elem, mutable, raw);
+                        let fresh = self.fresh_generic(span);
+                        let hint = FnSig { unsafety: false, params: Vec::new(), ret: fresh };
+                        let closure = self.callable_argument(&args[0], &hint, true)?;
+                        let sig = self.callable_sig_with_args(&closure, span, 0)?;
+                        let err_ty = self.expect(span, sig.ret, None)?;
+                        let _ = self.unify(fresh, err_ty);
+                        let result = self.res.app(prelude.result, vec![elem_ty, err_ty]);
+                        return Ok(TExpr {
+                            ty: result,
+                            span,
+                            kind: TExprKind::OptionOkOrElse { option: Box::new(receiver_expr), closure: Box::new(closure) },
+                        });
+                    }
                     // `o.filter(|v| ..)` on `Option<&T>`: the payload is the
                     // reference the option holds, and the predicate reads it before
                     // the same option is handed back.
@@ -35221,22 +35242,24 @@ self.is_place(base)
         // The context is taken only where the copy is the thing that cannot be
         // made: an output a copy is safe for is read by copy, so `s[0] + 1` and
         // `s[0] == 5` are the value rustc reads and not a `&T` in an operator.
-        // A match scrutinises a place without moving what it holds: the output
-        // is read where the `Index` impl left it, as the value the pattern's type
-        // names.
-        if self.owns_a_read_value(output) && self.place_base == 0 && !self.match_scrutinee {
-            if std::mem::take(&mut self.borrow_element) {
+        if self.owns_a_read_value(output) {
+            if self.place_base > 0 || std::mem::take(&mut self.borrow_element) {
                 return Ok(call);
             }
-            refusal(
-                self.diags,
-                span,
-                &format!(
-                    "an index whose output is `{}`, which owns a buffer: this build reads an `Index` output by copy, and a copy out of a reference is a second owner",
-                    self.shown(output)
-                ),
-            );
-            return Err(());
+            // A match scrutinises a place without moving what it holds: the
+            // output is read where the `Index` impl left it, as the value the
+            // pattern's type names.
+            if !self.match_scrutinee {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "an index whose output is `{}`, which owns a buffer: this build reads an `Index` output by copy, and a copy out of a reference is a second owner",
+                        self.shown(output)
+                    ),
+                );
+                return Err(());
+            }
         }
         Ok(TExpr { ty: output, span, kind: TExprKind::Deref(Box::new(call)) })
     }

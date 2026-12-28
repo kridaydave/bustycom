@@ -7807,7 +7807,11 @@ impl Builder<'_> {
         let held = self.temp(option.ty);
         self.assign(held, Rvalue::Use(value));
         let err = self.lower_expr(err)?;
-        let Ty::Option { elem } = option.ty else { return Err(()) };
+        let payload_ty = match option.ty {
+            Ty::Option { elem } => elem.ty(self.store),
+            Ty::OptRef { elem, mutable, raw } => Ty::optref_payload(elem, mutable, raw),
+            _ => return Err(()),
+        };
         let prelude = self.store.prelude.ok_or(())?;
         let (ok_bb, err_bb, join) = (self.new_block(), self.new_block(), self.new_block());
         let dest = self.temp(expr.ty);
@@ -7815,7 +7819,7 @@ impl Builder<'_> {
         self.assign(tag, Rvalue::OptionTag { value: Place::of(held), negated: false });
         self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: ok_bb, else_bb: err_bb });
         self.switch_to(ok_bb);
-        let payload = self.temp(elem.ty(self.store));
+        let payload = self.temp(payload_ty);
         self.assign(payload, Rvalue::OptionPayload(Place::of(held)));
         self.assign(dest, Rvalue::Aggregate { variant: Some(prelude.ok), fields: vec![Operand::Copy(payload)] });
         self.terminate(Terminator::Goto(join));
@@ -7837,7 +7841,11 @@ impl Builder<'_> {
         // tag is clear.
         let callee = self.lower_expr(closure)?;
         let callee_kind = self.callable_callee(callee, closure.ty)?;
-        let Ty::Option { elem } = option.ty else { return Err(()) };
+        let (_, payload_ty) = match option.ty {
+            Ty::Option { elem } => (elem, elem.ty(self.store)),
+            Ty::OptRef { elem, mutable, raw } => (elem, Ty::optref_payload(elem, mutable, raw)),
+            _ => return Err(()),
+        };
         let prelude = self.store.prelude.ok_or(())?;
         let (_, out_args) = self.res.decompose(expr.ty).ok_or(())?;
         let err_ty = *out_args.get(1).ok_or(())?;
@@ -7847,7 +7855,7 @@ impl Builder<'_> {
         self.assign(tag, Rvalue::OptionTag { value: Place::of(held), negated: false });
         self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: ok_bb, else_bb: err_bb });
         self.switch_to(ok_bb);
-        let payload = self.temp(elem.ty(self.store));
+        let payload = self.temp(payload_ty);
         self.assign(payload, Rvalue::OptionPayload(Place::of(held)));
         self.assign(dest, Rvalue::Aggregate { variant: Some(prelude.ok), fields: vec![Operand::Copy(payload)] });
         self.terminate(Terminator::Goto(join));
