@@ -174,10 +174,15 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
         if let Ty::Assoc(id) = ty {
             return self.spell_assoc(id);
         }
-        // `Iterator::next`'s answer over an open parameter: `Option<{associated
-        // type}>`, the shape the loop's desugaring holds between turns.
-        if let Ty::Option { elem: busty_store::ElemTy::Assoc(id) } = ty {
-            return Some(busty_meta::MetaTy::Option { elem: Box::new(self.spell_assoc(id)?) });
+        // An option payload spells itself: a projection, a tuple of projections
+        // or a parameter all cross as the element the container carries.
+        if let Ty::Option { elem } = ty {
+            return Some(busty_meta::MetaTy::Option { elem: Box::new(self.spell(elem.ty(self.store))?) });
+        }
+        if let Ty::Tuple(row) = ty {
+            let elems = self.store.tuple_of(row)?;
+            let parts = elems.iter().map(|elem| self.spell(*elem)).collect::<Option<Vec<_>>>()?;
+            return Some(busty_meta::MetaTy::Tuple { elems: parts });
         }
         if matches!(ty, Ty::Never) {
             return Some(busty_meta::MetaTy::Unit);

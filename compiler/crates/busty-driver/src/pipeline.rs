@@ -6367,6 +6367,14 @@ fn declaration_ty(
             Ty::Option { elem } => Some(busty_meta::MetaTy::Option {
                 elem: Box::new(declaration_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
             }),
+            Ty::Tuple(row) => {
+                let elems = store.tuple_of(row)?;
+                let mut parts = Vec::with_capacity(elems.len());
+                for elem in elems {
+                    parts.push(declaration_ty(res, store, *elem, adt_name, depth + 1)?);
+                }
+                Some(busty_meta::MetaTy::Tuple { elems: parts })
+            }
             Ty::Vec { elem } => Some(busty_meta::MetaTy::Vec {
                 elem: Box::new(declaration_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
             }),
