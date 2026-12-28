@@ -29017,7 +29017,7 @@ self.is_place(base)
                             kind: TExprKind::Block(TBlock { stmts, tail: Some(Box::new(tail)), ty: Ty::Unit, diverges: false }),
                         });
                     }
-                    "sort" => {
+                    "sort" | "sort_unstable" => {
                         if !args.is_empty() {
                             self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
                             return Err(());
@@ -49618,7 +49618,25 @@ self.is_place(base)
     /// than ordered by its bytes, which would be a wrong table instead of a
     /// missing one.
     fn order_key(&self, def: DefId) -> Option<DefId> {
-        derived_order(self.res, def)
+        derived_order(self.res, def).or_else(|| {
+            let method = self.res.method(def, "cmp")?;
+            let borrowed_self = method.sig.params.iter().all(|ty| matches!(ty, Ty::Ref { def: open, mutable: false } if *open == def));
+            let ord = method
+                .trait_def
+                .and_then(|trait_def| self.res.trait_of(trait_def))
+                .is_some_and(|declared| declared.name == "Ord");
+            let ordering_return = match method.sig.ret {
+                Ty::Int(IntTy::I64) => true,
+                Ty::Adt(order_def) => {
+                    let path = ["core".to_owned(), "cmp".to_owned(), "Ordering".to_owned()];
+                    self.res
+                        .item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, Namespace::Type, Span::DUMMY)
+                        .is_ok_and(|found| found == order_def)
+                }
+                _ => false,
+            };
+            (ord && ordering_return && borrowed_self && method.sig.params.len() == 2).then_some(method.def)
+        })
     }
 
     /// The `&T` a sequence method borrows its element as. rustc spells every one
