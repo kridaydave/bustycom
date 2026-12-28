@@ -125,6 +125,12 @@
       "reason": "serde_json campaign wall at read.rs:1075: integer literal and range patterns now contribute to exhaustiveness coverage, so an open-ended range arm closes the match. Measured +4,688 B against base 25120f159 (+4,688 .text), 592 B over the 4,096 B allowance; the 1,024 B cap leaves the standard drift. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "fix/int-range-exhaustive",
       "repay": "none claimed; the serde_json campaign absorbs the draw"
+    },
+    {
+      "bytes": 14336,
+      "reason": "capability landing naming its draw: the syn lit.rs walk (macro-expanded nested items, a parent module's `use` not leaking into children, carried `Into` bounds through `From`, `str: AsRef<[u8]>`, a `where` clause keeping `?Sized` after an unsettled bound, `Vec::extend_from_slice`, `String::split_off`, a smart pointer deref to builtin `Vec`/`String`, a smart pointer deref-coercion in argument position, a lifetime-only type argument list erased in a body, and `Cell<T>: Clone` for `Copy` elements). Measured +14,336 B against the base built from origin/master b8f0f9584; named for this branch alone, so it is spent when the landing is squashed and the allowance stays 4,096.",
+      "ref": "bust-1043-macro-nested-fn",
+      "repay": "none claimed; the next landing on this ladder absorbs the draw"
     }
   ]
 }

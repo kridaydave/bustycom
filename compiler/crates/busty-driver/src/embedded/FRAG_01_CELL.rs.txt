@@ -41,6 +41,11 @@ pub fn take(&self) -> T {
 self.replace(T::default())
 }
 }
+impl<T: Copy> Clone for Cell<T> {
+fn clone(&self) -> Cell<T> {
+Cell::new(self.get())
+}
+}
 fn __busty_cell_get<T>(this: &Cell<T>) -> T {
 loop {}
 }

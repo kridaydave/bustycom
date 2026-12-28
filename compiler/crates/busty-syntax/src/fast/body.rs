@@ -2974,7 +2974,11 @@ impl<'a> Parser<'a> {
             if !args.is_empty() {
                 return Ok(TySrc::App { name, args });
             }
-            return Ok(TySrc::Unsupported(format!("the type `{name}`")));
+            // A list that held only lifetimes erases to no argument list at all.
+            if segments.len() == 1 && !leading {
+                return Ok(named_ty(&segments[0]));
+            }
+            return Ok(TySrc::Path(segments));
         }
         if segments.len() == 1 && !leading {
             return Ok(named_ty(&segments[0]));

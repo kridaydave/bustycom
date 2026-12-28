@@ -20651,6 +20651,26 @@ self.is_place(base)
         };
         let mut current = self.referent_of(found.ty, false)?;
         for _ in 0..8 {
+            // A standard library smart pointer's own `Deref` is its word: the
+            // target sits behind the handle's second word, which the place
+            // projections already name.
+            if let Some((word, target)) = self.smart_pointer_word(current) {
+                place.projections.push(TProjection::Field(word));
+                place.projections.push(TProjection::Deref);
+                current = self.settled(target);
+                let reference = TExpr {
+                    ty: self.reference_of(current, mutable),
+                    span,
+                    kind: TExprKind::Borrow { place: place.clone(), mutable },
+                };
+                if self.settled(reference.ty) == self.settled(want) || self.unify(reference.ty, want).is_some() {
+                    return Some(reference);
+                }
+                if let Some(converted) = self.coerce_step(span, want, reference) {
+                    return Some(converted);
+                }
+                continue;
+            }
             // A `Deref` impl of the crate's own is a call: its answer is the
             // reference one `*` out, and the walk continues from the call.
             if self.has_user_deref(current, mutable) {
@@ -25106,7 +25126,9 @@ self.is_place(base)
             return params.get(index as usize).and_then(of);
         }
         params.iter().enumerate().find_map(|(index, param)| {
-            self.subst.get(index).is_some_and(|settled| self.representative(*settled) == ty).then(|| of(param)).flatten()
+            let settled = self.subst.get(index).map(|settled| self.representative(*settled))?;
+            let same = settled == ty || self.pointee_head(ty) == settled;
+            same.then(|| of(param)).flatten()
         })
     }
 
@@ -27472,6 +27494,7 @@ self.is_place(base)
         let wrapper = match written {
             Ty::Adt(def) => Some(Ty::Adt(def)),
             Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+            Ty::App(app) => Some(Ty::App(app)),
             Ty::AppRef { app, .. } => Some(Ty::App(app)),
             _ => None,
         };
@@ -27493,6 +27516,49 @@ self.is_place(base)
             if derefs_to_text {
                 if let Some((call, target)) = self.deref_call(receiver_expr.clone(), wrapper, span, false) {
                     if target == Ty::Str || self.representative(call.ty) == Ty::Str {
+                        receiver_expr = call;
+                        receiver_local = None;
+                    }
+                }
+            }
+            // A smart pointer or guard whose `Deref` target is a builtin the
+            // method table below answers itself (`Vec`, `String`): `RefMut<Vec<T>>
+            // .push(x)` runs `deref_mut` first, exactly as `String` reaches `str`.
+            let builtin_target = matches!(
+                self.deref_target(wrapper, false),
+                Some(Ty::Vec { .. } | Ty::String)
+            ) || matches!(self.deref_target(wrapper, true), Some(Ty::Vec { .. } | Ty::String));
+            let derefs_to_builtin = name != "deref"
+                && name != "deref_mut"
+                && name != "len"
+                && name != "is_empty"
+                && builtin_target
+                && !self.answers_before_deref(wrapper, name, span)
+                && (written == wrapper || !self.answers_before_deref(written, name, span));
+            if derefs_to_builtin {
+                let mutable = mutating_target_method(name)
+                    || matches!(
+                        name,
+                        "push"
+                            | "pop"
+                            | "clear"
+                            | "reserve"
+                            | "truncate"
+                            | "insert"
+                            | "remove"
+                            | "retain"
+                            | "dedup"
+                            | "extend"
+                            | "extend_from_slice"
+                            | "push_str"
+                            | "split_off"
+                            | "replace_range"
+                    );
+                let call = self
+                    .deref_call(receiver_expr.clone(), wrapper, span, mutable)
+                    .or_else(|| (!mutable).then(|| self.deref_call(receiver_expr.clone(), wrapper, span, true)).flatten());
+                if let Some((call, target)) = call {
+                    if matches!(target, Ty::Vec { .. } | Ty::String) {
                         receiver_expr = call;
                         receiver_local = None;
                     }
@@ -27536,6 +27602,7 @@ self.is_place(base)
             // calls an integer's own method through the reference `get` handed
             // back, which is what rustc's autoderef does.
             Ty::PrimRef { elem, .. } => elem.ty(self.store),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).unwrap_or(receiver_ty),
             other => other,
         };
         if name == "size_hint" && args.is_empty() && type_args.is_empty()
@@ -28442,7 +28509,7 @@ self.is_place(base)
                 let arity = match name {
                     "push" => 1,
                     "len" | "capacity" | "pop" | "next_back" | "clear" | "is_empty" | "dedup" => 0,
-                    "reserve" | "truncate" | "remove" | "retain" | "drain" | "set_len" => 1,
+                    "extend_from_slice" | "reserve" | "truncate" | "remove" | "retain" | "drain" | "set_len" => 1,
                     "swap" | "insert" | "resize" | "splice" => 2,
                     _ => usize::MAX,
                 };
@@ -28532,6 +28599,21 @@ self.is_place(base)
                             return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecExtend { base: place, other: Box::new(other) } });
                         }
                         return self.absorb_walk(receiver, &args[0], "push", span);
+                    }
+                    // `v.extend_from_slice(&[T])`: the slice's elements copied on
+                    // the end. The copy is `to_vec`'s own block, absorbed by the
+                    // same append `extend` uses.
+                    "extend_from_slice" => {
+                        writer(self)?;
+                        let slice_ty = Ty::Slice { elem, mutable: false, raw: false };
+                        let arg = self.check_expr(&args[0], Some(slice_ty))?;
+                        let arg = self.coerce(span, slice_ty, arg)?;
+                        let Some(other) = self.slice_sequence_call("to_vec", arg, span)? else {
+                            refusal(self.diags, span, "an `extend_from_slice` argument whose slice this build cannot copy");
+                            return Err(());
+                        };
+                        let other = self.coerce(span, Ty::Vec { elem }, other)?;
+                        return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecExtend { base: place, other: Box::new(other) } });
                     }
                     // `v.append(other)`: rustc's `pub fn append(&mut self, other:
                     // &mut Vec<T>)` moves every element of `other` onto the back of
@@ -30504,6 +30586,57 @@ self.is_place(base)
                             ty: Ty::Unit,
                             span,
                             kind: TExprKind::StringTruncate { base: place, len: Box::new(len) },
+                        });
+                    }
+                    // `s.split_off(at)`: the suffix from `at` copied into a new
+                    // owning string, the receiver cut back to `at` — the same view
+                    // and copy `s[at..].to_owned()` makes, then `truncate`.
+                    ("split_off", 1) => {
+                        let Some(place) = view_of(&receiver_expr) else {
+                            refusal(self.diags, span, "`split_off` on a `String` that is not a place");
+                            return Err(());
+                        };
+                        self.check_place_can_write(&place, span, false)?;
+                        let at = self.check_expr(&args[0], Some(usize_ty))?;
+                        let at = self.coerce(span, usize_ty, at)?;
+                        let view = TExpr {
+                            ty: Ty::Str,
+                            span,
+                            kind: TExprKind::StringView { base: place.clone(), bytes: false },
+                        };
+                        let tail = TExpr {
+                            ty: Ty::Str,
+                            span,
+                            kind: TExprKind::CowSliceRange {
+                                view: Box::new(view),
+                                start: Some(Box::new(at.clone())),
+                                end: None,
+                                inclusive: false,
+                            },
+                        };
+                        let owned = TExpr {
+                            ty: Ty::String,
+                            span,
+                            kind: TExprKind::StringFrom(Box::new(tail)),
+                        };
+                        let cut = TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::StringTruncate { base: place, len: Box::new(at) },
+                        };
+                        let held = self.mint(Ty::String, true, span);
+                        return Ok(TExpr {
+                            ty: Ty::String,
+                            span,
+                            kind: TExprKind::Block(TBlock {
+                                stmts: vec![
+                                    TStmt::Let { local: held, init: Some(owned) },
+                                    TStmt::Expr(cut),
+                                ],
+                                tail: Some(Box::new(TExpr { ty: Ty::String, span, kind: TExprKind::Local(held) })),
+                                ty: Ty::String,
+                                diverges: false,
+                            }),
                         });
                     }
                     // `s.replace_range(a..b, t)`: rustc's `RangeBounds` any range
@@ -37451,6 +37584,10 @@ self.is_place(base)
         }
         if recv_ty == Ty::Str && want == Ty::Str {
             return Ok(Some(receiver_expr));
+        }
+        // `str: AsRef<[u8]>`: the text's two words read as the byte slice's.
+        if recv_ty == Ty::Str && matches!(want, Ty::Slice { elem: ElemTy::Int(IntTy::U8), mutable: false, raw: false }) {
+            return Ok(Some(TExpr { ty: want, span, kind: TExprKind::StrAsBytes(Box::new(receiver_expr)) }));
         }
         // `Vec<T>` is `AsRef<[T]>` through rustc's `impl<T> AsRef<[T]> for Vec<T>`,
         // and the view it answers is the slice over its buffer — the call

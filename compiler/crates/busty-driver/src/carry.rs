@@ -1563,7 +1563,23 @@ fn instantiate_body(
                 }
                 let (callee, inst) = match res.impl_method_in_exact(store, self_ty, *trait_def, method) {
                     Some(found) => found,
-                    None => return Err(absent_call_reason(res, store, self_ty, *trait_def, method)),
+                    None => {
+                        // `U: Into<T>` is rustc's blanket over `From`: the impl to
+                        // run is the `From` one whose target is the type this call
+                        // writes.
+                        let from_def = res
+                            .trait_of(*trait_def)
+                            .filter(|decl| decl.builtin && decl.name == "Into")
+                            .and_then(|_| res.builtin_trait_def("From"));
+                        let found = from_def.and_then(|from_def| {
+                            let target = locals.get(*to as usize).copied()?;
+                            res.impl_method_in_at(store, target, from_def, Some(&[self_ty]), "from")
+                        });
+                        match found {
+                            Some(found) => found,
+                            None => return Err(absent_call_reason(res, store, self_ty, *trait_def, method)),
+                        }
+                    }
                 };
                 // A method the impl declares parameters on is instantiated at the
                 // implicit arguments its caller supplied, so the callee the MIR
