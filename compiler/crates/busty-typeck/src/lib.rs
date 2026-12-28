@@ -35148,10 +35148,13 @@ self.is_place(base)
         // The context is taken only where the copy is the thing that cannot be
         // made: an output a copy is safe for is read by copy, so `s[0] + 1` and
         // `s[0] == 5` are the value rustc reads and not a `&T` in an operator.
-        if self.owns_a_read_value(output) && self.place_base == 0 && std::mem::take(&mut self.borrow_element) {
-            return Ok(call);
-        }
-        if self.owns_a_read_value(output) {
+        // A match scrutinises a place without moving what it holds: the output
+        // is read where the `Index` impl left it, as the value the pattern's type
+        // names.
+        if self.owns_a_read_value(output) && self.place_base == 0 && !self.match_scrutinee {
+            if std::mem::take(&mut self.borrow_element) {
+                return Ok(call);
+            }
             refusal(
                 self.diags,
                 span,
@@ -48698,7 +48701,10 @@ self.is_place(base)
                 // A unit struct takes `P {}` and nothing else: it has named
                 // fields to destructure, of which there are none.
                 let unit = !declared.named && !declared.tuple && declared.fields.is_empty();
-                if !declared.named && !unit {
+                // rustc accepts `TupleVariant { .. }` as the tuple pattern with
+                // no position bound.
+                let empty_tuple_braces = declared.tuple && fields.is_empty() && *rest;
+                if !declared.named && !unit && !empty_tuple_braces {
                     self.diags.error(
                         Code::STRUCT_VARIANT,
                         *path_span,

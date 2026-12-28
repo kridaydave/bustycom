@@ -1684,6 +1684,9 @@ impl ElemTy {
             Ty::RawPtr { elem, mutable } => {
                 Some(ElemTy::RawPtr { pointee: store.intern_pointee(Ty::RawPtr { elem, mutable }), mutable })
             }
+            // `Option<Box<T>>`: the box's own pointee row is the element, as
+            // `ElemTy::Box` documents; the other box shapes are their own rows.
+            Ty::Box(pointee) => Some(ElemTy::Box(pointee)),
             other => ElemTy::inline_of(other),
         }
     }
