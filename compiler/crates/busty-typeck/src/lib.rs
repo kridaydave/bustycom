@@ -29996,6 +29996,8 @@ self.is_place(base)
                     // The one name that answers nothing here is `as_slice` on a
                     // slice: rustc's `[T]::as_slice` is unstable, so the lookup
                     // below refusing it is what rustc does too.
+                } else if name == "split_first" && args.is_empty() && type_args.is_empty() {
+                    return self.split_first_call(receiver_expr, span);
                 } else if let ("split_at_mut", 1) = (name, args.len()) {
                     // `[T]::split_at_mut`: the same cut as `split_at`, of the same
                     // receiver, but the two halves are **exclusive** views — rustc
@@ -35930,6 +35932,50 @@ self.is_place(base)
             span,
             kind: TExprKind::Tuple(vec![first, second]),
         })
+    }
+
+    /// `[T]::split_first`: `Some((&seq[0], &seq[1..]))` when the slice is not
+    /// empty, `None` when it is — the conditional `BoolThenSome` the prelude's
+    /// `then_some` already lowers to.
+    fn split_first_call(&mut self, receiver_expr: TExpr, span: Span) -> Result<TExpr, ()> {
+        let Some((place, start, end, inclusive, elem)) = self.slice_parts_of(&receiver_expr) else {
+            refusal(self.diags, span, "`split_first` on a slice this build cannot take apart");
+            return Err(());
+        };
+        let elem_ty = self.representative(elem.ty(self.store));
+        let elem_ref = match elem_ty {
+            Ty::Adt(def) => Ty::Ref { def, mutable: false },
+            Ty::App(app) => Ty::AppRef { app, mutable: false },
+            other => match busty_resolve::referenced(self.store, other, false) {
+                Some(r) => r,
+                None => Ty::RefTo { pointee: self.store.intern_pointee(other), mutable: false },
+            },
+        };
+        let slice_ty = Ty::Slice { elem, mutable: false, raw: false };
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let len = TExpr { ty: usize_ty, span, kind: TExprKind::Len(Box::new(receiver_expr)) };
+        let zero = TExpr { ty: usize_ty, span, kind: TExprKind::Int(0) };
+        let cond = TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Ne, Box::new(len), Box::new(zero.clone())) };
+        let first_index = match start {
+            Some(start) => start,
+            None => Box::new(zero),
+        };
+        let first = TExpr {
+            ty: elem_ref,
+            span,
+            kind: TExprKind::IndexRef { base: place.clone(), index: first_index.clone(), mutable: false },
+        };
+        let one = TExpr { ty: usize_ty, span, kind: TExprKind::Int(1) };
+        let rest_start = TExpr { ty: usize_ty, span, kind: TExprKind::Binary(BinOp::Add, first_index, Box::new(one)) };
+        let rest = TExpr {
+            ty: slice_ty,
+            span,
+            kind: TExprKind::SliceRange { base: place, start: Some(Box::new(rest_start)), end, inclusive, elem },
+        };
+        let tuple_row = self.store.intern_tuple(&[elem_ref, slice_ty]);
+        let tuple = TExpr { ty: Ty::Tuple(tuple_row), span, kind: TExprKind::Tuple(vec![first, rest]) };
+        let option_ty = Ty::Option { elem: ElemTy::Tuple(tuple_row) };
+        Ok(TExpr { ty: option_ty, span, kind: TExprKind::BoolThenSome { cond: Box::new(cond), value: Box::new(tuple) } })
     }
 
     /// `[T]::split_at_mut`: the exclusive spelling of [`Self::split_at_slice`]. The
