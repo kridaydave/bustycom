@@ -696,7 +696,7 @@ fn a_generic_methods_body_that_cannot_carry_is_withheld_by_name() {
         "the refusal names the item, the crate and the layer:\n{stderr}"
     );
     assert!(
-        stderr.contains("an rvalue of shape unary"),
+        stderr.contains("non-primitive cast"),
         "and the statement of the body that stopped it:\n{stderr}"
     );
 }
