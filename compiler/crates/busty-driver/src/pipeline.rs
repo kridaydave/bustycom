@@ -5328,9 +5328,14 @@ fn metadata_image(
             // `impl<T: ToTokens> ToTokens for Option<T>` — crosses as its header
             // and its methods, each method's body carried in the side file like a
             // generic function's.
+            let phantom_over_param = match header.self_ty {
+                Ty::Adt(def) => store.def_name(def).as_deref() == Some("PhantomData"),
+                _ => false,
+            };
             if res.params(header.def).len() == 1
                 && (busty_resolve::generic_container_name(store, header.self_ty).is_some()
-                    || matches!(header.self_ty, Ty::Param(0)))
+                    || matches!(header.self_ty, Ty::Param(0))
+                    || phantom_over_param)
                 && !shipped_def(store, preludes, header.def)
             {
                 if let Some(trait_def) = header.trait_def {
@@ -5341,7 +5346,13 @@ fn metadata_image(
                     if let Some(trait_path) = trait_path {
                         let spell = |ty: Ty| stored_ty_to_meta(res, store, ty, &published_name);
                         let spelled = (|| {
-                            let self_meta = stored_ty_to_meta(res, store, header.self_ty, &published_name)?;
+                            let self_meta = if phantom_over_param {
+                                let Ty::Adt(def) = header.self_ty else { return None };
+                                let path = res.item_path_of(store, def)?;
+                                busty_meta::MetaTy::App { path, args: vec![busty_meta::MetaTy::Param(0)] }
+                            } else {
+                                stored_ty_to_meta(res, store, header.self_ty, &published_name)?
+                            };
                             let self_name = self_meta.encode();
                             let trait_args =
                                 header.trait_args().iter().map(|ty| spell(*ty)).collect::<Option<Vec<_>>>()?;
@@ -5515,7 +5526,7 @@ fn metadata_image(
     for SpelledImpl { def: impl_def, trait_def, self_ty, trait_path, self_name, record } in &generic_spelled_impls {
         let rows: Vec<busty_resolve::Method> = res
             .methods
-            .with_head(*self_ty)
+            .iter()
             .filter(|method| method.impl_def == *impl_def && method.trait_def == Some(*trait_def) && method.provided.is_none())
             .cloned()
             .collect();
@@ -6454,21 +6465,29 @@ fn stored_ty_to_meta(
                 mutable,
                 pointee: Box::new(stored_ty_to_meta(res, store, elem.ty(store), adt_name)?),
             }),
-            Ty::Adt(def) => match adt_name(def) {
-                Some(path) => Some(busty_meta::MetaTy::Adt(path)),
-                None => {
-                    let (template, args) = match res.instance(def) {
-                        Some(row) => (row.template, row.args.to_vec()),
-                        None => res.floor_instance(def)?,
-                    };
-                    let path = adt_name(template)?;
-                    let args = args
-                        .iter()
-                        .map(|arg| stored_ty_to_meta(res, store, *arg, adt_name))
-                        .collect::<Option<Vec<_>>>()?;
-                    Some(busty_meta::MetaTy::App { path, args })
+            Ty::Adt(def) => {
+                let template_params = res.params(def).len();
+                if res.instance(def).is_none() && res.floor_instance(def).is_none() && template_params > 0 {
+                    let path = adt_name(def).or_else(|| res.item_path_of(store, def))?;
+                    let args = (0..template_params as u32).map(busty_meta::MetaTy::Param).collect();
+                    return Some(busty_meta::MetaTy::App { path, args });
                 }
-            },
+                match adt_name(def) {
+                    Some(path) => Some(busty_meta::MetaTy::Adt(path)),
+                    None => {
+                        let (template, args) = match res.instance(def) {
+                            Some(row) => (row.template, row.args.to_vec()),
+                            None => res.floor_instance(def)?,
+                        };
+                        let path = adt_name(template)?;
+                        let args = args
+                            .iter()
+                            .map(|arg| stored_ty_to_meta(res, store, *arg, adt_name))
+                            .collect::<Option<Vec<_>>>()?;
+                        Some(busty_meta::MetaTy::App { path, args })
+                    }
+                }
+            }
             _ => ty_to_meta(ty, adt_name, store),
         },
     }
