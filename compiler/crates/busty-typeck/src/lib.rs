@@ -54208,6 +54208,45 @@ self.function_item_of(segments)
                     return self.check_none(expected, span);
                 }
                 if segments.len() > 1 {
+                    // `Box::new` used as a function value — `Result::map(Box::new)`
+                    // in syn — is the allocation's constructor as the closure the
+                    // expected callable names.
+                    if segments.len() == 2 && segments[0] == "Box" && segments[1] == "new" && type_args.is_empty() {
+                        let hint = self.fn_item_hint.clone().or_else(|| expected.and_then(|ty| self.expected_sig(ty)));
+                        if let Some(hint) = hint {
+                            if hint.params.len() != 1 {
+                                self.diags.error(
+                                    Code::CLOSURE_WRONG_ARG_COUNT,
+                                    span,
+                                    format!("this function takes {} arguments but 1 was supplied", hint.params.len()),
+                                );
+                                return Err(());
+                            }
+                            let param = busty_syntax::ClosureParamTree {
+                                pattern: PatTree::Binding { name: "__a0".to_owned(), mutable: false, by_ref: None, span },
+                                ty: None,
+                                span,
+                            };
+                            let body = ExprTree {
+                                span,
+                                kind: ExprKind::Call(Box::new(CallExpr {
+                                    callee: vec!["Box".to_owned(), "new".to_owned()],
+                                    callee_span: span,
+                                    type_args: Vec::new(),
+                                    args: vec![ExprTree {
+                                        span,
+                                        kind: ExprKind::Path(Box::new(PathExpr {
+                                            segments: vec!["__a0".to_owned()],
+                                            type_args: Vec::new(),
+                                            span,
+                                        })),
+                                    }],
+                                })),
+                            };
+                            let closure = self.check_closure(span, &[param], &body, false, &None, Some(&hint))?;
+                            return Ok(TExpr { ty: closure.ty, span, kind: closure.kind });
+                        }
+                    }
                     // `tables::TABLE`: another module's constant, materialised for
                     // this body like a bare one.
                     if let Some(local) =
