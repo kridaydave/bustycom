@@ -58,6 +58,14 @@ impl<'a, T> Clone for Iter<'a, T> {
 
         /// The walk a `for` loop drives: each turn is one `next`, and the item is
         /// the element where it sits rather than a copy.
+        impl<'a, T> core::iter::IntoIterator for &'a [T] {
+            type Item = &'a T;
+            type IntoIter = Iter<'a, T>;
+
+            fn into_iter(self) -> Iter<'a, T> {
+                Iter { data: self, at: 0, end: self.len() }
+            }
+        }
         impl<'a, T> core::iter::Iterator for Iter<'a, T> {
             type Item = &'a T;
 
