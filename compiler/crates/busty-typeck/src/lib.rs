@@ -14107,7 +14107,7 @@ self.is_place(base)
             // compared at its address, which is not what rustc's `PartialEq for &T`
             // compares.
             (Ty::OptRef { elem: a, raw: false, .. }, Ty::OptRef { elem: b, raw: false, .. }) => {
-                a == b && self.option_payload_is_os_str(a)
+                a == b && self.option_ref_payload_has_eq(a)
             }
             (Ty::Adt(a), Ty::Adt(b)) => a == b || self.operand_impl_exists(left, right),
             // Both sides behind a reference, which is what an enum's payload has
@@ -14144,6 +14144,18 @@ self.is_place(base)
     /// the two-word pair `OsStr::new` answers, over UTF-8 bytes.
     fn option_payload_is_os_str(&self, elem: ElemTy) -> bool {
         matches!(elem, ElemTy::Adt(def) if self.store.prelude.is_some_and(|prelude| def == prelude.os_str))
+    }
+
+    /// Whether an `Option<&T>` payload's referent can be compared by `==`.
+    fn option_ref_payload_has_eq(&self, elem: ElemTy) -> bool {
+        self.option_payload_is_os_str(elem)
+            || match elem {
+                ElemTy::Adt(_) => {
+                    let ty = elem.ty(self.store);
+                    self.operand_impl_exists(ty, ty)
+                }
+                other => comparable_elem(other),
+            }
     }
 
     /// The (template, arguments) a comparison operand's type names, through a
@@ -14363,8 +14375,11 @@ self.is_place(base)
                 {
                     if left_mut == right_mut {
                         if let Some(elem) = self.unify_elem(left_elem, right_elem) {
-                            if self.option_payload_is_os_str(elem) {
+                            if self.option_ref_payload_has_eq(elem) {
                                 let option = Ty::OptRef { elem, mutable: left_mut, raw: false };
+                                if !self.option_payload_is_os_str(elem) {
+                                    return Some(self.option_nested_comparison(op, left, right, option, elem, span));
+                                }
                                 let left = left.value(option, span);
                                 let right = right.value(option, span);
                                 return Some(Ok((
@@ -14390,7 +14405,7 @@ self.is_place(base)
                     // so a tuple or a struct that owns *through its fields* passed it
                     // and the payload copy freed a buffer twice.
                     if !comparable_elem(elem) && !self.comparison_copy_owns(elem.ty(self.store)) {
-                        return Some(self.option_nested_comparison(op, left, right, elem, span));
+                        return Some(self.option_nested_comparison(op, left, right, Ty::Option { elem }, elem, span));
                     }
                     // A payload this build cannot compare *out of a copy* — a text
                     // payload has no kind here, and one that owns a buffer through its
@@ -16907,11 +16922,15 @@ self.is_place(base)
         op: BinOp,
         left: ComparisonOperand,
         right: ComparisonOperand,
+        option: Ty,
         elem: ElemTy,
         span: Span,
     ) -> Result<(Ty, TExprKind), ()> {
-        let option = Ty::Option { elem };
-        let elem_ty = elem.ty(self.store);
+        let elem_ty = match option {
+            Ty::Option { .. } => elem.ty(self.store),
+            Ty::OptRef { mutable, raw, .. } => Ty::optref_payload(elem, mutable, raw),
+            _ => return Err(()),
+        };
         let mut stmts = Vec::new();
         let left_place = self.materialise_operand(left, option, span, &mut stmts);
         let right_place = self.materialise_operand(right, option, span, &mut stmts);
@@ -17840,10 +17859,20 @@ self.is_place(base)
                 {
                     if left_mut == right_mut {
                         if let Some(elem) = self.unify_elem(left_elem, right_elem) {
-                            if self.option_payload_is_os_str(elem) {
+                            if self.option_ref_payload_has_eq(elem) {
                                 let option = Ty::OptRef { elem, mutable: left_mut, raw: false };
                                 let left = TExpr { ty: option, span: left.span, kind: left.kind.clone() };
                                 let right = TExpr { ty: option, span: right.span, kind: right.kind.clone() };
+                                if !self.option_payload_is_os_str(elem) {
+                                    return self.option_nested_comparison(
+                                        op,
+                                        ComparisonOperand::Value(left, option),
+                                        ComparisonOperand::Value(right, option),
+                                        option,
+                                        elem,
+                                        span,
+                                    );
+                                }
                                 return Ok((
                                     Ty::Bool,
                                     TExprKind::OptionEq { left: Box::new(left), right: Box::new(right), negated: op == BinOp::Ne },
@@ -28847,6 +28876,14 @@ self.is_place(base)
                 // constraining use settled answers its methods with that element,
                 // and one nothing has settled yet answers with the open slot.
                 let elem = self.generic_elem(elem);
+                if matches!(name, "first" | "last" | "last_mut" | "as_slice" | "to_vec")
+                    && args.is_empty()
+                    && type_args.is_empty()
+                {
+                    if let Some(call) = self.slice_sequence_call(name, receiver_expr.clone(), span)? {
+                        return Ok(call);
+                    }
+                }
                 if name == "push" && args.len() == 1 && type_args.is_empty() {
                     let rt = self.representative(receiver_expr.ty);
                     let through_mut_vec = match rt {
@@ -35890,6 +35927,7 @@ self.is_place(base)
             Ty::Slice { elem, .. } => Some(elem),
             Ty::Str => Some(ElemTy::Int(IntTy::U8)),
             Ty::Array { elem, .. } => Some(elem),
+            Ty::Vec { elem } => Some(elem),
             _ => None,
         }
     }
@@ -39725,7 +39763,7 @@ self.is_place(base)
             // answers the element where it sits, the same split `base[i]` takes for
             // an `Index` output that owns no buffer (#1201). `proc-macro2`'s
             // `Literal::byte_string` writes `bytes.as_slice().first()`.
-            if matches!(sequence, Ty::Slice { .. }) && matches!(name, "first" | "last") {
+            if matches!(sequence, Ty::Slice { .. } | Ty::Vec { .. }) && matches!(name, "first" | "last") {
                 return self.temporary_element_call(name, receiver_expr, elem, span).map(Some);
             }
             // A sequence that owns its elements — a `Vec`, a `String`, an array —

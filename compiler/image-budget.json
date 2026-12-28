@@ -161,6 +161,12 @@
       "reason": "capability landing naming its draw: `Box::new` as a function value takes its callable signature from the expected position and lowers to the constructor closure (syn's `Result::map(Box::new)`). Measured +9,072 B against the base built from origin/master 74303c74e; named for this branch alone, so it is spent when the landing is squashed and the allowance stays 4,096.",
       "ref": "bust-1049-box-new-value",
       "repay": "none claimed; the next landing on this ladder absorbs the draw"
+    },
+    {
+      "bytes": 2048,
+      "reason": "capability landing naming its draw: `IntoIterator for &[T]` plus the slice floor it needs when a crate writes `&[..]`, the tuple type token (`BUSTYMETA29`) for `clap_lex::ParsedArg::to_long`, and the `Option<&T>` equality and temporary-`Vec` iterator-method fixes. Measured +5,168 B paired against origin/master on one host (+4,976 .text, +192 .rodata), 1,072 B over the 4,096 B allowance. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "clap/slice-into-iterator",
+      "repay": "none claimed; the next landing on this ladder absorbs the draw"
     }
   ]
 }

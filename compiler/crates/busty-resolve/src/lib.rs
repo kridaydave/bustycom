@@ -5413,6 +5413,17 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         self.impls.push(header);
     }
 
+    /// A closed application is the instantiation it names: a signature's
+    /// substituted Result at its settled arguments is the Adt row a caller reads.
+    fn settle_closed_app(&mut self, store: &mut Store, ty: Ty) -> Ty {
+        let Ty::App(id) = ty else { return ty };
+        let Some((def, args)) = self.apps.get(id as usize).cloned() else { return ty };
+        if !args.iter().all(|arg| self.is_closed(*arg)) {
+            return ty;
+        }
+        self.instantiate(store, def, &args).map(Ty::Adt).unwrap_or(ty)
+    }
+
     /// Intern an applied type with open arguments: two `Pair<?0>` rows that name
     /// the same template and the same arguments are one row.
     pub fn app(&mut self, def: DefId, args: Vec<Ty>) -> Ty {
@@ -10568,9 +10579,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 let sig = self.sig(template)?.clone();
                 let mut params = Vec::with_capacity(sig.params.len());
                 for param in &sig.params {
-                    params.push(self.subst_ty(store, *param, args)?);
+                    let mapped = self.subst_ty(store, *param, args)?;
+                    params.push(self.settle_closed_app(store, mapped));
                 }
                 let ret = self.subst_ty(store, sig.ret, args)?;
+                let ret = self.settle_closed_app(store, ret);
                 let def = store.add_def(DefRow { sig: row.sig & !busty_store::def_sig::GENERICS, ..row });
                 // `-> impl Trait` on a generic item: the tail type is a function of
                 // the arguments, so this instantiation gets an opaque row of its
@@ -11888,6 +11901,7 @@ fn names_a_result(params: &[busty_meta::MetaTy], ret: &busty_meta::MetaTy) -> bo
 fn names_a_result_in(ty: &busty_meta::MetaTy) -> bool {
     match ty {
         busty_meta::MetaTy::Result { .. } => true,
+        busty_meta::MetaTy::Tuple { elems } => elems.iter().any(names_a_result_in),
         busty_meta::MetaTy::Slice { elem, .. }
         | busty_meta::MetaTy::Array { elem, .. }
         | busty_meta::MetaTy::Vec { elem }
@@ -11909,6 +11923,7 @@ fn names_a_param_in(ty: &busty_meta::MetaTy) -> bool {
     match ty {
         busty_meta::MetaTy::Param(_) => true,
         busty_meta::MetaTy::Result { ok, err } => names_a_param_in(ok) || names_a_param_in(err),
+        busty_meta::MetaTy::Tuple { elems } => elems.iter().any(names_a_param_in),
         busty_meta::MetaTy::Slice { elem, .. }
         | busty_meta::MetaTy::Array { elem, .. }
         | busty_meta::MetaTy::Vec { elem }
@@ -14053,6 +14068,11 @@ fn walk_meta_paths(ty: &busty_meta::MetaTy, push: &mut impl FnMut(&str)) {
             walk_meta_paths(ok, push);
             walk_meta_paths(err, push);
         }
+        MetaTy::Tuple { elems } => {
+            for elem in elems {
+                walk_meta_paths(elem, push);
+            }
+        }
         MetaTy::App { path, args } => {
             push(path);
             for arg in args {
@@ -14491,6 +14511,13 @@ fn shipped_paths_in(ty: &busty_meta::MetaTy) -> Vec<String> {
             paths.extend(shipped_paths_in(err));
             paths
         }
+        busty_meta::MetaTy::Tuple { elems } => {
+            let mut paths = Vec::new();
+            for elem in elems {
+                paths.extend(shipped_paths_in(elem));
+            }
+            paths
+        }
         busty_meta::MetaTy::Ptr { pointee, .. } => shipped_paths_in(pointee),
         busty_meta::MetaTy::App { path, args } => {
             let mut paths = vec![path.clone()];
@@ -14625,6 +14652,13 @@ fn resolve_meta_ty(
         MetaTy::Option { elem } => {
             let inner = resolve_meta_ty(store, res, elem, adts, opaques)?;
             option_payload(store, inner)
+        }
+        MetaTy::Tuple { elems } => {
+            let mut members = Vec::with_capacity(elems.len());
+            for elem in elems {
+                members.push(resolve_meta_ty(store, res, elem, adts, opaques)?);
+            }
+            Some(Ty::Tuple(store.intern_tuple(&members)))
         }
         // The floor's `Result<A, B>`, by its two arguments. It is *instantiated*
         // rather than applied: a signature's type has to be the type the
