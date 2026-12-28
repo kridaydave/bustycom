@@ -20640,6 +20640,16 @@ self.is_place(base)
         if self.settled(found.ty) == self.settled(want) {
             return Ok(found);
         }
+        // `&&T` read as `&T` at a call argument when the value is a method's
+        // reference answer (no place to dereference): one read of the outer
+        // reference is the inner one.
+        if matches!(found.kind, TExprKind::MethodCall { .. }) {
+            if let Some(inner) = self.referent_of(self.representative(found.ty), false) {
+                if self.settled(inner) == self.settled(want) {
+                    return Ok(TExpr { ty: want, span, kind: TExprKind::Deref(Box::new(found)) });
+                }
+            }
+        }
         if let Some(converted) = self.coerce_chain(span, want, found.clone()) {
             return Ok(converted);
         }
