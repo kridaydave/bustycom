@@ -988,6 +988,8 @@ pub enum TExprKind {
     /// `v.truncate(n)`: the elements from `n` on are released and the length
     /// becomes `n`. An `n` at or past the length changes nothing.
     VecTruncate { base: TPlace, len: Box<TExpr>, elem: ElemTy },
+    /// `v.set_len(n)`: the unsafe raw length write, with no element drop or init.
+    VecSetLen { base: TPlace, len: Box<TExpr> },
     /// `v.dedup()`: neighbouring equal elements collapsed in place — the first of
     /// each run stays, and every element a run drops is released where it was.
     /// The element's equality is the one `v == w` uses.
@@ -3594,7 +3596,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_place(base);
             shift_expr(index);
         }
-        TExprKind::VecTruncate { base, len, .. } => {
+        TExprKind::VecTruncate { base, len, .. } | TExprKind::VecSetLen { base, len } => {
             shift_place(base);
             shift_expr(len);
         }
@@ -28401,7 +28403,7 @@ self.is_place(base)
                 let arity = match name {
                     "push" => 1,
                     "len" | "capacity" | "pop" | "next_back" | "clear" | "is_empty" | "dedup" => 0,
-                    "reserve" | "truncate" | "remove" | "retain" | "drain" => 1,
+                    "reserve" | "truncate" | "remove" | "retain" | "drain" | "set_len" => 1,
                     "swap" | "insert" | "resize" | "splice" => 2,
                     _ => usize::MAX,
                 };
@@ -28674,6 +28676,13 @@ self.is_place(base)
                         let len = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
                         let len = self.coerce(span, Ty::Int(IntTy::Usize), len)?;
                         return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecTruncate { base: place, len: Box::new(len), elem } });
+                    }
+                    "set_len" => {
+                        self.require_unsafe(span, "a call to `Vec::set_len`")?;
+                        writer(self)?;
+                        let len = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                        let len = self.coerce(span, Ty::Int(IntTy::Usize), len)?;
+                        return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecSetLen { base: place, len: Box::new(len) } });
                     }
                     // `v.drain(range)`: rustc hands back a `Drain` that takes the
                     // elements out of the range as it is walked; this build's
@@ -60019,7 +60028,7 @@ impl Finalize<'_> {
                 self.expr(value, false);
             }
             TExprKind::VecRemove { index, .. } => self.expr(index, false),
-            TExprKind::VecTruncate { len, .. } => self.expr(len, false),
+            TExprKind::VecTruncate { len, .. } | TExprKind::VecSetLen { len, .. } => self.expr(len, false),
             TExprKind::VecDedup { .. } => {}
             TExprKind::VecRetain { predicate, .. } => self.expr(predicate, false),
             TExprKind::VecDrain { .. } => {}
