@@ -3216,6 +3216,10 @@ fn spell_internal_roots(mut path: String) -> String {
                 }
                 continue;
             }
+            if let Ty::Param(index) = head {
+                out.push((method.def, format!("param:{index}::{}", method.name), head));
+                continue;
+            }
             let primitive = match head {
                 Ty::Unit => Some("()"),
                 Ty::Bool => Some("bool"),
