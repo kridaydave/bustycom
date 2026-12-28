@@ -181,10 +181,10 @@ each exits or is killed with. A case that busty refuses under `BUSTY002`, the co
 implemented yet, is counted `refused`: a result, not a failure. A `pass` case that busty compiles
 into a different program, crashes on, or refuses under any other code — `BUSTY001` and a compiler
 error code included — is `failed`, a bug; an `error` case is the one place a refusal is a pass,
-because rejection is what it asks for. Of 2960 cases, 2874 pass, 86 are refusals and 0 fail. The
-2874 passes are of two kinds: 2248 are programs that wrote the bytes rustc's binary wrote, and 626
+because rejection is what it asks for. Of 2961 cases, 2875 pass, 86 are refusals and 0 fail. The
+2875 passes are of two kinds: 2249 are programs that wrote the bytes rustc's binary wrote, and 626
 are invalid programs both compilers refused with the same code — a refusal is never counted as a
-pass of a program that must run. The floor is a minimum of 2874 cases passing of 2960 cases in the
+pass of a program that must run. The floor is a minimum of 2875 cases passing of 2961 cases in the
 corpus, and this run sits 0 pass and 0 cases above those rungs; the corpus cannot shrink, and the
 scheduled writer raises the rungs to what master measures, so a branch that adds a case states no
 count and edits no line of the floor.
@@ -216,10 +216,10 @@ count and edits no line of the floor.
 | thread | 3 | 3 | 0 | 0 |
 | unions | 4 | 4 | 0 | 0 |
 | unsafe | 58 | 58 | 0 | 0 |
-| vec | 92 | 87 | 5 | 0 |
-| **total** | **2960** | **2874** | **86** | **0** |
+| vec | 93 | 88 | 5 | 0 |
+| **total** | **2961** | **2875** | **86** | **0** |
 
-The corpus is `conformance/corpus` at sha256 `4bedebf5bde8bda8`, 2960 cases — one file each, or a
+The corpus is `conformance/corpus` at sha256 `6d435fa6ea6d0389`, 2961 cases — one file each, or a
 directory of files for a crate with modules: a header naming the behaviour the case demands, then
 the source. This scoreboard was written with `bustc` (which answers `rustc 1.99.0 (busty compiler
 0.1.0)`) against `rustc 1.100.1 (20ddd0171 2026-11-25)`; the gate re-derives every case against
