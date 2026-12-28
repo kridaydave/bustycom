@@ -2821,7 +2821,9 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// unchanged.
 /// `BUSTYBODY17` adds the two vector-mutation records `insert` and `remove`,
 /// which carry a splice lowering's item insertion and removal in one op each.
-pub const BODY_MAGIC: &str = "BUSTYBODY17";
+/// `BUSTYBODY18` adds `deref`: reading through a pointer local (`*p`), the one
+/// rvalue a default trait body's receiver deref uses.
+pub const BODY_MAGIC: &str = "BUSTYBODY18";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -2849,8 +2851,9 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 16] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 17] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY17", BodyVersion::Reads),
     ("BUSTYBODY16", BodyVersion::Reads),
     ("BUSTYBODY15", BodyVersion::Reads),
     ("BUSTYBODY14", BodyVersion::Reads),
@@ -2982,6 +2985,8 @@ pub enum BodyOp {
     Borrow { to: u32, from: u32, deref: bool, field: Option<u32> },
     /// `to = (*from).field` — a value read out of a projected place.
     Read { to: u32, from: u32, deref: bool, field: Option<u32> },
+    /// `to = *from`: read the value a pointer local addresses.
+    Deref { to: u32, from: u32 },
     /// `to = discriminant((*from).field)` — the tag of an enum value, read out of
     /// the same place a `read` names. A `match` on an enum lowers to this read and
     /// a switch on the local, so a body that matches a value it was handed crosses.
@@ -3354,6 +3359,13 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&from.to_string());
                     out.push('\t');
                     out.push_str(&place_text(*deref, *field));
+                    out.push('\n');
+                }
+                BodyOp::Deref { to, from } => {
+                    out.push_str("deref\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&from.to_string());
                     out.push('\n');
                 }
                 BodyOp::Disc { to, from, deref, field } => {
@@ -3816,7 +3828,7 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 // A return operand is a local, and the reader only ever writes
                 // those two shapes; anything else is a body this writer should
                 // not have been handed.
-                BodyOp::Borrow { .. } | BodyOp::Read { .. } | BodyOp::Disc { .. } | BodyOp::BoundCall { .. } | BodyOp::BoundCallTys { .. }
+                BodyOp::Borrow { .. } | BodyOp::Read { .. } | BodyOp::Deref { .. } | BodyOp::Disc { .. } | BodyOp::BoundCall { .. } | BodyOp::BoundCallTys { .. }
                 | BodyOp::Binary { .. }
                 | BodyOp::Unit { .. }
                 | BodyOp::Call { .. }
@@ -3881,7 +3893,7 @@ fn op_from(op: &BodyOp) -> u32 {
         BodyOp::Copy { from, .. } | BodyOp::Move { from, .. } => *from,
         // `op_from` is asked about a return operand, which this writer only ever
         // spells as a copy or a move.
-        BodyOp::Borrow { .. } | BodyOp::Read { .. } | BodyOp::Disc { .. } | BodyOp::BoundCall { .. } | BodyOp::BoundCallTys { .. }
+        BodyOp::Borrow { .. } | BodyOp::Read { .. } | BodyOp::Deref { .. } | BodyOp::Disc { .. } | BodyOp::BoundCall { .. } | BodyOp::BoundCallTys { .. }
         | BodyOp::Binary { .. }
         | BodyOp::Unit { .. }
         | BodyOp::Call { .. }
@@ -3952,7 +3964,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 BodyOp::Copy { from, .. } | BodyOp::Move { from, .. } => *from < locals,
                 // A constant names no local, so there is no range to check.
                 BodyOp::Const { .. } => true,
-                BodyOp::Borrow { .. } | BodyOp::Read { .. } | BodyOp::Disc { .. } | BodyOp::BoundCall { .. } | BodyOp::BoundCallTys { .. }
+                BodyOp::Borrow { .. } | BodyOp::Read { .. } | BodyOp::Deref { .. } | BodyOp::Disc { .. } | BodyOp::BoundCall { .. } | BodyOp::BoundCallTys { .. }
                 | BodyOp::Binary { .. }
                 | BodyOp::Unit { .. }
                 | BodyOp::Call { .. }
@@ -4668,6 +4680,18 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     false => BodyOp::Read { to, from, deref, field },
                 });
             }
+            Some("deref") => {
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let from = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::Deref { to, from });
+            }
             Some("disc") => {
                 let number = |parts: &mut std::str::Split<'_, char>| {
                     parts.next().and_then(|text| text.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
@@ -4818,7 +4842,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY17\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY18\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());
@@ -5290,7 +5314,7 @@ return	copy	1
     /// reader has nothing to say about it.
     #[test]
     fn a_magic_the_table_does_not_name_is_corrupt() {
-        let text = "BUSTYBODY18\nbody\tf\t2\tu64\n";
+        let text = "BUSTYBODY19\nbody\tf\t2\tu64\n";
         assert!(matches!(read_bodies(text.as_bytes()), Err(MetaError::Corrupt)));
     }
 

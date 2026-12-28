@@ -304,7 +304,7 @@ fn the_side_body_file_carries_what_the_image_withholds() {
     let side = out.join("libdep.bmeta");
     assert!(side.exists(), "the side body file is written beside the image: {}", side.display());
     let text = std::fs::read_to_string(&side).expect("readable");
-    assert!(text.starts_with("BUSTYBODY17\n"), "the file names its own format and version: {text}");
+    assert!(text.starts_with("BUSTYBODY18\n"), "the file names its own format and version: {text}");
     assert!(text.contains("body\tident\t1\tparam:0"), "a carried body, with its parameter list: {text}");
     assert!(text.contains("body\ttake\t2\tparam:0"), "and one with two value parameters: {text}");
     assert!(text.contains("block\t0\n"), "every body is blocks, in index order: {text}");
@@ -787,16 +787,10 @@ fn the_side_file_is_read_only_when_an_instantiation_needs_it() {
     );
 }
 
-/// A **default** method a trait writes, called through a bound, is refused by naming
-/// the absent thing: the declaration's body is what this build does not carry, and the
-/// impl that is right there is not the problem.
-///
-/// The sentence used to read "a call the declaration promised (`d`) has no impl for
-/// `u8` in the crate that declared it" — about a program whose `impl G for u8 {}` is
-/// on the line above. A refusal that sends its reader to a file that is correct is
-/// worse than no refusal, because the next thing they do is change working code.
+/// A **default** method a trait writes is carried across the crate boundary: the
+/// dependent that calls it through a local impl runs the declaration's body.
 #[test]
-fn a_traits_default_body_is_refused_by_naming_the_body_not_the_impl() {
+fn a_traits_default_body_runs_in_the_dependent() {
     let dir = scratch("default-body");
     std::fs::create_dir_all(dir.join("out")).expect("an output directory");
     std::fs::write(dir.join("dep.rs"), "pub trait G { fn d(&self) -> u8 { 3 } }\nimpl G for u8 {}\npub fn f<T: G>(x: T) -> u8 { x.d() }\n").expect("the dependency");
@@ -813,20 +807,9 @@ fn a_traits_default_body_is_refused_by_naming_the_body_not_the_impl() {
     ]);
     assert_eq!(code, Some(0), "the dependency compiles:\n{stderr}");
     let out = dir.join("out");
-    let (code, _, stderr) = program(&dir, &out, "fn main() {\n    println!(\"{}\", dep::f(7u8));\n}\n");
-    assert_ne!(code, Some(0), "the instantiation is refused, not answered: {stderr}");
-    assert!(
-        stderr.contains("writes a body for") && stderr.contains("does not write its own"),
-        "the sentence names the default body and the impl that leaves it out: {stderr}"
-    );
-    assert!(
-        stderr.contains("default body is not carried"),
-        "and says which capability is missing, rather than blaming an impl that exists: {stderr}"
-    );
-    assert!(
-        !stderr.contains("has no impl for"),
-        "the sentence must not claim an impl is absent when it is in the image: {stderr}"
-    );
+    let (code, stdout, stderr) = program(&dir, &out, "fn main() {\n    println!(\"{}\", dep::f(7u8));\n}\n");
+    assert_eq!(code, Some(0), "the default body is carried and runs:\n{stderr}");
+    assert_eq!(stdout, "3\n");
 }
 
 /// A body that **borrows a field** and hands it to a call crosses.
@@ -842,7 +825,7 @@ fn a_borrow_of_a_field_passed_to_a_call_crosses() {
     let dir = scratch("field-borrow");
     let out = dependency(&dir);
     let bodies = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side body file");
-    assert!(bodies.starts_with("BUSTYBODY17\n"), "the file names the format that spells a place: {bodies}");
+    assert!(bodies.starts_with("BUSTYBODY18\n"), "the file names the format that spells a place: {bodies}");
     assert!(bodies.contains("borrow\t"), "the borrow is a carried statement: {bodies}");
     assert!(bodies.contains("\td.f0\n"), "and its place is one dereference and one field: {bodies}");
     assert!(!bodies.contains("withheld\tMachine::keep_and_bump"), "the body is carried, not withheld: {bodies}");

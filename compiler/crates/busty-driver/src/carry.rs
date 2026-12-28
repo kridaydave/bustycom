@@ -752,6 +752,10 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
         // a **field** rather than the receiver itself: `local = &mut (*self).field`
         // is the body of `proc_macro2`'s `TokenStream::extend`. `MetaTy::Ref` cannot
         // spell a reference to a field, so the place crosses as the record.
+        Rvalue::Deref(operand) => match operand {
+            Operand::Copy(local) => Ok(Some(busty_meta::BodyOp::Deref { to: ctx.at(to.0)?, from: ctx.at(local.0)? })),
+            _ => Err("a dereference of a value that is not a local".to_owned()),
+        },
         Rvalue::Borrow(place) => match place_shape(place) {
             Ok((from, deref, field)) => {
                 Ok(Some(busty_meta::BodyOp::Borrow { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
@@ -1439,7 +1443,11 @@ fn instantiate_body(
         if ends_here {
             continue;
         }
-        if may_own(*ty) {
+        let template = res.instantiation_of(owner).unwrap_or(owner);
+        if may_own(*ty)
+            && !(res.provided_bodies.contains_key(&template)
+                && matches!(imported.locals[at], Ty::Param(0) | Ty::ParamRef { index: 0, .. }))
+        {
             return Err(format!("a value of type `{}` is left behind that this build cannot release across a crate boundary", ty.name()));
         }
     }
@@ -1522,6 +1530,9 @@ fn instantiate_body(
             busty_resolve::ImportedOp::Read { to, from, deref, field } => {
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Read(carried_place(*from, *deref, *field))));
             }
+            busty_resolve::ImportedOp::Deref { to, from } => {
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::Deref(Operand::Copy(Local(*from)))));
+            }
             busty_resolve::ImportedOp::Disc { to, from, deref, field } => {
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Discriminant(carried_place(*from, *deref, *field))));
             }
@@ -1584,45 +1595,64 @@ fn instantiate_body(
                 // A method the impl declares parameters on is instantiated at the
                 // implicit arguments its caller supplied, so the callee the MIR
                 // names is the clone the compiler lowers for that one type.
-                let callee = match inst.is_empty() {
-                    true => callee,
-                    false => {
-                        let mut concrete = Vec::with_capacity(inst.len());
-                        for ty in inst {
-                            let Some(ty) = subst_with_closures(res, store, ty, args_types, closure_map) else {
-                                return Err(format!("a call's impl type argument `{}` does not settle at this instantiation", ty.name()));
-                            };
-                            concrete.push(ty);
-                        }
-                        res.instantiate(store, callee, &concrete).ok_or_else(|| {
-                            format!("a call to `{method}` cannot be instantiated at this instantiation")
-                        })?
+                // A provided method runs the declaration's body with `Self` and
+                // the trait arguments bound, then its own method arguments. The
+                // row's `provided` list carries the first group; `type_args` the
+                // second.
+                let provided = res.method_by_def(callee).and_then(|row| row.provided.clone());
+                let callee = if let Some(provided) = provided {
+                    let mut concrete = Vec::with_capacity(provided.len() + type_args.len());
+                    for arg in provided.iter() {
+                        concrete.push(res.subst_shape(store, *arg, &inst));
                     }
-                };
-                if res.method_by_def(callee).is_some_and(|row| row.provided.is_some()) {
-                    return Err(format!(
-                        "`{method}` is a body the trait declaration provides and the impl does not write, and this format carries no declaration body"
-                    ));
-                }
-                // A method that declares type parameters of its own — `Extend::extend<I>`
-                // — is instantiated at the arguments the body carried, the same way a
-                // generic free call is.
-                let callee = match type_args.is_empty() {
-                    true => callee,
-                    false => {
-                        let mut concrete = Vec::with_capacity(type_args.len());
-                        for ty in type_args {
-                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
-                                return Err(format!(
-                                    "a bound call's type argument `{}` does not settle at this instantiation",
-                                    ty.name()
-                                ));
-                            };
-                            concrete.push(ty);
+                    for ty in type_args {
+                        let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                            return Err(format!(
+                                "a bound call's type argument `{}` does not settle at this instantiation",
+                                ty.name()
+                            ));
+                        };
+                        concrete.push(ty);
+                    }
+                    res.instantiate(store, callee, &concrete).ok_or_else(|| {
+                        format!("a call to `{method}` cannot be instantiated at this instantiation")
+                    })?
+                } else {
+                    let callee = match inst.is_empty() {
+                        true => callee,
+                        false => {
+                            let mut concrete = Vec::with_capacity(inst.len());
+                            for ty in inst {
+                                let Some(ty) = subst_with_closures(res, store, ty, args_types, closure_map) else {
+                                    return Err(format!("a call's impl type argument `{}` does not settle at this instantiation", ty.name()));
+                                };
+                                concrete.push(ty);
+                            }
+                            res.instantiate(store, callee, &concrete).ok_or_else(|| {
+                                format!("a call to `{method}` cannot be instantiated at this instantiation")
+                            })?
                         }
-                        res.instantiate(store, callee, &concrete).ok_or_else(|| {
-                            format!("a call to `{method}` cannot be instantiated at this instantiation")
-                        })?
+                    };
+                    // A method that declares type parameters of its own — `Extend::extend<I>`
+                    // — is instantiated at the arguments the body carried, the same way a
+                    // generic free call is.
+                    match type_args.is_empty() {
+                        true => callee,
+                        false => {
+                            let mut concrete = Vec::with_capacity(type_args.len());
+                            for ty in type_args {
+                                let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                                    return Err(format!(
+                                        "a bound call's type argument `{}` does not settle at this instantiation",
+                                        ty.name()
+                                    ));
+                                };
+                                concrete.push(ty);
+                            }
+                            res.instantiate(store, callee, &concrete).ok_or_else(|| {
+                                format!("a call to `{method}` cannot be instantiated at this instantiation")
+                            })?
+                        }
                     }
                 };
                 let Some(receiver_ty) = locals.get(*self_local as usize).copied() else {
@@ -2248,6 +2278,7 @@ fn held_after(imported: &ImportedBody, at: usize, entering: &[bool]) -> Vec<bool
             busty_resolve::ImportedOp::Copy { to, .. }
             | busty_resolve::ImportedOp::Borrow { to, .. }
             | busty_resolve::ImportedOp::Read { to, .. }
+            | busty_resolve::ImportedOp::Deref { to, .. }
             | busty_resolve::ImportedOp::Disc { to, .. }
             | busty_resolve::ImportedOp::Const { to, .. }
             | busty_resolve::ImportedOp::AssocConst { to, .. }
