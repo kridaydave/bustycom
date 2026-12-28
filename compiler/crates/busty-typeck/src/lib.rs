@@ -115,6 +115,42 @@ fn is_box_as_ref_path(expr: &ExprTree) -> bool {
     item == "as_ref" && (qualifier == "Box" || busty_resolve::builtin_path_name(qualifier) == Some("Box"))
 }
 
+/// The type behind a chain of `#[repr(transparent)]` one-field wrappers and
+/// `ManuallyDrop`, which is the type a trait object's table is built over.
+fn transparent_inner(store: &mut Store, res: &mut Resolution, mut ty: Ty) -> Ty {
+    loop {
+        let Some((def, args)) = res.decompose(ty) else { return ty };
+        if args.len() == 1
+            && (matches!(res.builtin_kind(def), Some((busty_store::BuiltinKind::ManuallyDrop, _))) || res.adt_name(def) == Some("ManuallyDrop"))
+        {
+            ty = args[0];
+            continue;
+        }
+        let (field_ty, transparent) = match res.adt(def).and_then(|adt| {
+            adt.sole_variant()
+                .and_then(|variant| (variant.fields.len() == 1).then(|| (variant.fields[0].ty, adt.transparent)))
+        }) {
+            Some(found) => found,
+            None => return ty,
+        };
+        let next = res.subst_shape(store, field_ty, &args);
+        if next == ty {
+            return ty;
+        }
+        let wraps_manually_drop = match res.decompose(next) {
+            Some((inner_def, inner_args)) if inner_args.len() == 1 => {
+                matches!(res.builtin_kind(inner_def), Some((busty_store::BuiltinKind::ManuallyDrop, _)))
+                    || res.adt_name(inner_def) == Some("ManuallyDrop")
+            }
+            _ => false,
+        };
+        if !transparent && !wraps_manually_drop {
+            return ty;
+        }
+        ty = next;
+    }
+}
+
 /// The three `Box` associated functions that hand the allocation on rather than
 /// build one: `Box::leak`, `Box::into_raw` and `Box::from_raw`. `Box::new` and
 /// `Box::from(&[T])` allocate and are read elsewhere; these move a word the box
@@ -13373,6 +13409,12 @@ self.is_place(base)
                     Ty::Adt(def) if busty_resolve::is_box_of_unsized(self.store, self.res, def) => {
                         return Some(self.store.intern_box_unsized(Ty::Adt(def)));
                     }
+                    _ if busty_resolve::transparent_dyn_inner(self.store, self.res, pointee).is_some() => {
+                        let Some(Ty::DynPointee { def, row }) = busty_resolve::transparent_dyn_inner(self.store, self.res, pointee) else {
+                            unreachable!()
+                        };
+                        return Some(Ty::Dyn { def, row: ObjectRow::of(row.args(), false, true, row.markers()) });
+                    }
                     // `Box<Z>` for a zero-sized `Z` is a box of nothing that has an
                     // address: the value occupies no bytes, so no block is allocated
                     // and the release frees none either (`Rvalue::Heap`'s zero-sized
@@ -21760,6 +21802,7 @@ self.is_place(base)
         // instantiation the app names has one. Settled here, beside the finaliser,
         // which reads the app the same way before it builds the table.
         let concrete = self.settle_app(concrete, span);
+        let concrete = transparent_inner(self.store, self.res, concrete);
         // A type this build gives no table has no object to make: an open
         // parameter or an instantiation that never settled is not a type a table
         // can name, and rustc's own answer for it is E0277 rather than a shape
@@ -60771,6 +60814,7 @@ impl Finalize<'_> {
                         _ => other,
                     },
                 };
+                let concrete = transparent_inner(self.store, self.res, concrete);
                 let dyn_args = match expr.ty {
                     Ty::Dyn { row, .. } => row.args(),
                     _ => 0,
