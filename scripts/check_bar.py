@@ -1438,7 +1438,7 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None, short_star
                 "%s). The bar is about the machine, and work moved into a helper is the same "
                 "cost in another process. %s"
                 % (name, own["value"], charged_value, charged_kb / 1000.0,
-                   ", ".join(n for n in (kids or []) if not is_host_child(n)),
+                   ", ".join(helper_names(row) or []) or "an unnamed child",
                    _row_line(row)))
             verdict = "failed"
             clause = "children"
@@ -1446,11 +1446,11 @@ def judge(payload, recorded=None, exempt=None, bar=BAR, against=None, short_star
         if charged_kb:
             kid_sentence = ("%.1f MB charged to %s"
                             % (charged_kb / 1000.0,
-                               ", ".join(sorted(n for n in (kids or [])
-                                                if not is_host_child(n))) or "an unnamed child"))
+                               ", ".join(sorted(helper_names(row) or [])) or "an unnamed child"))
         elif kids:
             kid_sentence = "%.1f MB in %s, the host's" % (
-                (_children_mb(row) or 0.0), ", ".join(sorted(kids)))
+                (_children_mb(row) or 0.0),
+                ", ".join(sorted(n for n in kids if is_host_child(n))))
         else:
             kid_sentence = None
         if kid_sentence:
@@ -1560,6 +1560,30 @@ def child_names(row):
     return None if names is None else [n for n in names if n]
 
 
+def _own_name(row):
+    """The compiler's own program name, when the row recorded the path it ran.
+
+    The sampler names a pid by the image it is executing, and a fork caught before its
+    `execve` still carries its parent's image -- the same window `sampler._name_members`
+    documents for a linker's own child. On the 4-thread CI runner one rep of `bin:hello`
+    caught the root's own fork that way and recorded `bustc` beside the host's
+    `collect2`, `x86_64-linux-gnu-gcc-13` and `x86_64-linux-gnu-ld.bfd`; the name is
+    the root, not a helper, and charging the tree gap for it failed a row whose tree
+    held nothing but the host's toolchain (BUST-227, 28 Dec).
+    """
+    path = ((row.get("arms") or {}).get("bustc") or {}).get("compiler")
+    return os.path.basename(path) if isinstance(path, str) and path else None
+
+
+def helper_names(row):
+    """The children that are neither the host's toolchain nor the compiler itself."""
+    names = child_names(row)
+    if names is None:
+        return None
+    own = _own_name(row)
+    return [n for n in names if not is_host_child(n) and n != own]
+
+
 def charged_children_kb(row):
     """The kilobytes above this compiler's own peak that it must pay for.
 
@@ -1568,10 +1592,10 @@ def charged_children_kb(row):
     be separated from `ld`'s by a number, and the safe direction for a bar is to charge
     all of it. None when the artifact never recorded who was in the tree.
     """
-    names = child_names(row)
-    if names is None:
+    helpers = helper_names(row)
+    if helpers is None:
         return None
-    if all(is_host_child(name) for name in names):
+    if not helpers:
         return 0.0
     return max(0.0, (_tree_kb(row) or 0) - (_own_kb(row, "bustc") or 0))
 
