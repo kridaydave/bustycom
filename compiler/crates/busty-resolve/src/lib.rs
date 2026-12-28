@@ -1115,6 +1115,7 @@ pub enum ImportedOp {
 pub enum ImportedOperand {
     Local(u32),
     Int { value: i128, ty: Ty },
+    Unit,
 }
 
 /// What a bound set promises for one method name.
@@ -2611,6 +2612,7 @@ fn install_body(
                     for arg in args {
                         let arg = match arg {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                             busty_meta::MetaOperand::Int { value, ty } => {
                                 let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else {
                                     return None;
@@ -2638,6 +2640,7 @@ fn install_body(
                     for arg in args {
                         carried.push(match arg {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                             busty_meta::MetaOperand::Int { value, ty } => {
                                 let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                                 ImportedOperand::Int { value: *value, ty }
@@ -2665,6 +2668,7 @@ fn install_body(
                     for arg in args {
                         carried.push(match arg {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                             busty_meta::MetaOperand::Int { value, ty } => {
                                 let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                                 ImportedOperand::Int { value: *value, ty }
@@ -2698,6 +2702,7 @@ fn install_body(
                     for arg in args {
                         carried.push(match arg {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                             busty_meta::MetaOperand::Int { value, ty } => {
                                 let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                                 ImportedOperand::Int { value: *value, ty }
@@ -2724,6 +2729,7 @@ fn install_body(
                 busty_meta::BodyOp::Cast { to, value, ty } => {
                     let value = match value {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                         busty_meta::MetaOperand::Int { value, ty } => {
                             let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                             ImportedOperand::Int { value: *value, ty }
@@ -2738,6 +2744,7 @@ fn install_body(
                     for arg in args {
                         carried.push(match arg {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                             busty_meta::MetaOperand::Int { value, ty } => {
                                 let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                                 ImportedOperand::Int { value: *value, ty }
@@ -2756,6 +2763,7 @@ fn install_body(
                 busty_meta::BodyOp::Push { base, value } => {
                     let value = match value {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                         busty_meta::MetaOperand::Int { value, ty } => {
                             let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                             ImportedOperand::Int { value: *value, ty }
@@ -2772,6 +2780,7 @@ fn install_body(
                 busty_meta::BodyOp::OptionSome { to, value } => {
                     let value = match value {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                         busty_meta::MetaOperand::Int { value, ty } => {
                             let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                             ImportedOperand::Int { value: *value, ty }
@@ -2798,6 +2807,7 @@ fn install_body(
                 busty_meta::BodyOp::Index { to, base, deref, field, index } => {
                     let index = match index {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                         busty_meta::MetaOperand::Int { value, ty } => {
                             let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                             ImportedOperand::Int { value: *value, ty }
@@ -2808,6 +2818,7 @@ fn install_body(
                 busty_meta::BodyOp::Store { into, deref, field, value } => {
                     let value = match value {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                         busty_meta::MetaOperand::Int { value, ty } => {
                             let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                             ImportedOperand::Int { value: *value, ty }
@@ -2824,6 +2835,7 @@ fn install_body(
                     for field in fields {
                         carried.push(match field {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                             busty_meta::MetaOperand::Int { value, ty } => {
                                 let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                                 ImportedOperand::Int { value: *value, ty }
@@ -2841,6 +2853,7 @@ fn install_body(
                 busty_meta::BodyOp::PushPath { base, deref, field, value } => {
                     let value = match value {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                         busty_meta::MetaOperand::Int { value, ty } => {
                             let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                             ImportedOperand::Int { value: *value, ty }
@@ -2853,6 +2866,7 @@ fn install_body(
                     for arg in args {
                         carried.push(match arg {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                             busty_meta::MetaOperand::Int { value, ty } => {
                                 let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                                 ImportedOperand::Int { value: *value, ty }
@@ -2870,6 +2884,7 @@ fn install_body(
                     let mut operand = |operand: &busty_meta::MetaOperand, opaques: &mut Opaques| -> Option<ImportedOperand> {
                         match operand {
                             busty_meta::MetaOperand::Local(at) => Some(ImportedOperand::Local(*at)),
+                            busty_meta::MetaOperand::Unit => Some(ImportedOperand::Unit),
                             busty_meta::MetaOperand::Int { value, ty } => {
                                 let ty = resolve_meta_ty(store, res, ty, &paths, opaques)?;
                                 Some(ImportedOperand::Int { value: *value, ty })
@@ -2919,6 +2934,7 @@ fn install_body(
                     for arg in args {
                         carried.push(match arg {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                             busty_meta::MetaOperand::Int { value, ty } => {
                                 let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                                 ImportedOperand::Int { value: *value, ty }
@@ -27024,7 +27040,11 @@ fn register_provided_methods(res: &mut Resolution) {
             let Some(body_def) = method.default else { continue };
             // The block's own answer wins: an override is a body of its own and the
             // call runs it.
-            if res.methods.iter().any(|row| row.impl_def == impl_def && row.name == method.name) {
+            if res.methods.iter().any(|row| {
+                row.name == method.name
+                    && row.provided.is_none()
+                    && (row.impl_def == impl_def || (row.self_ty == self_ty && row.trait_def == Some(trait_def)))
+            }) {
                 continue;
             }
             let Some(sig) = res.sig(body_def).cloned() else { continue };

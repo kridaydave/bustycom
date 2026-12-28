@@ -24535,6 +24535,14 @@ self.is_place(base)
         if candidates.is_empty() {
             return Lookup::Missing;
         }
+        let overrides: Vec<_> = candidates
+            .iter()
+            .filter(|method| method.provided.is_none())
+            .map(|method| (method.trait_def, method.self_ty, method.name.clone()))
+            .collect();
+        candidates.retain(|method| {
+            method.provided.is_none() || !overrides.contains(&(method.trait_def, method.self_ty, method.name.clone()))
+        });
         if self.is_bare_template(ty) {
             // A bare template name carries no arguments to settle an impl's
             // parameters with: `Outer::pick(0)` names `Outer`, and two impls of one
