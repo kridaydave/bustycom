@@ -17125,6 +17125,30 @@ self.is_place(base)
     ) -> Result<(Ty, TExprKind), ()> {
         let left_tree = left;
         let right_tree = right;
+        if op.is_comparison()
+            && matches!(left.kind, ExprKind::Index { .. })
+            && matches!(right.kind, ExprKind::Index { .. })
+        {
+            let non_copy_index = |checker: &Self, expr: &ExprTree| -> bool {
+                let ExprKind::Index { base, .. } = &expr.kind else { return false };
+                let ExprKind::Path(payload) = &base.kind else { return false };
+                let [name] = payload.segments.as_slice() else { return false };
+                let Some(local) = checker.lookup_local(name) else { return false };
+                let elem = match checker.representative(checker.locals[local as usize].ty) {
+                    Ty::Slice { elem, .. } | Ty::Vec { elem } | Ty::Array { elem, .. } => elem,
+                    _ => return false,
+                };
+                let elem = elem.ty(checker.store);
+                !elem.is_reference() && !checker.res.is_copy(checker.store, elem)
+            };
+            if non_copy_index(self, left) && non_copy_index(self, right) {
+                let borrow = |expr: &ExprTree| ExprTree {
+                    span: expr.span,
+                    kind: ExprKind::Ref { mutable: false, inner: Box::new(expr.clone()) },
+                };
+                return self.check_binary(op, &borrow(left), &borrow(right), span, expected);
+            }
+        }
         // Before the operands are read: an operator that reads a by-value type
         // parameter a second time, where the parameter declares no `Copy`.
         // A comparison of two places of one type this crate declares is that
