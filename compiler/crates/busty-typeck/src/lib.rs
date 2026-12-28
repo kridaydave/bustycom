@@ -24137,6 +24137,20 @@ self.is_place(base)
         Ok(TExpr { ty, span, kind: TExprKind::Call { callee: method.def, inst, args: checked } })
     }
 
+    fn apply_bound_assoc(&self, ty: Ty, trait_def: DefId, bindings: &[(String, Ty)]) -> Ty {
+        if let Ty::Assoc(id) = ty {
+            if let Some(row) = self.res.projection_row(id) {
+                if row.trait_def == trait_def {
+                    let name = self.store.get_str(row.name).unwrap_or_default();
+                    if let Some((_, value)) = bindings.iter().find(|(bound_name, _)| bound_name == name) {
+                        return *value;
+                    }
+                }
+            }
+        }
+        ty
+    }
+
     /// The call a **declared bound** of a type parameter answers, when exactly one
     /// of the receiver's bounds declares `name`.
     ///
@@ -24165,11 +24179,12 @@ self.is_place(base)
         let (receiver, bounds) = match self.representative(receiver.ty) {
             Ty::Param(index) => {
                 let Some(param) = self.res.params(self.param_owner).get(index as usize).cloned() else { return Ok(None) };
-                let mut bounds: Vec<(DefId, Vec<Ty>)> = self.res.param_bounds(&param).into_iter().map(|(bound, args)| (bound, args.to_vec())).collect();
+                let mut bounds: Vec<(DefId, Vec<Ty>, Vec<(String, Ty)>)> =
+                    self.res.param_bounds(&param).into_iter().map(|(bound, args)| (bound, args.to_vec(), Vec::new())).collect();
                 if index == 0 && self.res.provided_bodies.contains_key(&self.owner) {
                     if let Some(trait_def) = self.owner_trait {
-                        if !bounds.iter().any(|(bound, _)| *bound == trait_def) {
-                            bounds.push((trait_def, Vec::new()));
+                        if !bounds.iter().any(|(bound, _, _)| *bound == trait_def) {
+                            bounds.push((trait_def, Vec::new(), Vec::new()));
                         }
                     }
                 }
@@ -24178,11 +24193,12 @@ self.is_place(base)
             Ty::ParamRef { index, .. } => {
                 let ty = Ty::Param(index);
                 let Some(param) = self.res.params(self.param_owner).get(index as usize).cloned() else { return Ok(None) };
-                let mut bounds: Vec<(DefId, Vec<Ty>)> = self.res.param_bounds(&param).into_iter().map(|(bound, args)| (bound, args.to_vec())).collect();
+                let mut bounds: Vec<(DefId, Vec<Ty>, Vec<(String, Ty)>)> =
+                    self.res.param_bounds(&param).into_iter().map(|(bound, args)| (bound, args.to_vec(), Vec::new())).collect();
                 if index == 0 && self.res.provided_bodies.contains_key(&self.owner) {
                     if let Some(trait_def) = self.owner_trait {
-                        if !bounds.iter().any(|(bound, _)| *bound == trait_def) {
-                            bounds.push((trait_def, Vec::new()));
+                        if !bounds.iter().any(|(bound, _, _)| *bound == trait_def) {
+                            bounds.push((trait_def, Vec::new(), Vec::new()));
                         }
                     }
                 }
@@ -24199,9 +24215,27 @@ self.is_place(base)
                 let Some(row) = self.res.projection_row(id) else { return Ok(None) };
                 let name = self.store.get_str(row.name).unwrap_or_default().to_owned();
                 let trait_def = row.trait_def;
-                let Some(declared) = self.res.trait_of(trait_def) else { return Ok(None) };
-                let Some(assoc) = declared.assoc_types.iter().find(|assoc| assoc.name == name) else { return Ok(None) };
-                let mut bounds: Vec<(DefId, Vec<Ty>)> = assoc.bounds.iter().map(|bound| (bound.def, Vec::new())).collect();
+                let Some(assoc) = self
+                    .res
+                    .trait_of(trait_def)
+                    .and_then(|declared| declared.assoc_types.iter().find(|assoc| assoc.name == name).cloned())
+                else {
+                    return Ok(None);
+                };
+                let mut bounds: Vec<(DefId, Vec<Ty>, Vec<(String, Ty)>)> = assoc
+                    .bounds
+                    .iter()
+                    .map(|bound| {
+                        let bindings = bound
+                            .bindings
+                            .iter()
+                            .map(|(bound_name, ty)| {
+                                (bound_name.clone(), self.res.subst_shape(&mut *self.store, *ty, &[row.self_ty]))
+                            })
+                            .collect();
+                        (bound.def, bound.args.clone().unwrap_or_default(), bindings)
+                    })
+                    .collect();
                 // `where I::Item: ToTokens` constrains a projection the trait did
                 // not: the clause's subject is this same row, and its bounds are
                 // the parameter's promise about it.
@@ -24228,7 +24262,7 @@ self.is_place(base)
                                 .find(|(def, _)| def == bound)
                                 .map(|(_, args)| args.clone())
                                 .unwrap_or_default();
-                            bounds.push((*bound, args));
+                            bounds.push((*bound, args, Vec::new()));
                         }
                     }
                 }
@@ -24242,7 +24276,7 @@ self.is_place(base)
         // is the shape `zmij`'s `F: Float`/`Sealed::is_nonfinite(self)` is written
         // in, and the vtable's flattened walk drops it: that walk answers a `dyn`
         // dispatch, where a `self` method is not on the table at all.
-        let bound_defs: Vec<DefId> = bounds.iter().map(|(bound, _)| *bound).collect();
+        let bound_defs: Vec<DefId> = bounds.iter().map(|(bound, _, _)| *bound).collect();
         let (trait_def, slot, method) = match self.res.nearest_declared_method(&bound_defs, name) {
             busty_resolve::NearestDeclared::One(trait_def, slot, method) => (trait_def, slot, method),
             busty_resolve::NearestDeclared::Several | busty_resolve::NearestDeclared::None => return Ok(None),
@@ -24252,12 +24286,14 @@ self.is_place(base)
         // parameter space (`Into::into -> T`) is the argument the bound names —
         // `Tree`, not `{type parameter}`, which is what `iter::once(token.into())`
         // has to know to pick the `Extend` impl.
-        let trait_inst: Option<Vec<Ty>> = bounds.iter().find(|(bound, _)| *bound == trait_def).map(|(_, args)| {
+        let bound_entry = bounds.iter().find(|(bound, _, _)| *bound == trait_def).map(|(_, args, bindings)| (args.clone(), bindings.clone()));
+        let trait_inst: Option<Vec<Ty>> = bound_entry.as_ref().map(|(args, _)| {
             let mut inst = Vec::with_capacity(args.len() + 1);
             inst.push(receiver.ty);
             inst.extend(args.iter().copied());
             inst
         });
+        let assoc_bindings = bound_entry.map(|(_, bindings)| bindings).unwrap_or_default();
         let (method_params, ret, trait_inst) = match trait_inst {
             Some(mut inst) => {
                 // A trait method's own parameters sit after the trait's; a bound
@@ -24266,8 +24302,16 @@ self.is_place(base)
                 for _ in 0..method.own_params.len() {
                     inst.push(self.fresh_generic(span));
                 }
-                let params: Vec<Ty> = method.params.iter().map(|param| self.res.subst_shape(&mut *self.store, *param, &inst)).collect();
+                let params: Vec<Ty> = method
+                    .params
+                    .iter()
+                    .map(|param| {
+                        let ty = self.res.subst_shape(&mut *self.store, *param, &inst);
+                        self.apply_bound_assoc(ty, trait_def, &assoc_bindings)
+                    })
+                    .collect();
                 let ret = self.res.subst_shape(&mut *self.store, method.ret, &inst);
+                let ret = self.apply_bound_assoc(ret, trait_def, &assoc_bindings);
                 (params, ret, inst)
             }
             None => (method.params.clone(), method.ret, Vec::new()),
@@ -24316,7 +24360,14 @@ self.is_place(base)
         }
         let declared = FnSig { unsafety: false, params: method_params, ret };
         let mut all_params = self.res.params(trait_def).to_vec();
-        all_params.extend(method.own_params.iter().cloned());
+        let mut own_params = method.own_params.clone();
+        for param in &mut own_params {
+            if let Some(call) = param.call.as_mut() {
+                call.sig.params = call.sig.params.iter().map(|ty| self.apply_bound_assoc(*ty, trait_def, &assoc_bindings)).collect();
+                call.sig.ret = self.apply_bound_assoc(call.sig.ret, trait_def, &assoc_bindings);
+            }
+        }
+        all_params.extend(own_params);
         let hints: Vec<Option<FnSig>> = self
             .call_hints(&all_params, &declared, &trait_inst)
             .into_iter()
