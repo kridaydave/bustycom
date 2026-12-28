@@ -31114,12 +31114,26 @@ self.is_place(base)
                                 kind: TExprKind::OptionAsRefThrough { base: Box::new(base), projections },
                             });
                         }
-                        refusal(
-                            self.diags,
+                        let mut stmts = Vec::new();
+                        let bound = self.bound_to_a_slot(receiver_expr.clone(), span, &mut stmts);
+                        let Some(place) = option_ref_place(&bound) else {
+                            refusal(
+                                self.diags,
+                                span,
+                                "`as_ref` on an `Option` that is not a place (the borrow would outlive the option)",
+                            );
+                            return Err(());
+                        };
+                        let tail = TExpr {
+                            ty: Ty::OptRef { elem, mutable: false, raw: false },
                             span,
-                            "`as_ref` on an `Option` that is not a place (the borrow would outlive the option)",
-                        );
-                        return Err(());
+                            kind: TExprKind::OptionAsRef { place },
+                        };
+                        return Ok(TExpr {
+                            ty: Ty::OptRef { elem, mutable: false, raw: false },
+                            span,
+                            kind: TExprKind::Block(TBlock { stmts, tail: Some(Box::new(tail)), ty: Ty::OptRef { elem, mutable: false, raw: false }, diverges: false }),
+                        });
                     };
                     return Ok(TExpr {
                         ty: Ty::OptRef { elem, mutable: false, raw: false },
