@@ -9013,6 +9013,17 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 }
                 _ => false,
             },
+            // A generic impl's self type is an open application in the
+            // dependent (`PhantomData<param:0>`), so it meets a concrete
+            // container application argument by argument like an `Adt` header.
+            Ty::App(_) => match (self.shape(template), self.shape(actual)) {
+                (Some((ours, our_args)), Some((theirs, their_args))) => {
+                    ours == theirs
+                        && our_args.len() == their_args.len()
+                        && our_args.iter().zip(their_args.iter()).all(|(left, right)| self.match_template_in(pointees, *left, *right, binds, subst))
+                }
+                _ => false,
+            },
             Ty::Ref { def, mutable } => match ref_pointee(pointees, actual) {
                 Some((mutability, theirs)) if mutability == mutable => {
                     self.match_template_in(pointees, Ty::Adt(def), theirs, binds, subst)
