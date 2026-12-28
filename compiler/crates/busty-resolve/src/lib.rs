@@ -7874,7 +7874,12 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                             def == prelude.os_str || def == prelude.os_string || def == prelude.path || def == prelude.path_buf
                         };
                         let text = matches!(ty, Ty::String | Ty::Str)
-                            || matches!(ty, Ty::Adt(def) | Ty::Ref { def, .. } if four(def));
+                            || match ty {
+                                Ty::Adt(def) | Ty::Ref { def, .. } => four(def),
+                                Ty::PrimRef { elem, .. } => matches!(elem.ty(store), Ty::String | Ty::Str),
+                                Ty::RefTo { pointee, .. } => matches!(store.pointee_of(pointee), Some(Ty::String | Ty::Str)),
+                                _ => false,
+                            };
                         let os = matches!(target, Ty::Adt(def) | Ty::Ref { def, .. } if def == prelude.os_str);
                         text && os
                     });
