@@ -35093,7 +35093,7 @@ self.is_place(base)
         // The context is taken only where the copy is the thing that cannot be
         // made: an output a copy is safe for is read by copy, so `s[0] + 1` and
         // `s[0] == 5` are the value rustc reads and not a `&T` in an operator.
-        if self.owns_a_read_value(output) && self.place_base == 0 && std::mem::take(&mut self.borrow_element) {
+        if self.owns_a_read_value(output) && self.place_base == 0 && (std::mem::take(&mut self.borrow_element) || self.match_scrutinee) {
             return Ok(call);
         }
         if self.owns_a_read_value(output) {
