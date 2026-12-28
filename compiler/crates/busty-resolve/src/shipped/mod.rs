@@ -219,6 +219,7 @@ pub struct Builtins {
     /// It is not a `BuiltinKind` template: nothing here lowers it by name, so the
     /// checker instantiates it at the caller's element itself.
     pub slice_iter: Option<DefId>,
+    pub slice_iter_mut: Option<DefId>,
     /// `core::char_pred::{len_utf8, len_utf16, to_digit}`: `char`'s width and
     /// digit answers, called by the checker where a program writes one. The
     /// predicates rustc gives `char` are range tests and need no row.

@@ -692,6 +692,80 @@ impl<'a> Checker<'a> {
     }
 
     /// `v.iter_mut()` takes the sequence by `&mut`, so the receiver has to be
+    /// `v.iter_mut()` when the position names `core::slice::IterMut`: the mutable
+    /// sibling of [`Self::slice_iter_value`], carrying a `&mut [T]` view and the
+    /// same cursor.
+    fn slice_iter_mut_value(&mut self, receiver: TExpr, expected: Option<Ty>, span: Span) -> Result<Option<TExpr>, ()> {
+        let Some(def) = self.res.builtins.slice_iter_mut else { return Ok(None) };
+        let demanded = expected.map(|ty| self.representative(ty));
+        let want = demanded.and_then(|ty| {
+            let (template, args) = self.res.decompose(ty)?;
+            (template == def && args.len() == 1).then(|| args[0])
+        });
+        if demanded.is_some() && want.is_none() {
+            return Ok(None);
+        }
+        let place_of = |value: &TExpr| -> Option<TPlace> {
+            match &value.kind {
+                TExprKind::Local(local) => Some(place(*local)),
+                TExprKind::Read { place } => Some(place.clone()),
+                _ => None,
+            }
+        };
+        let sequence = self.representative(receiver.ty);
+        let (elem, view) = match sequence {
+            Ty::Slice { elem, mutable: true, .. } => (elem, receiver),
+            Ty::Vec { elem } => {
+                let Some(place) = place_of(&receiver) else { return Ok(None) };
+                let view = TExpr {
+                    ty: Ty::Slice { elem, mutable: true, raw: false },
+                    span,
+                    kind: TExprKind::MakeSlice { place, mutable: true, elem, len: 0 },
+                };
+                (elem, view)
+            }
+            Ty::Array { elem, len } => {
+                let Some(place) = place_of(&receiver) else { return Ok(None) };
+                let view = TExpr {
+                    ty: Ty::Slice { elem, mutable: true, raw: false },
+                    span,
+                    kind: TExprKind::MakeSlice { place, mutable: true, elem, len },
+                };
+                (elem, view)
+            }
+            _ => return Ok(None),
+        };
+        let elem_ty = elem.ty(self.store);
+        let Some(inst) = self.res.instantiate(&mut *self.store, def, &[elem_ty]) else {
+            refusal(
+                self.diags,
+                span,
+                &format!("an iterator over `{}` (the instantiation does not settle)", self.shown(sequence)),
+            );
+            return Err(());
+        };
+        if let Some(want) = want {
+            let want = self.representative(want);
+            if elem_ty != want && self.unify(elem_ty, want).is_none() {
+                let message = format!(
+                    "mismatched types: expected `slice::IterMut<{}>`, found `slice::IterMut<{}>`",
+                    self.shown(want),
+                    self.shown(elem_ty)
+                );
+                self.diags.error(Code::TYPE_MISMATCH, span, message);
+                return Err(());
+            }
+        }
+        let at = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
+        let end = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(Box::new(view.clone())) };
+        Ok(Some(TExpr {
+            ty: Ty::Adt(inst),
+            span,
+            kind: TExprKind::Struct { def, inst: vec![elem_ty], variant: None, fields: vec![view, at, end] },
+        }))
+    }
+
+    /// `v.iter_mut()` takes the sequence by `&mut`, so the receiver has to be
     /// writable — rustc's E0596 on a binding that is not `mut`, its E0594 on a
     /// place behind a `&`. The `for` head asks the same question of the same place
     /// (`check_for`); this is that question for the chain spelling. A receiver the
@@ -779,6 +853,11 @@ impl<'a> Checker<'a> {
         // `.iter()` has.
         if name == "iter" {
             if let Some(value) = self.slice_iter_value(receiver.clone(), expected, span)? {
+                return Ok(Some(value));
+            }
+        }
+        if name == "iter_mut" {
+            if let Some(value) = self.slice_iter_mut_value(receiver.clone(), expected, span)? {
                 return Ok(Some(value));
             }
         }

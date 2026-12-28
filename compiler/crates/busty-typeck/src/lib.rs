@@ -54540,7 +54540,7 @@ self.function_item_of(segments)
                     // coerces in place, as it does in a `let`: the tuple holds the
                     // pair, not the one-word box.
                     let one = match hint {
-                        Some(want) if self.unsizes_a_box(want, one.ty) => self.coerce(span, want, one)?,
+                        Some(want) if self.unsizes_a_box(want, one.ty) || self.reborrows_shared(want, one.ty) => self.coerce(span, want, one)?,
                         _ => one,
                     };
                     members.push(self.representative(one.ty));

@@ -17,7 +17,9 @@
         /// signature, a marker `impl` — and `syn`'s `impl TrivialDrop for
         /// slice::IterMut<'_, T>` is exactly such a position.
         pub struct IterMut<'a, T> {
+            data: &'a mut [T],
             at: usize,
+            end: usize,
         }
 
         impl<'a, T> Iter<'a, T> {
@@ -65,6 +67,28 @@ impl<'a, T> Clone for Iter<'a, T> {
                 }
                 let item = &self.data[self.at];
                 self.at += 1;
+                Some(item)
+            }
+        }
+        impl<'a, T> core::iter::Iterator for IterMut<'a, T> {
+            type Item = &'a mut T;
+
+            fn next(&mut self) -> Option<&'a mut T> {
+                if self.at >= self.end {
+                    return None;
+                }
+                let item = &mut self.data[self.at];
+                self.at += 1;
+                Some(item)
+            }
+        }
+        impl<'a, T> IterMut<'a, T> {
+            pub fn next_back(&mut self) -> Option<&'a mut T> {
+                if self.at >= self.end {
+                    return None;
+                }
+                self.end -= 1;
+                let item = &mut self.data[self.end];
                 Some(item)
             }
         }
