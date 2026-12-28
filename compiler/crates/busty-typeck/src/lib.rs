@@ -36083,21 +36083,7 @@ self.is_place(base)
     /// convert. `expected` is the type the position wants, which settles an open
     /// payload (`let n: i64 = "42".parse()?`) and nothing else.
     fn check_try(&mut self, inner: &ExprTree, span: Span, expected: Option<Ty>) -> Result<TExpr, ()> {
-        // The position's type settles the operand's `Ok` payload through `?`:
-        // `attrs.push(ParseQuote::parse(input)?)` expects `Attribute`, which is
-        // the `Result<Attribute, _>` the call should be checked at.
-        let expected_operand = match (expected.map(|ty| self.representative(ty)), self.store.prelude) {
-            (Some(payload), Some(prelude)) if self.res.is_closed(payload) => {
-                match self.res.decompose(self.representative(self.ret)) {
-                    Some((template, args)) if template == prelude.result && args.len() == 2 => {
-                        Some(self.res.app(prelude.result, vec![payload, args[1]]))
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        let operand = self.check_expr(inner, expected_operand)?;
+        let operand = self.check_expr(inner, None)?;
         let ty = self.representative(operand.ty);
         let name = self.ty_text(ty);
         let not_a_result = |diags: &mut Diags| {
