@@ -1733,7 +1733,15 @@ fn instantiate_body(
                 let inferred;
                 let type_args: &[Ty] = if type_args.is_empty() {
                     let result = locals.get(*to as usize).copied();
-                    inferred = infer_method_type_args(res, store, *trait_def, method, &locals, written, result).unwrap_or_default();
+                    let declared = res.trait_of(*trait_def).and_then(|decl| {
+                        decl.methods.iter().chain(decl.declared_methods.iter()).find(|row| row.name == *method).map(|row| row.params.len())
+                    });
+                    let mut call_args: Vec<busty_resolve::ImportedOperand> = Vec::new();
+                    if declared.is_some_and(|params| params > written.len()) {
+                        call_args.push(busty_resolve::ImportedOperand::Local(*self_local));
+                    }
+                    call_args.extend_from_slice(written);
+                    inferred = infer_method_type_args(res, store, *trait_def, method, &locals, &call_args, result).unwrap_or_default();
                     &inferred
                 } else {
                     type_args.as_slice()
@@ -1891,23 +1899,26 @@ fn instantiate_body(
                 // the types this instantiation substitutes into its arguments, and
                 // the clone joins the work list the same way a local generic call's
                 // does, so its body is lowered here.
-                let callee = match type_args.is_empty() {
-                    true => *def,
-                    false => {
-                        let mut concrete = Vec::with_capacity(type_args.len());
-                        for ty in type_args {
-                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
-                                return Err(format!("a call's type argument `{}` does not settle at this instantiation", ty.name()));
-                            };
-                            concrete.push(ty);
-                        }
-                        res.instantiate(store, *def, &concrete).ok_or_else(|| {
-                            format!(
-                                "a call to `{}` cannot be instantiated at this instantiation",
-                                store.def_name(*def).unwrap_or("?")
-                            )
-                        })?
+                let mut concrete = Vec::with_capacity(type_args.len());
+                for ty in type_args {
+                    let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                        return Err(format!("a call's type argument `{}` does not settle at this instantiation", ty.name()));
+                    };
+                    concrete.push(ty);
+                }
+                if concrete.is_empty() && !res.params(*def).is_empty() {
+                    if let Some(inferred) = infer_call_type_args(res, store, *def, &locals, args, locals.get(*to as usize).copied()) {
+                        concrete = inferred;
                     }
+                }
+                let callee = match concrete.is_empty() {
+                    true => *def,
+                    false => res.instantiate(store, *def, &concrete).ok_or_else(|| {
+                        format!(
+                            "a call to `{}` cannot be instantiated at this instantiation",
+                            store.def_name(*def).unwrap_or("?")
+                        )
+                    })?,
                 };
                 let expected: Vec<Ty> = res.sig(callee).map(|sig| sig.params.clone()).unwrap_or_default();
                 let mut operands = Vec::with_capacity(args.len());
@@ -2800,6 +2811,59 @@ fn infer_method_type_args(
     if inferred.iter().any(|slot| slot.is_none()) {
         if let Some(result) = result {
             infer_method_shape(res, method.ret, result, own_offset, &mut inferred);
+        }
+    }
+    inferred.into_iter().collect()
+}
+
+fn infer_call_type_args(
+    res: &busty_resolve::Resolution,
+    store: &Store,
+    def: DefId,
+    locals: &[Ty],
+    args: &[busty_resolve::ImportedOperand],
+    result: Option<Ty>,
+) -> Option<Vec<Ty>> {
+    let sig = res.sig(def)?;
+    let count = res.params(def).len();
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    let mut inferred: Vec<Option<Ty>> = vec![None; count];
+    for (formal, arg) in sig.params.iter().zip(args.iter()) {
+        let actual = match arg {
+            busty_resolve::ImportedOperand::Local(local) => *locals.get(*local as usize)?,
+            busty_resolve::ImportedOperand::Int { ty, .. } => *ty,
+            busty_resolve::ImportedOperand::Unit => Ty::Unit,
+        };
+        match *formal {
+            Ty::Param(index) => {
+                let slot = inferred.get_mut(index as usize)?;
+                if slot.is_none() {
+                    *slot = Some(actual);
+                }
+            }
+            Ty::ParamRef { index, mutable } => {
+                let pointee = match actual {
+                    Ty::Ref { def, mutable: m } if m == mutable => Ty::Adt(def),
+                    Ty::AppRef { app, mutable: m } if m == mutable => Ty::App(app),
+                    Ty::PrimRef { elem, mutable: m } if m == mutable => elem.ty(store),
+                    Ty::ParamRef { index, mutable: m } if m == mutable => Ty::Param(index),
+                    Ty::RefTo { pointee, mutable: m } if m == mutable => *store.pointees.get(pointee as usize)?,
+                    Ty::RawPtr { elem, mutable: m } if m == mutable => elem.ty(store),
+                    _ => return None,
+                };
+                let slot = inferred.get_mut(index as usize)?;
+                if slot.is_none() {
+                    *slot = Some(pointee);
+                }
+            }
+            _ => infer_method_shape(res, *formal, actual, 0, &mut inferred),
+        }
+    }
+    if inferred.iter().any(|slot| slot.is_none()) {
+        if let Some(result) = result {
+            infer_method_shape(res, sig.ret, result, 0, &mut inferred);
         }
     }
     inferred.into_iter().collect()
