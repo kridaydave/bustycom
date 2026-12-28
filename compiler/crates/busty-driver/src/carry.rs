@@ -1510,7 +1510,7 @@ fn instantiate_body(
     // refused.
     let leaving = returned_local(imported);
     let released: std::collections::HashSet<u32> = imported.releases.iter().map(|release| release.local).collect();
-    let held = possibly_held_at_exit(imported);
+    let held = possibly_held_at_exit(imported, store, res);
     for (at, ty) in locals.iter().enumerate() {
         let ends_here = Some(at as u32) == leaving
             || released.contains(&(at as u32))
@@ -2344,7 +2344,7 @@ fn returned_local(imported: &ImportedBody) -> Option<u32> {
 /// it in, and one that gives it away takes it out — a move, a by-value argument, a
 /// by-value receiver, or a release of the whole local. A local not held at any
 /// return is a local this frame owes no release, whatever the paths did inside it.
-fn possibly_held_at_exit(imported: &ImportedBody) -> Vec<bool> {
+fn possibly_held_at_exit(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resolution) -> Vec<bool> {
     let count = imported.locals.len();
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); imported.blocks.len()];
     for (at, block) in imported.blocks.iter().enumerate() {
@@ -2366,7 +2366,7 @@ fn possibly_held_at_exit(imported: &ImportedBody) -> Vec<bool> {
     let mut input: Vec<Vec<bool>> = vec![vec![false; count]; imported.blocks.len()];
     input[0] = entry;
     let mut output: Vec<Vec<bool>> = vec![vec![false; count]; imported.blocks.len()];
-    output[0] = held_after(imported, 0, &input[0]);
+    output[0] = held_after(imported, store, res, 0, &input[0]);
     loop {
         let mut changed = false;
         for at in 1..imported.blocks.len() {
@@ -2382,7 +2382,7 @@ fn possibly_held_at_exit(imported: &ImportedBody) -> Vec<bool> {
             }
         }
         for at in 0..imported.blocks.len() {
-            let out = held_after(imported, at, &input[at]);
+            let out = held_after(imported, store, res, at, &input[at]);
             if output[at] != out {
                 output[at] = out;
                 changed = true;
@@ -2397,7 +2397,14 @@ fn possibly_held_at_exit(imported: &ImportedBody) -> Vec<bool> {
         if !matches!(block.term, busty_resolve::ImportedTerm::Return(_)) {
             continue;
         }
-        for (slot, there) in held.iter_mut().zip(&output[at]) {
+        let returned = match &block.term {
+            busty_resolve::ImportedTerm::Return(Some(busty_resolve::ImportedOperand::Local(local))) => Some(*local),
+            _ => None,
+        };
+        for (index, (slot, there)) in held.iter_mut().zip(&output[at]).enumerate() {
+            if Some(index as u32) == returned {
+                continue;
+            }
             *slot = *slot || *there;
         }
     }
@@ -2405,7 +2412,7 @@ fn possibly_held_at_exit(imported: &ImportedBody) -> Vec<bool> {
 }
 
 /// One block's exit from its entry, walked in the order the statements run.
-fn held_after(imported: &ImportedBody, at: usize, entering: &[bool]) -> Vec<bool> {
+fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resolution, at: usize, entering: &[bool]) -> Vec<bool> {
     fn give(held: &mut [bool], local: u32) {
         if let Some(slot) = held.get_mut(local as usize) {
             *slot = false;
@@ -2421,7 +2428,6 @@ fn held_after(imported: &ImportedBody, at: usize, entering: &[bool]) -> Vec<bool
         match op {
             busty_resolve::ImportedOp::Copy { to, .. }
             | busty_resolve::ImportedOp::Borrow { to, .. }
-            | busty_resolve::ImportedOp::Read { to, .. }
             | busty_resolve::ImportedOp::Deref { to, .. }
             | busty_resolve::ImportedOp::Disc { to, .. }
             | busty_resolve::ImportedOp::Const { to, .. }
@@ -2444,6 +2450,24 @@ fn held_after(imported: &ImportedBody, at: usize, entering: &[bool]) -> Vec<bool
                 took(&mut held, *to);
                 if let busty_resolve::ImportedOperand::Local(local) = value {
                     give(&mut held, *local);
+                }
+            }
+            // A read that moves a field out of an enum with at most one payload
+            // per variant leaves the local's variant with nothing owning: the
+            // `tri!` match on `Result<(), E>` reads `Ok`'s unit or `Err`'s error
+            // and returns, so the temporary is not left behind by any path.
+            busty_resolve::ImportedOp::Read { to, from, deref, field } => {
+                took(&mut held, *to);
+                if !deref && field.is_some() {
+                    let payload_only = match imported.locals.get(*from as usize).copied() {
+                        Some(Ty::Adt(def)) => res
+                            .adt(def)
+                            .is_some_and(|adt| adt.variants.len() > 1 && adt.variants.iter().all(|variant| variant.fields.len() <= 1)),
+                        _ => false,
+                    };
+                    if payload_only {
+                        give(&mut held, *from);
+                    }
                 }
             }
             busty_resolve::ImportedOp::Inert { from, deref, field } => {
