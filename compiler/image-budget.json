@@ -163,8 +163,8 @@
       "repay": "none claimed; the next landing on this ladder absorbs the draw"
     },
     {
-      "bytes": 1024,
-      "reason": "capability landing naming its draw: `IntoIterator for &[T]` plus the slice floor it needs when a crate writes `&[..]`, and the tuple type token (`BUSTYMETA29`) for `clap_lex::ParsedArg::to_long`. Measured +4,784 B paired against origin/master on one host (+4,592 .text, +192 .rodata), 688 B over the 4,096 B allowance. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "bytes": 2048,
+      "reason": "capability landing naming its draw: `IntoIterator for &[T]` plus the slice floor it needs when a crate writes `&[..]`, the tuple type token (`BUSTYMETA29`) for `clap_lex::ParsedArg::to_long`, and the `Option<&T>` equality and temporary-`Vec` iterator-method fixes. Measured +5,168 B paired against origin/master on one host (+4,976 .text, +192 .rodata), 1,072 B over the 4,096 B allowance. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "clap/slice-into-iterator",
       "repay": "none claimed; the next landing on this ladder absorbs the draw"
     }
