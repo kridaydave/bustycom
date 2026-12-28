@@ -15632,6 +15632,27 @@ self.is_place(base)
             4
         } else if let Some(kind) = sequence_kind(elem.ty(self.store)) {
             kind
+        } else if matches!(op, BinOp::Eq | BinOp::Ne)
+            && matches!(self.representative(container), Ty::Vec { .. })
+            && matches!(self.representative(elem.ty(self.store)), Ty::Adt(_) | Ty::App(_))
+        {
+            if let Some((callee, inst)) = self.element_eq_method(elem.ty(self.store), span) {
+                return self.element_sequence_comparison(op, elem, left, right, callee, inst, span);
+            }
+            let what = match self.representative(container) {
+                Ty::Slice { .. } => "slices",
+                _ => "vectors",
+            };
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a comparison between {} of `{}` (this build compares numbers, `bool`, `char`, text and floats element by element)",
+                    what,
+                    self.shown(elem.ty(self.store))
+                ),
+            );
+            return Some(Err(()));
         } else {
             let what = match self.representative(container) {
                 Ty::Slice { .. } => "slices",
@@ -15680,6 +15701,96 @@ self.is_place(base)
                 TExprKind::Block(TBlock { stmts, tail: Some(Box::new(answer)), ty: Ty::Bool, diverges: false }),
             )
         }))
+    }
+
+    /// The `PartialEq::eq` a vector comparison calls for a struct or enum
+    /// element: resolved against the element's own type, with the dummy operands
+    /// the question needs and its diagnostics rolled back if no impl answers.
+    fn element_eq_method(&mut self, elem_ty: Ty, span: Span) -> Option<(DefId, Vec<Ty>)> {
+        let mark = self.diags.checkpoint();
+        let dummy = || TExpr { ty: elem_ty, span, kind: TExprKind::Unit };
+        let made = self.comparison_call(
+            BinOp::Eq,
+            ComparisonOperand::Value(dummy(), elem_ty),
+            ComparisonOperand::Value(dummy(), elem_ty),
+            span,
+        );
+        self.diags.rewind(mark);
+        match made {
+            Some(Ok((_, TExprKind::MethodCall { callee, inst, .. }))) => Some((callee, inst)),
+            _ => None,
+        }
+    }
+
+    /// Two vectors whose elements have their own `PartialEq`: the lengths first,
+    /// then each pair compared through that impl on references into the buffers.
+    fn element_sequence_comparison(
+        &mut self,
+        op: BinOp,
+        elem: ElemTy,
+        left: ComparisonOperand,
+        right: ComparisonOperand,
+        callee: DefId,
+        inst: Vec<Ty>,
+        span: Span,
+    ) -> Option<Result<(Ty, TExprKind), ()>> {
+        let elem_ty = elem.ty(self.store);
+        let borrowed = match self.representative(elem_ty) {
+            Ty::Adt(def) => Ty::Ref { def, mutable: false },
+            Ty::App(app) => Ty::AppRef { app, mutable: false },
+            _ => return None,
+        };
+        let container = Ty::Vec { elem };
+        let mut stmts = Vec::new();
+        let left_place = self.materialise_operand(left, container, span, &mut stmts);
+        let right_place = self.materialise_operand(right, container, span, &mut stmts);
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let left_len = TExpr { ty: usize_ty, span, kind: TExprKind::Len(Box::new(TExpr { ty: container, span, kind: TExprKind::Read { place: left_place.clone() } })) };
+        let right_len = TExpr { ty: usize_ty, span, kind: TExprKind::Len(Box::new(TExpr { ty: container, span, kind: TExprKind::Read { place: right_place.clone() } })) };
+        let same_len = TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(left_len.clone()), Box::new(right_len)) };
+        let result = self.mint(Ty::Bool, true, span);
+        let result_place = TPlace { local: result, projections: Vec::new() };
+        stmts.push(TStmt::Let { local: result, init: Some(same_len) });
+        let index = self.mint(usize_ty, false, span);
+        let index_expr = || TExpr { ty: usize_ty, span, kind: TExprKind::Local(index) };
+        let left_ref = TExpr { ty: borrowed, span, kind: TExprKind::IndexRef { base: left_place.clone(), index: Box::new(index_expr()), mutable: false } };
+        let right_ref = TExpr { ty: borrowed, span, kind: TExprKind::IndexRef { base: right_place.clone(), index: Box::new(index_expr()), mutable: false } };
+        let call = TExpr {
+            ty: Ty::Bool,
+            span,
+            kind: TExprKind::MethodCall { callee, inst, receiver: Box::new(left_ref), autoref: None, args: vec![right_ref] },
+        };
+        let current = TExpr { ty: Ty::Bool, span, kind: TExprKind::Read { place: result_place.clone() } };
+        let both = TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::And, Box::new(current), Box::new(call)) };
+        let assign = TExpr { ty: Ty::Unit, span, kind: TExprKind::Assign { place: result_place.clone(), value: Box::new(both) } };
+        let walk = TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::ForRange {
+                var: index,
+                start: Box::new(TExpr { ty: usize_ty, span, kind: TExprKind::Int(0) }),
+                end: Box::new(left_len),
+                inclusive: false,
+                reversed: false,
+                label: None,
+                body: TBlock { stmts: vec![TStmt::Expr(assign)], tail: None, ty: Ty::Unit, diverges: false },
+            },
+        };
+        let guard_cond = TExpr { ty: Ty::Bool, span, kind: TExprKind::Read { place: result_place.clone() } };
+        stmts.push(TStmt::Expr(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::If {
+                cond: Box::new(guard_cond),
+                then: TBlock { stmts: vec![TStmt::Expr(walk)], tail: None, ty: Ty::Unit, diverges: false },
+                otherwise: None,
+            },
+        }));
+        let mut answer = TExpr { ty: Ty::Bool, span, kind: TExprKind::Read { place: result_place } };
+        if op == BinOp::Ne {
+            answer = TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(answer), Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) })) };
+        }
+        Some(Ok((Ty::Bool, TExprKind::Block(TBlock { stmts, tail: Some(Box::new(answer)), ty: Ty::Bool, diverges: false }))))
     }
 
     /// Two vectors of different element types compare element by element when
