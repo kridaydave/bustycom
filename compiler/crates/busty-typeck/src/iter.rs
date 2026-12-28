@@ -1281,6 +1281,7 @@ impl<'a> Checker<'a> {
                 let MethodCallExpr { receiver, name, .. } = &**payload;
 match name.as_str() {
                 "iter" | "into_iter" | "iter_mut" | "enumerate" => self.sequence_root(receiver),
+                "by_ref" => true,
                 _ if is_adapter(name) || is_consumer(name) => self.chain_rooted(receiver),
                 _ => false,
             }
@@ -1342,6 +1343,24 @@ match name.as_str() {
                 self.iter_source_args(name, args, *span)?;
                 let source = self.check_sequence(prelude, receiver, name == "into_iter", name == "iter_mut", *span)?;
                 let Some(source) = source else { return Ok(None) };
+                let item = self.item_of(&source, *span)?;
+                Ok(Some(Chain { source, item, steps: Vec::new(), prelude: Vec::new(), bound: None }))
+            }
+            // `it.by_ref()` walks the binding's own iterator state through a
+            // mutable borrow, so the elements taken here are gone for the next
+            // walk of the same binding.
+            "by_ref" if args.is_empty() => {
+                let (place, ty) = self.check_place(receiver)?;
+                self.check_place_can_write(&place, receiver.span, false)?;
+                let Some(elem) = self.declared_iterator_elem(ty, name, *span)? else { return Ok(None) };
+                let Some((template, argv)) = self.res.decompose(self.representative(ty)) else { return Ok(None) };
+                let Some(def) = self.res.instantiate(&mut *self.store, template, &argv) else { return Ok(None) };
+                let value = TExpr {
+                    ty: self.reference_of(ty, true),
+                    span: *span,
+                    kind: TExprKind::Borrow { place, mutable: true },
+                };
+                let source = Source::Cursor { value, def, elem };
                 let item = self.item_of(&source, *span)?;
                 Ok(Some(Chain { source, item, steps: Vec::new(), prelude: Vec::new(), bound: None }))
             }
@@ -4594,7 +4613,13 @@ match name.as_str() {
                     refusal(self.diags, span, "a text iterator whose `next` takes no receiver");
                     return Err(());
                 };
-                let recv = TExpr { ty: param, span, kind: TExprKind::Borrow { place: place(it), mutable: true } };
+                let held = self.representative(value.ty);
+                let recv = match held {
+                    Ty::Ref { .. } | Ty::RefTo { .. } | Ty::AppRef { .. } => {
+                        TExpr { ty: held, span, kind: TExprKind::Read { place: place(it) } }
+                    }
+                    _ => TExpr { ty: param, span, kind: TExprKind::Borrow { place: place(it), mutable: true } },
+                };
                 let step = TStmt::LetPat {
                     pattern: TPat::OptionSome { local: var, by_ref: false, binds: true },
                     init: TExpr { ty: sig.ret, span, kind: TExprKind::Call { callee: method.def, inst, args: vec![recv] } },
