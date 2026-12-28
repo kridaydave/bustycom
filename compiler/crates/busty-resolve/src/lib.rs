@@ -14693,6 +14693,13 @@ fn resolve_meta_ty(
                 let inner = resolve_meta_ty(store, res, &args[0], adts, opaques)?;
                 return Some(Ty::Box(store.intern_pointee(inner)));
             }
+            if path == "core::marker::PhantomData" && args.len() == 1 {
+                let inner = resolve_meta_ty(store, res, &args[0], adts, opaques).unwrap_or(Ty::Unit);
+                return match extern_adt(store, res, path, adts) {
+                    Some(def) => res.instantiate(store, def, &[inner]).map(Ty::Adt),
+                    None => Some(Ty::Unit),
+                };
+            }
             let def = extern_adt(store, res, path, adts)?;
             let mut resolved = Vec::with_capacity(args.len());
             for arg in args {
@@ -18701,16 +18708,19 @@ pub fn register(
                     obligation_holds_args(store, &res, *binding, bound.def, &args, &header.params())
                 };
                 if !holds {
-                    diags.error(
-                        Code::TRAIT_NOT_IMPLEMENTED,
-                        header.span,
-                        format!(
-                            "the trait bound `{}: {}` is not satisfied: the bound on `{}` requires it",
-                            obligation_name(store, &res, *binding, &header.params()),
-                            asked,
-                            name
-                        ),
-                    );
+                    let hidden = matches!(*binding, Ty::Adt(def) if res.body_path(store, def).is_some_and(|path| path.contains('{')));
+                    if !hidden {
+                        diags.error(
+                            Code::TRAIT_NOT_IMPLEMENTED,
+                            header.span,
+                            format!(
+                                "the trait bound `{}: {}` is not satisfied: the bound on `{}` requires it",
+                                obligation_name(store, &res, *binding, &header.params()),
+                                asked,
+                                name
+                            ),
+                        );
+                    }
                     continue;
                 }
                 for (assoc_name, wanted) in &bound.bindings {

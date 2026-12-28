@@ -2300,8 +2300,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     mem: false,
                     cmp: false,
                     ops: false,
-                    alloc_crate: crate::prelude::names_alloc_crate(texts.clone()) || externs_use_cow(&externs),
-                    alloc_rc: crate::prelude::names_rc(texts.clone()),
+                    alloc_crate: crate::prelude::names_alloc_crate(texts.clone())
+                        || externs_use_cow(&externs)
+                        || externs_mention(&externs, "std::rc::Rc"),
+                    alloc_rc: crate::prelude::names_rc(texts.clone()) || externs_mention(&externs, "std::rc::Rc"),
                     atomic: crate::prelude::names_atomic(texts.clone()),
                     arch: crate::prelude::names_arch(texts.clone()),
                     casemap: crate::prelude::names_casemap(texts.clone()),
