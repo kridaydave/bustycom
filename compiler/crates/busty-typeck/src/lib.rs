@@ -9598,7 +9598,7 @@ impl<'a> Checker<'a> {
             let mutable = names.get(index).map(|p| p.mutable).unwrap_or(false);
             // One name, one parameter: rustc's E0415. Two parameters named `x`
             // made the second shadow the first, so `f(1, 2)` read 2 and compiled.
-            if self.locals.iter().any(|local| local.param && local.name == name) {
+            if name != "_" && name != "pattern" && self.locals.iter().any(|local| local.param && local.name == name) {
                 self.diags.error(
                     Code::DUPLICATE_PARAMETER,
                     span,
