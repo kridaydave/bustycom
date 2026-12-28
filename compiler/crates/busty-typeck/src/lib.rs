@@ -46757,7 +46757,13 @@ self.is_place(base)
         let outer_read_through = std::mem::replace(&mut self.read_through_scrutinee, false);
         // A `Some(_)` pattern names the scrutinee's type: an open generic call
         // under `?` (`while let semi @ Some(_) = input.parse()?`) settles from it.
-        let pattern_hint = if matches!(scrutinee.kind, ExprKind::Try(_) | ExprKind::Call(_) | ExprKind::MethodCall(_)) {
+        let pattern_hint = if matches!(scrutinee.kind, ExprKind::Try(_) | ExprKind::Call(_) | ExprKind::MethodCall(_))
+            && self.probe_rolled_back(|c| {
+                c.check_expr(scrutinee, None)
+                    .ok()
+                    .is_some_and(|e| matches!(c.representative(e.ty), Ty::GenVar(_) | Ty::Param(_) | Ty::IntVar(_) | Ty::FloatVar(_)))
+            })
+        {
             arms.first().and_then(|arm| self.pattern_some_hint(&arm.pattern, span))
         } else {
             None
