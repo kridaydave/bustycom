@@ -22733,6 +22733,20 @@ self.is_place(base)
         written: &[Ty],
     ) -> Result<TExpr, ()> {
         let trait_name = self.res.trait_name(self.store, trait_def).to_owned();
+        if trait_name == "Default" && item == "default" && args.is_empty() {
+            if let Some(want) = hint.map(|ty| self.representative(ty)) {
+                if let Some((def, inst)) = self.res.decompose(want) {
+                    if self.store.def_name(def).as_deref() == Some("PhantomData") {
+                        let ty = if inst.is_empty() { Ty::Adt(def) } else { self.res.app(def, inst.clone()) };
+                        return Ok(TExpr {
+                            ty,
+                            span,
+                            kind: TExprKind::Struct { def, variant: Some(0), inst, fields: Vec::new() },
+                        });
+                    }
+                }
+            }
+        }
         // The obligation the call wrote, as rustc spells it: a `Trait::<Arg>::item`
         // call's list is part of the bound (`S: AsRef<[u8]>`), and a sentence that
         // drops it names an impl set the program never asked about — the same fault
