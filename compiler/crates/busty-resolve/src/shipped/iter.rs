@@ -47,6 +47,7 @@ pub(super) const AREA: Area = Area {
 /// missing declaration.
 fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
     out.slice_iter = item(store, res, &["core", "slice", "Iter"]);
+    out.slice_iter_mut = item(store, res, &["core", "slice", "IterMut"]);
     out.vec_into_iter = item(store, res, &["alloc", "vec", "IntoIter"])
         .or_else(|| item(store, res, &["__busty_alloc_crate", "vec", "IntoIter"]));
 }

@@ -2838,9 +2838,12 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// which carry a splice lowering's item insertion and removal in one op each.
 /// `BUSTYBODY18` adds `deref`: reading through a pointer local (`*p`), the one
 /// rvalue a default trait body's receiver deref uses.
-/// `BUSTYBODY19` carries the tuple type token `(A,B)` in a body's locals, so a
-/// generic body whose local holds a tuple crosses.
-pub const BODY_MAGIC: &str = "BUSTYBODY19";
+/// `BUSTYBODY19` carries the tuple type token `(A,B)` in a body's locals and the
+/// `dyn:<path>` reference token: a carried body's coercion of a borrow of a type
+/// parameter to a trait object, whose table the dependent builds at its
+/// instantiation.
+/// `BUSTYBODY20` is the merge of the two additive `19` formats.
+pub const BODY_MAGIC: &str = "BUSTYBODY20";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -2868,8 +2871,9 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 18] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 19] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY19", BodyVersion::Reads),
     ("BUSTYBODY18", BodyVersion::Reads),
     ("BUSTYBODY17", BodyVersion::Reads),
     ("BUSTYBODY16", BodyVersion::Reads),

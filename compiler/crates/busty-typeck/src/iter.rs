@@ -155,6 +155,9 @@ enum Source {
     /// cursor — but the cursor's `next` is the trait's **declared** method, not an
     /// impl's, because nothing here has a concrete type to resolve one from.
     Projection { value: TExpr, elem: ElemTy, trait_def: DefId, slot: u32, method: Box<busty_resolve::TraitMethod> },
+    /// `slice.windows(k)`: a borrowed slice yielded as overlapping `k`-length
+    /// subslices. The loop walks the start index and rebuilds the subslice at it.
+    Windows { base: TPlace, elem: ElemTy, slice: ElemTy, size: TExpr },
 }
 
 impl Source {
@@ -166,6 +169,7 @@ impl Source {
             | Source::Range { elem, .. }
             | Source::Cursor { elem, .. }
             | Source::Projection { elem, .. } => *elem,
+            Source::Windows { slice, .. } => *slice,
         }
     }
 }
@@ -688,6 +692,80 @@ impl<'a> Checker<'a> {
     }
 
     /// `v.iter_mut()` takes the sequence by `&mut`, so the receiver has to be
+    /// `v.iter_mut()` when the position names `core::slice::IterMut`: the mutable
+    /// sibling of [`Self::slice_iter_value`], carrying a `&mut [T]` view and the
+    /// same cursor.
+    fn slice_iter_mut_value(&mut self, receiver: TExpr, expected: Option<Ty>, span: Span) -> Result<Option<TExpr>, ()> {
+        let Some(def) = self.res.builtins.slice_iter_mut else { return Ok(None) };
+        let demanded = expected.map(|ty| self.representative(ty));
+        let want = demanded.and_then(|ty| {
+            let (template, args) = self.res.decompose(ty)?;
+            (template == def && args.len() == 1).then(|| args[0])
+        });
+        if demanded.is_some() && want.is_none() {
+            return Ok(None);
+        }
+        let place_of = |value: &TExpr| -> Option<TPlace> {
+            match &value.kind {
+                TExprKind::Local(local) => Some(place(*local)),
+                TExprKind::Read { place } => Some(place.clone()),
+                _ => None,
+            }
+        };
+        let sequence = self.representative(receiver.ty);
+        let (elem, view) = match sequence {
+            Ty::Slice { elem, mutable: true, .. } => (elem, receiver),
+            Ty::Vec { elem } => {
+                let Some(place) = place_of(&receiver) else { return Ok(None) };
+                let view = TExpr {
+                    ty: Ty::Slice { elem, mutable: true, raw: false },
+                    span,
+                    kind: TExprKind::MakeSlice { place, mutable: true, elem, len: 0 },
+                };
+                (elem, view)
+            }
+            Ty::Array { elem, len } => {
+                let Some(place) = place_of(&receiver) else { return Ok(None) };
+                let view = TExpr {
+                    ty: Ty::Slice { elem, mutable: true, raw: false },
+                    span,
+                    kind: TExprKind::MakeSlice { place, mutable: true, elem, len },
+                };
+                (elem, view)
+            }
+            _ => return Ok(None),
+        };
+        let elem_ty = elem.ty(self.store);
+        let Some(inst) = self.res.instantiate(&mut *self.store, def, &[elem_ty]) else {
+            refusal(
+                self.diags,
+                span,
+                &format!("an iterator over `{}` (the instantiation does not settle)", self.shown(sequence)),
+            );
+            return Err(());
+        };
+        if let Some(want) = want {
+            let want = self.representative(want);
+            if elem_ty != want && self.unify(elem_ty, want).is_none() {
+                let message = format!(
+                    "mismatched types: expected `slice::IterMut<{}>`, found `slice::IterMut<{}>`",
+                    self.shown(want),
+                    self.shown(elem_ty)
+                );
+                self.diags.error(Code::TYPE_MISMATCH, span, message);
+                return Err(());
+            }
+        }
+        let at = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
+        let end = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(Box::new(view.clone())) };
+        Ok(Some(TExpr {
+            ty: Ty::Adt(inst),
+            span,
+            kind: TExprKind::Struct { def, inst: vec![elem_ty], variant: None, fields: vec![view, at, end] },
+        }))
+    }
+
+    /// `v.iter_mut()` takes the sequence by `&mut`, so the receiver has to be
     /// writable — rustc's E0596 on a binding that is not `mut`, its E0594 on a
     /// place behind a `&`. The `for` head asks the same question of the same place
     /// (`check_for`); this is that question for the chain spelling. A receiver the
@@ -775,6 +853,11 @@ impl<'a> Checker<'a> {
         // `.iter()` has.
         if name == "iter" {
             if let Some(value) = self.slice_iter_value(receiver.clone(), expected, span)? {
+                return Ok(Some(value));
+            }
+        }
+        if name == "iter_mut" {
+            if let Some(value) = self.slice_iter_mut_value(receiver.clone(), expected, span)? {
                 return Ok(Some(value));
             }
         }
@@ -1280,7 +1363,7 @@ impl<'a> Checker<'a> {
             ExprKind::MethodCall(payload) => {
                 let MethodCallExpr { receiver, name, .. } = &**payload;
 match name.as_str() {
-                "iter" | "into_iter" | "iter_mut" | "enumerate" => self.sequence_root(receiver),
+                "iter" | "into_iter" | "iter_mut" | "enumerate" | "windows" => self.sequence_root(receiver),
                 "by_ref" => true,
                 _ if is_adapter(name) || is_consumer(name) => self.chain_rooted(receiver),
                 _ => false,
@@ -1345,6 +1428,17 @@ match name.as_str() {
                 let Some(source) = source else { return Ok(None) };
                 let item = self.item_of(&source, *span)?;
                 Ok(Some(Chain { source, item, steps: Vec::new(), prelude: Vec::new(), bound: None }))
+            }
+            "windows" if args.len() == 1 => {
+                let source = self.check_sequence(prelude, receiver, false, false, *span)?;
+                let Some(Source::Slice { value, elem, .. }) = source else { return Ok(None) };
+                let Some(base) = sequence_place(&value) else { return Ok(None) };
+                let size = self.check_expr(&args[0], Some(usize_ty()))?;
+                let size = self.coerce(*span, usize_ty(), size)?;
+                let row = self.store.intern_pointee(Ty::Slice { elem, mutable: false, raw: false });
+                let slice = ElemTy::Slice(row);
+                let source = Source::Windows { base, elem, slice, size };
+                Ok(Some(Chain { source, item: slice, steps: Vec::new(), prelude: Vec::new(), bound: None }))
             }
             // `it.by_ref()` walks the binding's own iterator state through a
             // mutable borrow, so the elements taken here are gone for the next
@@ -2883,6 +2977,7 @@ match name.as_str() {
             // type it is is the source's `IntoIter`, which the image has no
             // spelling for. A demand on the chain is answered by the ordinary path.
             Source::Projection { .. } => None,
+            Source::Windows { elem, .. } => Some(format!("Windows<'_, {}>", elem_text(*elem))),
             Source::Cursor { def, elem, .. } => match *def {
                 def if builtins.bytes == Some(def) => Some("Bytes<'_>".to_owned()),
                 def if builtins.chars == Some(def) => Some("Chars<'_>".to_owned()),
@@ -4631,6 +4726,33 @@ match name.as_str() {
             }
             Input::Source(Source::Range { start, end, inclusive, .. }) => {
                 TExprKind::ForRange { label: None, var, start: Box::new(start.clone()), end: Box::new(end.clone()), inclusive: *inclusive, reversed: false, body: block }
+            }
+            Input::Source(Source::Windows { base, elem, size, .. }) => {
+                let view_ty = Ty::Slice { elem: *elem, mutable: false, raw: false };
+                let len = TExpr { ty: usize_ty(), span, kind: TExprKind::Len(Box::new(read_place(base, view_ty, span))) };
+                let index = self.mint(usize_ty(), true, span);
+                let at = read(index, usize_ty(), span);
+                let end = add(at.clone(), size.clone(), span);
+                let past_end = compare(BinOp::Gt, end.clone(), len.clone(), span);
+                let stop = TStmt::Expr(TExpr { ty: Ty::Unit, span, kind: TExprKind::Break { label: None } });
+                let beyond = if_stmt(past_end, TBlock { stmts: vec![stop], tail: None, ty: Ty::Unit, diverges: true }, false, span);
+                let window = TExpr {
+                    ty: view_ty,
+                    span,
+                    kind: TExprKind::SliceRange { base: base.clone(), start: Some(Box::new(at)), end: Some(Box::new(end)), inclusive: false, elem: *elem },
+                };
+                let bind = TStmt::Let { local: var, init: Some(window) };
+                let mut stmts = vec![beyond, bind];
+                stmts.extend(block.stmts);
+                TExprKind::ForRange {
+                    label: None,
+                    var: index,
+                    start: Box::new(int(0, usize_ty(), span)),
+                    end: Box::new(len),
+                    inclusive: false,
+                    reversed: false,
+                    body: TBlock { stmts, tail: block.tail, ty: Ty::Unit, diverges: block.diverges },
+                }
             }
             Input::Vec { local, elem } => {
                 self.locals[*local as usize].moved = true;

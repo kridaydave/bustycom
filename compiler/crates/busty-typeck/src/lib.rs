@@ -1314,6 +1314,10 @@ pub enum TExprKind {
     /// `a == b` / `a != b` on two `Option`s of the same payload type: the tags
     /// agree and, when they are set, so do the payloads.
     OptionEq { left: Box<TExpr>, right: Box<TExpr>, negated: bool },
+    /// `a == b` / `a != b` on two `Option`s whose payload owns storage and has
+    /// its own `PartialEq`: the tags agree and, when set, the payloads are
+    /// compared through their `eq` by reference.
+    OptionPayloadEq { left: Box<TExpr>, right: Box<TExpr>, callee: DefId, inst: Vec<Ty>, negated: bool },
     /// `a < b` on two `Option`s of one payload type — rustc's `PartialOrd`, which
     /// is the tag first (`None` is below every `Some`) and then the payloads' own
     /// order. Its own shape for the same reason equality is: an unset tag has no
@@ -2435,12 +2439,17 @@ fn uncovered_value(
             // `Result::Ok` as uncovered. The arguments the scrutinee's own def
             // carries are what the arms were written against.
             let enum_name = adt.name.clone();
-            let variants: Vec<(String, Option<Ty>)> = adt
+            let variant_rows: Vec<(String, Vec<Ty>)> = adt
                 .variants
                 .iter()
-                .map(|variant| (variant.name.clone(), variant.fields.first().map(|field| field.ty)))
+                .map(|variant| (variant.name.clone(), variant.fields.iter().map(|field| field.ty).collect()))
                 .collect();
-            for (index, (variant_name, payload)) in variants.into_iter().enumerate() {
+            for (index, (variant_name, fields)) in variant_rows.into_iter().enumerate() {
+                let payload = match fields.len() {
+                    0 => None,
+                    1 => Some(fields[0]),
+                    _ => Some(Ty::Tuple(store.intern_tuple(&fields))),
+                };
                 // A variant no value can have needs no arm: `match r { Ok(v) =>
                 // v }` over a `Result<T, Infallible>` is exhaustive in rustc,
                 // and `Err` is the arm the empty enum makes unreachable.
@@ -2464,6 +2473,17 @@ fn uncovered_value(
                     }
                 }
                 let payload = payload.map(|payload| res.subst_shape(store, payload, &instantiation));
+                if payload.is_some_and(|payload| !matches!(payload, Ty::Tuple(_))) {
+                    // A single-field variant: the columns are the field's own covers.
+                    let mut flat = Vec::new();
+                    for cover in inner.drain(..) {
+                        match cover {
+                            Cover::Tuple(columns) => flat.extend(columns.into_iter().flat_map(|(_, covers)| covers)),
+                            other => flat.push(other),
+                        }
+                    }
+                    inner = flat;
+                }
                 let covered_by_union = match (inner.is_empty(), payload) {
                     (false, Some(payload)) => uncovered_value(res, store, &inner, payload, &[]).is_none(),
                     _ => false,
@@ -2867,11 +2887,11 @@ fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
             covered.push(Cover::Variant(*variant))
         }
         TPat::Variant { variant, nested, .. } => {
-            let mut inner = Vec::new();
-            for field in nested.iter() {
-                note_cover(&mut inner, &field.inner);
-            }
-            covered.push(Cover::Nested { variant: *variant, inner });
+            // The variant's fields are a product: one cover-set per column holds
+            // the arm's alternatives for a multi-field tuple variant even when a
+            // field is a binding (it leaves the column wildcard, not a whole cover).
+            let columns = product_columns(nested);
+            covered.push(Cover::Nested { variant: *variant, inner: vec![Cover::Tuple(columns)] });
         }
         TPat::OptionSome { .. } | TPat::OptionTuple { .. } => covered.push(Cover::Variant(0)),
         // `Some(Ok(v))`: the `Some` tag is covered by the inner pattern's own
@@ -3656,6 +3676,7 @@ fn shift_expr(expr: &mut TExpr) {
         | TExprKind::OptionUnwrapUnchecked { value }
         | TExprKind::ResultUnwrapUnchecked { value } => shift_expr(value),
         TExprKind::OptionEq { left, right, .. }
+        | TExprKind::OptionPayloadEq { left, right, .. }
         | TExprKind::OptionOrd { left, right, .. }
         | TExprKind::ResultEq { left, right, .. } => {
             shift_expr(left);
@@ -5643,6 +5664,9 @@ struct Checker<'a> {
     /// `Fn`/`FnMut` closure borrows the closure, and reading it as a value first
     /// would have consumed it.
     no_move: bool,
+    /// While checking the place a `*box = value` store initialises, the box slot
+    /// is allowed to be moved-out: the store puts a value back into it.
+    restoring_box: bool,
     /// Set while the expression being checked stands where rustc applies an
     /// implicit **reborrow**: an exclusive borrow written there is borrowed
     /// through rather than moved, so the binding is still live after it. Every
@@ -6607,6 +6631,7 @@ impl<'a> Checker<'a> {
             suppressed: false,
             bound_failure: None,
             no_move: false,
+            restoring_box: false,
             reborrow_read: false,
             coerce_site: None,
             deferred_lets: Vec::new(),
@@ -9142,7 +9167,10 @@ impl<'a> Checker<'a> {
                 // coercion (`coerce`) unsizes it, so the expect keeps the
                 // concrete type here and lets the caller rewrite it.
                 if matches!(self.representative(expected), Ty::Dyn { .. })
-                    && matches!(self.representative(ty), Ty::Ref { .. } | Ty::AppRef { .. } | Ty::Box(_) | Ty::Dyn { .. })
+                    && matches!(
+                        self.representative(ty),
+                        Ty::Ref { .. } | Ty::AppRef { .. } | Ty::Box(_) | Ty::Dyn { .. } | Ty::ParamRef { .. }
+                    )
                 {
                     return Ok(self.representative(ty));
                 }
@@ -14355,6 +14383,23 @@ self.is_place(base)
                     // fields cannot be read out of the option at all — is refused by
                     // name so the reason is on the refusal.
                     if !comparable_elem(elem) {
+                        if matches!(op, BinOp::Eq | BinOp::Ne) {
+                            if let Some((callee, inst)) = self.option_payload_eq_method(elem.ty(self.store), span) {
+                                let option = Ty::Option { elem };
+                                let left = left.value(option, span);
+                                let right = right.value(option, span);
+                                return Some(Ok((
+                                    Ty::Bool,
+                                    TExprKind::OptionPayloadEq {
+                                        left: Box::new(left),
+                                        right: Box::new(right),
+                                        callee,
+                                        inst,
+                                        negated: op == BinOp::Ne,
+                                    },
+                                )));
+                            }
+                        }
                         refusal(
                             self.diags,
                             span,
@@ -15595,6 +15640,27 @@ self.is_place(base)
             4
         } else if let Some(kind) = sequence_kind(elem.ty(self.store)) {
             kind
+        } else if matches!(op, BinOp::Eq | BinOp::Ne)
+            && matches!(self.representative(container), Ty::Vec { .. })
+            && matches!(self.representative(elem.ty(self.store)), Ty::Adt(_) | Ty::App(_))
+        {
+            if let Some((callee, inst)) = self.element_eq_method(elem.ty(self.store), span) {
+                return self.element_sequence_comparison(op, elem, left, right, callee, inst, span);
+            }
+            let what = match self.representative(container) {
+                Ty::Slice { .. } => "slices",
+                _ => "vectors",
+            };
+            refusal(
+                self.diags,
+                span,
+                &format!(
+                    "a comparison between {} of `{}` (this build compares numbers, `bool`, `char`, text and floats element by element)",
+                    what,
+                    self.shown(elem.ty(self.store))
+                ),
+            );
+            return Some(Err(()));
         } else {
             let what = match self.representative(container) {
                 Ty::Slice { .. } => "slices",
@@ -15643,6 +15709,96 @@ self.is_place(base)
                 TExprKind::Block(TBlock { stmts, tail: Some(Box::new(answer)), ty: Ty::Bool, diverges: false }),
             )
         }))
+    }
+
+    /// The `PartialEq::eq` a vector comparison calls for a struct or enum
+    /// element: resolved against the element's own type, with the dummy operands
+    /// the question needs and its diagnostics rolled back if no impl answers.
+    fn element_eq_method(&mut self, elem_ty: Ty, span: Span) -> Option<(DefId, Vec<Ty>)> {
+        let mark = self.diags.checkpoint();
+        let dummy = || TExpr { ty: elem_ty, span, kind: TExprKind::Unit };
+        let made = self.comparison_call(
+            BinOp::Eq,
+            ComparisonOperand::Value(dummy(), elem_ty),
+            ComparisonOperand::Value(dummy(), elem_ty),
+            span,
+        );
+        self.diags.rewind(mark);
+        match made {
+            Some(Ok((_, TExprKind::MethodCall { callee, inst, .. }))) => Some((callee, inst)),
+            _ => None,
+        }
+    }
+
+    /// Two vectors whose elements have their own `PartialEq`: the lengths first,
+    /// then each pair compared through that impl on references into the buffers.
+    fn element_sequence_comparison(
+        &mut self,
+        op: BinOp,
+        elem: ElemTy,
+        left: ComparisonOperand,
+        right: ComparisonOperand,
+        callee: DefId,
+        inst: Vec<Ty>,
+        span: Span,
+    ) -> Option<Result<(Ty, TExprKind), ()>> {
+        let elem_ty = elem.ty(self.store);
+        let borrowed = match self.representative(elem_ty) {
+            Ty::Adt(def) => Ty::Ref { def, mutable: false },
+            Ty::App(app) => Ty::AppRef { app, mutable: false },
+            _ => return None,
+        };
+        let container = Ty::Vec { elem };
+        let mut stmts = Vec::new();
+        let left_place = self.materialise_operand(left, container, span, &mut stmts);
+        let right_place = self.materialise_operand(right, container, span, &mut stmts);
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let left_len = TExpr { ty: usize_ty, span, kind: TExprKind::Len(Box::new(TExpr { ty: container, span, kind: TExprKind::Read { place: left_place.clone() } })) };
+        let right_len = TExpr { ty: usize_ty, span, kind: TExprKind::Len(Box::new(TExpr { ty: container, span, kind: TExprKind::Read { place: right_place.clone() } })) };
+        let same_len = TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(left_len.clone()), Box::new(right_len)) };
+        let result = self.mint(Ty::Bool, true, span);
+        let result_place = TPlace { local: result, projections: Vec::new() };
+        stmts.push(TStmt::Let { local: result, init: Some(same_len) });
+        let index = self.mint(usize_ty, false, span);
+        let index_expr = || TExpr { ty: usize_ty, span, kind: TExprKind::Local(index) };
+        let left_ref = TExpr { ty: borrowed, span, kind: TExprKind::IndexRef { base: left_place.clone(), index: Box::new(index_expr()), mutable: false } };
+        let right_ref = TExpr { ty: borrowed, span, kind: TExprKind::IndexRef { base: right_place.clone(), index: Box::new(index_expr()), mutable: false } };
+        let call = TExpr {
+            ty: Ty::Bool,
+            span,
+            kind: TExprKind::MethodCall { callee, inst, receiver: Box::new(left_ref), autoref: None, args: vec![right_ref] },
+        };
+        let current = TExpr { ty: Ty::Bool, span, kind: TExprKind::Read { place: result_place.clone() } };
+        let both = TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::And, Box::new(current), Box::new(call)) };
+        let assign = TExpr { ty: Ty::Unit, span, kind: TExprKind::Assign { place: result_place.clone(), value: Box::new(both) } };
+        let walk = TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::ForRange {
+                var: index,
+                start: Box::new(TExpr { ty: usize_ty, span, kind: TExprKind::Int(0) }),
+                end: Box::new(left_len),
+                inclusive: false,
+                reversed: false,
+                label: None,
+                body: TBlock { stmts: vec![TStmt::Expr(assign)], tail: None, ty: Ty::Unit, diverges: false },
+            },
+        };
+        let guard_cond = TExpr { ty: Ty::Bool, span, kind: TExprKind::Read { place: result_place.clone() } };
+        stmts.push(TStmt::Expr(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::If {
+                cond: Box::new(guard_cond),
+                then: TBlock { stmts: vec![TStmt::Expr(walk)], tail: None, ty: Ty::Unit, diverges: false },
+                otherwise: None,
+            },
+        }));
+        let mut answer = TExpr { ty: Ty::Bool, span, kind: TExprKind::Read { place: result_place } };
+        if op == BinOp::Ne {
+            answer = TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(answer), Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) })) };
+        }
+        Some(Ok((Ty::Bool, TExprKind::Block(TBlock { stmts, tail: Some(Box::new(answer)), ty: Ty::Bool, diverges: false }))))
     }
 
     /// Two vectors of different element types compare element by element when
@@ -16705,6 +16861,25 @@ self.is_place(base)
         matches!(self.representative(ty), Ty::Vec { .. } | Ty::Box(_)) || self.copy_is_a_second_owner(ty, 0)
     }
 
+    /// The `PartialEq::eq` a `Option<T>` equality calls for an owning payload:
+    /// resolved against the payload's own type, with the dummy operands the
+    /// question needs and its diagnostics rolled back if no impl answers.
+    fn option_payload_eq_method(&mut self, elem_ty: Ty, span: Span) -> Option<(DefId, Vec<Ty>)> {
+        let mark = self.diags.checkpoint();
+        let dummy = || TExpr { ty: elem_ty, span, kind: TExprKind::Unit };
+        let made = self.comparison_call(
+            BinOp::Eq,
+            ComparisonOperand::Value(dummy(), elem_ty),
+            ComparisonOperand::Value(dummy(), elem_ty),
+            span,
+        );
+        self.diags.rewind(mark);
+        match made {
+            Some(Ok((_, TExprKind::MethodCall { callee, inst, .. }))) => Some((callee, inst)),
+            _ => None,
+        }
+    }
+
     /// `a < b` and `a == b` on two `Option`s whose payload has no instruction of
     /// its own: the tag decides an empty side, and two set ones are their payloads'
     /// own comparison — which is `comparison_call` again, so a nested tuple, array
@@ -17114,6 +17289,30 @@ self.is_place(base)
     ) -> Result<(Ty, TExprKind), ()> {
         let left_tree = left;
         let right_tree = right;
+        if op.is_comparison()
+            && matches!(left.kind, ExprKind::Index { .. })
+            && matches!(right.kind, ExprKind::Index { .. })
+        {
+            let non_copy_index = |checker: &Self, expr: &ExprTree| -> bool {
+                let ExprKind::Index { base, .. } = &expr.kind else { return false };
+                let ExprKind::Path(payload) = &base.kind else { return false };
+                let [name] = payload.segments.as_slice() else { return false };
+                let Some(local) = checker.lookup_local(name) else { return false };
+                let elem = match checker.representative(checker.locals[local as usize].ty) {
+                    Ty::Slice { elem, .. } | Ty::Vec { elem } | Ty::Array { elem, .. } => elem,
+                    _ => return false,
+                };
+                let elem = elem.ty(checker.store);
+                !elem.is_reference() && !checker.res.is_copy(checker.store, elem)
+            };
+            if non_copy_index(self, left) && non_copy_index(self, right) {
+                let borrow = |expr: &ExprTree| ExprTree {
+                    span: expr.span,
+                    kind: ExprKind::Ref { mutable: false, inner: Box::new(expr.clone()) },
+                };
+                return self.check_binary(op, &borrow(left), &borrow(right), span, expected);
+            }
+        }
         // Before the operands are read: an operator that reads a by-value type
         // parameter a second time, where the parameter declares no `Copy`.
         // A comparison of two places of one type this crate declares is that
@@ -21307,6 +21506,16 @@ self.is_place(base)
                 let Some(concrete) = self.store.pointee_of(id) else { return Ok(found) };
                 self.unsize(found, trait_def, concrete, expected, span)
             }
+            // A borrow of an open parameter into a trait object: inside a carried
+            // trait default body Self is a parameter that no table can name yet,
+            // and the dependent builds the table once the instantiation settles
+            // the type.
+            (
+                Ty::Dyn { def: trait_def, row: want_row },
+                Ty::ParamRef { index, mutable: got_mut },
+            ) if !want_row.owned() && (!want_row.mutable() || got_mut) => {
+                self.unsize(found, trait_def, Ty::Param(index), expected, span)
+            }
             // An object where another object is expected. The only shape that is a
             // coercion is the same object under a narrower name — an auto-trait
             // bound dropped, or an exclusive borrow lent shared — because the
@@ -21489,6 +21698,17 @@ self.is_place(base)
         };
         let want: Vec<Ty> = self.store.dyn_args_of(dyn_args).to_vec();
         let concrete = self.representative(concrete);
+        if let Ty::Param(_) = concrete {
+            let dyn_args = match expected {
+                Ty::Dyn { row, .. } => row.args(),
+                _ => 0,
+            };
+            let want: Vec<Ty> = self.store.dyn_args_of(dyn_args).to_vec();
+            if !self.parameter_satisfies(concrete, trait_def, &want) {
+                return self.mismatch(span, expected, self.representative(found.ty));
+            }
+            return Ok(TExpr { ty: expected, kind: TExprKind::MakeDyn { value: Box::new(found), trait_def, vtable: NO_VTABLE }, span });
+        }
         // An application whose arguments have all settled is the instantiation it
         // names, and the table question is about that type: anyhow's
         // `object_boxed::<BoxedError>` hands `Box<ErrorImpl<BoxedError>>` to this
@@ -22834,6 +23054,11 @@ self.is_place(base)
                             kind: TExprKind::Struct { def, variant: Some(0), inst, fields: Vec::new() },
                         });
                     }
+                    let mark = self.diags.checkpoint();
+                    if let Ok(call) = self.check_assoc_on(want, "Default", "default", callee_span, args, Some(want), span, &[]) {
+                        return Ok(call);
+                    }
+                    self.diags.rewind(mark);
                 }
             }
         }
@@ -24421,6 +24646,30 @@ self.is_place(base)
     /// its own parameters' bounds hold for what they bound to — a blanket
     /// `impl<T: Show> Show for Wrap<T>` covers `Wrap<A>` and not `Wrap<i64>`, which
     /// is the same question coherence asks and the one rustc's selection asks.
+    /// Whether an open parameter satisfies a trait: a bound it wrote, a
+    /// supertrait of one, the trait that declares this default body, or a
+    /// blanket impl whose own parameter bounds the parameter's bounds answer.
+    fn parameter_satisfies(&self, ty: Ty, trait_def: DefId, args: &[Ty]) -> bool {
+        let index = match ty {
+            Ty::Param(index) | Ty::ParamRef { index, .. } => index,
+            _ => return false,
+        };
+        if self.bound_reaches_trait(Ty::Param(index), trait_def) {
+            return true;
+        }
+        let mut own: Vec<busty_resolve::GenericParam> = self.res.params(self.param_owner).to_vec();
+        if index == 0 {
+            if let Some(owner) = self.owner_trait {
+                if let Some(param) = own.get_mut(0) {
+                    if !param.bounds.contains(&owner) {
+                        param.bounds.push(owner);
+                    }
+                }
+            }
+        }
+        self.res.implements_args(self.store, Ty::Param(index), trait_def, args, &own, &[])
+    }
+
     /// Whether a bound on `ty` itself reaches `trait_def`: `i: Integer` where
     /// `Integer: Sealed` carries `Sealed`'s methods without the trait being
     /// imported — rustc's rule for a supertrait bound, and the shape `itoa`'s
@@ -29112,7 +29361,7 @@ self.is_place(base)
                             kind: TExprKind::Block(TBlock { stmts, tail: Some(Box::new(tail)), ty: Ty::Unit, diverges: false }),
                         });
                     }
-                    "sort" => {
+                    "sort" | "sort_unstable" => {
                         if !args.is_empty() {
                             self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this method takes 0 arguments but {} were supplied", args.len()));
                             return Err(());
@@ -43340,6 +43589,7 @@ self.is_place(base)
             suppressed: false,
             bound_failure: None,
             no_move: false,
+            restoring_box: false,
             reborrow_read: false,
             // A closure body is written in the body that holds it, and the value a
             // deref-coercion site is checking is not one of its sub-expressions.
@@ -46188,7 +46438,9 @@ self.is_place(base)
             ExprKind::Path(payload) if payload.segments.len() == 1 => {
                 let segments = &payload.segments;
                 let local = self.local_of(&segments[0], expr.span)?;
-                self.use_place(local, expr.span)?;
+                if !self.restoring_box {
+                    self.use_place(local, expr.span)?;
+                }
                 self.note_read_of_local(local, expr.span)?;
                 let ty = self.locals[local as usize].ty;
                 // A capture is a field of the closure's environment: the place
@@ -46296,7 +46548,9 @@ self.is_place(base)
                 // meet the move here, which is the last point every place use
                 // passes through.
                 let text = field_text(base, field);
-                self.use_place_moved(&place, &text, "use", expr.span)?;
+                if !self.restoring_box {
+                    self.use_place_moved(&place, &text, "use", expr.span)?;
+                }
                 Ok((place, ty))
             }
             }
@@ -46875,6 +47129,23 @@ self.is_place(base)
         Err(())
     }
 
+    /// The `Option<fresh>` a `Some(_)` pattern names, through `@` bindings, so a
+    /// generic scrutinee call settles its type from the pattern.
+    fn pattern_some_hint(&mut self, pattern: &busty_syntax::PatTree, span: Span) -> Option<Ty> {
+        match pattern {
+            busty_syntax::PatTree::At { pattern, .. } => self.pattern_some_hint(pattern, span),
+            busty_syntax::PatTree::Variant { path, .. }
+                if path.last().map(String::as_str) == Some("Some") =>
+            {
+                match self.fresh_generic(span) {
+                    Ty::GenVar(var) => Some(Ty::Option { elem: ElemTy::GenVar(var) }),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// `match scrutinee { … }`: one pattern per arm, one type for every body, and
     /// a check that the arms cover every value the scrutinee can have.
     ///
@@ -46900,7 +47171,20 @@ self.is_place(base)
         // (`UnexpectedEndOfRow =>` in `csv`'s `Display` is the variant).
         let outer_scrutinee = std::mem::replace(&mut self.match_scrutinee, true);
         let outer_read_through = std::mem::replace(&mut self.read_through_scrutinee, false);
-        let scrutinee = self.check_expr(scrutinee, None);
+        // A `Some(_)` pattern names the scrutinee's type: an open generic call
+        // under `?` (`while let semi @ Some(_) = input.parse()?`) settles from it.
+        let pattern_hint = if matches!(scrutinee.kind, ExprKind::Try(_) | ExprKind::Call(_) | ExprKind::MethodCall(_))
+            && self.probe_rolled_back(|c| {
+                c.check_expr(scrutinee, None)
+                    .ok()
+                    .is_some_and(|e| matches!(c.representative(e.ty), Ty::GenVar(_) | Ty::Param(_) | Ty::IntVar(_) | Ty::FloatVar(_)))
+            })
+        {
+            arms.first().and_then(|arm| self.pattern_some_hint(&arm.pattern, span))
+        } else {
+            None
+        };
+        let scrutinee = self.check_expr(scrutinee, pattern_hint);
         self.match_scrutinee = outer_scrutinee;
         let read_through = std::mem::replace(&mut self.read_through_scrutinee, outer_read_through);
         let scrutinee = scrutinee?;
@@ -49813,7 +50097,25 @@ self.is_place(base)
     /// than ordered by its bytes, which would be a wrong table instead of a
     /// missing one.
     fn order_key(&self, def: DefId) -> Option<DefId> {
-        derived_order(self.res, def)
+        derived_order(self.res, def).or_else(|| {
+            let method = self.res.method(def, "cmp")?;
+            let borrowed_self = method.sig.params.iter().all(|ty| matches!(ty, Ty::Ref { def: open, mutable: false } if *open == def));
+            let ord = method
+                .trait_def
+                .and_then(|trait_def| self.res.trait_of(trait_def))
+                .is_some_and(|declared| declared.name == "Ord");
+            let ordering_return = match method.sig.ret {
+                Ty::Int(IntTy::I64) => true,
+                Ty::Adt(order_def) => {
+                    let path = ["core".to_owned(), "cmp".to_owned(), "Ordering".to_owned()];
+                    self.res
+                        .item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, Namespace::Type, Span::DUMMY)
+                        .is_ok_and(|found| found == order_def)
+                }
+                _ => false,
+            };
+            (ord && ordering_return && borrowed_self && method.sig.params.len() == 2).then_some(method.def)
+        })
     }
 
     /// The `&T` a sequence method borrows its element as. rustc spells every one
@@ -54392,25 +54694,51 @@ self.function_item_of(segments)
                 // allocation, which is the place walk's write rather than a store
                 // through a pointer value.
                 if self.is_place(place) {
-                    if let Ok((mut target, ty)) = self.check_place(place) {
-                        let starred = self.representative(ty);
-                        if let Ty::Box(id) = starred {
-                            let Some(pointee) = self.store.pointee_of(id) else {
-                                self.diags.error(
-                                    Code::CANNOT_DEREF,
-                                    span,
-                                    "type annotations needed: this dereference names no pointee",
-                                );
-                                return Err(());
-                            };
-                            target.projections.push(TProjection::Deref);
-                            let value = self.check_expr(value, Some(pointee))?;
-                            return Ok(TExpr {
-                                ty: Ty::Unit,
-                                span,
-                                kind: TExprKind::Assign { place: target, value: Box::new(value) },
-                            });
+                    let mark = self.diags.checkpoint();
+                    let (mut target, ty) = match self.check_place(place) {
+                        Ok(answer) => answer,
+                        Err(()) => {
+                            self.diags.rewind(mark);
+                            let saved = self.restoring_box;
+                            self.restoring_box = true;
+                            let retried = self.check_place(place);
+                            self.restoring_box = saved;
+                            match retried {
+                                Ok((target, ty)) if matches!(self.representative(ty), Ty::Box(_)) => (target, ty),
+                                _ => {
+                                    let _ = self.check_place(place);
+                                    return Err(());
+                                }
+                            }
                         }
+                    };
+                    let starred = self.representative(ty);
+                    if let Ty::Box(id) = starred {
+                        let Some(pointee) = self.store.pointee_of(id) else {
+                            self.diags.error(
+                                Code::CANNOT_DEREF,
+                                span,
+                                "type annotations needed: this dereference names no pointee",
+                            );
+                            return Err(());
+                        };
+                        let slot = target.projections.clone();
+                        target.projections.push(TProjection::Deref);
+                        let decl = &mut self.locals[target.local as usize];
+                        if slot.is_empty() {
+                            decl.moved = false;
+                            decl.moved_paths.clear();
+                            decl.init = true;
+                        } else {
+                            decl.moved_paths.retain(|(path, _)| *path != slot);
+                        }
+                        let value = self.check_expr(value, Some(pointee))?;
+                        return Ok(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::Assign { place: target, value: Box::new(value) },
+                        });
+                    }
                         // A smart pointer's word holds its value, so the store is
                         // one field step and then the dereference — and the binding
                         // has to be `mut`, exactly as `*g = v` does in rustc.
@@ -54467,7 +54795,6 @@ self.function_item_of(segments)
                                 kind: TExprKind::DerefAssign { ptr: Box::new(call), value: Box::new(value) },
                             });
                         }
-                    }
                 }
                 // The star's operand is a pointer this store is written through,
                 // so its word is read and never its value: `*r = 5` on a `&mut`
@@ -54682,7 +55009,7 @@ self.function_item_of(segments)
                     // coerces in place, as it does in a `let`: the tuple holds the
                     // pair, not the one-word box.
                     let one = match hint {
-                        Some(want) if self.unsizes_a_box(want, one.ty) => self.coerce(span, want, one)?,
+                        Some(want) if self.unsizes_a_box(want, one.ty) || self.reborrows_shared(want, one.ty) => self.coerce(span, want, one)?,
                         _ => one,
                     };
                     members.push(self.representative(one.ty));
@@ -60555,7 +60882,13 @@ impl Finalize<'_> {
                     Ty::Dyn { row, .. } => row.args(),
                     _ => 0,
                 };
-                *vtable = self.build_vtable(*trait_def, dyn_args, concrete, expr.span);
+                let open = matches!(
+                    self.resolve(concrete),
+                    Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenRef { .. }
+                );
+                if !(open && self.carrying) {
+                    *vtable = self.build_vtable(*trait_def, dyn_args, concrete, expr.span);
+                }
             }
             TExprKind::DynCall { receiver, args, .. } | TExprKind::BoundCall { receiver, args, .. } => {
                 self.expr(receiver, false);
@@ -60897,6 +61230,7 @@ impl Finalize<'_> {
             | TExprKind::OptionUnwrapUnchecked { value }
             | TExprKind::ResultUnwrapUnchecked { value } => self.expr(value, false),
             TExprKind::OptionEq { left, right, .. }
+            | TExprKind::OptionPayloadEq { left, right, .. }
             | TExprKind::OptionOrd { left, right, .. }
             | TExprKind::ResultEq { left, right, .. } => {
                 self.expr(left, false);

@@ -216,6 +216,19 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
                 }
             }
         }
+        if let Ty::Dyn { def, row } = ty {
+            let markers = row.markers();
+            if row.owned() || row.args() != 0 || markers.send() || markers.sync() || markers.unpin() {
+                return None;
+            }
+            let path = self
+                .res
+                .published_traits
+                .get(&def)
+                .cloned()
+                .or_else(|| self.res.publishable_path(self.store, def))?;
+            return Some(busty_meta::MetaTy::Ref { path: format!("dyn:{path}"), mutable: row.mutable() });
+        }
         // A shipped generic application: the template's path plus the arguments
         // it was instantiated at. `Once<TokenTree>` is the shape quote's
         // `TokenStreamExt::append` body holds, and the path alone would name the
@@ -382,8 +395,12 @@ fn folded_borrows(
             // call reads as its receiver: a free function's `&T` argument is a
             // value of its own, and folding it would drop a local the body keeps.
             let consumes_receiver = match callee {
-                Callee::Bound { .. } => true,
-                Callee::Func(def) => res.method_by_def(res.template_of(*def)).is_some(),
+                Callee::Bound { trait_def, slot, .. } => {
+                    res.trait_method(*trait_def, *slot).is_some_and(|method| method.receiver.is_some())
+                }
+                Callee::Func(def) => res
+                    .method_by_def(res.template_of(*def))
+                    .is_some_and(|row| row.receiver.is_some()),
                 _ => false,
             };
             if !consumes_receiver {
@@ -697,6 +714,16 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             let (from, deref, field) = place_shape(place)?;
             Ok(Some(busty_meta::BodyOp::MakeStr { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
         }
+        Rvalue::MakeDyn { value, .. } => {
+            let ty = ctx.local_tys.get(to.0 as usize).copied().and_then(|ty| ctx.spell(ty));
+            let Some(ty) = ty else { return Err("a trait-object coercion whose type this image cannot spell".to_owned()) };
+            let from = whole_local(value).ok_or_else(|| "a trait-object coercion whose value is not a local".to_owned())?;
+            Ok(Some(busty_meta::BodyOp::Cast {
+                to: ctx.at(to.0)?,
+                value: busty_meta::MetaOperand::Local(ctx.at(from)?),
+                ty,
+            }))
+        }
         Rvalue::Call { callee: busty_mir::Callee::Intrinsic(intrinsic), args } => {
             let mut carried = Vec::with_capacity(args.len());
             for arg in args {
@@ -836,6 +863,20 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                     self_ty.name()
                 ));
             };
+            if method.receiver.is_none() {
+                let mut carried_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    carried_args.push(carried_operand(arg, ctx)?);
+                }
+                return Ok(Some(busty_meta::BodyOp::TraitAssocCall {
+                    to: ctx.at(to.0)?,
+                    trait_path,
+                    method: method.name.clone(),
+                    self_ty: spelled,
+                    type_args: Vec::new(),
+                    args: carried_args,
+                }));
+            }
             let Some(Operand::Copy(receiver)) = args.first() else {
                 return Err("a bound call whose receiver is not a value read out of a local".to_owned());
             };
@@ -1309,6 +1350,35 @@ fn encode_body_at<'a>(
     Ok(CarriedBody { path: path.to_owned(), params: mir.params, ret, locals, blocks, releases, closures })
 }
 
+/// The table a carried body's trait-object coercion names once the instantiation
+/// has settled the concrete pointee: the same flattening the checker's own
+/// unsizing builds, with each trait method resolved to the impl the type answers.
+fn build_vtable_for(
+    store: &mut Store,
+    res: &mut busty_resolve::Resolution,
+    trait_def: DefId,
+    dyn_args: u32,
+    concrete: Ty,
+) -> Result<u32, String> {
+    if matches!(concrete, Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. }) {
+        return Err("a trait object over an open type has no table".to_owned());
+    }
+    let mut methods = Vec::new();
+    for (declaring, index) in res.vtable_methods(trait_def) {
+        let Some(method) = res.trait_method(declaring, index).cloned() else { continue };
+        let want = res.dyn_trait_args_for(store, trait_def, dyn_args, declaring).unwrap_or_default();
+        let Some((method_def, inst)) = res.impl_method_args_at(store, concrete, declaring, Some(&want), &method.name) else {
+            return Err("a trait object's method has no impl at this instantiation".to_owned());
+        };
+        let args: Vec<Ty> = inst.iter().copied().collect();
+        let method_def = res
+            .instantiate(store, method_def, &args)
+            .ok_or_else(|| "a table method cannot be instantiated".to_owned())?;
+        methods.push(method_def);
+    }
+    Ok(store.intern_vtable(busty_store::VTableRow { trait_def, concrete, methods }))
+}
+
 /// The MIR a dependent emits for one instantiation of an imported template.
 ///
 /// `args` are the instance's type arguments, substituted into every local and the
@@ -1497,8 +1567,12 @@ fn instantiate_body(
             continue;
         }
         let template = res.instantiation_of(owner).unwrap_or(owner);
+        let self_is_open = res.provided_bodies.contains_key(&template)
+            || res
+                .method_by_def(template)
+                .is_some_and(|row| matches!(row.self_ty, Ty::Param(_) | Ty::ParamRef { .. }));
         if may_own(*ty)
-            && !(res.provided_bodies.contains_key(&template)
+            && !(self_is_open
                 && matches!(imported.locals[at], Ty::Param(0) | Ty::ParamRef { index: 0, .. }))
         {
             return Err(format!("a value of type `{}` is left behind that this build cannot release across a crate boundary", ty.name()));
@@ -1550,12 +1624,37 @@ fn instantiate_body(
                 ));
             }
             busty_resolve::ImportedOp::Cast { to, value, ty } => {
-                let operand = match value {
-                    busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
-                    busty_resolve::ImportedOperand::Int { value, ty } => Operand::Int(*value, *ty),
-                    busty_resolve::ImportedOperand::Unit => Operand::Unit,
-                };
-                block.statements.push(Statement::Assign(Local(*to), Rvalue::Cast { value: operand, to: *ty }));
+                if let Ty::Dyn { def: trait_def, row } = *ty {
+                    let busty_resolve::ImportedOperand::Local(from) = value else {
+                        return Err("a trait-object coercion whose value is not a local".to_owned());
+                    };
+                    let source = locals
+                        .get(*from as usize)
+                        .copied()
+                        .ok_or_else(|| "a trait-object coercion whose value is not a local".to_owned())?;
+                    let concrete = match source {
+                        Ty::Ref { def, .. } => Ty::Adt(def),
+                        Ty::AppRef { app, .. } => Ty::App(app),
+                        Ty::RefTo { pointee, .. } => store
+                            .pointee_of(pointee)
+                            .ok_or_else(|| "a trait-object coercion over an unknown pointee".to_owned())?,
+                        Ty::PrimRef { elem, .. } => elem.ty(store),
+                        Ty::RawPtr { elem, .. } => elem.ty(store),
+                        other => other,
+                    };
+                    let vtable = build_vtable_for(store, res, trait_def, row.args(), concrete)?;
+                    block.statements.push(Statement::Assign(
+                        Local(*to),
+                        Rvalue::MakeDyn { value: Operand::Copy(Local(*from)), vtable },
+                    ));
+                } else {
+                    let operand = match value {
+                        busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                        busty_resolve::ImportedOperand::Int { value, ty } => Operand::Int(*value, *ty),
+                        busty_resolve::ImportedOperand::Unit => Operand::Unit,
+                    };
+                    block.statements.push(Statement::Assign(Local(*to), Rvalue::Cast { value: operand, to: *ty }));
+                }
             }
             busty_resolve::ImportedOp::Copy { to, from } => {
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::Copy(Local(*from)))));

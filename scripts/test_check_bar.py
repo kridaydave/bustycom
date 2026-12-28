@@ -30,7 +30,7 @@ import check_bar  # noqa: E402
 def _row(name="bin:hello", own=13.26, tree=7.04, own_reps=5, status="measured",
          own_claimable=True, tree_claimable=True, rustc_own=79_776, bustc_own=6_024,
          rustc_tree=120_048, bustc_tree=17_032, own_range=None,
-         children_comms=("cc", "ld")):
+         children_comms=("cc", "ld"), compiler=None):
     # `bytes` is the artifact each arm wrote: a row priced without it is a row priced
     # on a compiler that may have produced nothing, which is what `_produced_kb` is for.
     # `children_comms` is what the compiler's own tree held, which for a rung that links
@@ -42,6 +42,8 @@ def _row(name="bin:hello", own=13.26, tree=7.04, own_reps=5, status="measured",
                               "bytes": 4_336_168},
                     "bustc": {"median_kb": bustc_tree, "process_peak_kb": [bustc_own] * 2,
                               "bytes": 4_096}}}
+    if compiler is not None:
+        row["arms"]["bustc"]["compiler"] = compiler
     if status == "measured":
         row["own_ratio"] = {"value": own,
                             "range": list(own_range or [own - 0.1, own + 0.1]),
@@ -857,6 +859,36 @@ class TheChildIsCharged(unittest.TestCase):
                    children_comms=None)
         verdict = check_bar.judge(_payload([row]))
         self.assertTrue(verdict["ok"], verdict["problems"])
+
+    def test_the_compilers_own_name_in_the_tree_is_not_a_helper(self):
+        """The sampler names a fork before its exec with its parent's image.
+
+        `bin:hello` on the 4-thread CI runner recorded `bustc` beside the host's
+        `collect2`, `x86_64-linux-gnu-gcc-13` and `x86_64-linux-gnu-ld.bfd` -- the root
+        caught in the window before its `cc` fork exec'd. A name equal to the compiler's
+        own program is the root and not a helper, and the row's tree is the host's.
+        """
+        row = _row(name="bin:hello", own=10.22, tree=5.81, rustc_own=83_130,
+                   bustc_own=8_160, rustc_tree=134_200, bustc_tree=23_100,
+                   children_comms=("bustc", "collect2", "x86_64-linux-gnu-gcc-13",
+                                   "x86_64-linux-gnu-ld.bfd"),
+                   compiler="/home/runner/work/bustycom/bustycom/compiler/target/release/bustc")
+        verdict = check_bar.judge(_payload([row]))
+        self.assertTrue(verdict["ok"], verdict["problems"])
+        self.assertIsNone(verdict["rows"][0]["charged"] or None,
+                          "the compiler's own name is the root, not a helper it spawned")
+        self.assertIn("the host's", verdict["rows"][0]["note"] or "")
+
+    def test_a_real_helper_is_still_charged_beside_the_compilers_own_name(self):
+        row = _row(name="bin:hello", own=10.22, tree=5.81, rustc_own=83_130,
+                   bustc_own=8_160, rustc_tree=134_200, bustc_tree=23_100,
+                   children_comms=("bustc", "collect2", "bustc-asm-helper"),
+                   compiler="/home/runner/work/bustycom/bustycom/compiler/target/release/bustc")
+        verdict = check_bar.judge(_payload([row]))
+        self.assertFalse(verdict["ok"], "a helper beside the root's own name is still ours")
+        message = " ".join(verdict["problems"])
+        self.assertIn("bustc-asm-helper", message)
+        self.assertIn("spent by bustc-asm-helper", message)
 
 
 class TheSampleSizeIsPartOfTheVerdict(unittest.TestCase):
