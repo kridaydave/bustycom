@@ -1351,9 +1351,9 @@ pub fn names_primitive_modules<'a>(texts: impl Iterator<Item = &'a str>) -> bool
 /// test, so `IntoIter` and `ExactSizeIterator` do not keep a module that declares
 /// neither. A crate that never writes it parses nothing of the module.
 pub fn names_slice_iter<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
-    texts
-        .into_iter()
-        .any(|text| code_names(text, "Iter") || code_names(text, "IterMut"))
+    texts.into_iter().any(|text| {
+        code_names(text, "Iter") || code_names(text, "IterMut") || text.contains("&[")
+    })
 }
 
 /// Whether the crate writes `Any`, the trait `core::any` is named for.
@@ -2030,6 +2030,11 @@ fn meta_ty_paths<'a>(ty: &'a busty_meta::MetaTy, note: &mut impl FnMut(&'a str))
         MetaTy::Result { ok, err } => {
             meta_ty_paths(ok, note);
             meta_ty_paths(err, note);
+        }
+        MetaTy::Tuple { elems } => {
+            for elem in elems {
+                meta_ty_paths(elem, note);
+            }
         }
         MetaTy::App { path, args } => {
             note(path);
