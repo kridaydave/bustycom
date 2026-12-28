@@ -300,12 +300,11 @@ const UNIMPLEMENTED_SLICE_METHODS: [&str; 14] = [
 /// "this build does not implement it", which a build system reads as a gap. The
 /// alternative — `E0599`, "no method named … found" — is a false statement about a
 /// method that *does* exist in Rust, and sends a person looking for a typo in a
-/// program that has none. `to_lowercase`/`to_uppercase` are here because rustc's
-/// answer is a **Unicode** case mapping (a `CaseMap` table, multi-scalar expansions
-/// like `ß`→`SS` included) and this build has no such table; an ASCII-only answer
-/// would compile and print the wrong bytes, which is worse than a refusal.
-const UNIMPLEMENTED_STR_METHODS: [&str; 7] = [
-    "to_lowercase",
+/// program that has none. `to_uppercase` is here because rustc's answer is a
+/// **Unicode** case mapping (a `CaseMap` table, multi-scalar expansions like
+/// `ß`→`SS` included); an ASCII-only answer would compile and print the wrong
+/// bytes, which is worse than a refusal.
+const UNIMPLEMENTED_STR_METHODS: [&str; 6] = [
     "to_uppercase",
     "split_once",
     "split_inclusive",
@@ -12523,13 +12522,26 @@ self.is_place(base)
                 let declared = self.demanded_annotation(ty.as_ref(), stmt.span)?;
                 let wildcard = matches!(pattern, PatTree::Wild);
                 let before = self.move_flags();
-                let init = self.check_let_initializer(init, declared)?;
+                let mark = self.diags.checkpoint();
+                let init = match self.check_let_initializer(init, declared) {
+                    Ok(init) => self.extend_statement_slot(init),
+                    Err(()) => {
+                        let refused = self.diags.take_since(mark);
+                        match self.check_extending_borrow(init, declared) {
+                            Ok(Some(extended)) => extended,
+                            _ => {
+                                let _ = self.diags.take_since(mark);
+                                self.diags.replay(refused);
+                                return Err(());
+                            }
+                        }
+                    }
+                };
                 // rustc's temporary-lifetime extension is a rule about a `let`
                 // statement, not about the shape of its pattern: `let (r,) =
                 // (&t,)`, `let Some(r) = Some(&t)`, `let S { r } = S { r: &t }`
                 // and even `let _ = &t` all keep the borrowed temporary alive to
                 // the end of the block, exactly as a bare binding does.
-                let init = self.extend_statement_slot(init);
                 let init = match declared {
                     Some(want) => self.coerce_let(stmt.span, want, init)?,
                     None => init,
@@ -29957,6 +29969,16 @@ self.is_place(base)
                         span,
                         kind: TExprKind::StrAsciiCase { value: Box::new(receiver_expr), upper: name == "to_ascii_uppercase" },
                     });
+                }
+                if name == "to_lowercase" && args.is_empty() {
+                    if let Some(lower) = self.res.builtins.str_lowercase {
+                        let text = self.text_view(span, receiver_expr.clone()).unwrap_or(receiver_expr);
+                        return Ok(TExpr {
+                            ty: Ty::String,
+                            span,
+                            kind: TExprKind::Call { callee: lower, inst: Vec::new(), args: vec![text] },
+                        });
+                    }
                 }
                 if let ("repeat", 1) = (name, args.len()) {
                     let usize_ty = Ty::Int(IntTy::Usize);

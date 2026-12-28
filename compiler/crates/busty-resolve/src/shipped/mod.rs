@@ -179,6 +179,9 @@ pub struct Builtins {
     /// multi-scalar mappings (`ß` to `SS`, `İ` to `i` and U+0307) are carried
     /// rather than dropped.
     pub char_case: Option<DefId>,
+    /// `core::fmt::lowercase_text`: the floor's full lowercase mapping for a
+    /// text, called by the checker for `str::to_lowercase`.
+    pub str_lowercase: Option<DefId>,
     /// `core::fmt::{is_lowercase_char, is_uppercase_char, is_alphanumeric_char}`:
     /// the floor's case predicates, called by the checker for
     /// `char::is_lowercase` / `is_uppercase` / `is_alphanumeric`.
