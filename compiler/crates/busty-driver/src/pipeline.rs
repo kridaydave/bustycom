@@ -2322,7 +2322,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     any: crate::prelude::names_any(texts.clone()),
                     num: crate::prelude::names_num(texts.clone()),
                     hint: crate::prelude::names_hint(texts.clone()),
-                    marker: crate::prelude::names_marker(texts.clone()),
+                    marker: crate::prelude::names_marker(texts.clone())
+                        || externs_mention(&externs, "core::marker::PhantomData"),
                     debug_format: crate::prelude::names_debug_format(texts.clone()),
                     display_rows: crate::prelude::names_display(texts.clone()),
                     radix: crate::prelude::names_radix(texts.clone()),
@@ -4044,6 +4045,15 @@ fn link_name(artifact: &Path) -> Option<String> {
         _ => return None,
     };
     archive.file_name().and_then(|name| name.to_str()).map(str::to_owned)
+}
+
+/// Whether a dependency image names a type whose surface must be spliced.
+fn externs_mention(externs: &busty_resolve::Externs, needle: &str) -> bool {
+    externs.crates.iter().chain(externs.dependencies.iter()).any(|(_, index)| {
+        index.structs.iter().any(|item| item.path == needle)
+            || index.traits.iter().any(|item| item.path == needle)
+            || index.aliases.iter().any(|item| item.path == needle)
+    })
 }
 
 /// Read every non-proc-macro `--extern`'s metadata into the table registration
