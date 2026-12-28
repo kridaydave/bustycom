@@ -1389,6 +1389,7 @@ fn subst_with_closures(
     closure_map: &[u32],
 ) -> Option<Ty> {
     let ty = res.subst_ty(store, ty, args)?;
+    let ty = settle_closed_app(res, store, ty);
     if let Ty::Assoc(id) = ty {
         if let Some(row) = res.projection_row(id) {
             if store.get_str(row.name) == Some("IntoIter") && matches!(row.self_ty, Ty::Vec { .. }) {
@@ -1403,6 +1404,32 @@ fn subst_with_closures(
         },
         _ => ty,
     })
+}
+
+/// An application whose arguments are all concrete names the instantiation its
+/// template builds; codegen has no open `App`/`AppRef` to emit, so settle it to
+/// the `Adt`/`Ref` clone. An argument still open leaves the application as it is.
+fn settle_closed_app(res: &mut busty_resolve::Resolution, store: &mut Store, ty: Ty) -> Ty {
+    match ty {
+        Ty::App(_) => {
+            let Some((def, args)) = res.decompose(ty) else { return ty };
+            if args.is_empty() || !args.iter().all(|arg| res.is_closed(*arg)) {
+                return ty;
+            }
+            res.instantiate(store, def, &args).map(Ty::Adt).unwrap_or(ty)
+        }
+        Ty::AppRef { app, mutable } => {
+            let Some((def, args)) = res.decompose(Ty::App(app)) else { return ty };
+            if args.is_empty() || !args.iter().all(|arg| res.is_closed(*arg)) {
+                return ty;
+            }
+            match res.instantiate(store, def, &args) {
+                Some(clone) => Ty::Ref { def: clone, mutable },
+                None => ty,
+            }
+        }
+        other => other,
+    }
 }
 
 fn instantiate_body(

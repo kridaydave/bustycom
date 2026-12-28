@@ -7007,6 +7007,26 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         }
     }
 
+    /// `<&[T] as IntoIterator>::Item`: the element borrowed, `&T`, the shape a
+    /// `for` loop over a shared slice or vector binds.
+    fn slice_ref_item(&mut self, store: &mut Store, self_ty: Ty) -> Option<Ty> {
+        let pointee = match self_ty {
+            Ty::RefTo { pointee, mutable: false } => store.pointee_of(pointee)?,
+            _ => return None,
+        };
+        let elem = match pointee {
+            Ty::Vec { elem } | Ty::Array { elem, .. } | Ty::Slice { elem, .. } => elem.ty(store),
+            _ => return None,
+        };
+        Some(match elem {
+            Ty::Adt(def) => Ty::Ref { def, mutable: false },
+            other => match ElemTy::of(store, other) {
+                Some(elem) if !elem.is_open() && !elem.owns_a_block() => Ty::PrimRef { elem, mutable: false },
+                _ => Ty::RefTo { pointee: store.intern_pointee(other), mutable: false },
+            },
+        })
+    }
+
     /// [`Resolution::assoc_bindings`] for a binding asked about one instantiation
     /// of the trait: `args` selects the impl rows keyed with those arguments.
     pub fn assoc_bindings_at(
@@ -7071,6 +7091,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             if is_into_iter && name == "IntoIter" {
                 if let Some(iter) = self.slice_ref_iter(store, self_ty) {
                     return vec![iter];
+                }
+            }
+            if is_into_iter && name == "Item" {
+                if let Some(item) = self.slice_ref_item(store, self_ty) {
+                    return vec![item];
                 }
             }
             if (is_into_iter || is_iter) && name == "Item" {
