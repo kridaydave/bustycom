@@ -30435,6 +30435,57 @@ self.is_place(base)
                             kind: TExprKind::StringTruncate { base: place, len: Box::new(len) },
                         });
                     }
+                    // `s.split_off(at)`: the suffix from `at` copied into a new
+                    // owning string, the receiver cut back to `at` — the same view
+                    // and copy `s[at..].to_owned()` makes, then `truncate`.
+                    ("split_off", 1) => {
+                        let Some(place) = view_of(&receiver_expr) else {
+                            refusal(self.diags, span, "`split_off` on a `String` that is not a place");
+                            return Err(());
+                        };
+                        self.check_place_can_write(&place, span, false)?;
+                        let at = self.check_expr(&args[0], Some(usize_ty))?;
+                        let at = self.coerce(span, usize_ty, at)?;
+                        let view = TExpr {
+                            ty: Ty::Str,
+                            span,
+                            kind: TExprKind::StringView { base: place.clone(), bytes: false },
+                        };
+                        let tail = TExpr {
+                            ty: Ty::Str,
+                            span,
+                            kind: TExprKind::CowSliceRange {
+                                view: Box::new(view),
+                                start: Some(Box::new(at.clone())),
+                                end: None,
+                                inclusive: false,
+                            },
+                        };
+                        let owned = TExpr {
+                            ty: Ty::String,
+                            span,
+                            kind: TExprKind::StringFrom(Box::new(tail)),
+                        };
+                        let cut = TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::StringTruncate { base: place, len: Box::new(at) },
+                        };
+                        let held = self.mint(Ty::String, true, span);
+                        return Ok(TExpr {
+                            ty: Ty::String,
+                            span,
+                            kind: TExprKind::Block(TBlock {
+                                stmts: vec![
+                                    TStmt::Let { local: held, init: Some(owned) },
+                                    TStmt::Expr(cut),
+                                ],
+                                tail: Some(Box::new(TExpr { ty: Ty::String, span, kind: TExprKind::Local(held) })),
+                                ty: Ty::String,
+                                diverges: false,
+                            }),
+                        });
+                    }
                     // `s.replace_range(a..b, t)`: rustc's `RangeBounds` any range
                     // expression spells, taken against the length and then against
                     // a character boundary at each end. A range this build cannot
