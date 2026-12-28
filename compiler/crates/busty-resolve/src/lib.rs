@@ -1843,8 +1843,8 @@ pub fn carried_key(path: &str, symbol: &str) -> String {
 /// What a withheld item *is*, for the refusal sentence that names it.
 ///
 /// The shape says which mechanism withheld the item; the writer's own reason, when
-/// it wrote one, says which statement of the body stopped it — `a \`for\` loop over
-/// \`{type parameter}\``, `an rvalue of shape binary`. A generic item withheld for
+/// it wrote one, says which statement of the body stopped it — `a `for` loop over
+/// `{type parameter}``, `an rvalue of shape binary`. A generic item withheld for
 /// its body is described by that reason and not by the shape, because "generic, and
 /// this build's metadata carries no generic items" stopped being true the day a
 /// generic item's body began to cross.
@@ -11293,6 +11293,10 @@ pub struct HoistedItem {
     pub span: Span,
     pub key: ItemKey,
     pub owner: ItemKey,
+    /// Which def of that owner key is the declaring body: a macro writes every
+    /// repetition's method with the same span and name, so the order in which
+    /// the def rows were written is what tells them apart.
+    pub owner_ord: u32,
     pub block: Option<(FileId, u32)>,
 }
 
@@ -11306,11 +11310,11 @@ fn row_key(store: &Store, row: &DefRow) -> ItemKey {
     ItemKey { file: row.file, lo: row.span_lo, kind: row.kind, name }
 }
 
-/// Every def's identity in the store, first def wins when two share one.
-fn def_keys(store: &Store) -> HashMap<ItemKey, DefId> {
-    let mut out: HashMap<ItemKey, DefId> = HashMap::new();
+/// Every def's identity in the store, in the order lowering wrote them.
+fn def_keys(store: &Store) -> HashMap<ItemKey, Vec<DefId>> {
+    let mut out: HashMap<ItemKey, Vec<DefId>> = HashMap::new();
     for (def, row) in store.defs.iter().enumerate() {
-        out.entry(row_key(store, row)).or_insert(def as DefId);
+        out.entry(row_key(store, row)).or_default().push(def as DefId);
     }
     out
 }
@@ -11322,26 +11326,23 @@ fn def_keys(store: &Store) -> HashMap<ItemKey, DefId> {
 #[derive(Default)]
 struct Hoisted {
     items: Vec<(Span, DefId)>,
-    starts: HashMap<ItemKey, DefId>,
-    /// The block an expansion declared the item in, by the item's key: rustc's
-    /// block scope, which the item's owner cannot carry. A macro's expansion is
-    /// a block at the invocation, and two invocations in one body are two
-    /// blocks — a name one declared is not a name the other can see.
-    blocks: HashMap<ItemKey, (FileId, u32)>,
+    /// Owners and blocks by the declared item's key, in the order the hoisting
+    /// walk saw them: a macro's repetitions declare same-spanned, same-named
+    /// items (serde's `TupleVisitor`) that are still separate items.
+    starts: HashMap<ItemKey, std::collections::VecDeque<(DefId, Option<(FileId, u32)>)>>,
 }
 
 impl Hoisted {
-    /// The block an expansion declared this item in, if one did.
-    fn block_of(&self, key: &ItemKey) -> Option<(FileId, u32)> {
-        self.blocks.get(key).copied()
+    fn take(&mut self, key: &ItemKey) -> (Option<DefId>, Option<(FileId, u32)>) {
+        match self.starts.get_mut(key).and_then(|queue| queue.pop_front()) {
+            Some((owner, block)) => (Some(owner), block),
+            None => (None, None),
+        }
     }
 
-    fn owner_of(&self, key: &ItemKey, span: Span, inside: bool) -> Option<DefId> {
+    fn owner_of(&self, span: Span, inside: bool) -> Option<DefId> {
         if self.items.is_empty() {
             return None;
-        }
-        if let Some(owner) = self.starts.get(key) {
-            return Some(*owner);
         }
         if !inside {
             return None;
@@ -11480,7 +11481,7 @@ fn register_items<'a>(
     pending: &mut Vec<(DefId, PendingItem<'a>, ModuleId)>,
     impls: &mut Vec<(DefId, &'a ImplTree, Span, bool)>,
     extern_crates: &mut Vec<(ModuleId, String, String, Vis, Span)>,
-    owners: &Hoisted,
+    owners: &mut Hoisted,
     diags: &mut Diags,
 ) {
     for item in items {
@@ -11493,11 +11494,12 @@ fn register_items<'a>(
         let key = row_key(store, &row);
         // An item a body declared: its names belong to that body, not the module
         // (see [`Name::owner`]).
-        let owner = owners.owner_of(&key, item.span, matches!(item.data, ItemData::Impl(_)));
+        let (owner, block) = owners.take(&key);
+        let owner = owner.or_else(|| owners.owner_of(item.span, matches!(item.data, ItemData::Impl(_))));
         if let Some(owner) = owner {
             res.nested.insert(def, owner);
         }
-        if let Some(block) = owners.block_of(&key) {
+        if let Some(block) = block {
             res.block_scoped.insert(def, block);
         }
         match (&item.data, row.kind) {
@@ -14695,7 +14697,7 @@ fn bind_block_imports(
         if leaf.glob {
             continue;
         }
-        let Some(owner) = by_key.get(owner_key).copied() else {
+        let Some(owner) = by_key.get(owner_key).and_then(|candidates| candidates.first()).copied() else {
             continue;
         };
         let module = res.module_of(owner);
@@ -17172,12 +17174,13 @@ pub fn register(
     if !hoisted.is_empty() {
         let by_key = def_keys(store);
         for h in hoisted {
-            if let Some(owner) = by_key.get(&h.owner) {
-                owners.items.push((h.span, *owner));
-                owners.starts.insert(h.key.clone(), *owner);
-                if let Some(block) = h.block {
-                    owners.blocks.insert(h.key.clone(), block);
-                }
+            let owner = by_key
+                .get(&h.owner)
+                .and_then(|candidates| candidates.get(h.owner_ord as usize).or_else(|| candidates.first()))
+                .copied();
+            if let Some(owner) = owner {
+                owners.items.push((h.span, owner));
+                owners.starts.entry(h.key.clone()).or_default().push_back((owner, h.block));
             }
         }
     }
@@ -17322,7 +17325,7 @@ pub fn register(
     let mut impls: Vec<(DefId, &ImplTree, Span, bool)> = Vec::new();
     let mut extern_crates: Vec<(ModuleId, String, String, Vis, Span)> = Vec::new();
     let mut index = DefIndex::of(store);
-    register_items(store, &mut res, &tree, CRATE_ROOT, &mut index, &mut pending, &mut impls, &mut extern_crates, &owners, diags);
+    register_items(store, &mut res, &tree, CRATE_ROOT, &mut index, &mut pending, &mut impls, &mut extern_crates, &mut owners, diags);
     // After the items, because a `core` module the crate (or the driver's prelude)
     // declared is the one a path means: the floor adds the modules it lacks rather
     // than standing beside it. Before the imports, because a `use core::…` is what

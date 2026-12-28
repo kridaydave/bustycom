@@ -149,6 +149,12 @@
       "reason": "capability landing naming its draw: an unannotated `let mut v = Vec::new();` local takes its element type from the enclosing function's return type before a `push` argument is checked, so a trait associated-function call inside that push settles its `Self`. Measured +8,320 B against the base built from origin/master 9ced163f0; named for this branch alone, so it is spent when the landing is squashed and the allowance stays 4,096.",
       "ref": "bust-1047-empty-vec-elem",
       "repay": "none claimed; the next landing on this ladder absorbs the draw"
+    },
+    {
+      "bytes": 8192,
+      "reason": "capability landing naming its draw: macro-repeated methods that share one span and name are distinguished by their written def order (owner_ord) and same-key hoisted items are dispatched in order, fixing serde_core's repeated TupleVisitor definitions. Measured +10,416 B against the base built from origin/master f8f5966cc; named for this branch alone, so it is spent when the landing is squashed and the allowance stays 4,096.",
+      "ref": "bust-1048-serde-tuple-visitor",
+      "repay": "none claimed; the next landing on this ladder absorbs the draw"
     }
   ]
 }
