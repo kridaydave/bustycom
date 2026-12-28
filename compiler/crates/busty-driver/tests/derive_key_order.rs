@@ -15,8 +15,8 @@
 //!   fields'. There byte equality is the derived `Eq`, and a key with padding is
 //!   refused instead, because two equal values can hold different padding bytes.
 //!
-//! The refusals are asserted here as well as the acceptances: a hand-written `Ord`
-//! writes no comparator, so it is still refused, by name and not by its bytes.
+//! A hand-written `Ord` supplies the same comparator its `cmp` method writes, so an
+//! ordered table or sort over it is ordered by the type and not by its bytes.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -247,14 +247,10 @@ fn main() {
 "#;
 
 #[test]
-fn a_handwritten_order_is_refused_by_name_rather_than_ordered_by_its_bytes() {
-    let (status, _, stderr) = build(HANDWRITTEN, "handwritten");
-    assert_eq!(status, Some(1), "a hand-written order has no comparator to call; stderr: {stderr}");
-    assert!(
-        stderr.contains("a `BTreeMap` keyed by `Local`"),
-        "the refusal names the map and the key: {stderr}"
-    );
-    assert!(stderr.contains("BUSTY002"), "the refusal carries its code: {stderr}");
+fn a_handwritten_order_is_ordered_by_its_comparator() {
+    let (status, stdout, stderr) = build(HANDWRITTEN, "handwritten");
+    assert_eq!(status, Some(0), "a hand-written order supplies its comparator; stderr: {stderr}");
+    assert_eq!(stdout, "1\n");
 }
 
 const NO_TRAITS: &str = r#"
