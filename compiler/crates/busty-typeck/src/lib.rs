@@ -48646,7 +48646,10 @@ self.is_place(base)
                 // A unit struct takes `P {}` and nothing else: it has named
                 // fields to destructure, of which there are none.
                 let unit = !declared.named && !declared.tuple && declared.fields.is_empty();
-                if !declared.named && !unit {
+                // rustc accepts `TupleVariant { .. }` as the tuple pattern with
+                // no position bound.
+                let empty_tuple_braces = declared.tuple && fields.is_empty() && *rest;
+                if !declared.named && !unit && !empty_tuple_braces {
                     self.diags.error(
                         Code::STRUCT_VARIANT,
                         *path_span,
