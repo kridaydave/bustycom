@@ -12468,20 +12468,20 @@ mod tests {
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
 
-        // A written type argument on a built-in constructor is refused by name
-        // rather than dropped: rustc computes the same program and rejects it.
-        for source in [
-            "pub fn f() -> Option<u8> { Some::<u64>(3u8) }\n",
-            "pub fn f() -> u8 { Vec::new::<u64>().len() as u8 }\n",
-        ] {
-            let path = write_crate(source);
-            let inv = inv_for(&path, "--crate-type lib --emit=metadata");
-            let mut s = session_with(&inv);
-            assert_eq!(compile(&inv, &mut s), Status::Failure, "{source}");
-            let first = first_error(&s);
-            assert_eq!(first.code, Some(Code::UNSUPPORTED), "{source}: {}", first.message);
-            assert!(first.message.contains("explicit type arguments"), "{source}: {}", first.message);
-        }
+        // A written type argument on a built-in constructor that has no expected
+        // type to settle it is refused by name rather than dropped: rustc rejects
+        // the same program. `Vec::new` carries its element in the written list.
+        let path = write_crate("pub fn f() -> Option<u8> { Some::<u64>(3u8) }\n");
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Failure);
+        let first = first_error(&s);
+        assert_eq!(first.code, Some(Code::UNSUPPORTED), "{}", first.message);
+        assert!(first.message.contains("explicit type arguments"), "{}", first.message);
+        let path = write_crate("pub fn f() -> u8 { Vec::new::<u64>().len() as u8 }\n");
+        let inv = inv_for(&path, "--crate-type lib --emit=metadata");
+        let mut s = session_with(&inv);
+        assert_eq!(compile(&inv, &mut s), Status::Success, "{:?}", s.diags.items());
     }
 
     /// `core::mem` is a surface a crate calls, and the two facts that make it
