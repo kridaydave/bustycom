@@ -27432,6 +27432,7 @@ self.is_place(base)
         let wrapper = match written {
             Ty::Adt(def) => Some(Ty::Adt(def)),
             Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+            Ty::App(app) => Some(Ty::App(app)),
             Ty::AppRef { app, .. } => Some(Ty::App(app)),
             _ => None,
         };
@@ -27453,6 +27454,49 @@ self.is_place(base)
             if derefs_to_text {
                 if let Some((call, target)) = self.deref_call(receiver_expr.clone(), wrapper, span, false) {
                     if target == Ty::Str || self.representative(call.ty) == Ty::Str {
+                        receiver_expr = call;
+                        receiver_local = None;
+                    }
+                }
+            }
+            // A smart pointer or guard whose `Deref` target is a builtin the
+            // method table below answers itself (`Vec`, `String`): `RefMut<Vec<T>>
+            // .push(x)` runs `deref_mut` first, exactly as `String` reaches `str`.
+            let builtin_target = matches!(
+                self.deref_target(wrapper, false),
+                Some(Ty::Vec { .. } | Ty::String)
+            ) || matches!(self.deref_target(wrapper, true), Some(Ty::Vec { .. } | Ty::String));
+            let derefs_to_builtin = name != "deref"
+                && name != "deref_mut"
+                && name != "len"
+                && name != "is_empty"
+                && builtin_target
+                && !self.answers_before_deref(wrapper, name, span)
+                && (written == wrapper || !self.answers_before_deref(written, name, span));
+            if derefs_to_builtin {
+                let mutable = mutating_target_method(name)
+                    || matches!(
+                        name,
+                        "push"
+                            | "pop"
+                            | "clear"
+                            | "reserve"
+                            | "truncate"
+                            | "insert"
+                            | "remove"
+                            | "retain"
+                            | "dedup"
+                            | "extend"
+                            | "extend_from_slice"
+                            | "push_str"
+                            | "split_off"
+                            | "replace_range"
+                    );
+                let call = self
+                    .deref_call(receiver_expr.clone(), wrapper, span, mutable)
+                    .or_else(|| (!mutable).then(|| self.deref_call(receiver_expr.clone(), wrapper, span, true)).flatten());
+                if let Some((call, target)) = call {
+                    if matches!(target, Ty::Vec { .. } | Ty::String) {
                         receiver_expr = call;
                         receiver_local = None;
                     }
@@ -27496,6 +27540,7 @@ self.is_place(base)
             // calls an integer's own method through the reference `get` handed
             // back, which is what rustc's autoderef does.
             Ty::PrimRef { elem, .. } => elem.ty(self.store),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).unwrap_or(receiver_ty),
             other => other,
         };
         if name == "size_hint" && args.is_empty() && type_args.is_empty()

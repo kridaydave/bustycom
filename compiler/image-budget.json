@@ -119,6 +119,12 @@
       "reason": "serde_json campaign wall for zmij::Buffer::format_finite: carried bodies now encode intrinsic calls (`intrinsic`, e.g. slice::from_raw_parts) and slice-to-text renames (`makestr`), and a one-byte `offset_from` drops its constant division while non-zero literal divisions cross. Measured +4,784 B against base 8f13fc8f6 (+4,656 .text, +128 .rodata), 688 B over the 4,096 B allowance; the 1,024 B cap leaves room for base drift. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "fix/offset-from-stride-one",
       "repay": "none claimed; the serde_json campaign absorbs the draw"
+    },
+    {
+      "bytes": 10240,
+      "reason": "capability landing naming its draw: the syn lit.rs walk (macro-expanded nested items, a parent module's `use` not leaking into children, carried `Into` bounds through `From`, `str: AsRef<[u8]>`, a `where` clause keeping `?Sized` after an unsettled bound, `Vec::extend_from_slice`, `String::split_off`, and a smart pointer deref to builtin `Vec`/`String`). Measured +13,728 B (+5,664 .text, +8,064 .rodata) against the base built from origin/master 224c7791e at matched path length; named for this branch alone, so it is spent when the landing is squashed and the allowance stays 4,096.",
+      "ref": "bust-1043-macro-nested-fn",
+      "repay": "none claimed; the next landing on this ladder absorbs the draw"
     }
   ]
 }
