@@ -21,3 +21,6 @@ assert_eq!(upper, Some(lower));
 lower
 }
 }
+impl<T> ExactSizeIterator for Empty<T> {
+fn len(&self) -> usize { 0 }
+}
