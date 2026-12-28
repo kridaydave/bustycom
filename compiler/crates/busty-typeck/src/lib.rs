@@ -24404,9 +24404,6 @@ self.is_place(base)
         if let Some(expected) = expected {
             let _ = self.unify(ret, expected);
         }
-        let settled: Vec<Ty> = trait_inst.iter().map(|ty| self.settled(*ty)).collect();
-        let ret = self.res.subst_shape(&mut *self.store, method.ret, &settled);
-        let ret = self.projection(self.apply_bound_assoc(ret, trait_def, &assoc_bindings));
         let sig = self.store.intern_fn_ptr(declared);
         Ok(Some(TExpr {
             ty: ret,
@@ -33624,20 +33621,17 @@ self.is_place(base)
         // Read the answer again with the arguments settled: `Serialize::serialize`
         // names `Result<S::Ok, S::Error>` in the method's own parameter space, and
         // `S` is fixed by the argument (`MapKeySerializer`), not by the receiver.
-        let settled: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
-        let ret = self.res.subst_shape(&mut *self.store, method.sig.ret, &settled);
-        let ret = self.projection(ret);
         // A `core::fmt` leaf is lowered by the compiler, not emitted from the
         // prelude's placeholder body: the call becomes the intrinsic itself.
         if let Some(id) = self.res.builtins.methods.get(&callee).copied() {
             return Ok(TExpr {
-                ty: ret,
+                ty: args_sig.ret,
                 span,
                 kind: TExprKind::Intrinsic { id, receiver: Some(Box::new(receiver_expr)), args: checked },
             });
         }
         Ok(TExpr {
-            ty: ret,
+            ty: args_sig.ret,
             span,
             kind: TExprKind::MethodCall { callee, inst, receiver: Box::new(receiver_expr), autoref, args: checked },
         })
