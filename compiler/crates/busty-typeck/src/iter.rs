@@ -2405,11 +2405,7 @@ match name.as_str() {
                 // until the chain lowers a second layer for itself.
                 let item = chain.elem();
                 let item_ty = item.ty(self.store);
-                let param = match item_ty {
-                    Ty::PrimRef { .. } => reference_to(self.store, item, false),
-                    other if other.is_reference() => other,
-                    _ => reference_to(self.store, item, false),
-                };
+                let param = reference_to(self.store, item, false);
                 let want = FnSig { unsafety: false, params: vec![param], ret: Ty::Bool };
                 let (f, _) = self.iter_closure(&args[0], &want, None, span)?;
                 chain.steps.push(Step::Filter { f });
