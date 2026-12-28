@@ -22325,6 +22325,9 @@ fn ty_of(
             let Some(pointee) = ty_of(store, res, module, &args[0], scope, what, span, diags) else {
                 return None;
             };
+            if let Some(Ty::DynPointee { def, row }) = transparent_dyn_inner(store, res, pointee) {
+                return Some(Ty::Dyn { def, row: ObjectRow::of(row.args(), false, true, row.markers()) });
+            }
             // A `Box` of a type with no size is rustc's box of an unsized type:
             // the block's address beside the pointee's length, which is its own
             // variant rather than a `Ty::Box` — every path that loads, stores or
@@ -23603,6 +23606,33 @@ pub const PAYLOAD_ROWS: &str =
 /// Whether this ADT is the unsized type a `Box` of it cannot be laid out at one
 /// word: the `core::ffi::CStr` this compiler ships, or any type the driver has
 /// marked as having no size.
+/// The inner `dyn` pointee when `ty` is a `#[repr(transparent)]` one-field
+/// wrapper (through `ManuallyDrop` if needed) around a trait object.
+pub fn transparent_dyn_inner(store: &mut Store, res: &mut Resolution, ty: Ty) -> Option<Ty> {
+    let (def, args) = res.decompose(ty)?;
+    let field_ty = {
+        let adt = res.adt(def)?;
+        let fields = &adt.sole_variant()?.fields;
+        if fields.len() != 1 {
+            return None;
+        }
+        fields[0].ty
+    };
+    let mut inner = res.subst_shape(store, field_ty, &args);
+    loop {
+        
+        if matches!(inner, Ty::DynPointee { .. }) {
+            return Some(inner);
+        }
+        let (idef, iargs) = res.decompose(inner)?;
+        let wrappers = matches!(res.builtin_kind(idef), Some((busty_store::BuiltinKind::ManuallyDrop, _))) || res.adt_name(idef) == Some("ManuallyDrop");
+        if iargs.len() != 1 || !wrappers {
+            return None;
+        }
+        inner = iargs[0];
+    }
+}
+
 pub fn is_box_of_unsized(store: &Store, res: &Resolution, def: DefId) -> bool {
     if res.layouts.get(def).is_some_and(|layout| layout.no_size) || shipped_cstr(store, res).is_some_and(|cstr| cstr == def) {
         return true;
