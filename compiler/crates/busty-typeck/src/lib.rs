@@ -30351,6 +30351,16 @@ self.is_place(base)
                     }
                 };
                 match (name, args.len()) {
+                    ("to_lowercase", 0) => {
+                        if let Some(lower) = self.res.builtins.str_lowercase {
+                            let text = str_view(receiver_expr);
+                            return Ok(TExpr {
+                                ty: Ty::String,
+                                span,
+                                kind: TExprKind::Call { callee: lower, inst: Vec::new(), args: vec![text] },
+                            });
+                        }
+                    }
                     // `String::into_bytes(self) -> Vec<u8>`: the header's three
                     // words are exactly a `Vec<u8>`'s, so the vector is the
                     // string's own words moved out — the buffer is not copied and
