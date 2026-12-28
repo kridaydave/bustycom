@@ -179,6 +179,10 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
         if let Ty::Option { elem } = ty {
             return Some(busty_meta::MetaTy::Option { elem: Box::new(self.spell(elem.ty(self.store))?) });
         }
+        if let Ty::OptRef { elem, mutable, raw } = ty {
+            let payload = Ty::optref_payload(elem, mutable, raw);
+            return Some(busty_meta::MetaTy::Option { elem: Box::new(self.spell(payload)?) });
+        }
         if let Ty::Tuple(row) = ty {
             let elems = self.store.tuple_of(row)?;
             let parts = elems.iter().map(|elem| self.spell(*elem)).collect::<Option<Vec<_>>>()?;

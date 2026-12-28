@@ -2300,12 +2300,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     mem: false,
                     cmp: false,
                     ops: false,
-                    alloc_crate: crate::prelude::names_alloc_crate(texts.clone()),
+                    alloc_crate: crate::prelude::names_alloc_crate(texts.clone()) || externs_use_cow(&externs),
                     alloc_rc: crate::prelude::names_rc(texts.clone()),
                     atomic: crate::prelude::names_atomic(texts.clone()),
                     arch: crate::prelude::names_arch(texts.clone()),
                     casemap: crate::prelude::names_casemap(texts.clone()),
-                    hash: crate::prelude::names_hasher(texts.clone()),
+                    hash: crate::prelude::names_hasher(texts.clone()) || externs_use_cow(&externs),
                     ptr: crate::prelude::names_ptr(texts.clone()),
                     builders: crate::prelude::names_debug(texts.clone()),
                     scalar_rows: crate::prelude::names_scalar_rows(texts.clone()),
@@ -2315,7 +2315,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     exact_size: crate::prelude::names_exact_size(texts.clone()),
                     iter_adaptors: crate::prelude::names_iter_adaptors(texts.clone()),
                     prim_mods: crate::prelude::names_primitive_modules(texts.clone()),
-                    slice_iter: crate::prelude::names_slice_iter(texts.clone()),
+                    slice_iter: crate::prelude::names_slice_iter(texts.clone()) || externs_mention(&externs, "core::slice::Iter"),
                     slice_parts: crate::prelude::names_slice_parts(texts.clone()),
                     char_predicates: crate::prelude::names_char_predicates(texts.clone()),
                     any: crate::prelude::names_any(texts.clone()),
@@ -2326,7 +2326,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     display_rows: crate::prelude::names_display(texts.clone()),
                     radix: crate::prelude::names_radix(texts.clone()),
                     box_rows: crate::prelude::names_boxed(texts.clone()),
-                    vec_into_iter: crate::prelude::names_vec_into_iter(texts.clone()),
+                    vec_into_iter: crate::prelude::names_vec_into_iter(texts.clone())
+                        || externs_mention(&externs, "alloc::vec::IntoIter"),
                     proc_macro: crate::prelude::names_proc_macro(texts.clone()),
                     alloc: crate::prelude::alloc_modules(texts),
                 }
@@ -3787,6 +3788,7 @@ fn open_projection_in(res: &busty_resolve::Resolution, store: &busty_store::Stor
             &mut s.diags,
         );
         let bytes = busty_meta::write_meta(&index);
+        resolution.drop_metadata_tables();
         // `lib{stem}.rmeta`, for a binary as much as for a library — that is the
         // name rustc actually writes, and `--print=file-names` does not print it for
         // a bin, so deriving it from that list landed the metadata on the binary's
@@ -4030,6 +4032,24 @@ fn link_name(artifact: &Path) -> Option<String> {
     archive.file_name().and_then(|name| name.to_str()).map(str::to_owned)
 }
 
+/// Whether a dependency's public metadata names `Cow<str>`, which needs the
+/// `alloc` surface spliced even when the dependent's own text never says `Cow`.
+fn meta_uses_cow(ty: &busty_meta::MetaTy) -> bool {
+    ty.encode().contains("Cow<str>")
+}
+
+fn externs_mention(externs: &busty_resolve::Externs, needle: &str) -> bool {
+    externs
+        .crates
+        .iter()
+        .chain(externs.reexported.iter())
+        .any(|(_, index)| format!("{index:?}").contains(needle))
+}
+
+fn externs_use_cow(externs: &busty_resolve::Externs) -> bool {
+    externs_mention(externs, "CowStr") || externs_mention(externs, "Cow<str>")
+}
+
 /// Read every non-proc-macro `--extern`'s metadata into the table registration
 /// resolves against. `None` is a refused build: a dependency whose image this
 /// compiler cannot read is named, not skipped, because skipping it would compile
@@ -4123,40 +4143,34 @@ fn read_externs(inv: &Invocation, diags: &mut Diags) -> Option<busty_resolve::Ex
     // a dependent that names that path is then told the re-exported crate is not
     // one this build was handed, rather than handed a name that resolves to nothing.
     let mut reexported: Vec<(String, busty_meta::MetaIndex)> = Vec::new();
-    let mut wanted: Vec<(String, Vec<String>)> = crates
-        .iter()
-        .flat_map(|(_, index)| index.reexport_crates.iter().map(move |item| (item.krate.clone(), index.deps.clone())))
-        .collect();
+    let mut wanted: Vec<String> = crates.iter().flat_map(|(_, index)| index.deps.clone()).collect();
+    let mut seen_bases = std::collections::HashSet::new();
     let mut at = 0;
     while at < wanted.len() {
-        let (name, deps) = wanted[at].clone();
+        let base = wanted[at].clone();
         at += 1;
-        if crates.iter().any(|(_, index)| index.name == name) || reexported.iter().any(|(seen, _)| seen == &name) {
+        if !seen_bases.insert(base.clone()) {
             continue;
         }
-        // Cargo writes `lib<name>-<hash>.rlib`; a build with no `-C extra-filename`
-        // writes `lib<name>.rlib`. Both are the same crate whose image named it.
-        let base = deps.iter().find(|base| {
-            base.strip_prefix("lib")
-                .and_then(|rest| rest.strip_prefix(name.as_str()))
-                .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('.'))
-        });
-        let Some(base) = base else { continue };
         let candidates = inv
             .codegen
             .link_search
             .iter()
-            .map(|dir| std::path::Path::new(dir).join(base))
-            .chain(inv.externs.iter().filter_map(|extern_crate| extern_crate.path.parent().map(|dir| dir.join(base))));
+            .map(|dir| std::path::Path::new(dir).join(&base))
+            .chain(inv.externs.iter().filter_map(|extern_crate| extern_crate.path.parent().map(|dir| dir.join(&base))));
         let Some(archive) = candidates.into_iter().find(|candidate| candidate.is_file()) else { continue };
         let Ok(bytes) = std::fs::read(meta_path(&archive)) else { continue };
         let Ok(index) = busty_meta::read_meta(&bytes) else { continue };
+        let name = index.name.clone();
+        if crates.iter().any(|(_, direct)| direct.name == name) || reexported.iter().any(|(seen, _)| seen == &name) {
+            continue;
+        }
         let side = body_path(&archive);
         if side.is_file() {
-            body_files.insert(index.name.clone(), side);
+            body_files.insert(name.clone(), side);
         }
-        for item in &index.reexport_crates {
-            wanted.push((item.krate.clone(), index.deps.clone()));
+        for dep in &index.deps {
+            wanted.push(dep.clone());
         }
         reexported.push((name, index));
     }
@@ -4648,7 +4662,7 @@ fn metadata_image(
             let representable = res.adt(*def).is_some_and(|adt| {
                 adt.variants.iter().all(|variant| {
                     variant.fields.iter().all(|field| {
-                        ty_to_meta(field.ty, &name, store).is_some()
+                        stored_ty_to_meta(res, store, field.ty, &name).is_some()
                             || !matches!(field.vis, busty_store::FieldVis::Public)
                     })
                 })
@@ -6085,6 +6099,30 @@ fn publish_methods(
             .filter(|method| method.trait_def.is_none() && (private_type || matches!(method.vis, busty_syntax::Vis::Public)))
             .cloned()
             .collect();
+        // A method declared in a generic inherent `impl` (`impl<R> Deserializer<R>`)
+        // is keyed by the impl's open self type, not the template head, so the
+        // head lookup above misses it. Its impl parameters become the method's
+        // carried type parameters.
+        for method in res.methods.iter() {
+            if method.trait_def.is_none()
+                && (private_type || matches!(method.vis, busty_syntax::Vis::Public))
+                && !res.params(method.impl_def).is_empty()
+                && !rows.iter().any(|seen| seen.def == method.def)
+                && match method.self_ty {
+                    Ty::Adt(head) => res.template_of(head) == *def,
+                    Ty::Ref { def: head, .. } => res.template_of(head) == *def,
+                    Ty::App(id) => res.apps.get(id as usize).is_some_and(|(head, _)| res.template_of(*head) == *def),
+                    Ty::RefTo { pointee, .. } => store.pointee_of(pointee).is_some_and(|inner| match inner {
+                        Ty::Adt(head) => res.template_of(head) == *def,
+                        Ty::App(id) => res.apps.get(id as usize).is_some_and(|(head, _)| res.template_of(*head) == *def),
+                        _ => false,
+                    }),
+                    _ => false,
+                }
+            {
+                rows.push(method.clone());
+            }
+        }
         if private_type {
             let self_name = store.def_name(*def).map(str::to_owned);
             for method in res.methods.iter() {
@@ -6116,20 +6154,23 @@ fn publish_methods(
             // signature names both lists as `param:<pos>`, and one argument list
             // cannot fill two. A method that declares parameters *itself* is
             // published with them, the way a free function is.
-            if !res.params(method.impl_def).is_empty() && !private_type {
+            if !res.params(method.impl_def).is_empty() && !res.params(method.def).is_empty() && !private_type {
                 let item_path = format!("{type_path}::{}", method.name);
                 diags.push(busty_diag::Diagnostic::warning(
                     None,
                     Span::DUMMY,
                     format!(
-                        "the public method `{item_path}` is not in this crate's metadata image: its `impl` declares type parameters, and this image carries no generics for an `impl`, so a dependent cannot call it"
+                        "the public method `{item_path}` is not in this crate's metadata image: its `impl` and the method itself both declare type parameters, and this image spells one list, so a dependent cannot call it"
                     ),
                 ));
                 index.opaque.push(busty_meta::MetaOpaque { path: item_path, shape: busty_meta::MetaShape::GenericImpl });
                 continue;
             }
             let item_path = format!("{type_path}::{}", method.name);
-            let declared = res.params(method.def);
+            let declared = match res.params(method.def).is_empty() {
+                true => res.params(method.impl_def),
+                false => res.params(method.def),
+            };
             let own_params: Vec<Option<busty_meta::MetaTy>> = vec![None; declared.len()];
             let own_bounds: Vec<Vec<busty_meta::MetaBound>> = declared
                 .iter()
@@ -6240,6 +6281,25 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
 /// `proc_macro2`'s `wrapper::TokenStream` — `enum { Compiler(proc_macro::TokenStream),
 /// Fallback(fallback::TokenStream) }` — and a body that dispatches on it then had no
 /// record to dispatch through.
+/// Whether a spelled field type names an architecture vector type that a
+/// dependent without `core::arch` spliced cannot resolve. A private field of
+/// one is carried by its layout instead, like every other unspellable private
+/// field.
+fn meta_names_arch(ty: &busty_meta::MetaTy) -> bool {
+    use busty_meta::MetaTy;
+    match ty {
+        MetaTy::Adt(path) => path.starts_with("core::arch::") || path.starts_with("std::arch::"),
+        MetaTy::App { path, args } => {
+            path.starts_with("core::arch::") || path.starts_with("std::arch::") || args.iter().any(meta_names_arch)
+        }
+        MetaTy::Ref { path, .. } => path.starts_with("core::arch::") || path.starts_with("std::arch::"),
+        MetaTy::Option { elem } | MetaTy::Vec { elem } | MetaTy::Slice { elem, .. } | MetaTy::Array { elem, .. } | MetaTy::ArrayParam { elem, .. } | MetaTy::Ptr { pointee: elem, .. } => meta_names_arch(elem),
+        MetaTy::Result { ok, err } => meta_names_arch(ok) || meta_names_arch(err),
+        MetaTy::Tuple { elems } => elems.iter().any(meta_names_arch),
+        _ => false,
+    }
+}
+
 fn meta_struct_beneath<F: Fn(DefId) -> Option<String>>(
     res: &busty_resolve::Resolution,
     def: DefId,
@@ -6294,7 +6354,11 @@ fn meta_struct_beneath<F: Fn(DefId) -> Option<String>>(
             // field is a different question and still withholds the type: a
             // dependent could have written that name, and answering it with a
             // shape that has no name would be an answer to something else.
-            let ty = match ty_to_meta(field.ty, adt_name, store) {
+            let ty = match stored_ty_to_meta(res, store, field.ty, adt_name) {
+                Some(ty) if !public && meta_names_arch(&ty) => busty_meta::MetaTy::Opaque {
+                    size: busty_store::size_of(field.ty, &res.layouts, &store.tuples, &store.pointees),
+                    align: busty_store::align_of(field.ty, &res.layouts, &store.tuples, &store.pointees),
+                },
                 Some(ty) => ty,
                 None if !public || dispatch_only => busty_meta::MetaTy::Opaque {
                     size: busty_store::size_of(field.ty, &res.layouts, &store.tuples, &store.pointees),

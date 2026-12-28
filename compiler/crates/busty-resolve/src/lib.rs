@@ -3218,7 +3218,10 @@ fn spell_internal_roots(mut path: String) -> String {
     pub fn public_generic_methods(&self, store: &Store) -> Vec<(DefId, String, Ty)> {
         let mut out = Vec::new();
         for method in self.methods.iter() {
-            if self.params(method.def).is_empty() {
+            if store.defs.get(method.def as usize).is_none_or(|row| row.file == busty_span::FileId::DUMMY) {
+                continue;
+            }
+            if self.params(method.def).is_empty() && self.params(method.impl_def).is_empty() {
                 continue;
             }
             let head = self.head(method.self_ty);
@@ -3257,9 +3260,6 @@ fn spell_internal_roots(mut path: String) -> String {
             let Ty::Adt(self_def) = head else { continue };
             let private_type = self.body_path(store, self_def).is_some_and(|path| path.contains('{'));
             if !matches!(method.vis, busty_syntax::Vis::Public) && !private_type {
-                continue;
-            }
-            if !self.params(method.impl_def).is_empty() && !private_type {
                 continue;
             }
             // A type behind a private module is a candidate too, under the braced
@@ -10408,7 +10408,6 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                         }
                         let sig = FnSig { unsafety: false, params, ret };
                         self.sigs.push(def, sig.clone());
-                        self.extern_symbols.push((def, symbol.clone()));
                         self.push_method(Method {
                             self_ty,
                             impl_def,
@@ -12339,6 +12338,9 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         res.reexport_roots.push((name.clone(), root));
         plan.push((hidden, krate, false));
     }
+    // A direct image can implement a trait from a transitive crate, so its
+    // hidden dependency has to be populated before the direct image is read.
+    plan.sort_by_key(|(_, _, visible)| *visible);
     for (extern_name, krate, visible) in plan {
         let extern_name = extern_name.as_str();
         // The name the dependent spells. `--extern other=libdep.rlib` renames the
@@ -14175,6 +14177,35 @@ fn extern_adt(
         return Some(*def);
     }
     let segments = path_segments(path)?;
+    // A transitive dependency is registered under a hidden root, so a type from
+    // it can appear in a direct dependency's signature without being nameable
+    // at the crate root. Walk the path from that hidden root.
+    if let Some((_, hidden)) = res.reexport_roots.iter().find(|(seen, _)| seen == &segments[0]) {
+        let mut module = *hidden;
+        let mut walked = true;
+        for segment in &segments[1..segments.len().saturating_sub(1)] {
+            match res.child(store, module, segment) {
+                Some(child) => module = child.module,
+                None => {
+                    walked = false;
+                    break;
+                }
+            }
+        }
+        let last = segments.last()?;
+        if walked && let Some(def) = res.modules.modules[module as usize]
+            .types
+            .iter()
+            .find(|entry| store.def_name(entry.def) == Some(last.as_str()))
+            .map(|entry| entry.def)
+            .filter(|def| matches!(
+                store.defs.get(*def as usize).map(|row| row.kind),
+                Some(def_kind::STRUCT | def_kind::ENUM | def_kind::UNION)
+            ))
+        {
+            return Some(def);
+        }
+    }
     let rewritten: Vec<String> = match segments[0].as_str() {
         "proc_macro" => {
             let mut mapped = segments.clone();
@@ -14373,8 +14404,27 @@ fn extern_trait_def(
     let def = res
         .item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY)
         .ok()
+        .filter(|def| res.trait_of(*def).is_some());
+    if let Some(def) = def {
+        return Some((trait_module, def));
+    }
+    // A dependency's method can implement a trait from a crate that is only
+    // transitive from this build's point of view (cargo hands a dependent its
+    // direct dependencies). Its image is registered under a hidden root, so
+    // follow the trait path from there rather than exposing the crate by name.
+    let (first, rest) = trait_module_path.split_first()?;
+    let (_, hidden) = res.reexport_roots.iter().find(|(seen, _)| seen == first)?;
+    let mut module = *hidden;
+    for segment in rest {
+        module = res.child(store, module, segment)?.module;
+    }
+    let def = res.modules.modules[module as usize]
+        .types
+        .iter()
+        .find(|entry| entry.name == store.intern_str(trait_name))
+        .map(|entry| entry.def)
         .filter(|def| res.trait_of(*def).is_some())?;
-    Some((trait_module, def))
+    Some((module, def))
 }
 
 /// A path in an image split into the module segments before the item and the
@@ -17316,20 +17366,27 @@ impl Resolution {
 
     /// Free the tables only the item pass reads. After the pass, neither
     /// metadata nor the archive reads `clones` (the instantiation cache),
-    /// `instances`/`pending` (the work the pass drained) or `apps` (open
-    /// applications) — `metadata_image` reads modules,
-    /// signatures and ADT shapes only. At `tier:100k` the instantiation
-    /// tables are ~8 MB held through the archive peak for no reader.
+    /// `pending` (the work the pass drained) or `apps` (open applications) —
+    /// `metadata_image` reads modules, signatures and ADT shapes only. At
+    /// `tier:100k` the instantiation tables are ~8 MB held through the archive
+    /// peak for no reader. `instances` is kept until metadata has been written,
+    /// because a field type can be a generic instantiation whose template and
+    /// arguments are only recoverable through that row.
     pub fn drop_pass_tables(&mut self) {
         self.clones.clear();
         self.clones.shrink_to_fit();
-        self.instances.clear();
         self.pending.clear();
         self.pending.shrink_to_fit();
         self.apps.clear();
         self.apps.shrink_to_fit();
         self.app_by_def.clear();
         self.app_by_def.shrink_to_fit();
+    }
+
+    /// Free the instantiation rows after the metadata image has read them.
+    pub fn drop_metadata_tables(&mut self) {
+        self.instances.clear();
+        self.instances.shrink_to_fit();
     }
 }
 

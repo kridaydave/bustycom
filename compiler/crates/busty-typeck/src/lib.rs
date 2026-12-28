@@ -24404,6 +24404,10 @@ self.is_place(base)
         if let Some(expected) = expected {
             let _ = self.unify(ret, expected);
         }
+        let settled: Vec<Ty> = trait_inst.iter().map(|ty| self.settled(*ty)).collect();
+        let new_ret = self.res.subst_shape(&mut *self.store, method.ret, &settled);
+        let new_ret = self.projection(self.apply_bound_assoc(new_ret, trait_def, &assoc_bindings));
+        let ret = if self.res.is_closed(ret) && !self.res.is_closed(new_ret) { ret } else { new_ret };
         let sig = self.store.intern_fn_ptr(declared);
         Ok(Some(TExpr {
             ty: ret,
@@ -33618,20 +33622,21 @@ self.is_place(base)
         // `format::<I: Integer>(7u8)` asks `u8: Integer`, which is what makes the
         // bound mean anything.
         self.check_own_bounds(&method, &inst, span)?;
-        // Read the answer again with the arguments settled: `Serialize::serialize`
-        // names `Result<S::Ok, S::Error>` in the method's own parameter space, and
-        // `S` is fixed by the argument (`MapKeySerializer`), not by the receiver.
+        let settled: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+        let new_ret = self.res.subst_shape(&mut *self.store, method.sig.ret, &settled);
+        let new_ret = self.projection(new_ret);
+        let ret = if self.res.is_closed(args_sig.ret) && !self.res.is_closed(new_ret) { args_sig.ret } else { new_ret };
         // A `core::fmt` leaf is lowered by the compiler, not emitted from the
         // prelude's placeholder body: the call becomes the intrinsic itself.
         if let Some(id) = self.res.builtins.methods.get(&callee).copied() {
             return Ok(TExpr {
-                ty: args_sig.ret,
+                ty: ret,
                 span,
                 kind: TExprKind::Intrinsic { id, receiver: Some(Box::new(receiver_expr)), args: checked },
             });
         }
         Ok(TExpr {
-            ty: args_sig.ret,
+            ty: ret,
             span,
             kind: TExprKind::MethodCall { callee, inst, receiver: Box::new(receiver_expr), autoref, args: checked },
         })
