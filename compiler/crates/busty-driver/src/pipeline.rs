@@ -3522,19 +3522,56 @@ fn settle_closed_app(res: &mut busty_resolve::Resolution, store: &mut busty_stor
     match ty {
         busty_store::Ty::App(_) => {
             let Some((def, args)) = res.decompose(ty) else { return ty };
-            if args.is_empty() || !args.iter().all(|arg| res.is_closed(*arg)) {
+            if args.is_empty() {
                 return ty;
             }
-            res.instantiate(store, def, &args).map(busty_store::Ty::Adt).unwrap_or(ty)
+            let settled: Vec<_> = args.iter().map(|arg| settle_closed_app(res, store, *arg)).collect();
+            if settled.iter().all(|arg| res.is_closed(*arg)) {
+                return res.instantiate(store, def, &settled).map(busty_store::Ty::Adt).unwrap_or(ty);
+            }
+            if settled == args {
+                ty
+            } else {
+                res.app(def, settled)
+            }
         }
         busty_store::Ty::AppRef { app, mutable } => {
             let Some((def, args)) = res.decompose(busty_store::Ty::App(app)) else { return ty };
-            if args.is_empty() || !args.iter().all(|arg| res.is_closed(*arg)) {
+            if args.is_empty() {
                 return ty;
             }
-            match res.instantiate(store, def, &args) {
-                Some(clone) => busty_store::Ty::Ref { def: clone, mutable },
-                None => ty,
+            let settled: Vec<_> = args.iter().map(|arg| settle_closed_app(res, store, *arg)).collect();
+            if settled.iter().all(|arg| res.is_closed(*arg)) {
+                return match res.instantiate(store, def, &settled) {
+                    Some(clone) => busty_store::Ty::Ref { def: clone, mutable },
+                    None => ty,
+                };
+            }
+            match settled == args {
+                true => ty,
+                false => match res.app(def, settled) {
+                    busty_store::Ty::App(id) => busty_store::Ty::AppRef { app: id, mutable },
+                    other => other,
+                },
+            }
+        }
+        busty_store::Ty::Adt(_) | busty_store::Ty::Ref { .. } => {
+            let (template, args) = match res.decompose(ty) {
+                Some(found) => found,
+                None => return ty,
+            };
+            if args.is_empty() {
+                return ty;
+            }
+            let settled: Vec<_> = args.iter().map(|arg| settle_closed_app(res, store, *arg)).collect();
+            if settled == args {
+                return ty;
+            }
+            let Some(clone) = res.instantiate(store, template, &settled) else { return ty };
+            match ty {
+                busty_store::Ty::Adt(_) => busty_store::Ty::Adt(clone),
+                busty_store::Ty::Ref { mutable, .. } => busty_store::Ty::Ref { def: clone, mutable },
+                other => other,
             }
         }
         other => other,
