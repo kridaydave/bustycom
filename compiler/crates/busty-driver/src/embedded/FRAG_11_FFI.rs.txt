@@ -102,6 +102,9 @@ Some(self.__busty_text())
 pub fn to_owned(&self) -> OsString {
 OsString::from(self.__busty_text())
 }
+pub fn to_os_string(&self) -> OsString {
+self.to_owned()
+}
 pub fn as_encoded_bytes(&self) -> &[u8] {
 self.__busty_text().as_bytes()
 }
