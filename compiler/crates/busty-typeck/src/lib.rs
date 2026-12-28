@@ -46713,6 +46713,23 @@ self.is_place(base)
         Err(())
     }
 
+    /// The `Option<fresh>` a `Some(_)` pattern names, through `@` bindings, so a
+    /// generic scrutinee call settles its type from the pattern.
+    fn pattern_some_hint(&mut self, pattern: &busty_syntax::PatTree, span: Span) -> Option<Ty> {
+        match pattern {
+            busty_syntax::PatTree::At { pattern, .. } => self.pattern_some_hint(pattern, span),
+            busty_syntax::PatTree::Variant { path, .. }
+                if path.last().map(String::as_str) == Some("Some") =>
+            {
+                match self.fresh_generic(span) {
+                    Ty::GenVar(var) => Some(Ty::Option { elem: ElemTy::GenVar(var) }),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// `match scrutinee { … }`: one pattern per arm, one type for every body, and
     /// a check that the arms cover every value the scrutinee can have.
     ///
@@ -46738,7 +46755,14 @@ self.is_place(base)
         // (`UnexpectedEndOfRow =>` in `csv`'s `Display` is the variant).
         let outer_scrutinee = std::mem::replace(&mut self.match_scrutinee, true);
         let outer_read_through = std::mem::replace(&mut self.read_through_scrutinee, false);
-        let scrutinee = self.check_expr(scrutinee, None);
+        // A `Some(_)` pattern names the scrutinee's type: an open generic call
+        // under `?` (`while let semi @ Some(_) = input.parse()?`) settles from it.
+        let pattern_hint = if matches!(scrutinee.kind, ExprKind::Try(_) | ExprKind::Call(_) | ExprKind::MethodCall(_)) {
+            arms.first().and_then(|arm| self.pattern_some_hint(&arm.pattern, span))
+        } else {
+            None
+        };
+        let scrutinee = self.check_expr(scrutinee, pattern_hint);
         self.match_scrutinee = outer_scrutinee;
         let read_through = std::mem::replace(&mut self.read_through_scrutinee, outer_read_through);
         let scrutinee = scrutinee?;
