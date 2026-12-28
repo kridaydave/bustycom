@@ -14427,6 +14427,11 @@ self.is_place(base)
             if left_elem == right_elem {
                 return self.sequence_comparison(op, left_elem, Ty::Vec { elem: left_elem }, left, right, span);
             }
+            if matches!(op, BinOp::Eq | BinOp::Ne) {
+                if let Some(made) = self.cross_sequence_comparison(op, left_elem, right_elem, left.clone(), right.clone(), span) {
+                    return Some(made);
+                }
+            }
         }
         // Two boxes of one pointee: rustc's `PartialEq for Box<T>` compares the
         // pointees, so the box is one dereference in and the pair is compared
@@ -15633,6 +15638,72 @@ self.is_place(base)
                 TExprKind::Block(TBlock { stmts, tail: Some(Box::new(answer)), ty: Ty::Bool, diverges: false }),
             )
         }))
+    }
+
+    /// Two vectors of different element types compare element by element when
+    /// their elements compare — rustc's `PartialEq<Vec<U>> for Vec<T>` with
+    /// `T: PartialEq<U>`. The same-type kernel cannot read two layouts, so this
+    /// loop walks both places with the elements' own comparison.
+    fn cross_sequence_comparison(
+        &mut self,
+        op: BinOp,
+        left_elem: ElemTy,
+        right_elem: ElemTy,
+        left: ComparisonOperand,
+        right: ComparisonOperand,
+        span: Span,
+    ) -> Option<Result<(Ty, TExprKind), ()>> {
+        let left_elem_ty = left_elem.ty(self.store);
+        let right_elem_ty = right_elem.ty(self.store);
+        let mut stmts = Vec::new();
+        let left_place = self.materialise_operand(left, Ty::Vec { elem: left_elem }, span, &mut stmts);
+        let right_place = self.materialise_operand(right, Ty::Vec { elem: right_elem }, span, &mut stmts);
+        let usize_ty = Ty::Int(IntTy::Usize);
+        let left_len = TExpr { ty: usize_ty, span, kind: TExprKind::Len(Box::new(TExpr { ty: Ty::Vec { elem: left_elem }, span, kind: TExprKind::Read { place: left_place.clone() } })) };
+        let right_len = TExpr { ty: usize_ty, span, kind: TExprKind::Len(Box::new(TExpr { ty: Ty::Vec { elem: right_elem }, span, kind: TExprKind::Read { place: right_place.clone() } })) };
+        let same_len = TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(left_len.clone()), Box::new(right_len)) };
+        let result = self.mint(Ty::Bool, true, span);
+        let result_place = TPlace { local: result, projections: Vec::new() };
+        stmts.push(TStmt::Let { local: result, init: Some(same_len) });
+        let index = self.mint(usize_ty, false, span);
+        let index_expr = || TExpr { ty: usize_ty, span, kind: TExprKind::Local(index) };
+        let left_item = TExpr { ty: left_elem_ty, span, kind: TExprKind::Index { base: left_place.clone(), index: Box::new(index_expr()) } };
+        let right_item = TExpr { ty: right_elem_ty, span, kind: TExprKind::Index { base: right_place.clone(), index: Box::new(index_expr()) } };
+        let equal = match self.comparison_call(BinOp::Eq, ComparisonOperand::Value(left_item, left_elem_ty), ComparisonOperand::Value(right_item, right_elem_ty), span) {
+            Some(Ok((_, kind))) => TExpr { ty: Ty::Bool, span, kind },
+            _ => return None,
+        };
+        let current = TExpr { ty: Ty::Bool, span, kind: TExprKind::Read { place: result_place.clone() } };
+        let both = TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::And, Box::new(current), Box::new(equal)) };
+        let assign = TExpr { ty: Ty::Unit, span, kind: TExprKind::Assign { place: result_place.clone(), value: Box::new(both) } };
+        let walk = TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::ForRange {
+                var: index,
+                start: Box::new(TExpr { ty: usize_ty, span, kind: TExprKind::Int(0) }),
+                end: Box::new(left_len),
+                inclusive: false,
+                reversed: false,
+                label: None,
+                body: TBlock { stmts: vec![TStmt::Expr(assign)], tail: None, ty: Ty::Unit, diverges: false },
+            },
+        };
+        let guard_cond = TExpr { ty: Ty::Bool, span, kind: TExprKind::Read { place: result_place.clone() } };
+        stmts.push(TStmt::Expr(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::If {
+                cond: Box::new(guard_cond),
+                then: TBlock { stmts: vec![TStmt::Expr(walk)], tail: None, ty: Ty::Unit, diverges: false },
+                otherwise: None,
+            },
+        }));
+        let mut answer = TExpr { ty: Ty::Bool, span, kind: TExprKind::Read { place: result_place } };
+        if op == BinOp::Ne {
+            answer = TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Eq, Box::new(answer), Box::new(TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(false) })) };
+        }
+        Some(Ok((Ty::Bool, TExprKind::Block(TBlock { stmts, tail: Some(Box::new(answer)), ty: Ty::Bool, diverges: false }))))
     }
 
     /// Carry a placeholder's spec on the part that prints its value.
