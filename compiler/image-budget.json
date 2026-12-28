@@ -131,6 +131,12 @@
       "reason": "capability landing naming its draw: the syn lit.rs walk (macro-expanded nested items, a parent module's `use` not leaking into children, carried `Into` bounds through `From`, `str: AsRef<[u8]>`, a `where` clause keeping `?Sized` after an unsettled bound, `Vec::extend_from_slice`, `String::split_off`, a smart pointer deref to builtin `Vec`/`String`, a smart pointer deref-coercion in argument position, a lifetime-only type argument list erased in a body, and `Cell<T>: Clone` for `Copy` elements). Measured +14,336 B against the base built from origin/master b8f0f9584; named for this branch alone, so it is spent when the landing is squashed and the allowance stays 4,096.",
       "ref": "bust-1043-macro-nested-fn",
       "repay": "none claimed; the next landing on this ladder absorbs the draw"
+    },
+    {
+      "bytes": 8192,
+      "reason": "capability landing naming its draw: `?` carries the expected type to its operand and an associated function of a trait resolves `Self` from that expected `Result<Self, E>` through the impl whose own bounds hold (syn's `attrs.push(ParseQuote::parse(input)?)` with the blanket `ParseQuote` impl in scope). Measured +9,664 B against the base built from origin/master a83b281fe; named for this branch alone, so it is spent when the landing is squashed and the allowance stays 4,096.",
+      "ref": "bust-1046-parse-quote-self",
+      "repay": "none claimed; the next landing on this ladder absorbs the draw"
     }
   ]
 }

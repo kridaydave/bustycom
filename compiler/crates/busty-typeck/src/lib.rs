@@ -22777,15 +22777,13 @@ self.is_place(base)
             // `serde_core`'s trait, which no `use` in that file brings in — and the
             // bare lookup then reported the name missing from a type that has it
             // through exactly this trait.
+            if let Some(inferred) = self.trait_self_from_return(trait_def, item, want, callee_span) {
+                if let Some(call) = self.trait_item_call(inferred, trait_def, item, args, span, callee_span)? {
+                    return Ok(call);
+                }
+            }
             if let Some(call) = self.trait_item_call(want, trait_def, item, args, span, callee_span)? {
                 return Ok(call);
-            }
-            if let Some(inferred) = self.trait_self_from_return(trait_def, item, want, callee_span) {
-                if self.representative(inferred) != self.representative(want) {
-                    if let Some(call) = self.trait_item_call(inferred, trait_def, item, args, span, callee_span)? {
-                        return Ok(call);
-                    }
-                }
             }
             return self.check_assoc_on(want, &trait_name, item, callee_span, args, hint, span, &[]);
         };
@@ -23173,6 +23171,34 @@ self.is_place(base)
     /// impl this build has no row for, for a member with a receiver (a method is
     /// reached with the receiver written as an argument, which is the other
     /// dispatcher's shape), and for a shape its argument list does not check.
+    /// The impl method of `trait_def` at `self_ty` whose own impl bounds hold:
+    /// `impl<T: Parse> ParseQuote for T` is a candidate for `Attribute`, and a
+    /// more specific `impl ParseQuote for Attribute` is the one that answers
+    /// when the blanket's bound does not.
+    fn trait_impl_method_fitting(&mut self, self_ty: Ty, trait_def: DefId, item: &str, span: Span) -> Option<(DefId, Vec<Ty>)> {
+        let rows: Vec<busty_resolve::Method> = self
+            .res
+            .methods
+            .iter()
+            .filter(|method| method.trait_def == Some(trait_def) && method.name == item)
+            .cloned()
+            .collect();
+        for method in rows {
+            let mark = self.diags.checkpoint();
+            let saved_generic = self.generic.clone();
+            let saved_vars = self.vars.clone();
+            let fits = self.candidate_fits(&method, self_ty, span);
+            self.generic = saved_generic;
+            self.vars = saved_vars;
+            self.diags.rewind(mark);
+            if fits {
+                let inst = self.instance_of(&method, self_ty, span);
+                return Some((method.def, inst));
+            }
+        }
+        None
+    }
+
     fn trait_item_call(
         &mut self,
         self_ty: Ty,
@@ -23182,7 +23208,12 @@ self.is_place(base)
         span: Span,
         callee_span: Span,
     ) -> Result<Option<TExpr>, ()> {
-        let Some((callee, inst)) = self.impl_at_subject(self_ty, trait_def, item) else { return Ok(None) };
+        let Some((callee, inst)) = self
+            .trait_impl_method_fitting(self_ty, trait_def, item, span)
+            .or_else(|| self.impl_at_subject(self_ty, trait_def, item))
+        else {
+            return Ok(None);
+        };
         let Some(found) = self.res.methods.iter().find(|method| method.def == callee).cloned() else {
             return Ok(None);
         };
@@ -36131,7 +36162,16 @@ self.is_place(base)
     /// convert. `expected` is the type the position wants, which settles an open
     /// payload (`let n: i64 = "42".parse()?`) and nothing else.
     fn check_try(&mut self, inner: &ExprTree, span: Span, expected: Option<Ty>) -> Result<TExpr, ()> {
-        let operand = self.check_expr(inner, None)?;
+        let expected_operand = match (expected.map(|ty| self.representative(ty)), self.store.prelude) {
+            (Some(payload), Some(prelude)) if self.res.is_closed(payload) => match self.res.decompose(self.representative(self.ret)) {
+                Some((template, args)) if template == prelude.result && args.len() == 2 => {
+                    Some(self.res.app(prelude.result, vec![payload, args[1]]))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let operand = self.check_expr(inner, expected_operand)?;
         let ty = self.representative(operand.ty);
         let name = self.ty_text(ty);
         let not_a_result = |diags: &mut Diags| {
