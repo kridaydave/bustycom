@@ -11085,9 +11085,23 @@ fn emit_vec_sort(
         // `Ord::cmp` makes. The two element slots are handed over by address —
         // the values loaded above are what a scalar comparison reads.
         let symbol = item.symbol_at(callee);
+        let ordering = item
+            .sigs
+            .get(callee)
+            .map(|sig| sig.ret)
+            .filter(|ret| matches!(ret, Ty::Adt(_)))
+            .and_then(|ret| item.layout(match ret { Ty::Adt(def) => def, _ => unreachable!() }).map(|_| ret));
         let order = temps.next();
-        { crate::text::w(format_args!("  %{} = call i64 @{}(ptr %{}, ptr %{})\n", order, symbol, a_at, b_at), ir); };
-        { crate::text::w(format_args!("  %{} = icmp sgt i64 %{}, 0\n", gt, order), ir); };
+        if let Some(Ty::Adt(order_def)) = ordering {
+            let llvm_ret = item.llvm(Ty::Adt(order_def));
+            { crate::text::w(format_args!("  %{} = call {} @{}(ptr %{}, ptr %{})\n", order, llvm_ret, symbol, a_at, b_at), ir); };
+            let tag = temps.next();
+            { crate::text::w(format_args!("  %{} = extractvalue {} %{}, 0\n", tag, llvm_ret, order), ir); };
+            { crate::text::w(format_args!("  %{} = icmp sgt i32 %{}, 0\n", gt, tag), ir); };
+        } else {
+            { crate::text::w(format_args!("  %{} = call i64 @{}(ptr %{}, ptr %{})\n", order, symbol, a_at, b_at), ir); };
+            { crate::text::w(format_args!("  %{} = icmp sgt i64 %{}, 0\n", gt, order), ir); };
+        }
     } else {
         match elem {
             ElemTy::Float(_) => {
