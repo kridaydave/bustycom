@@ -1951,6 +1951,7 @@ pub enum FloatMethod {
     Classify,
     IsNan,
     IsFinite,
+    IsInfinite,
     Floor,
     Ceil,
     Sqrt,
@@ -1968,6 +1969,7 @@ impl FloatMethod {
             "classify" => FloatMethod::Classify,
             "is_nan" => FloatMethod::IsNan,
             "is_finite" => FloatMethod::IsFinite,
+            "is_infinite" => FloatMethod::IsInfinite,
             "floor" => FloatMethod::Floor,
             "ceil" => FloatMethod::Ceil,
             "sqrt" => FloatMethod::Sqrt,
@@ -32302,6 +32304,7 @@ self.is_place(base)
                         }
                         FloatMethod::IsNan
                         | FloatMethod::IsFinite
+                        | FloatMethod::IsInfinite
                         | FloatMethod::IsSignNegative
                         | FloatMethod::IsSignPositive => Ty::Bool,
                     };
