@@ -8151,6 +8151,7 @@ impl<'a> Checker<'a> {
                     Ty::RefTo { pointee, mutable: mutability } if admits(mutability) => {
                         *self.store.pointees.get(pointee as usize)?
                     }
+                    Ty::ParamRef { index, mutable: mutability } if admits(mutability) => Ty::Param(index),
                     // `&str` and `&mut str` are references to the unsized `str`, so
                     // `fn need<T: ?Sized>(x: &T)` called with one binds `T = str`.
                     // The mutability has to agree: `&mut str` does not satisfy a
@@ -23139,6 +23140,8 @@ self.is_place(base)
                 (method.self_ty, method.sig.clone(), argc)
             })
             .collect();
+        let saved_generic = self.generic.clone();
+        let saved_vars = self.vars.clone();
         let mut found: Option<Ty> = None;
         for (self_ty, sig, argc) in rows {
             let inst: Vec<Ty> = (0..argc).map(|_| self.fresh_generic(span)).collect();
@@ -23154,11 +23157,17 @@ self.is_place(base)
                 continue;
             }
             match &found {
-                Some(prev) if self.representative(*prev) != self.representative(candidate) => return None,
+                Some(prev) if self.representative(*prev) != self.representative(candidate) => {
+                    self.generic = saved_generic;
+                    self.vars = saved_vars;
+                    return None;
+                }
                 Some(_) => {}
                 None => found = Some(candidate),
             }
         }
+        self.generic = saved_generic;
+        self.vars = saved_vars;
         found
     }
 
@@ -23236,7 +23245,7 @@ self.is_place(base)
             return Ok(None);
         }
         let mut inst = inst;
-        for _ in 0..found.own_params().len() {
+        while inst.len() < found.impl_params().len() + found.own_params().len() {
             inst.push(self.fresh_generic(span));
         }
         let shape = self.shape_of_sig(&found.sig, &inst);
