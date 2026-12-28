@@ -399,6 +399,9 @@ pub enum MetaTy {
     Param(u32),
     /// `&T` / `&mut T` where `T` is one of that crate's ADTs.
     Ref { path: String, mutable: bool },
+    /// `&dyn Trait` / `&mut dyn Trait`, naming the trait's public path. A carried
+    /// body's coercion of `&Self` to a trait object holds a local of this type.
+    DynObj { path: String, mutable: bool },
     /// `*mut T` / `*const T`: a raw pointer by its pointee and mood.
     ///
     /// The first pointer this image carries, and the reason it is safe to carry is
@@ -461,6 +464,8 @@ impl MetaTy {
             MetaTy::Param(at) => format!("param:{at}"),
             MetaTy::Ref { path, mutable: false } => format!("&{path}"),
             MetaTy::Ref { path, mutable: true } => format!("&mut {path}"),
+            MetaTy::DynObj { path, mutable: false } => format!("dyn:{path}"),
+            MetaTy::DynObj { path, mutable: true } => format!("dynmut:{path}"),
             MetaTy::Ptr { mutable: false, pointee } => format!("*const {}", pointee.encode()),
             MetaTy::Ptr { mutable: true, pointee } => format!("*mut {}", pointee.encode()),
             MetaTy::Closure(at) => format!("closure:{at}"),
@@ -563,6 +568,12 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
                     return Some(MetaTy::Array { elem, len: len.trim().parse().ok()? });
                 }
                 return Some(MetaTy::Slice { elem: Box::new(decode_ty(inner)?), mutable: false });
+            }
+            if let Some(rest) = text.strip_prefix("dynmut:") {
+                return Some(MetaTy::DynObj { path: rest.to_owned(), mutable: true });
+            }
+            if let Some(rest) = text.strip_prefix("dyn:") {
+                return Some(MetaTy::DynObj { path: rest.to_owned(), mutable: false });
             }
             if let Some(rest) = text.strip_prefix("param:") {
                 return Some(MetaTy::Param(rest.parse().ok()?));
@@ -2823,7 +2834,9 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// which carry a splice lowering's item insertion and removal in one op each.
 /// `BUSTYBODY18` adds `deref`: reading through a pointer local (`*p`), the one
 /// rvalue a default trait body's receiver deref uses.
-pub const BODY_MAGIC: &str = "BUSTYBODY18";
+/// `BUSTYBODY19` adds `makedyn`: the coercion of a borrow of a type parameter
+/// to a trait object, whose vtable the dependent builds at its instantiation.
+pub const BODY_MAGIC: &str = "BUSTYBODY19";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -2851,8 +2864,9 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 17] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 18] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY18", BodyVersion::Reads),
     ("BUSTYBODY17", BodyVersion::Reads),
     ("BUSTYBODY16", BodyVersion::Reads),
     ("BUSTYBODY15", BodyVersion::Reads),
@@ -3079,6 +3093,10 @@ pub enum BodyOp {
     IntrinsicCall { to: u32, code: u8, args: Vec<MetaOperand> },
     /// `to = <from> as &str`: a slice's two words renamed to text.
     MakeStr { to: u32, from: u32, deref: bool, field: Option<u32> },
+    /// `to = &<from> as &dyn Trait`: the fat pointer whose second word is the
+    /// table the instantiation builds for the concrete pointee once the type
+    /// argument settles; the destination local's type names the trait.
+    MakeDyn { to: u32, from: u32 },
     /// `to = Vec::new()` at the element type the vector holds: the empty buffer a
     /// body that builds a collection starts from.
     VecNew { to: u32, elem: MetaTy },
@@ -3612,6 +3630,13 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&listed.join(","));
                     out.push('\n');
                 }
+                BodyOp::MakeDyn { to, from } => {
+                    out.push_str("makedyn\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&from.to_string());
+                    out.push('\n');
+                }
                 BodyOp::MakeStr { to, from, deref, field } => {
                     out.push_str("makestr\t");
                     out.push_str(&to.to_string());
@@ -3847,6 +3872,7 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::Cast { .. }
                 | BodyOp::IntrinsicCall { .. }
                 | BodyOp::MakeStr { .. }
+                | BodyOp::MakeDyn { .. }
                 | BodyOp::VecNew { .. }
                 | BodyOp::Push { .. }
                 | BodyOp::VecInsert { .. }
@@ -3912,6 +3938,7 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::Cast { .. }
         | BodyOp::IntrinsicCall { .. }
         | BodyOp::MakeStr { .. }
+        | BodyOp::MakeDyn { .. }
         | BodyOp::VecNew { .. }
         | BodyOp::Push { .. }
         | BodyOp::VecInsert { .. }
@@ -3982,6 +4009,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::Cast { .. }
                 | BodyOp::IntrinsicCall { .. }
                 | BodyOp::MakeStr { .. }
+                | BodyOp::MakeDyn { .. }
                 | BodyOp::VecNew { .. }
                 | BodyOp::Push { .. }
                 | BodyOp::VecInsert { .. }
@@ -4534,6 +4562,18 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::IntrinsicCall { to, code, args });
             }
+            Some("makedyn") => {
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let from = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::MakeDyn { to, from });
+            }
             Some("makestr") => {
                 let to = parts
                     .next()
@@ -4845,7 +4885,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY18\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY19\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());
@@ -5317,7 +5357,7 @@ return	copy	1
     /// reader has nothing to say about it.
     #[test]
     fn a_magic_the_table_does_not_name_is_corrupt() {
-        let text = "BUSTYBODY19\nbody\tf\t2\tu64\n";
+        let text = "BUSTYBODY20\nbody\tf\t2\tu64\n";
         assert!(matches!(read_bodies(text.as_bytes()), Err(MetaError::Corrupt)));
     }
 

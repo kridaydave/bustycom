@@ -1088,6 +1088,9 @@ pub enum ImportedOp {
     IntrinsicCall { to: u32, intrinsic: busty_store::Intrinsic, args: Vec<ImportedOperand> },
     /// `to = <from> as &str`: a carried slice-to-text rename.
     MakeStr { to: u32, from: u32, deref: bool, field: Option<u32> },
+    /// `to = &<from> as &dyn Trait`: the fat pointer whose table is built for
+    /// the instantiated pointee; the destination local's type names the trait.
+    MakeDyn { to: u32, from: u32 },
     /// `to = Vec::new()`: an empty vector at the element type.
     VecNew { to: u32, elem: Ty },
     /// `push <base>, <value>`: one item appended to a vector local.
@@ -2756,6 +2759,7 @@ fn install_body(
                 busty_meta::BodyOp::MakeStr { to, from, deref, field } => {
                     ops.push(ImportedOp::MakeStr { to: *to, from: *from, deref: *deref, field: *field })
                 }
+                busty_meta::BodyOp::MakeDyn { to, from } => ops.push(ImportedOp::MakeDyn { to: *to, from: *from }),
                 busty_meta::BodyOp::VecNew { to, elem } => {
                     let Some(elem) = resolve_meta_ty(store, res, elem, &paths, opaques) else { return None };
                     ops.push(ImportedOp::VecNew { to: *to, elem })
@@ -2986,6 +2990,7 @@ fn install_body(
                 | busty_meta::BodyOp::Cast { .. }
                 | busty_meta::BodyOp::IntrinsicCall { .. }
                 | busty_meta::BodyOp::MakeStr { .. }
+                | busty_meta::BodyOp::MakeDyn { .. }
                 | busty_meta::BodyOp::VecNew { .. }
                 | busty_meta::BodyOp::Push { .. }
                 | busty_meta::BodyOp::VecInsert { .. }
@@ -14601,6 +14606,15 @@ fn resolve_meta_ty(
                 return Some(Ty::PrimRef { elem, mutable: *mutable });
             }
             Some(Ty::RefTo { pointee: store.intern_pointee(inner), mutable: *mutable })
+        }
+        MetaTy::DynObj { path, mutable } => {
+            let base = opaques.base;
+            let found = base.and_then(|root| extern_trait_def(store, res, root, path).map(|(_, def)| def));
+            let trait_def = found.or_else(|| res.prelude_trait_def(store, path.rsplit("::").next()?))?;
+            Some(Ty::Dyn {
+                def: trait_def,
+                row: busty_store::ObjectRow::of(0, *mutable, false, busty_store::AutoTraits::default()),
+            })
         }
         MetaTy::Slice { elem, mutable } => {
             Some(Ty::Slice { elem: resolve_elem_ty(store, res, elem, adts, opaques)?, mutable: *mutable, raw: false })

@@ -1,0 +1,13 @@
+[package]
+name = "trait_default_self_dyn_expected"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "trait_default_self_dyn_expected"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]
