@@ -119,6 +119,12 @@
       "reason": "serde_json campaign wall for zmij::Buffer::format_finite: carried bodies now encode intrinsic calls (`intrinsic`, e.g. slice::from_raw_parts) and slice-to-text renames (`makestr`), and a one-byte `offset_from` drops its constant division while non-zero literal divisions cross. Measured +4,784 B against base 8f13fc8f6 (+4,656 .text, +128 .rodata), 688 B over the 4,096 B allowance; the 1,024 B cap leaves room for base drift. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "fix/offset-from-stride-one",
       "repay": "none claimed; the serde_json campaign absorbs the draw"
+    },
+    {
+      "bytes": 1024,
+      "reason": "serde_json campaign wall at read.rs:1075: integer literal and range patterns now contribute to exhaustiveness coverage, so an open-ended range arm closes the match. Measured +4,688 B against base 25120f159 (+4,688 .text), 592 B over the 4,096 B allowance; the 1,024 B cap leaves the standard drift. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "fix/int-range-exhaustive",
+      "repay": "none claimed; the serde_json campaign absorbs the draw"
     }
   ]
 }
