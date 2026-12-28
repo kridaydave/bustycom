@@ -89,7 +89,6 @@ macro_recursion_limit.rs	BUSTY004	reached this build's expansion depth of 128
 macro_before_definition.rs	BUSTY002	used before its `macro_rules!` definition
 macro_repeat_binding.rs	BUSTY002	a repetition whose transcriber binds `x`
 macro_brace_body.rs	BUSTY002	a macro call in a transcriber whose braces name `n`
-slice_not_borrowed.rs	BUSTY002	a slice that is not borrowed
 indexed_field_assign.rs	BUSTY002	an assignment to a field of an indexed value
 array_second_use.rs	E0382	moved value: `points`
 struct_binding_write.rs	E0594	cannot assign to `p.x`, which is behind a
