@@ -2380,6 +2380,31 @@ fn uncovered_value(
     if covered.iter().any(|cover| matches!(cover, Cover::All)) {
         return None;
     }
+    if let Ty::Int(int) = ty {
+        let (min, max) = (int.min(), int.max());
+        let mut spans: Vec<(i128, i128)> = Vec::new();
+        for cover in covered {
+            match *cover {
+                Cover::Int(value) => spans.push((value, value)),
+                Cover::IntRange { lo, hi, inclusive } => spans.push((lo, if inclusive { hi } else { hi - 1 })),
+                _ => {}
+            }
+        }
+        spans.sort_unstable();
+        let mut cursor = min;
+        for (lo, hi) in spans {
+            if hi < cursor {
+                continue;
+            }
+            if lo > cursor {
+                break;
+            }
+            if hi >= cursor {
+                cursor = hi.saturating_add(1);
+            }
+        }
+        return (cursor <= max).then(|| "_".to_owned());
+    }
     match ty {
         Ty::Adt(_) | Ty::App(_) => {
             let Some((def, instantiation)) = res.decompose(ty) else { return Some("_".to_owned()) };
@@ -2877,16 +2902,16 @@ fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
         // A tuple pattern binds every element, so it matches every value of
         // its type. A tuple pattern holding a literal in a slot is refused by
         // name below, which is what keeps this true.
-        // An integer literal on an integer scrutinee covers one value, and
-        // this build cannot enumerate an integer's range: the `_` arm is what
-        // makes such a match exhaustive.
-        TPat::Int { .. } => {}
+        // An integer literal on an integer scrutinee covers one value.
+        TPat::Int { value, .. } => covered.push(Cover::Int(*value)),
         // A `&str` literal covers one text out of the values a `&str` can hold, and
         // those cannot be enumerated: `_` is what makes such a match exhaustive.
         TPat::Str(_) => {}
-        // A range covers a span of an integer or a `char`, and neither range can
-        // be enumerated: `_` is what makes such a match exhaustive.
-        TPat::IntRange { .. } => {}
+        // A range covers a span of an integer or a `char`; its union of spans
+        // against the scrutinee's own bounds decides exhaustiveness.
+        TPat::IntRange { lo, hi, inclusive, .. } => {
+            covered.push(Cover::IntRange { lo: *lo, hi: *hi, inclusive: *inclusive })
+        }
         TPat::Or(alternatives) => {
             for alternative in alternatives {
                 note_cover(covered, alternative);
@@ -4592,6 +4617,8 @@ fn clone_cover(cover: &Cover) -> Cover {
                 .collect(),
         ),
         Cover::Slice { least, more } => Cover::Slice { least: *least, more: *more },
+        Cover::Int(value) => Cover::Int(*value),
+        Cover::IntRange { lo, hi, inclusive } => Cover::IntRange { lo: *lo, hi: *hi, inclusive: *inclusive },
     }
 }
 
@@ -4601,6 +4628,8 @@ enum Cover {
     All,
     Variant(u32),
     Bool(bool),
+    Int(i128),
+    IntRange { lo: i128, hi: i128, inclusive: bool },
     /// One arm naming a variant with a pattern inside it: the variant is covered
     /// only when the arms taken together cover the field's own type — `Ok((a, b))`
     /// beside `Ok((c, 0))` covers `Ok(_)` when the two union to it. This is the
@@ -8845,7 +8874,7 @@ impl<'a> Checker<'a> {
     /// recursion instead of reopening the hole.
     fn unsettled_element(&self, ty: Ty) -> bool {
         match self.representative(ty) {
-            Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } => {
+            Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } | Ty::OptRef { elem, .. } => {
                 self.names_open_parameter(elem.ty(self.store))
             }
             Ty::RefTo { pointee, .. } => {
@@ -8874,7 +8903,7 @@ impl<'a> Checker<'a> {
             // A type parameter, and the open variable an argument list that
             // named no argument leaves in its place: both are the signature's, and
             // neither is a type the program wrote.
-            Ty::Param(_) | Ty::GenVar(_) => true,
+            Ty::Param(_) | Ty::GenVar(_) | Ty::GenRef { .. } => true,
             Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::Option { elem } => {
                 self.names_open_parameter(elem.ty(self.store))
             }
@@ -20180,8 +20209,8 @@ self.is_place(base)
         // the caller's to settle. Neither refuses anything, so neither reports.
         let unconstrained = matches!(
             self.representative(want),
-            Ty::Never | Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)
-        );
+            Ty::Never | Ty::GenVar(_) | Ty::GenRef { .. } | Ty::IntVar(_) | Ty::FloatVar(_)
+        ) || self.names_open_parameter(want);
         if !unconstrained && self.walks_a_deref_chain(value.ty) {
             return self.mismatch(span, want, value.ty);
         }
@@ -24884,8 +24913,14 @@ self.is_place(base)
         // An impl written `for str` answers every way of holding a `str`: rustc's
         // `impl` on the pointee is found by a `&str` receiver and by a `&mut str`
         // one alike. Both sides are compared at the pointee, which is the type the
-        // impl is for.
-        let ty = self.pointee_head(ty);
+        // impl is for — but a Sized blanket `impl<I>` (`?Sized` absent) is for the
+        // receiver as written (`&str`, not `str`), so its own bounds see the
+        // reference.
+        let relaxed = method.impl_params().iter().any(|param| param.markers.iter().any(|marker| marker == "?Sized"));
+        let ty = match method.self_ty {
+            Ty::Param(_) if !relaxed => ty,
+            _ => self.pointee_head(ty),
+        };
         if method.impl_params().is_empty() {
             // An impl with no parameters is one type, and it applies to that type
             // and no other: `impl Show for Wrap<bool>` is not a candidate for a
@@ -24894,7 +24929,7 @@ self.is_place(base)
         }
         let vars: Vec<Ty> = method.impl_params().iter().map(|_| self.fresh_generic(span)).collect();
         let mut vars = vars;
-        if !self.impl_shape_meets(method.self_ty, ty, &mut vars) {
+        if !self.impl_shape_meets(method.self_ty, ty, &mut vars, relaxed) {
             return false;
         }
         let resolved: Vec<Ty> = vars.iter().map(|var| self.settled(*var)).collect();
@@ -25034,7 +25069,7 @@ self.is_place(base)
     /// no unification can settle `N`. The receiver's own length is what it stands
     /// for, and the element binds exactly as it does in an array of fixed length.
     /// Without this the impl registered and no call ever matched it.
-    fn impl_shape_meets(&mut self, self_ty: Ty, receiver: Ty, vars: &mut [Ty]) -> bool {
+    fn impl_shape_meets(&mut self, self_ty: Ty, receiver: Ty, vars: &mut [Ty], relaxed: bool) -> bool {
         if let (Ty::ArrayParam { elem, param }, Ty::Array { elem: theirs, len }) = (self_ty, self.representative(receiver)) {
             let elem_ok = match elem {
                 ElemTy::Param(index) => match vars.get(index as usize) {
@@ -25050,6 +25085,9 @@ self.is_place(base)
             return elem_ok && len_ok;
         }
         let expected = self.res.subst_shape(&mut *self.store, self_ty, vars);
+        if matches!(self_ty, Ty::Param(_)) && !relaxed {
+            return self.unify(receiver, expected).is_some();
+        }
         let expected = self.pointee_head(expected);
         self.unify(self.pointee_head(receiver), expected).is_some()
     }
@@ -25132,7 +25170,8 @@ self.is_place(base)
             let vars: Vec<Ty> = method.impl_params().iter().map(|_| self.fresh_generic(span)).collect();
             let mut vars = vars;
             if !self.is_bare_template(self_ty) {
-                let _ = self.impl_shape_meets(method.self_ty, self_ty, &mut vars);
+                let relaxed = method.impl_params().iter().any(|param| param.markers.iter().any(|marker| marker == "?Sized"));
+                let _ = self.impl_shape_meets(method.self_ty, self_ty, &mut vars, relaxed);
             }
             let settled: Vec<Ty> = vars.iter().map(|var| self.settled(*var)).collect();
             let mut inst: Vec<Ty> = provided
@@ -25159,7 +25198,8 @@ self.is_place(base)
             // settled against that same type. Unifying the reference itself would
             // bind the impl's parameter to `&str`, and the bound it carries is then
             // asked of a type the impl was never written for.
-            let _ = self.impl_shape_meets(method.self_ty, self_ty, &mut vars);
+            let relaxed = method.impl_params().iter().any(|param| param.markers.iter().any(|marker| marker == "?Sized"));
+            let _ = self.impl_shape_meets(method.self_ty, self_ty, &mut vars, relaxed);
         }
         vars.extend((0..own).map(|_| self.fresh_generic(span)));
         vars
@@ -32887,6 +32927,7 @@ self.is_place(base)
             // method's own `&self`/`&mut self` borrow is a reborrow through it, so
             // nothing is written to the binding and it need not be `mut`.
             Ty::Str | Ty::StrMut => match kind {
+                busty_syntax::ReceiverKind::Value if matches!(receiver_ty, Ty::Str) => (receiver_expr, None),
                 busty_syntax::ReceiverKind::Value => {
                     self.diags.error(
                         Code::MOVE_OUT_OF_REF,
