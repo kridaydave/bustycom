@@ -14858,6 +14858,13 @@ fn resolve_meta_ty(
                 let inner = resolve_meta_ty(store, res, &args[0], adts, opaques)?;
                 return Some(Ty::Box(store.intern_pointee(inner)));
             }
+            if path == "core::marker::PhantomData" && args.len() == 1 {
+                let inner = resolve_meta_ty(store, res, &args[0], adts, opaques).unwrap_or(Ty::Unit);
+                return match extern_adt(store, res, path, adts) {
+                    Some(def) => res.instantiate(store, def, &[inner]).map(Ty::Adt),
+                    None => Some(Ty::Unit),
+                };
+            }
             let def = extern_adt(store, res, path, adts)?;
             let mut resolved = Vec::with_capacity(args.len());
             for arg in args {
