@@ -4172,21 +4172,6 @@ impl LlvmBackend {
                         let Ty::Option { elem } = ty else {
                             return Err(format!("an `as_ref` of a `{}`, which is not an option", ty.name()));
                         };
-                        // An *untagged* option whose payload is two words — `&str`,
-                        // `&[u8]`, `&dyn Trait` — would make the answer an
-                        // `Option<&&str>`, a shape this build has no reference for;
-                        // it is refused by name rather than stored as one word of
-                        // two. A tagged option's payload address is a field's, which
-                        // is one word whatever the payload is.
-                        if busty_store::elem_niche(elem, item.layouts).is_some()
-                            && !matches!(elem, busty_store::ElemTy::Dyn { owned: true, .. })
-                            && elem.inline().is_some_and(|pointee| irwrite::ty_is_pair(item, pointee))
-                        {
-                            return Err(format!(
-                                "an `as_ref` of an `{}`, whose payload is two words",
-                                ty.name()
-                            ));
-                        }
                         let option_ty = item.llvm(ty);
                         // The tag: the niche word's test, or the field a tagged
                         // option keeps it in.
