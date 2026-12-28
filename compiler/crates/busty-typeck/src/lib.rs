@@ -28605,6 +28605,14 @@ self.is_place(base)
                 // constraining use settled answers its methods with that element,
                 // and one nothing has settled yet answers with the open slot.
                 let elem = self.generic_elem(elem);
+                if matches!(name, "first" | "last" | "last_mut" | "as_slice" | "to_vec")
+                    && args.is_empty()
+                    && type_args.is_empty()
+                {
+                    if let Some(call) = self.slice_sequence_call(name, receiver_expr.clone(), span)? {
+                        return Ok(call);
+                    }
+                }
                 if name == "push" && args.len() == 1 && type_args.is_empty() {
                     let rt = self.representative(receiver_expr.ty);
                     let through_mut_vec = match rt {
@@ -35631,6 +35639,7 @@ self.is_place(base)
             Ty::Slice { elem, .. } => Some(elem),
             Ty::Str => Some(ElemTy::Int(IntTy::U8)),
             Ty::Array { elem, .. } => Some(elem),
+            Ty::Vec { elem } => Some(elem),
             _ => None,
         }
     }
@@ -39466,7 +39475,7 @@ self.is_place(base)
             // answers the element where it sits, the same split `base[i]` takes for
             // an `Index` output that owns no buffer (#1201). `proc-macro2`'s
             // `Literal::byte_string` writes `bytes.as_slice().first()`.
-            if matches!(sequence, Ty::Slice { .. }) && matches!(name, "first" | "last") {
+            if matches!(sequence, Ty::Slice { .. } | Ty::Vec { .. }) && matches!(name, "first" | "last") {
                 return self.temporary_element_call(name, receiver_expr, elem, span).map(Some);
             }
             // A sequence that owns its elements — a `Vec`, a `String`, an array —
