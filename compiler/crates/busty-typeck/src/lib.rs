@@ -28513,6 +28513,12 @@ self.is_place(base)
                         }
                     }
                 }
+                if name == "pop" && args.is_empty() {
+                    if !matches!(receiver_expr.kind, TExprKind::Local(_) | TExprKind::Read { .. } | TExprKind::Move { .. }) {
+                        let option = self.option_of_element(elem);
+                        return Ok(TExpr { ty: option, span, kind: TExprKind::VecPop(Box::new(receiver_expr)) });
+                    }
+                }
                 // A captured vector lives in the closure's environment, not in a
                 // frame slot of its own body: the same walk the path form takes.
                 let env_local = self.closure.as_ref().map(|closure| closure.env_local);

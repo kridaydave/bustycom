@@ -7782,7 +7782,13 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     // the pointee at the relaxed slot `AsRef<T: ?Sized>` declares,
                     // and the `&str` view an unrelaxed slot would have carried
                     // before it did.
-                    let as_str = matches!(target, Ty::Str | Ty::StrPointee) && matches!(ty, Ty::String | Ty::Str);
+                    let as_str = matches!(target, Ty::Str | Ty::StrPointee)
+                        && (matches!(ty, Ty::String | Ty::Str)
+                            || match ty {
+                                Ty::PrimRef { elem, .. } => matches!(elem.ty(store), Ty::String | Ty::Str),
+                                Ty::RefTo { pointee, .. } => matches!(store.pointee_of(pointee), Some(Ty::String | Ty::Str)),
+                                _ => false,
+                            });
                     // `impl AsRef<OsStr> for str`, `String`, `OsString`, `OsStr`,
                     // `Path` and `PathBuf` — the six rustc ships. Every one of them
                     // is one UTF-8 buffer here, and the view the conversion answers
