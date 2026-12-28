@@ -6291,7 +6291,7 @@ pub fn check_body(
                 None => break,
             }
         }
-        if !finalize_closure_body(&mut closure.body, &merged, &generic, &deferred_none, &deferred_vec, &deferred_map, store, res, diags, lints) {
+        if !finalize_closure_body(&mut closure.body, &merged, &generic, &deferred_none, &deferred_vec, &deferred_map, store, res, diags, lints, carrying) {
             return None;
         }
     }
@@ -6318,6 +6318,7 @@ fn finalize_closure_body(
     res: &mut Resolution,
     diags: &mut Diags,
     lints: busty_diag::Lints,
+    carrying: bool,
 ) -> bool {
     // This body's own generic space: its creating body's answers for the indices it
     // inherited, and its own for the ones it opened. An inner body's argument is not
@@ -6326,7 +6327,7 @@ fn finalize_closure_body(
     while merged.len() < body.generic.len() {
         merged.push(body.generic[merged.len()]);
     }
-    if !finalize_body(body, vars, &merged, deferred_none, deferred_vec, deferred_map, store, res, diags, lints, false) {
+    if !finalize_body(body, vars, &merged, deferred_none, deferred_vec, deferred_map, store, res, diags, lints, carrying) {
         return false;
     }
     // The shim's signature is the one the body settled: a return type nothing
@@ -6350,7 +6351,7 @@ fn finalize_closure_body(
         }
     }
     for inner in body.closures.iter_mut() {
-        if !finalize_closure_body(inner, vars, &merged, deferred_none, deferred_vec, deferred_map, store, res, diags, lints) {
+        if !finalize_closure_body(inner, vars, &merged, deferred_none, deferred_vec, deferred_map, store, res, diags, lints, carrying) {
             return false;
         }
     }
