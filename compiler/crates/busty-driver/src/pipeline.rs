@@ -6355,6 +6355,21 @@ fn stored_ty_to_meta(
                 mutable,
                 pointee: Box::new(stored_ty_to_meta(res, store, elem.ty(store), adt_name)?),
             }),
+            Ty::Adt(def) => match adt_name(def) {
+                Some(path) => Some(busty_meta::MetaTy::Adt(path)),
+                None => {
+                    let (template, args) = match res.instance(def) {
+                        Some(row) => (row.template, row.args.to_vec()),
+                        None => res.floor_instance(def)?,
+                    };
+                    let path = adt_name(template)?;
+                    let args = args
+                        .iter()
+                        .map(|arg| stored_ty_to_meta(res, store, *arg, adt_name))
+                        .collect::<Option<Vec<_>>>()?;
+                    Some(busty_meta::MetaTy::App { path, args })
+                }
+            },
             _ => ty_to_meta(ty, adt_name, store),
         },
     }
@@ -6422,6 +6437,12 @@ fn spell_signature_ty(
                 }
             }
         }
+        // `&mut Self::Buffer` is a borrowed projection: normalise the projection
+        // to the binding type before spelling the reference.
+        Ty::AssocRef { .. } => {
+            let resolved = res.subst_ty(store, ty, &[]).filter(|resolved| *resolved != ty)?;
+            spell_signature_ty(res, store, resolved, adt_name, depth + 1)
+        }
         ty => match result_operands(res, store, ty) {
             Some((ok, err)) => Some(busty_meta::MetaTy::Result {
                 ok: Box::new(spell_signature_ty(res, store, ok, adt_name, depth + 1)?),
@@ -6453,6 +6474,29 @@ fn spell_signature_ty(
                     mutable,
                     pointee: Box::new(spell_signature_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
                 }),
+                Ty::Adt(def) => match adt_name(def) {
+                    Some(path) => Some(busty_meta::MetaTy::Adt(path)),
+                    None => {
+                        let (template, args) = match res.instance(def) {
+                            Some(row) => (row.template, row.args.to_vec()),
+                            None => res.floor_instance(def)?,
+                        };
+                        let path = adt_name(template)?;
+                        let args = args
+                            .iter()
+                            .map(|arg| spell_signature_ty(res, store, *arg, adt_name, depth + 1))
+                            .collect::<Option<Vec<_>>>()?;
+                        Some(busty_meta::MetaTy::App { path, args })
+                    }
+                },
+                Ty::RefTo { pointee, mutable } => {
+                    let inner = *store.pointees.get(pointee as usize)?;
+                    let spelled = spell_signature_ty(res, store, inner, adt_name, depth + 1)?;
+                    match spelled {
+                        busty_meta::MetaTy::Adt(_) => None,
+                        other => Some(busty_meta::MetaTy::Ref { path: other.encode(), mutable }),
+                    }
+                }
                 _ => ty_to_meta(ty, adt_name, store),
             },
         },

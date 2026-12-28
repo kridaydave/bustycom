@@ -8207,7 +8207,12 @@ impl<'a> Checker<'a> {
             // not joined. Indexing the table made that a panic out of a call's
             // own hint (`Rc::new(boxed)` at an annotation, BUST-807), which is
             // the one class no diagnostic may be.
+            (Ty::GenVar(i), other) | (other, Ty::GenVar(i)) if other == Ty::GenVar(i) => Some(other),
             (Ty::GenVar(i), other) | (other, Ty::GenVar(i)) => match self.generic.get(i as usize).copied() {
+                Some((Some(bound), _)) if bound == Ty::GenVar(i) => {
+                    self.generic[i as usize].0 = Some(other);
+                    Some(other)
+                }
                 Some((Some(bound), _)) => self.unify(bound, other),
                 Some((None, _)) => {
                     self.generic[i as usize].0 = Some(other);
@@ -23104,6 +23109,11 @@ self.is_place(base)
     /// busty_busty_out_N`. A dependency's row has no header to bind, so it keeps the
     /// lookup it already had.
     fn impl_at_subject(&mut self, subject: Ty, trait_def: DefId, item: &str) -> Option<(DefId, Vec<Ty>)> {
+        if matches!(self.representative(subject), Ty::Param(_) | Ty::ParamRef { .. })
+            && self.bound_trait_args(subject, trait_def).is_some()
+        {
+            return None;
+        }
         self.res
             .impl_method_args(&mut self.store, subject, trait_def, item)
             .or_else(|| self.res.impl_method_in(self.store, subject, trait_def, item))
@@ -23443,6 +23453,33 @@ self.is_place(base)
         // the receiver it was written out — so the element clone is one rule.
         if item == "clone" && args.len() == 1 && written.is_empty() && matches!(self.representative(self_ty), Ty::Vec { .. }) {
             return self.check_method_call(&args[0], "clone", callee_span, &[], &[], span, hint);
+        }
+        // `P::possible_values(self)` over a type parameter: the path is one of
+        // the parameter's declared bounds, not an inherent item of the concrete
+        // type the body settles to at instantiation.
+        if written.is_empty() {
+            let repr = self.representative(self_ty);
+            let bounds: Option<Vec<DefId>> = match repr {
+                Ty::Param(index) => self
+                    .res
+                    .params(self.param_owner)
+                    .get(index as usize)
+                    .map(|param| param.bounds.clone()),
+                _ => self
+                    .res
+                    .params(self.param_owner)
+                    .iter()
+                    .enumerate()
+                    .find(|(index, _)| self.subst.get(*index).is_some_and(|settled| self.representative(*settled) == repr))
+                    .map(|(_, param)| param.bounds.clone()),
+            };
+            if let Some(bounds) = bounds {
+                if let busty_resolve::NearestDeclared::One(trait_def, _, _) = self.res.nearest_declared_method(&bounds, item) {
+                    if matches!(self.res.trait_member_receiver(self.store, trait_def, item), Some(Some(_))) {
+                        return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span, true, &[]);
+                    }
+                }
+            }
         }
         // `S::from(t)` where `t` is one of this body's own open parameters, and
         // every impl of the conversion **names** the type it converts from
@@ -24981,7 +25018,9 @@ self.is_place(base)
             }
             return false;
         }
-        if self.res.bounds_hold(self.store, &method.impl_params(), &resolved) {
+        if self.res.bounds_hold(self.store, &method.impl_params(), &resolved)
+            && call_bound_failure(self.store, self.res, method.impl_params(), &resolved).is_none()
+        {
             return true;
         }
         // The receiver is one this impl's own self type is for — the method
