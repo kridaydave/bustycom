@@ -50115,6 +50115,8 @@ self.is_place(base)
         let pointee = match represented {
             Ty::Ref { def, .. } => Ty::Adt(def),
             Ty::PrimRef { elem, .. } => elem.ty(self.store),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee)?,
+            Ty::AppRef { app, .. } => Ty::App(app),
             Ty::Str | Ty::StrMut => Ty::Str,
             _ => return None,
         };
