@@ -6655,10 +6655,9 @@ fn ty_to_meta(
             // rather than being written down as the pointee.
             ElemTy::Box(_) => None,
             ElemTy::IntVar(_) | ElemTy::FloatVar(_) | ElemTy::GenVar(_) => None,
-            // A tuple as an element of a container still has no spelling here; a
-            // signature that names one is kept out of the public surface rather
-            // than written down wrong.
-            ElemTy::Tuple(_) => None,
+            // A tuple payload follows the same encoding as a top-level tuple
+            // type (`MetaTy::Tuple`).
+            ElemTy::Tuple(row) => ty_to_meta(Ty::Tuple(row), adt_name, store),
             // Nor for an associated type or a parameter: a declaration that names
             // one in an option is a template, and templates are not spelled here.
             ElemTy::Param(index) => Some(MetaTy::Param(index)),
