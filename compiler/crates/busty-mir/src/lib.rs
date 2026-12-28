@@ -4959,6 +4959,12 @@ impl Builder<'_> {
                 self.emit(Statement::Truncate { base: place, len, elem: *elem, from });
                 Ok(Operand::Unit)
             }
+            TExprKind::VecSetLen { base, len } => {
+                let place = self.place(base);
+                let len = self.lower_expr(len)?;
+                self.emit(Statement::SetVecLen { base: place, value: len });
+                Ok(Operand::Unit)
+            }
             TExprKind::VecDedup { base, elem } => {
                 let place = self.place(base);
                 self.emit(Statement::Dedup { base: place, elem: *elem });

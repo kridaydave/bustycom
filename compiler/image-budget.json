@@ -128,7 +128,7 @@
     },
     {
       "bytes": 14336,
-      "reason": "capability landing naming its draw ( the syn lit.rs walk (macro-expanded nested items, a parent module's `use` not leaking into children, carried `Into` bounds through `From`, `str: AsRef<[u8]>`, a `where` clause keeping `?Sized` after an unsettled bound, `Vec::extend_from_slice`, `String::split_off`, a smart pointer deref to builtin `Vec`/`String`, a smart pointer deref-coercion in argument position with `try`'s expected type settling an associated function's `Self`, and `Cell<T>: Clone` for `Copy` elements). Named for this branch alone, so it is spent when the landing is squashed and the allowance stays 4,096.",
+      "reason": "capability landing naming its draw: the syn lit.rs walk (macro-expanded nested items, a parent module's `use` not leaking into children, carried `Into` bounds through `From`, `str: AsRef<[u8]>`, a `where` clause keeping `?Sized` after an unsettled bound, `Vec::extend_from_slice`, `String::split_off`, a smart pointer deref to builtin `Vec`/`String`, a smart pointer deref-coercion in argument position, a lifetime-only type argument list erased in a body, and `Cell<T>: Clone` for `Copy` elements). Measured +14,336 B against the base built from origin/master b8f0f9584; named for this branch alone, so it is spent when the landing is squashed and the allowance stays 4,096.",
       "ref": "bust-1043-macro-nested-fn",
       "repay": "none claimed; the next landing on this ladder absorbs the draw"
     }

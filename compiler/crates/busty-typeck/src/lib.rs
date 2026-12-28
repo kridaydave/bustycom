@@ -988,6 +988,8 @@ pub enum TExprKind {
     /// `v.truncate(n)`: the elements from `n` on are released and the length
     /// becomes `n`. An `n` at or past the length changes nothing.
     VecTruncate { base: TPlace, len: Box<TExpr>, elem: ElemTy },
+    /// `v.set_len(n)`: the unsafe raw length write, with no element drop or init.
+    VecSetLen { base: TPlace, len: Box<TExpr> },
     /// `v.dedup()`: neighbouring equal elements collapsed in place — the first of
     /// each run stays, and every element a run drops is released where it was.
     /// The element's equality is the one `v == w` uses.
@@ -3594,7 +3596,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_place(base);
             shift_expr(index);
         }
-        TExprKind::VecTruncate { base, len, .. } => {
+        TExprKind::VecTruncate { base, len, .. } | TExprKind::VecSetLen { base, len } => {
             shift_place(base);
             shift_expr(len);
         }
@@ -28438,6 +28440,45 @@ self.is_place(base)
                         kind: TExprKind::VecChain { first: Box::new(receiver_expr), second: Box::new(second) },
                     });
                 }
+                // `self.0[i].children.push(v)`: a field of an indexed element is
+                // written through the element's address, not a local projection
+                // chain. Build the mutable element borrow, then push on its field.
+                if name == "push" && args.len() == 1 {
+                    if let TExprKind::ReadField { base, deref: true, index: field } = &receiver_expr.kind {
+                        if let TExprKind::IndexRef { base: seq, index, .. } = &base.kind {
+                            let ref_ty = match base.ty {
+                                Ty::PrimRef { elem, .. } => Ty::PrimRef { elem, mutable: true },
+                                _ => return Err(refusal(self.diags, span, &format!("`push` on a `Vec` behind an index whose address this build cannot name"))),
+                            };
+                            let indexed = TExpr {
+                                ty: ref_ty,
+                                span,
+                                kind: TExprKind::IndexRef { base: seq.clone(), index: index.clone(), mutable: true },
+                            };
+                            let addr = self.mint(ref_ty, true, span);
+                            let value = self.check_expr(&args[0], Some(elem.ty(self.store)))?;
+                            let value = self.coerce(span, elem.ty(self.store), value)?;
+                            let push = TExpr {
+                                ty: Ty::Unit,
+                                span,
+                                kind: TExprKind::VecPush {
+                                    base: TPlace { local: addr, projections: vec![TProjection::Deref, TProjection::Field(*field)] },
+                                    value: Box::new(value),
+                                },
+                            };
+                            return Ok(TExpr {
+                                ty: Ty::Unit,
+                                span,
+                                kind: TExprKind::Block(TBlock {
+                                    stmts: vec![TStmt::Let { local: addr, init: Some(indexed) }],
+                                    tail: Some(Box::new(push)),
+                                    ty: Ty::Unit,
+                                    diverges: false,
+                                }),
+                            });
+                        }
+                    }
+                }
                 // A captured vector lives in the closure's environment, not in a
                 // frame slot of its own body: the same walk the path form takes.
                 let env_local = self.closure.as_ref().map(|closure| closure.env_local);
@@ -28468,7 +28509,7 @@ self.is_place(base)
                 let arity = match name {
                     "push" => 1,
                     "len" | "capacity" | "pop" | "next_back" | "clear" | "is_empty" | "dedup" => 0,
-                    "extend_from_slice" | "reserve" | "truncate" | "remove" | "retain" | "drain" => 1,
+                    "extend_from_slice" | "reserve" | "truncate" | "remove" | "retain" | "drain" | "set_len" => 1,
                     "swap" | "insert" | "resize" | "splice" => 2,
                     _ => usize::MAX,
                 };
@@ -28756,6 +28797,13 @@ self.is_place(base)
                         let len = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
                         let len = self.coerce(span, Ty::Int(IntTy::Usize), len)?;
                         return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecTruncate { base: place, len: Box::new(len), elem } });
+                    }
+                    "set_len" => {
+                        self.require_unsafe(span, "a call to `Vec::set_len`")?;
+                        writer(self)?;
+                        let len = self.check_expr(&args[0], Some(Ty::Int(IntTy::Usize)))?;
+                        let len = self.coerce(span, Ty::Int(IntTy::Usize), len)?;
+                        return Ok(TExpr { ty: Ty::Unit, span, kind: TExprKind::VecSetLen { base: place, len: Box::new(len) } });
                     }
                     // `v.drain(range)`: rustc hands back a `Drain` that takes the
                     // elements out of the range as it is walked; this build's
@@ -60156,7 +60204,7 @@ impl Finalize<'_> {
                 self.expr(value, false);
             }
             TExprKind::VecRemove { index, .. } => self.expr(index, false),
-            TExprKind::VecTruncate { len, .. } => self.expr(len, false),
+            TExprKind::VecTruncate { len, .. } | TExprKind::VecSetLen { len, .. } => self.expr(len, false),
             TExprKind::VecDedup { .. } => {}
             TExprKind::VecRetain { predicate, .. } => self.expr(predicate, false),
             TExprKind::VecDrain { .. } => {}
