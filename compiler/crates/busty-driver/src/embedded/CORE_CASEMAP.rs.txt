@@ -483,3 +483,16 @@ static LOWER_PAIRS: &str = "\
             Aek9AekcAek+AekdAek.AekeAelAAekfAelBAekgAelCAekhAelD";
 static LOWER_ROWS: &str = "\
             AAEwAABpAAMHAAAAC";
+/// `str::to_lowercase`: every scalar of the text expanded through the lower
+/// table, so multi-scalar mappings (`İ` to `i` and U+0307) keep their full
+/// answer. The checker reaches this helper for a text's `to_lowercase`.
+pub fn lowercase_text(text: &str) -> String {
+let mut out = String::new();
+for c in text.chars() {
+let mut mapped = c.to_lowercase();
+while let Some(lower) = mapped.next() {
+out.push(lower);
+}
+}
+out
+}

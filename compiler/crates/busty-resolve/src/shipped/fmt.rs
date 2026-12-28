@@ -55,6 +55,7 @@ pub(super) fn locate(store: &Store, res: &Resolution, out: &mut Builtins) {
         }
     }
     out.char_case = item(store, res, &["core", "fmt", "CaseMap"]);
+    out.str_lowercase = value(store, res, &["core", "fmt", "lowercase_text"]);
     out.char_is_lower = value(store, res, &["core", "fmt", "is_lowercase_char"]);
     out.char_is_upper = value(store, res, &["core", "fmt", "is_uppercase_char"]);
     out.char_is_alphanumeric = value(store, res, &["core", "fmt", "is_alphanumeric_char"]);
