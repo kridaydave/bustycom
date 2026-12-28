@@ -1318,6 +1318,10 @@ pub enum TExprKind {
     /// its own `PartialEq`: the tags agree and, when set, the payloads are
     /// compared through their `eq` by reference.
     OptionPayloadEq { left: Box<TExpr>, right: Box<TExpr>, callee: DefId, inst: Vec<Ty>, negated: bool },
+    /// `a == b` / `a != b` on two `Option`s whose payload is a tuple of owned
+    /// values: the tags agree and, when set, each tuple field is compared through
+    /// its own `PartialEq` by reference.
+    OptionTupleEq { left: Box<TExpr>, right: Box<TExpr>, fields: Vec<(Ty, DefId, Vec<Ty>)>, negated: bool },
     /// `a < b` on two `Option`s of one payload type — rustc's `PartialOrd`, which
     /// is the tag first (`None` is below every `Some`) and then the payloads' own
     /// order. Its own shape for the same reason equality is: an unset tag has no
@@ -3675,6 +3679,7 @@ fn shift_expr(expr: &mut TExpr) {
         | TExprKind::ResultUnwrapUnchecked { value } => shift_expr(value),
         TExprKind::OptionEq { left, right, .. }
         | TExprKind::OptionPayloadEq { left, right, .. }
+        | TExprKind::OptionTupleEq { left, right, .. }
         | TExprKind::OptionOrd { left, right, .. }
         | TExprKind::ResultEq { left, right, .. } => {
             shift_expr(left);
@@ -14376,6 +14381,30 @@ self.is_place(base)
                     // name so the reason is on the refusal.
                     if !comparable_elem(elem) {
                         if matches!(op, BinOp::Eq | BinOp::Ne) {
+                            if let Ty::Tuple(id) = self.representative(elem.ty(self.store)) {
+                                let members = self.store.tuple_of(id).map(|row| row.to_vec()).unwrap_or_default();
+                                let fields: Option<Vec<_>> = members
+                                    .iter()
+                                    .map(|member| {
+                                        let borrowed = self.reference_of(*member, false);
+                                        self.option_payload_eq_method(*member, span).map(|(callee, inst)| (borrowed, callee, inst))
+                                    })
+                                    .collect();
+                                if let Some(fields) = fields {
+                                    let option = Ty::Option { elem };
+                                    let left = left.value(option, span);
+                                    let right = right.value(option, span);
+                                    return Some(Ok((
+                                        Ty::Bool,
+                                        TExprKind::OptionTupleEq {
+                                            left: Box::new(left),
+                                            right: Box::new(right),
+                                            fields,
+                                            negated: op == BinOp::Ne,
+                                        },
+                                    )));
+                                }
+                            }
                             if let Some((callee, inst)) = self.option_payload_eq_method(elem.ty(self.store), span) {
                                 let option = Ty::Option { elem };
                                 let left = left.value(option, span);
@@ -60871,6 +60900,7 @@ impl Finalize<'_> {
             | TExprKind::ResultUnwrapUnchecked { value } => self.expr(value, false),
             TExprKind::OptionEq { left, right, .. }
             | TExprKind::OptionPayloadEq { left, right, .. }
+            | TExprKind::OptionTupleEq { left, right, .. }
             | TExprKind::OptionOrd { left, right, .. }
             | TExprKind::ResultEq { left, right, .. } => {
                 self.expr(left, false);
