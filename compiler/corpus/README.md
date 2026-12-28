@@ -350,6 +350,7 @@ comparison. Neither is a discovery.
 | `p_btree_map_eq` | a `BTreeMap::eq` through a generic impl — serde_json 1.0.157's `self.map.eq(&other.map)` shape, where owned keys and enum values compare through their own `PartialEq` |
 | `p_any_value_parser_blanket_impl` | a blanket impl selected by an associated-type equality — `impl<T, P> AnyParser for P where T: Clone, P: Parser<Value = T>` reaches a concrete parser through its own `type Value = bool` and a generic parser through the parameter its header binds, then calls both through `&dyn AnyParser` |
 | `macro_hygiene` | a `match` arm a transcriber writes binds its names fresh, so a call site writing `value` still reads its own binding |
+| `slice_not_borrowed` | a range index read as a value is a slice place; the refusal it replaces was "a slice that is not borrowed (a range index read as a value)" |
 
 <!-- /corpus:programs -->
 
