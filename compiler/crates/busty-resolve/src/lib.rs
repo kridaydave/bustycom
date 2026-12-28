@@ -7022,6 +7022,29 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         primitive_operator(stem, self_ty).then_some(self_ty)
     }
 
+    /// `<&[T] as IntoIterator>::IntoIter` for a shared reference to a sequence:
+    /// rustc's `core::slice::Iter<'_, T>`, which is the walk the crate writes for a
+    /// borrowed slice, array or vector. The floor's `IntoIterator` has no impl row
+    /// for a reference shape, and the `for` lowering needs neither — but a generic
+    /// body that names the projection (`collect_seq`) has to settle it here.
+    fn slice_ref_iter(&mut self, store: &mut Store, self_ty: Ty) -> Option<Ty> {
+        let pointee = match self_ty {
+            Ty::RefTo { pointee, mutable: false } => store.pointee_of(pointee)?,
+            _ => return None,
+        };
+        let elem = match pointee {
+            Ty::Vec { elem } | Ty::Array { elem, .. } | Ty::Slice { elem, .. } => elem.ty(store),
+            _ => return None,
+        };
+        let path = ["core".to_owned(), "slice".to_owned(), "Iter".to_owned()];
+        let iter = self.item_path(store, CRATE_ROOT, &path, false, Namespace::Type, Span::DUMMY).ok()?;
+        match self.params(iter).len() {
+            0 => Some(Ty::Adt(iter)),
+            1 => self.instantiate(store, iter, &[elem]).map(Ty::Adt),
+            _ => None,
+        }
+    }
+
     /// [`Resolution::assoc_bindings`] for a binding asked about one instantiation
     /// of the trait: `args` selects the impl rows keyed with those arguments.
     pub fn assoc_bindings_at(
@@ -7108,6 +7131,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                             }
                         }
                     }
+                if let Some(iter) = self.slice_ref_iter(store, self_ty) {
+                    return vec![iter];
+                }
                 }
             }
             if (is_into_iter || is_iter) && name == "Item" {
