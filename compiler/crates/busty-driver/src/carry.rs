@@ -1787,41 +1787,32 @@ fn instantiate_body(
                         format!("a call to `{method}` cannot be instantiated at this instantiation")
                     })?
                 } else {
-                    let callee = match inst.is_empty() {
+                    // One instantiation carries the impl's arguments and the method's
+                    // own: `SerializeMap::serialize_key` over
+                    // `impl SerializeMap for Compound` is `[W, F, T]`, the
+                    // `impl_method_in_exact` answers the first two and the body
+                    // carries the third.
+                    let mut concrete = Vec::with_capacity(inst.len() + type_args.len());
+                    for ty in inst {
+                        let Some(ty) = subst_with_closures(res, store, ty, args_types, closure_map) else {
+                            return Err(format!("a call's impl type argument `{}` does not settle at this instantiation", ty.name()));
+                        };
+                        concrete.push(ty);
+                    }
+                    for ty in type_args {
+                        let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                            return Err(format!(
+                                "a bound call's type argument `{}` does not settle at this instantiation",
+                                ty.name()
+                            ));
+                        };
+                        concrete.push(ty);
+                    }
+                    match concrete.is_empty() {
                         true => callee,
-                        false => {
-                            let mut concrete = Vec::with_capacity(inst.len());
-                            for ty in inst {
-                                let Some(ty) = subst_with_closures(res, store, ty, args_types, closure_map) else {
-                                    return Err(format!("a call's impl type argument `{}` does not settle at this instantiation", ty.name()));
-                                };
-                                concrete.push(ty);
-                            }
-                            res.instantiate(store, callee, &concrete).ok_or_else(|| {
-                                format!("a call to `{method}` cannot be instantiated at this instantiation")
-                            })?
-                        }
-                    };
-                    // A method that declares type parameters of its own — `Extend::extend<I>`
-                    // — is instantiated at the arguments the body carried, the same way a
-                    // generic free call is.
-                    match type_args.is_empty() {
-                        true => callee,
-                        false => {
-                            let mut concrete = Vec::with_capacity(type_args.len());
-                            for ty in type_args {
-                                let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
-                                    return Err(format!(
-                                        "a bound call's type argument `{}` does not settle at this instantiation",
-                                        ty.name()
-                                    ));
-                                };
-                                concrete.push(ty);
-                            }
-                            res.instantiate(store, callee, &concrete).ok_or_else(|| {
-                                format!("a call to `{method}` cannot be instantiated at this instantiation")
-                            })?
-                        }
+                        false => res.instantiate(store, callee, &concrete).ok_or_else(|| {
+                            format!("a call to `{method}` cannot be instantiated at this instantiation")
+                        })?,
                     }
                 };
                 let Some(receiver_ty) = locals.get(self_local as usize).copied() else {
