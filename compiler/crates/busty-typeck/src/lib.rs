@@ -32045,6 +32045,11 @@ self.is_place(base)
             // the default, and the two tags are the same question a `pop`'s
             // option asks.
             Ty::OptRef { elem, mutable, raw } => {
+                if name == "into_iter" && args.is_empty() {
+                    if let Some(walk) = self.option_into_iter_value(&receiver_expr, expected, span)? {
+                        return Ok(walk);
+                    }
+                }
                 match (name, args.len()) {
                     ("is_some" | "is_none", 0) => {
                         return Ok(TExpr {
