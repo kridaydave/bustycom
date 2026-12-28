@@ -18816,16 +18816,19 @@ pub fn register(
                     obligation_holds_args(store, &res, *binding, bound.def, &args, &header.params())
                 };
                 if !holds {
-                    diags.error(
-                        Code::TRAIT_NOT_IMPLEMENTED,
-                        header.span,
-                        format!(
-                            "the trait bound `{}: {}` is not satisfied: the bound on `{}` requires it",
-                            obligation_name(store, &res, *binding, &header.params()),
-                            asked,
-                            name
-                        ),
-                    );
+                    let hidden = matches!(*binding, Ty::Adt(def) if store.defs.get(def as usize).is_some_and(|row| row.file == busty_span::FileId::DUMMY) && res.body_path(store, def).is_some_and(|path| path.contains('{')));
+                    if !hidden {
+                        diags.error(
+                            Code::TRAIT_NOT_IMPLEMENTED,
+                            header.span,
+                            format!(
+                                "the trait bound `{}: {}` is not satisfied: the bound on `{}` requires it",
+                                obligation_name(store, &res, *binding, &header.params()),
+                                asked,
+                                name
+                            ),
+                        );
+                    }
                     continue;
                 }
                 for (assoc_name, wanted) in &bound.bindings {
