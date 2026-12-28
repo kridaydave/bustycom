@@ -3501,6 +3501,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         if !queue_instances(s, &mut resolution, &body_of, &mut work) {
             return finish(s, inv, input_path.as_deref());
         }
+        let mut mir = mir;
+        for ty in mir.locals.iter_mut() {
+            *ty = settle_closed_app(&mut resolution, &mut s.store, *ty);
+        }
         let (builtin, drops) = (&builtin_index, &drops_index);
         let instance_args = &resolution.instances;
         let symbol = match resolution.main == Some(job.instance) {
@@ -3510,6 +3514,32 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 None => busty_codegen::item_symbol(&prefix, job.instance),
             },
         };
+
+/// The instantiation a closed application names, as codegen's `Adt`/`Ref`: an
+/// `App`/`AppRef` left in a body's locals with every argument settled (a generic
+/// answer substituted after the fact) has no layout name codegen can emit.
+fn settle_closed_app(res: &mut busty_resolve::Resolution, store: &mut busty_store::Store, ty: busty_store::Ty) -> busty_store::Ty {
+    match ty {
+        busty_store::Ty::App(_) => {
+            let Some((def, args)) = res.decompose(ty) else { return ty };
+            if args.is_empty() || !args.iter().all(|arg| res.is_closed(*arg)) {
+                return ty;
+            }
+            res.instantiate(store, def, &args).map(busty_store::Ty::Adt).unwrap_or(ty)
+        }
+        busty_store::Ty::AppRef { app, mutable } => {
+            let Some((def, args)) = res.decompose(busty_store::Ty::App(app)) else { return ty };
+            if args.is_empty() || !args.iter().all(|arg| res.is_closed(*arg)) {
+                return ty;
+            }
+            match res.instantiate(store, def, &args) {
+                Some(clone) => busty_store::Ty::Ref { def: clone, mutable },
+                None => ty,
+            }
+        }
+        other => other,
+    }
+}
 
 /// The first **projection** this body carries as a local whose instantiation did not
 /// settle, worded the way the checker's finaliser words it.
