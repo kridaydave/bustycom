@@ -14,7 +14,8 @@ impl Tr for u8 {
     }
 }
 fn f<T: Tr>(d: D) -> T {
-    Tr::make(d)
+    let x = Tr::make(d);
+    x
 }
 fn main() {
     let x: u8 = f(D);
