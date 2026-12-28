@@ -21352,31 +21352,12 @@ self.is_place(base)
             // A borrow of an open parameter into a trait object: inside a carried
             // trait default body Self is a parameter that no table can name yet,
             // and the dependent builds the table once the instantiation settles
-            // the type. The bound the declaration promises — or the blanket impl
-            // over the trait this body belongs to, which is how serde's
-            // impl<T: Visitor> Expected for T makes &self a &dyn Expected — is
-            // the whole question here.
+            // the type.
             (
                 Ty::Dyn { def: trait_def, row: want_row },
                 Ty::ParamRef { index, mutable: got_mut },
             ) if !want_row.owned() && (!want_row.mutable() || got_mut) => {
-                let dyn_args = want_row.args();
-                let want: Vec<Ty> = self.store.dyn_args_of(dyn_args).to_vec();
-                if !self.parameter_satisfies(Ty::Param(index), trait_def, &want) {
-                    return self.mismatch(span, expected, self.representative(found.ty));
-                }
-                if let Some((code, reason)) = self.res.object_safety_violation(self.store, trait_def) {
-                    self.diags.error(
-                        code,
-                        span,
-                        format!(
-                            "the trait {} cannot be made into an object: {reason}",
-                            self.res.trait_name(self.store, trait_def)
-                        ),
-                    );
-                    return Err(());
-                }
-                Ok(TExpr { ty: expected, kind: TExprKind::MakeDyn { value: Box::new(found), trait_def, vtable: NO_VTABLE }, span })
+                self.unsize(found, trait_def, Ty::Param(index), expected, span)
             }
             // An object where another object is expected. The only shape that is a
             // coercion is the same object under a narrower name — an auto-trait
@@ -21560,6 +21541,17 @@ self.is_place(base)
         };
         let want: Vec<Ty> = self.store.dyn_args_of(dyn_args).to_vec();
         let concrete = self.representative(concrete);
+        if let Ty::Param(_) = concrete {
+            let dyn_args = match expected {
+                Ty::Dyn { row, .. } => row.args(),
+                _ => 0,
+            };
+            let want: Vec<Ty> = self.store.dyn_args_of(dyn_args).to_vec();
+            if !self.parameter_satisfies(concrete, trait_def, &want) {
+                return self.mismatch(span, expected, self.representative(found.ty));
+            }
+            return Ok(TExpr { ty: expected, kind: TExprKind::MakeDyn { value: Box::new(found), trait_def, vtable: NO_VTABLE }, span });
+        }
         // An application whose arguments have all settled is the instantiation it
         // names, and the table question is about that type: anyhow's
         // `object_boxed::<BoxedError>` hands `Box<ErrorImpl<BoxedError>>` to this

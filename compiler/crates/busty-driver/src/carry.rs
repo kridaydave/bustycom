@@ -1334,26 +1334,19 @@ fn build_vtable_for(
     concrete: Ty,
 ) -> Result<u32, String> {
     if matches!(concrete, Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. }) {
-        return Err(format!(
-            "a trait object over the open type {}, which has no table at this instantiation",
-            res.ty_name(concrete)
-        ));
+        return Err("a trait object over an open type has no table".to_owned());
     }
     let mut methods = Vec::new();
     for (declaring, index) in res.vtable_methods(trait_def) {
         let Some(method) = res.trait_method(declaring, index).cloned() else { continue };
         let want = res.dyn_trait_args_for(store, trait_def, dyn_args, declaring).unwrap_or_default();
         let Some((method_def, inst)) = res.impl_method_args_at(store, concrete, declaring, Some(&want), &method.name) else {
-            return Err(format!(
-                "the trait bound {}: {} is not satisfied for a trait object at this instantiation",
-                res.ty_name(concrete),
-                res.trait_name(store, declaring)
-            ));
+            return Err("a trait object's method has no impl at this instantiation".to_owned());
         };
         let args: Vec<Ty> = inst.iter().copied().collect();
         let method_def = res
             .instantiate(store, method_def, &args)
-            .ok_or_else(|| format!("a table method {} cannot be instantiated", method.name))?;
+            .ok_or_else(|| "a table method cannot be instantiated".to_owned())?;
         methods.push(method_def);
     }
     Ok(store.intern_vtable(busty_store::VTableRow { trait_def, concrete, methods }))
@@ -1561,7 +1554,7 @@ fn instantiate_body(
             busty_resolve::ImportedOp::MakeDyn { to, from } => {
                 let (trait_def, dyn_args) = match locals.get(*to as usize).copied() {
                     Some(Ty::Dyn { def, row }) if !row.owned() => (def, row.args()),
-                    _ => return Err("a trait-object coercion whose destination is not a trait object".to_owned()),
+                    _ => return Err("a trait-object coercion without a trait-object destination".to_owned()),
                 };
                 let source = locals
                     .get(*from as usize)
