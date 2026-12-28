@@ -5657,6 +5657,9 @@ struct Checker<'a> {
     /// `Fn`/`FnMut` closure borrows the closure, and reading it as a value first
     /// would have consumed it.
     no_move: bool,
+    /// While checking the place a `*box = value` store initialises, the box slot
+    /// is allowed to be moved-out: the store puts a value back into it.
+    restoring_box: bool,
     /// Set while the expression being checked stands where rustc applies an
     /// implicit **reborrow**: an exclusive borrow written there is borrowed
     /// through rather than moved, so the binding is still live after it. Every
@@ -6620,6 +6623,7 @@ impl<'a> Checker<'a> {
             suppressed: false,
             bound_failure: None,
             no_move: false,
+            restoring_box: false,
             reborrow_read: false,
             coerce_site: None,
             deferred_lets: Vec::new(),
@@ -43199,6 +43203,7 @@ self.is_place(base)
             suppressed: false,
             bound_failure: None,
             no_move: false,
+            restoring_box: false,
             reborrow_read: false,
             // A closure body is written in the body that holds it, and the value a
             // deref-coercion site is checking is not one of its sub-expressions.
@@ -46047,7 +46052,9 @@ self.is_place(base)
             ExprKind::Path(payload) if payload.segments.len() == 1 => {
                 let segments = &payload.segments;
                 let local = self.local_of(&segments[0], expr.span)?;
-                self.use_place(local, expr.span)?;
+                if !self.restoring_box {
+                    self.use_place(local, expr.span)?;
+                }
                 self.note_read_of_local(local, expr.span)?;
                 let ty = self.locals[local as usize].ty;
                 // A capture is a field of the closure's environment: the place
@@ -46155,7 +46162,9 @@ self.is_place(base)
                 // meet the move here, which is the last point every place use
                 // passes through.
                 let text = field_text(base, field);
-                self.use_place_moved(&place, &text, "use", expr.span)?;
+                if !self.restoring_box {
+                    self.use_place_moved(&place, &text, "use", expr.span)?;
+                }
                 Ok((place, ty))
             }
             }
@@ -54266,25 +54275,51 @@ self.function_item_of(segments)
                 // allocation, which is the place walk's write rather than a store
                 // through a pointer value.
                 if self.is_place(place) {
-                    if let Ok((mut target, ty)) = self.check_place(place) {
-                        let starred = self.representative(ty);
-                        if let Ty::Box(id) = starred {
-                            let Some(pointee) = self.store.pointee_of(id) else {
-                                self.diags.error(
-                                    Code::CANNOT_DEREF,
-                                    span,
-                                    "type annotations needed: this dereference names no pointee",
-                                );
-                                return Err(());
-                            };
-                            target.projections.push(TProjection::Deref);
-                            let value = self.check_expr(value, Some(pointee))?;
-                            return Ok(TExpr {
-                                ty: Ty::Unit,
-                                span,
-                                kind: TExprKind::Assign { place: target, value: Box::new(value) },
-                            });
+                    let mark = self.diags.checkpoint();
+                    let (mut target, ty) = match self.check_place(place) {
+                        Ok(answer) => answer,
+                        Err(()) => {
+                            self.diags.rewind(mark);
+                            let saved = self.restoring_box;
+                            self.restoring_box = true;
+                            let retried = self.check_place(place);
+                            self.restoring_box = saved;
+                            match retried {
+                                Ok((target, ty)) if matches!(self.representative(ty), Ty::Box(_)) => (target, ty),
+                                _ => {
+                                    let _ = self.check_place(place);
+                                    return Err(());
+                                }
+                            }
                         }
+                    };
+                    let starred = self.representative(ty);
+                    if let Ty::Box(id) = starred {
+                        let Some(pointee) = self.store.pointee_of(id) else {
+                            self.diags.error(
+                                Code::CANNOT_DEREF,
+                                span,
+                                "type annotations needed: this dereference names no pointee",
+                            );
+                            return Err(());
+                        };
+                        let slot = target.projections.clone();
+                        target.projections.push(TProjection::Deref);
+                        let decl = &mut self.locals[target.local as usize];
+                        if slot.is_empty() {
+                            decl.moved = false;
+                            decl.moved_paths.clear();
+                            decl.init = true;
+                        } else {
+                            decl.moved_paths.retain(|(path, _)| *path != slot);
+                        }
+                        let value = self.check_expr(value, Some(pointee))?;
+                        return Ok(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::Assign { place: target, value: Box::new(value) },
+                        });
+                    }
                         // A smart pointer's word holds its value, so the store is
                         // one field step and then the dereference — and the binding
                         // has to be `mut`, exactly as `*g = v` does in rustc.
@@ -54341,7 +54376,6 @@ self.function_item_of(segments)
                                 kind: TExprKind::DerefAssign { ptr: Box::new(call), value: Box::new(value) },
                             });
                         }
-                    }
                 }
                 // The star's operand is a pointer this store is written through,
                 // so its word is read and never its value: `*r = 5` on a `&mut`
