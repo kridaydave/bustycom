@@ -13465,6 +13465,9 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 if let (Some(params), Some(ret)) = (params, ret)
                     && let Some((_, trait_def)) = extern_trait_def(store, res, root, &method.trait_path)
                 {
+                    let own = extern_method_params_with_bounds(
+                        store, res, &adts, &mut opaques, &method.type_params, &[], CRATE_ROOT,
+                    );
                     let provided = krate
                         .traits
                         .iter()
@@ -13484,10 +13487,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                         sig_params.extend(params.iter().copied());
                         res.sigs.push(def, FnSig { unsafety: false, params: sig_params, ret });
                         let mut method_params = res.params(trait_def).to_vec();
-                        let own = extern_method_params_with_bounds(
-                            store, res, &adts, &mut opaques, &method.type_params, &[], CRATE_ROOT,
-                        );
-                        method_params.extend(own);
+                        method_params.extend(own.clone());
                         res.push_params(def, method_params);
                         res.provided_bodies.insert(def, trait_def);
                         let display = format!("{}::{}", method.trait_path, method.name);
@@ -13503,7 +13503,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                             receiver,
                             params,
                             ret,
-                            own_params: Vec::new(),
+                            own_params: own,
                             sized_self: method.sized_self,
                             default,
                             span: Span::DUMMY,
