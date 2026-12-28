@@ -24460,7 +24460,7 @@ self.is_place(base)
                     Some(def) if def != owner => here_imports.iter().any(|name| name.def == def),
                     _ => false,
                 });
-                if same_trait && other_trait && !other_in_scope {
+                if same_trait && other_trait && (self.res.provided_bodies.contains_key(&self.owner) || !other_in_scope) {
                     applies.retain(|method| method.trait_def == Some(owner));
                 }
             }
