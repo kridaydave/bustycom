@@ -193,6 +193,11 @@ pub fn from(value: &OsStr) -> OsString {
 OsString { s: String::from(value.__busty_text()) }
 }
 }
+impl From<&String> for OsString {
+pub fn from(value: &String) -> OsString {
+OsString { s: String::from(value.as_str()) }
+}
+}
 impl From<String> for OsString {
 pub fn from(value: String) -> OsString {
 // The text is copied rather than the buffer moved: moving a
