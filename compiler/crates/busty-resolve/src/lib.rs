@@ -14582,6 +14582,15 @@ fn resolve_meta_ty(
         // `&param:<pos>`: the borrow of a declaration's parameter a carried body
         // holds (`impl<T> Trait for Option<T>`'s `&self` pattern binding).
         MetaTy::Ref { path, mutable } => {
+            if let Some(trait_path) = path.strip_prefix("dyn:") {
+                let base = opaques.base;
+                let found = base.and_then(|root| extern_trait_def(store, res, root, trait_path).map(|(_, def)| def));
+                let trait_def = found.or_else(|| res.prelude_trait_def(store, trait_path.rsplit("::").next()?))?;
+                return Some(Ty::Dyn {
+                    def: trait_def,
+                    row: busty_store::ObjectRow::of(0, *mutable, false, busty_store::AutoTraits::default()),
+                });
+            }
             if let Some(index) = path.strip_prefix("param:").and_then(|text| text.parse::<u32>().ok()) {
                 return Some(Ty::ParamRef { index, mutable: *mutable });
             }

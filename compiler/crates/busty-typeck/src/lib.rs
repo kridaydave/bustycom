@@ -9162,7 +9162,10 @@ impl<'a> Checker<'a> {
                 // coercion (`coerce`) unsizes it, so the expect keeps the
                 // concrete type here and lets the caller rewrite it.
                 if matches!(self.representative(expected), Ty::Dyn { .. })
-                    && matches!(self.representative(ty), Ty::Ref { .. } | Ty::AppRef { .. } | Ty::Box(_) | Ty::Dyn { .. })
+                    && matches!(
+                        self.representative(ty),
+                        Ty::Ref { .. } | Ty::AppRef { .. } | Ty::Box(_) | Ty::Dyn { .. } | Ty::ParamRef { .. }
+                    )
                 {
                     return Ok(self.representative(ty));
                 }
@@ -21498,6 +21501,16 @@ self.is_place(base)
                 let Some(concrete) = self.store.pointee_of(id) else { return Ok(found) };
                 self.unsize(found, trait_def, concrete, expected, span)
             }
+            // A borrow of an open parameter into a trait object: inside a carried
+            // trait default body Self is a parameter that no table can name yet,
+            // and the dependent builds the table once the instantiation settles
+            // the type.
+            (
+                Ty::Dyn { def: trait_def, row: want_row },
+                Ty::ParamRef { index, mutable: got_mut },
+            ) if !want_row.owned() && (!want_row.mutable() || got_mut) => {
+                self.unsize(found, trait_def, Ty::Param(index), expected, span)
+            }
             // An object where another object is expected. The only shape that is a
             // coercion is the same object under a narrower name — an auto-trait
             // bound dropped, or an exclusive borrow lent shared — because the
@@ -21680,6 +21693,17 @@ self.is_place(base)
         };
         let want: Vec<Ty> = self.store.dyn_args_of(dyn_args).to_vec();
         let concrete = self.representative(concrete);
+        if let Ty::Param(_) = concrete {
+            let dyn_args = match expected {
+                Ty::Dyn { row, .. } => row.args(),
+                _ => 0,
+            };
+            let want: Vec<Ty> = self.store.dyn_args_of(dyn_args).to_vec();
+            if !self.parameter_satisfies(concrete, trait_def, &want) {
+                return self.mismatch(span, expected, self.representative(found.ty));
+            }
+            return Ok(TExpr { ty: expected, kind: TExprKind::MakeDyn { value: Box::new(found), trait_def, vtable: NO_VTABLE }, span });
+        }
         // An application whose arguments have all settled is the instantiation it
         // names, and the table question is about that type: anyhow's
         // `object_boxed::<BoxedError>` hands `Box<ErrorImpl<BoxedError>>` to this
@@ -24527,6 +24551,30 @@ self.is_place(base)
     /// its own parameters' bounds hold for what they bound to — a blanket
     /// `impl<T: Show> Show for Wrap<T>` covers `Wrap<A>` and not `Wrap<i64>`, which
     /// is the same question coherence asks and the one rustc's selection asks.
+    /// Whether an open parameter satisfies a trait: a bound it wrote, a
+    /// supertrait of one, the trait that declares this default body, or a
+    /// blanket impl whose own parameter bounds the parameter's bounds answer.
+    fn parameter_satisfies(&self, ty: Ty, trait_def: DefId, args: &[Ty]) -> bool {
+        let index = match ty {
+            Ty::Param(index) | Ty::ParamRef { index, .. } => index,
+            _ => return false,
+        };
+        if self.bound_reaches_trait(Ty::Param(index), trait_def) {
+            return true;
+        }
+        let mut own: Vec<busty_resolve::GenericParam> = self.res.params(self.param_owner).to_vec();
+        if index == 0 {
+            if let Some(owner) = self.owner_trait {
+                if let Some(param) = own.get_mut(0) {
+                    if !param.bounds.contains(&owner) {
+                        param.bounds.push(owner);
+                    }
+                }
+            }
+        }
+        self.res.implements_args(self.store, Ty::Param(index), trait_def, args, &own, &[])
+    }
+
     /// Whether a bound on `ty` itself reaches `trait_def`: `i: Integer` where
     /// `Integer: Sealed` carries `Sealed`'s methods without the trait being
     /// imported — rustc's rule for a supertrait bound, and the shape `itoa`'s
@@ -60639,7 +60687,13 @@ impl Finalize<'_> {
                     Ty::Dyn { row, .. } => row.args(),
                     _ => 0,
                 };
-                *vtable = self.build_vtable(*trait_def, dyn_args, concrete, expr.span);
+                let open = matches!(
+                    self.resolve(concrete),
+                    Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenRef { .. }
+                );
+                if !(open && self.carrying) {
+                    *vtable = self.build_vtable(*trait_def, dyn_args, concrete, expr.span);
+                }
             }
             TExprKind::DynCall { receiver, args, .. } | TExprKind::BoundCall { receiver, args, .. } => {
                 self.expr(receiver, false);
