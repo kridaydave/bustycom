@@ -6919,6 +6919,16 @@ impl Builder<'_> {
             // which is what [`Callee::Bound`] carries and `carry::instantiate`
             // answers. The receiver is borrowed from the declaration's own
             // `self`, because this kind carries no `autoref` of its own.
+            TExprKind::BoundAssocCall { trait_def, slot, self_ty, args } => {
+                let mut operands = Vec::with_capacity(args.len());
+                for arg in args {
+                    operands.push(self.lower_expr(arg)?);
+                }
+                let temp = self.temp(expr.ty);
+                let callee = Callee::Bound { trait_def: *trait_def, slot: *slot, self_ty: *self_ty };
+                self.assign(temp, Rvalue::Call { callee, args: operands });
+                Ok(Operand::Copy(temp))
+            }
             TExprKind::BoundCall { receiver, trait_def, slot, args, .. } => {
                 let Some(kind) = self.res.trait_method(*trait_def, *slot).and_then(|method| method.receiver) else {
                     return Err(());

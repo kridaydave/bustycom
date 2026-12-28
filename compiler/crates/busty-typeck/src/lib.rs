@@ -1526,6 +1526,9 @@ pub enum TExprKind {
     /// kinds. MIR lowers it to [`busty_mir::Callee::Bound`], and the instantiation
     /// the body is finally compiled at resolves it to the impl's own method.
     BoundCall { receiver: Box<TExpr>, trait_def: DefId, slot: u32, sig: u32, args: Vec<TExpr> },
+    /// A trait-associated function (no receiver) a bound promises, dispatched at
+    /// the bound's type: `T: Deserialize` calling `Deserialize::deserialize(d)`.
+    BoundAssocCall { trait_def: DefId, slot: u32, self_ty: Ty, args: Vec<TExpr> },
 }
 
 /// The vtable row a [`TExprKind::MakeDyn`] carries before the finaliser has
@@ -3328,6 +3331,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(receiver);
             args.iter_mut().for_each(shift_expr);
         }
+        TExprKind::BoundAssocCall { args, .. } => args.iter_mut().for_each(shift_expr),
         TExprKind::Match { scrutinee, arms } => {
             shift_expr(scrutinee);
             for arm in arms.iter_mut() {
@@ -22790,7 +22794,18 @@ self.is_place(base)
         // reads `let n: u8 = Default::default()`. With no expected type there is
         // nothing to settle it and rustc asks for an annotation.
         let Some(receiver_kind) = member else {
+            if let Some(open) = hint.map(|ty| self.representative(ty)).filter(|ty| matches!(ty, Ty::Param(_))) {
+                if self.bound_reaches_trait(open, trait_def) {
+                    if let Some(call) = self.trait_decl_assoc_call(open, trait_def, item, args, span, callee_span)? {
+                        return Ok(call);
+                    }
+                }
+            }
             let Some(want) = hint.map(|ty| self.representative(ty)).filter(|ty| self.res.is_closed(*ty)) else {
+                let open = self.fresh_generic(callee_span);
+                if let Some(call) = self.trait_decl_assoc_call(open, trait_def, item, args, span, callee_span)? {
+                    return Ok(call);
+                }
                 self.diags.error(
                     Code::AMBIGUOUS_SELF_TYPE,
                     callee_span,
@@ -23155,6 +23170,65 @@ self.is_place(base)
     /// trait declaration carries member names without signatures, so
     /// `Deserialize::deserialize(d)` finds the impl row whose `Result<Self, E>`
     /// could answer the expected `Result<(), Error>`.
+    fn trait_decl_assoc_call(
+        &mut self,
+        self_ty: Ty,
+        trait_def: DefId,
+        item: &str,
+        args: &[ExprTree],
+        span: Span,
+        _callee_span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let Some(declared) = self.res.trait_of(trait_def).cloned() else { return Ok(None) };
+        let Some((slot, method)) = declared
+            .methods
+            .iter()
+            .enumerate()
+            .find(|(_, method)| method.name == item)
+            .map(|(slot, method)| (slot as u32, method.clone()))
+        else {
+            return Ok(None);
+        };
+        if method.receiver.is_some() {
+            return Ok(None);
+        }
+        let mut trait_args = Vec::new();
+        if let Ty::Param(index) = self.representative(self_ty) {
+            if let Some(param) = self.res.params(self.param_owner).get(index as usize) {
+                trait_args = self
+                    .res
+                    .param_bounds(param)
+                    .into_iter()
+                    .find(|(bound, _)| *bound == trait_def)
+                    .map(|(_, args)| args.to_vec())
+                    .unwrap_or_default();
+            }
+        }
+        let trait_param_count = self.res.params(trait_def).len().saturating_sub(1);
+        while trait_args.len() < trait_param_count {
+            trait_args.push(self.fresh_generic(span));
+        }
+        let mut inst = Vec::with_capacity(1 + trait_args.len() + method.own_params.len());
+        inst.push(self_ty);
+        inst.extend(trait_args);
+        for _ in 0..method.own_params.len() {
+            inst.push(self.fresh_generic(span));
+        }
+        let params: Vec<Ty> = method
+            .params
+            .iter()
+            .map(|param| self.res.subst_shape(&mut *self.store, *param, &inst))
+            .collect();
+        let ret = self.res.subst_shape(&mut *self.store, method.ret, &inst);
+        let sig = FnSig { unsafety: false, params, ret };
+        let checked = self.check_args(&sig, args, span, &[], None)?;
+        Ok(Some(TExpr {
+            ty: ret,
+            span,
+            kind: TExprKind::BoundAssocCall { trait_def, slot, self_ty, args: checked },
+        }))
+    }
+
     fn trait_self_from_return(&mut self, trait_def: DefId, item: &str, want: Ty, span: Span) -> Option<Ty> {
         let rows: Vec<(Ty, FnSig, usize)> = self
             .res
@@ -60108,6 +60182,22 @@ impl Finalize<'_> {
             }
             TExprKind::DynCall { receiver, args, .. } | TExprKind::BoundCall { receiver, args, .. } => {
                 self.expr(receiver, false);
+                for arg in args {
+                    self.expr(arg, false);
+                }
+            }
+            TExprKind::BoundAssocCall { self_ty, args, .. } => {
+                *self_ty = self.resolve(*self_ty);
+                for arg in args {
+                    self.expr(arg, false);
+                }
+            }
+            TExprKind::BoundAssocCall { args, .. } => {
+                for arg in args {
+                    self.expr(arg, false);
+                }
+            }
+            TExprKind::BoundAssocCall { args, .. } => {
                 for arg in args {
                     self.expr(arg, false);
                 }
