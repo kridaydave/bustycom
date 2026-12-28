@@ -5413,6 +5413,17 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         self.impls.push(header);
     }
 
+    /// A closed application is the instantiation it names: a signature's
+    /// substituted Result at its settled arguments is the Adt row a caller reads.
+    fn settle_closed_app(&mut self, store: &mut Store, ty: Ty) -> Ty {
+        let Ty::App(id) = ty else { return ty };
+        let Some((def, args)) = self.apps.get(id as usize).cloned() else { return ty };
+        if !args.iter().all(|arg| self.is_closed(*arg)) {
+            return ty;
+        }
+        self.instantiate(store, def, &args).map(Ty::Adt).unwrap_or(ty)
+    }
+
     /// Intern an applied type with open arguments: two `Pair<?0>` rows that name
     /// the same template and the same arguments are one row.
     pub fn app(&mut self, def: DefId, args: Vec<Ty>) -> Ty {
@@ -10568,9 +10579,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 let sig = self.sig(template)?.clone();
                 let mut params = Vec::with_capacity(sig.params.len());
                 for param in &sig.params {
-                    params.push(self.subst_ty(store, *param, args)?);
+                    let mapped = self.subst_ty(store, *param, args)?;
+                    params.push(self.settle_closed_app(store, mapped));
                 }
                 let ret = self.subst_ty(store, sig.ret, args)?;
+                let ret = self.settle_closed_app(store, ret);
                 let def = store.add_def(DefRow { sig: row.sig & !busty_store::def_sig::GENERICS, ..row });
                 // `-> impl Trait` on a generic item: the tail type is a function of
                 // the arguments, so this instantiation gets an opaque row of its
