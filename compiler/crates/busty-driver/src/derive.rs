@@ -1008,7 +1008,7 @@ fn eq_value(
         // above writes. A scalar, a reference and a type parameter keep the direct
         // spelling: a parameter's `==` is its bound's, and a borrow of it is not the
         // same comparison.
-        TySrc::Named(name) if !params.contains(name) && !is_text(ty) => {
+        TySrc::Named(_) if !is_text(ty) => {
             lines.push(format!("{pad}if &({left}) != &({right}) {{ return false; }}"));
             Ok(())
         }
