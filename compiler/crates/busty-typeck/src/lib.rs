@@ -1528,7 +1528,7 @@ pub enum TExprKind {
     BoundCall { receiver: Box<TExpr>, trait_def: DefId, slot: u32, sig: u32, args: Vec<TExpr> },
     /// A trait-associated function (no receiver) a bound promises, dispatched at
     /// the bound's type: `T: Deserialize` calling `Deserialize::deserialize(d)`.
-    BoundAssocCall { trait_def: DefId, slot: u32, self_ty: Ty, args: Vec<TExpr> },
+    BoundAssocCall { trait_def: DefId, slot: u32, self_ty: Ty, own_args: Vec<Ty>, args: Vec<TExpr> },
 }
 
 /// The vtable row a [`TExprKind::MakeDyn`] carries before the finaliser has
@@ -23208,12 +23208,11 @@ self.is_place(base)
         while trait_args.len() < trait_param_count {
             trait_args.push(self.fresh_generic(span));
         }
-        let mut inst = Vec::with_capacity(1 + trait_args.len() + method.own_params.len());
+        let own_args: Vec<Ty> = (0..method.own_params.len()).map(|_| self.fresh_generic(span)).collect();
+        let mut inst = Vec::with_capacity(1 + trait_args.len() + own_args.len());
         inst.push(self_ty);
         inst.extend(trait_args);
-        for _ in 0..method.own_params.len() {
-            inst.push(self.fresh_generic(span));
-        }
+        inst.extend(own_args.iter().copied());
         let params: Vec<Ty> = method
             .params
             .iter()
@@ -23225,7 +23224,7 @@ self.is_place(base)
         Ok(Some(TExpr {
             ty: ret,
             span,
-            kind: TExprKind::BoundAssocCall { trait_def, slot, self_ty, args: checked },
+            kind: TExprKind::BoundAssocCall { trait_def, slot, self_ty, own_args, args: checked },
         }))
     }
 
@@ -59192,6 +59191,33 @@ impl Finalize<'_> {
         }
     }
 
+    /// A bound associated function whose `Self` has settled to a concrete type
+    /// becomes the concrete impl method call; a body instantiated at an argument
+    /// would otherwise emit an unresolved bound callee.
+    fn settle_bound_assoc(&mut self, expr: &mut TExpr) {
+        let (trait_def, slot, mut self_ty, mut own_args, mut args) = match &mut expr.kind {
+            TExprKind::BoundAssocCall { trait_def, slot, self_ty, own_args, args } => {
+                (*trait_def, *slot, *self_ty, std::mem::take(own_args), std::mem::take(args))
+            }
+            _ => return,
+        };
+        self_ty = self.resolve(self_ty);
+        for arg in own_args.iter_mut() {
+            *arg = self.resolve(*arg);
+        }
+        let span = expr.span;
+        let Some(method) = self.res.trait_method(trait_def, slot).cloned() else { return };
+        if self.res.is_closed(self_ty) {
+            if let Some((mut callee, mut inst)) = self.res.impl_method_in_exact(self.store, self_ty, trait_def, &method.name) {
+                inst.extend(own_args);
+                self.instantiate_callee(&mut callee, &mut inst, span);
+                expr.kind = TExprKind::Call { callee, inst, args };
+                return;
+            }
+        }
+        expr.kind = TExprKind::BoundAssocCall { trait_def, slot, self_ty, own_args, args };
+    }
+
     /// Settle one call site's generic arguments and rewrite its callee to the
     /// instantiation they name, checking every bound on the way. A call whose
     /// argument does not satisfy a bound is rustc's E0277 at that call.
@@ -60021,6 +60047,7 @@ impl Finalize<'_> {
     fn expr(&mut self, expr: &mut TExpr, negated_literal: bool) {
         self.span = expr.span;
         self.settle_str_parse(expr);
+        self.settle_bound_assoc(expr);
         expr.ty = self.resolve(expr.ty);
         // An array is a length, not a list: a repeat's count is held to
         // `MAX_REPEAT_LEN` where it is read and a written length to `MAX_ARRAY_LEN`
