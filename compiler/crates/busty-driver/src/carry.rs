@@ -2300,6 +2300,26 @@ fn possibly_held_at_exit(imported: &ImportedBody, store: &Store, res: &busty_res
     for param in 0..(imported.params as usize).min(count) {
         entry[param] = true;
     }
+    let edge_out = |at: usize, target: usize, output: &[Vec<bool>]| -> Vec<bool> {
+        let mut out = output[at].clone();
+        let block = &imported.blocks[at];
+        if let busty_resolve::ImportedTerm::Switch { cond, then_bb, else_bb } = &block.term {
+            for op in block.ops.iter().rev() {
+                if let busty_resolve::ImportedOp::OptionTag { to, from, negated, .. } = op {
+                    if to == cond {
+                        let none = if *negated { *then_bb } else { *else_bb };
+                        if none as usize == target {
+                            if let Some(slot) = out.get_mut(*from as usize) {
+                                *slot = false;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    };
     let mut input: Vec<Vec<bool>> = vec![vec![false; count]; imported.blocks.len()];
     input[0] = entry;
     let mut output: Vec<Vec<bool>> = vec![vec![false; count]; imported.blocks.len()];
@@ -2309,7 +2329,8 @@ fn possibly_held_at_exit(imported: &ImportedBody, store: &Store, res: &busty_res
         for at in 1..imported.blocks.len() {
             let mut held = vec![false; count];
             for pred in &preds[at] {
-                for (slot, there) in held.iter_mut().zip(&output[*pred]) {
+                let out = edge_out(*pred, at, &output);
+                for (slot, there) in held.iter_mut().zip(&out) {
                     *slot = *slot || *there;
                 }
             }
@@ -2380,8 +2401,13 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
             | busty_resolve::ImportedOp::Closure { to, .. }
             | busty_resolve::ImportedOp::OptionNone { to, .. }
             | busty_resolve::ImportedOp::OptionTag { to, .. }
-            | busty_resolve::ImportedOp::OptionPayload { to, .. }
             | busty_resolve::ImportedOp::Panic { to, .. } => took(&mut held, *to),
+            // Reading the payload out of an `Option` moves its one owning value
+            // into the destination, leaving nothing for the option local to hold.
+            busty_resolve::ImportedOp::OptionPayload { to, from, .. } => {
+                took(&mut held, *to);
+                give(&mut held, *from);
+            }
             busty_resolve::ImportedOp::Deref { to, .. } => {
                 took(&mut held, *to);
                 if let Some(slot) = deref_copies.get_mut(*to as usize) {
