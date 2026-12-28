@@ -38105,6 +38105,22 @@ self.is_place(base)
             Ty::AppRef { mutable: true, .. } | Ty::PrimRef { mutable: true, .. } => {
                 ("write_all_of", receiver.clone())
             }
+            // `&mut &mut W`: `W`'s bound promises the write, and the method call
+            // auto-derefs to the inner writer; pass the reborrowed place so the
+            // helper's `&mut W` parameter names `W` rather than the reference.
+            Ty::RefTo { pointee, mutable: true } => match self.store.pointee_of(pointee) {
+                Some(Ty::Ref { def, mutable: true })
+                    if self.res.impl_method(Ty::Adt(def), write_trait, "write").is_some() =>
+                {
+                    let one = ExprTree { span, kind: ExprKind::Unary(UnOp::Deref, Box::new(receiver.clone())) };
+                    let two = ExprTree { span, kind: ExprKind::Unary(UnOp::Deref, Box::new(one)) };
+                    (
+                        "write_all_of",
+                        ExprTree { span, kind: ExprKind::Ref { mutable: true, inner: Box::new(two) } },
+                    )
+                }
+                _ => return Ok(None),
+            },
             other if self.res.impl_method(other, write_trait, "write").is_some() => (
                 "write_all_of",
                 ExprTree { span, kind: ExprKind::Ref { mutable: true, inner: Box::new(receiver.clone()) } },
