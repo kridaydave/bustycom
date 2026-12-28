@@ -48,6 +48,9 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA29` adds a tuple type token so a signature returning
+/// `Option<(Result<&str, &OsStr>, Option<&OsStr>)>` crosses a crate boundary.
+///
 /// `BUSTYMETA28` adds each `method` record's type-parameter bounds, so a
 /// dependent can infer a method parameter that appears only through another
 /// parameter's bound. A `BUSTYMETA27` reader meets an unknown field and refuses
@@ -296,7 +299,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA28";
+pub const MAGIC: &str = "BUSTYMETA29";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -354,6 +357,9 @@ pub enum MetaTy {
     ArrayParam { elem: Box<MetaTy>, param: u32 },
     Vec { elem: Box<MetaTy> },
     Option { elem: Box<MetaTy> },
+    /// A tuple by its element types: `ParsedArg::to_long` in `clap_lex`
+    /// returns `Option<(Result<&str, &OsStr>, Option<&OsStr>)>`.
+    Tuple { elems: Vec<MetaTy> },
     /// `Result<T, E>`: the floor's enum, by its two arguments.
     ///
     /// It cannot be spelled as an [`MetaTy::Adt`] path, because a path carries no
@@ -454,6 +460,14 @@ impl MetaTy {
             MetaTy::ArrayParam { elem, param } => format!("[{};@{param}]", elem.encode()),
             MetaTy::Vec { elem } => format!("Vec<{}>", elem.encode()),
             MetaTy::Option { elem } => format!("Option<{}>", elem.encode()),
+            MetaTy::Tuple { elems } => {
+                let elems: Vec<String> = elems.iter().map(MetaTy::encode).collect();
+                match elems.len() {
+                    0 => "()".to_owned(),
+                    1 => format!("({},)", elems[0]),
+                    _ => format!("({})", elems.join(",")),
+                }
+            }
             MetaTy::Result { ok, err } => format!("Result<{},{}>", ok.encode(), err.encode()),
             MetaTy::CowStr => "Cow<str>".to_owned(),
             MetaTy::Adt(path) => path.clone(),
@@ -589,6 +603,12 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
                 let name = parts.next()?.to_owned();
                 let self_ty = Box::new(decode_ty(parts.next()?)?);
                 return Some(MetaTy::Assoc { self_ty, trait_path, name });
+            }
+            if let Some(inner) = text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+                if inner.ends_with(',') {
+                    return Some(MetaTy::Tuple { elems: decode_ty_list(&inner[..inner.len() - 1])? });
+                }
+                return Some(MetaTy::Tuple { elems: decode_ty_list(inner)? });
             }
             if let Some(inner) = text.strip_prefix("Vec<").and_then(|t| t.strip_suffix('>')) {
                 return Some(MetaTy::Vec { elem: Box::new(decode_ty(inner)?) });

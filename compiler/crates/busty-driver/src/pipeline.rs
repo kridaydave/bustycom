@@ -6300,6 +6300,14 @@ fn declaration_ty(
             Ty::Option { elem } => Some(busty_meta::MetaTy::Option {
                 elem: Box::new(declaration_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
             }),
+            Ty::Tuple(index) => {
+                let elems = store.tuples.get(index as usize)?;
+                let elems = elems
+                    .iter()
+                    .map(|member| declaration_ty(res, store, *member, adt_name, depth + 1))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(busty_meta::MetaTy::Tuple { elems })
+            }
             Ty::Vec { elem } => Some(busty_meta::MetaTy::Vec {
                 elem: Box::new(declaration_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
             }),
@@ -6360,6 +6368,14 @@ fn stored_ty_to_meta(
             Ty::Option { elem } => Some(busty_meta::MetaTy::Option {
                 elem: Box::new(stored_ty_to_meta(res, store, elem.ty(store), adt_name)?),
             }),
+            Ty::Tuple(index) => {
+                let elems = store.tuples.get(index as usize)?;
+                let elems = elems
+                    .iter()
+                    .map(|member| stored_ty_to_meta(res, store, *member, adt_name))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(busty_meta::MetaTy::Tuple { elems })
+            }
             Ty::Vec { elem } => Some(busty_meta::MetaTy::Vec {
                 elem: Box::new(stored_ty_to_meta(res, store, elem.ty(store), adt_name)?),
             }),
@@ -6479,6 +6495,14 @@ fn spell_signature_ty(
                 Ty::Option { elem } => Some(busty_meta::MetaTy::Option {
                     elem: Box::new(spell_signature_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
                 }),
+                Ty::Tuple(index) => {
+                    let members: Vec<Ty> = store.tuples.get(index as usize)?.to_vec();
+                    let elems = members
+                        .iter()
+                        .map(|member| spell_signature_ty(res, store, *member, adt_name, depth + 1))
+                        .collect::<Option<Vec<_>>>()?;
+                    Some(busty_meta::MetaTy::Tuple { elems })
+                }
                 Ty::Vec { elem } => Some(busty_meta::MetaTy::Vec {
                     elem: Box::new(spell_signature_ty(res, store, elem.ty(store), adt_name, depth + 1)?),
                 }),
@@ -6590,7 +6614,14 @@ fn ty_to_meta(
             ElemTy::IntVar(_) | ElemTy::FloatVar(_) | ElemTy::GenVar(_) => None,
             // The image has no spelling for a tuple; a signature that names one is
             // kept out of the public surface rather than written down wrong.
-            ElemTy::Tuple(_) => None,
+            ElemTy::Tuple(index) => {
+                let elems = store.tuples.get(index as usize)?;
+                let mut spelled = Vec::with_capacity(elems.len());
+                for member in elems {
+                    spelled.push(ty_to_meta(*member, adt_name, store)?);
+                }
+                Some(MetaTy::Tuple { elems: spelled })
+            }
             // Nor for an associated type or a parameter: a declaration that names
             // one in an option is a template, and templates are not spelled here.
             ElemTy::Param(index) => Some(MetaTy::Param(index)),
@@ -6657,6 +6688,14 @@ fn ty_to_meta(
         // instantiation this crate happened to monomorphise has.
         Ty::ArrayParam { elem: element, param } => {
             Some(MetaTy::ArrayParam { elem: Box::new(elem(element)?), param })
+        }
+        Ty::Tuple(index) => {
+            let elems = store.tuples.get(index as usize)?;
+            let mut spelled = Vec::with_capacity(elems.len());
+            for member in elems {
+                spelled.push(ty_to_meta(*member, adt_name, store)?);
+            }
+            Some(MetaTy::Tuple { elems: spelled })
         }
         Ty::Vec { elem: element } => Some(MetaTy::Vec { elem: Box::new(elem(element)?) }),
         Ty::Option { elem: element } => Some(MetaTy::Option { elem: Box::new(elem(element)?) }),
