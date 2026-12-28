@@ -6588,8 +6588,9 @@ fn ty_to_meta(
             // rather than being written down as the pointee.
             ElemTy::Box(_) => None,
             ElemTy::IntVar(_) | ElemTy::FloatVar(_) | ElemTy::GenVar(_) => None,
-            // The image has no spelling for a tuple; a signature that names one is
-            // kept out of the public surface rather than written down wrong.
+            // A tuple as an element of a container still has no spelling here; a
+            // signature that names one is kept out of the public surface rather
+            // than written down wrong.
             ElemTy::Tuple(_) => None,
             // Nor for an associated type or a parameter: a declaration that names
             // one in an option is a template, and templates are not spelled here.
@@ -6674,6 +6675,14 @@ fn ty_to_meta(
         // dependent's instantiation is held to the arguments it writes, and a
         // bound this image cannot judge would be a promise nothing keeps.
         Ty::Param(at) => Some(MetaTy::Param(at)),
+        Ty::Tuple(row) => {
+            let elems = store.tuple_of(row)?;
+            let mut parts = Vec::with_capacity(elems.len());
+            for elem in elems {
+                parts.push(ty_to_meta(*elem, adt_name, store)?);
+            }
+            Some(MetaTy::Tuple { elems: parts })
+        }
         // `Box<T>`: the container spelling is its own path with the argument list,
         // so an impl keyed on `Box<T>` and a signature naming one cross.
         Ty::Box(row) => {

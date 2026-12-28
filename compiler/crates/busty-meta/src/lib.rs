@@ -48,6 +48,11 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA29` adds a tuple token `(A,B)` to the type spelling: a carried
+/// generic body whose local holds a tuple (`(usize, Option<usize>)` from
+/// `size_hint`) had no spelling and was withheld by name. A `BUSTYMETA28`
+/// reader meets an unknown token and refuses the image.
+///
 /// `BUSTYMETA28` adds each `method` record's type-parameter bounds, so a
 /// dependent can infer a method parameter that appears only through another
 /// parameter's bound. A `BUSTYMETA27` reader meets an unknown field and refuses
@@ -296,7 +301,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA28";
+pub const MAGIC: &str = "BUSTYMETA29";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -352,6 +357,7 @@ pub enum MetaTy {
     /// out. A v16 image had no spelling for the shape at all, so the field was
     /// written as its layout and every instantiation was that one layout.
     ArrayParam { elem: Box<MetaTy>, param: u32 },
+    Tuple { elems: Vec<MetaTy> },
     Vec { elem: Box<MetaTy> },
     Option { elem: Box<MetaTy> },
     /// `Result<T, E>`: the floor's enum, by its two arguments.
@@ -452,6 +458,10 @@ impl MetaTy {
             // `@` is not a digit, so a length that names a parameter can never be
             // read as one that names a value.
             MetaTy::ArrayParam { elem, param } => format!("[{};@{param}]", elem.encode()),
+            MetaTy::Tuple { elems } => {
+                let parts: Vec<String> = elems.iter().map(MetaTy::encode).collect();
+                format!("({})", parts.join(","))
+            }
             MetaTy::Vec { elem } => format!("Vec<{}>", elem.encode()),
             MetaTy::Option { elem } => format!("Option<{}>", elem.encode()),
             MetaTy::Result { ok, err } => format!("Result<{},{}>", ok.encode(), err.encode()),
@@ -563,6 +573,11 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
                     return Some(MetaTy::Array { elem, len: len.trim().parse().ok()? });
                 }
                 return Some(MetaTy::Slice { elem: Box::new(decode_ty(inner)?), mutable: false });
+            }
+            if text.starts_with('(') && text.ends_with(')') && text != "()" {
+                let inner = &text[1..text.len() - 1];
+                let elems = decode_ty_list(inner)?;
+                return Some(MetaTy::Tuple { elems });
             }
             if let Some(rest) = text.strip_prefix("param:") {
                 return Some(MetaTy::Param(rest.parse().ok()?));
@@ -2823,7 +2838,9 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// which carry a splice lowering's item insertion and removal in one op each.
 /// `BUSTYBODY18` adds `deref`: reading through a pointer local (`*p`), the one
 /// rvalue a default trait body's receiver deref uses.
-pub const BODY_MAGIC: &str = "BUSTYBODY18";
+/// `BUSTYBODY19` carries the tuple type token `(A,B)` in a body's locals, so a
+/// generic body whose local holds a tuple crosses.
+pub const BODY_MAGIC: &str = "BUSTYBODY19";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -2851,8 +2868,9 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 17] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 18] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY18", BodyVersion::Reads),
     ("BUSTYBODY17", BodyVersion::Reads),
     ("BUSTYBODY16", BodyVersion::Reads),
     ("BUSTYBODY15", BodyVersion::Reads),
@@ -4845,7 +4863,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY18\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY19\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());
@@ -5317,7 +5335,7 @@ return	copy	1
     /// reader has nothing to say about it.
     #[test]
     fn a_magic_the_table_does_not_name_is_corrupt() {
-        let text = "BUSTYBODY19\nbody\tf\t2\tu64\n";
+        let text = "BUSTYBODY20\nbody\tf\t2\tu64\n";
         assert!(matches!(read_bodies(text.as_bytes()), Err(MetaError::Corrupt)));
     }
 

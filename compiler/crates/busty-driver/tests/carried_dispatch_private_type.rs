@@ -301,15 +301,16 @@ fn a_private_type_with_unspellable_fields_is_published_for_dispatch_only() {
     let dir = scratch("unspellable");
     let source = "\
 mod private {
-    pub struct Held { pub pair: (u64, u64) }
+    pub fn pick(k: u64) -> u64 { k }
+    pub struct Held { pub f: fn(u64) -> u64 }
     impl Held {
-        pub fn take(&mut self, k: u64) { self.pair = (k, k); }
-        pub fn first(&self) -> u64 { self.pair.0 }
+        pub fn take(&mut self, k: u64) { self.f = pick; }
+        pub fn first(&self) -> u64 { (self.f)(0) }
     }
 }
 pub struct Outer { inner: private::Held }
 impl Outer {
-    pub fn new() -> Outer { Outer { inner: private::Held { pair: (0, 0) } } }
+    pub fn new() -> Outer { Outer { inner: private::Held { f: private::pick } } }
     pub fn fill<T>(&mut self, k: u64, _tag: T) -> u64 { self.inner.take(k); self.inner.first() }
 }
 ";

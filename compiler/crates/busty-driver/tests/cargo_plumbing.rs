@@ -1332,9 +1332,9 @@ fn an_extern_crate_rename_reaches_a_macros_arms_at_impl_item_position() {
 #[test]
 fn an_item_the_image_withholds_is_refused_by_its_shape() {
     let dir = scratch("withheld");
-    compile_dependency(&dir, "pub fn pair() -> (i64, i64) { (1, 2) }\n");
-    let (code, stderr) = compile_dependent(&dir, "fn main() { println!(\"{:?}\", dep::pair()); }\n");
-    assert_ne!(code, Some(0), "a tuple return is not a shape the image spells:\n{stderr}");
+    compile_dependency(&dir, "pub fn square(x: i64) -> i64 { x }\npub fn pair() -> fn(i64) -> i64 { square }\n");
+    let (code, stderr) = compile_dependent(&dir, "fn main() { let _ = dep::pair(); }\n");
+    assert_ne!(code, Some(0), "a function pointer return is not a shape the image spells:\n{stderr}");
     assert!(
         stderr.contains("`dep` exports `pair`, which is of a shape this build's metadata image has no spelling for"),
         "the refusal names the function, the crate and the shape:\n{stderr}"
@@ -1358,8 +1358,8 @@ fn an_item_the_image_withholds_is_refused_by_its_shape() {
 /// the program never spelled. The demand set now includes the shipped modules an
 /// image spells, so naming the item builds, and the third half below (the dependent
 /// writing the type itself) reaches the same answer by the other route. A record the
-/// image cannot spell *at all* — a tuple return — is still withheld and still
-/// refused by its shape: `an_item_the_image_withholds_is_refused_by_its_shape`.
+/// image cannot spell *at all* — a function-pointer return — is still withheld and
+/// still refused by its shape: `an_item_the_image_withholds_is_refused_by_its_shape`.
 #[test]
 fn a_signature_an_image_spells_demands_the_module_that_carries_it() {
     let dir = scratch("withheld-unspellable");
@@ -1626,13 +1626,18 @@ fn a_generic_trait_method_of_a_dependency_carries_its_body() {
 #[test]
 fn a_generic_free_function_of_a_dependency_is_refused_by_name() {
     let dir = scratch("generic-free-fn");
-    // The body is one this build's body format does not spell — a tuple, whose
-    // local type no image carries — so what this test pins is the withheld refusal.
-    // A generic body the format spells crosses and is *called*: `tests/carried_body.rs`
-    // is that acceptance, and its program prints rustc's bytes. The fixture used to
-    // be `let _at: u8 = 0;`, a literal assigned to a local, until the format learned
-    // to carry a constant.
-    compile_dependency(&dir, "pub fn id<T>(x: T) -> T { let _ = (0u8, 1u8); x }\npub fn three() -> u8 { 3 }\n");
+    // The body is one this build's body format does not spell — a function pointer
+    // local, whose type no image carries — so what this test pins is the withheld
+    // refusal. A generic body the format spells crosses and is *called*:
+    // `tests/carried_body.rs` is that acceptance, and its program prints rustc's
+    // bytes. The fixture used to be `let _at: u8 = 0;`, a literal assigned to a
+    // local, and then a tuple until the format learned to carry both.
+    compile_dependency(
+        &dir,
+        "fn square(x: i64) -> i64 { x }\n\
+         pub fn id<T>(x: T) -> T { let _f: fn(i64) -> i64 = square; x }\n\
+         pub fn three() -> u8 { 3 }\n",
+    );
     let (code, stderr) = compile_dependent(&dir, "fn main() { println!(\"{}\", dep::id(3u8)); }\n");
     assert_ne!(code, Some(0), "an uninstantiated generic has no body to link:\n{stderr}");
     assert!(stderr.contains("error[BUSTY002]"), "it is a named refusal:\n{stderr}");

@@ -7,8 +7,8 @@
 //!
 //! * a carried body prints what the library's own body computes — the acceptance,
 //!   and the byte-for-byte answer rustc gives;
-//! * a body this format does not spell (a tuple aggregate) is **withheld**, and a
-//!   call to it is refused by name rather than compiled from half a body;
+//! * a body this format does not spell (a function-pointer local) is **withheld**,
+//!   and a call to it is refused by name rather than compiled from half a body;
 //! * a carried body instantiated at a type that **owns storage it does not return**
 //!   is refused at the instantiation: this format carries no release, and a body
 //!   that leaked a library's buffer would be a wrong answer where rustc runs.
@@ -54,7 +54,8 @@ const DEP: &str = "\
 pub fn ident<T>(value: T) -> T { value }
 pub fn take<T>(a: T, b: T) -> T { let x = a; x }
 pub fn keep<T>(value: T) { let _held = value; }
-pub fn make_pair<T: Copy>(value: T) -> (T, T) { (value, value) }
+fn square(x: u64) -> u64 { x }
+pub fn make_pair<T: Copy>(value: T) -> T { let _f: fn(u64) -> u64 = square; value }
 pub fn pick<T>(value: T) -> T { let next = |n: u64| n + 1; let _ = next(1); value }
 
 pub struct Tag(pub u64);
@@ -304,7 +305,7 @@ fn the_side_body_file_carries_what_the_image_withholds() {
     let side = out.join("libdep.bmeta");
     assert!(side.exists(), "the side body file is written beside the image: {}", side.display());
     let text = std::fs::read_to_string(&side).expect("readable");
-    assert!(text.starts_with("BUSTYBODY18\n"), "the file names its own format and version: {text}");
+    assert!(text.starts_with("BUSTYBODY19\n"), "the file names its own format and version: {text}");
     assert!(text.contains("body\tident\t1\tparam:0"), "a carried body, with its parameter list: {text}");
     assert!(text.contains("body\ttake\t2\tparam:0"), "and one with two value parameters: {text}");
     assert!(text.contains("block\t0\n"), "every body is blocks, in index order: {text}");
@@ -587,7 +588,7 @@ fn a_program_calls_a_dependencys_generic_function_that_panics() {
 fn a_body_the_format_cannot_spell_is_refused_by_name() {
     let dir = scratch("withheld");
     let out = dependency(&dir);
-    let (code, stdout, stderr) = program(&dir, &out, "fn main() {\n    println!(\"{:?}\", dep::make_pair(2u64));\n}\n");
+    let (code, stdout, stderr) = program(&dir, &out, "fn main() {\n    println!(\"{}\", dep::make_pair(2u64));\n}\n");
     assert_ne!(code, Some(0), "the call is refused, not answered: {stdout}");
     assert!(
         stderr.contains("`dep::make_pair` is a generic function `dep` declares"),
@@ -825,7 +826,7 @@ fn a_borrow_of_a_field_passed_to_a_call_crosses() {
     let dir = scratch("field-borrow");
     let out = dependency(&dir);
     let bodies = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side body file");
-    assert!(bodies.starts_with("BUSTYBODY18\n"), "the file names the format that spells a place: {bodies}");
+    assert!(bodies.starts_with("BUSTYBODY19\n"), "the file names the format that spells a place: {bodies}");
     assert!(bodies.contains("borrow\t"), "the borrow is a carried statement: {bodies}");
     assert!(bodies.contains("\td.f0\n"), "and its place is one dereference and one field: {bodies}");
     assert!(!bodies.contains("withheld\tMachine::keep_and_bump"), "the body is carried, not withheld: {bodies}");

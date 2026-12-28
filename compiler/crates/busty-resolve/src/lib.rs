@@ -7393,6 +7393,15 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// projection over the substituted self type.
     fn normalise_assoc(&mut self, store: &mut Store, row: ProjRow, self_ty: Ty) -> Option<Ty> {
         let name = store.get_str(row.name).unwrap_or_default().to_owned();
+        // A projection over a generic parameter is not an impl's to answer: an
+        // impl matched against an open parameter proves its own bounds nowhere,
+        // and a blanket `impl<I: Iterator> IntoIterator for I` reduced
+        // `<I as IntoIterator>::Item` to `<I as Iterator>::Item`, inventing a
+        // bound the parameter never carried. Leave it as the projection it is
+        // until an instantiation supplies the self type.
+        if matches!(self_ty, Ty::Param(_)) {
+            return Some(self.projection(store, self_ty, row.trait_def, &name));
+        }
         // A row written with the trait's arguments selects its impl by them: the
         // written `<S as Tr<u8>>::Out` is not a question about every `Tr` impl
         // `S` has.
@@ -14579,6 +14588,13 @@ fn resolve_meta_ty(
         // A position in the declaration the record describes: the instance's
         // argument, resolved where the instance is built.
         MetaTy::Param(at) => Some(Ty::Param(*at)),
+        MetaTy::Tuple { elems } => {
+            let mut resolved = Vec::with_capacity(elems.len());
+            for elem in elems {
+                resolved.push(resolve_meta_ty(store, res, elem, adts, opaques)?);
+            }
+            Some(Ty::Tuple(store.intern_tuple(&resolved)))
+        }
         // `&param:<pos>`: the borrow of a declaration's parameter a carried body
         // holds (`impl<T> Trait for Option<T>`'s `&self` pattern binding).
         MetaTy::Ref { path, mutable } => {

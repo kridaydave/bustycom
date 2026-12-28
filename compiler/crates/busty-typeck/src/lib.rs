@@ -24361,22 +24361,19 @@ self.is_place(base)
         }
         let declared = FnSig { unsafety: false, params: method_params, ret };
         let mut all_params = self.res.params(trait_def).to_vec();
-        let mut own_params = method.own_params.clone();
-        for param in &mut own_params {
-            if let Some(call) = param.call.as_mut() {
-                call.sig.params = call.sig.params.iter().map(|ty| self.apply_bound_assoc(*ty, trait_def, &assoc_bindings)).collect();
-                call.sig.ret = self.apply_bound_assoc(call.sig.ret, trait_def, &assoc_bindings);
-            }
-        }
-        all_params.extend(own_params);
+        all_params.extend(method.own_params.clone());
         let hints: Vec<Option<FnSig>> = self
             .call_hints(&all_params, &declared, &trait_inst)
             .into_iter()
             .map(|hint| {
                 hint.map(|sig| FnSig {
                     unsafety: sig.unsafety,
-                    params: sig.params.into_iter().map(|param| self.projection(param)).collect(),
-                    ret: self.projection(sig.ret),
+                    params: sig
+                        .params
+                        .into_iter()
+                        .map(|param| self.projection(self.apply_bound_assoc(param, trait_def, &assoc_bindings)))
+                        .collect(),
+                    ret: self.projection(self.apply_bound_assoc(sig.ret, trait_def, &assoc_bindings)),
                 })
             })
             .collect();

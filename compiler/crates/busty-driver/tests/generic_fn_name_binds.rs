@@ -35,16 +35,18 @@ fn scratch(name: &str) -> PathBuf {
 /// and a concrete function the dependent must still call.
 ///
 /// Each generic body here is one this build's **body format** does not spell — a
-/// literal assigned to a local — so the withheld refusal these tests are about is
-/// the one that fires. A body the format does spell crosses and is called: that is
+/// function-pointer local — so the withheld refusal these tests are about is the
+/// one that fires. A body the format does spell crosses and is called: that is
 /// `tests/carried_body.rs`, and its acceptance is a program printing rustc's bytes.
 const DEP: &str = r#"
-pub fn ident<T>(v: T) -> T { let _ = (0u8, 1u8); v }
+fn one(x: u64) -> u64 { x }
+pub fn ident<T>(v: T) -> T { let _f: fn(u64) -> u64 = one; v }
 
 pub fn plain(v: u32) -> u32 { v + 1 }
 
 pub mod geo {
-    pub fn wide<T>(v: T) -> T { let _ = (0u8, 1u8); v }
+    fn one(x: u64) -> u64 { x }
+    pub fn wide<T>(v: T) -> T { let _f: fn(u64) -> u64 = one; v }
 }
 "#;
 
