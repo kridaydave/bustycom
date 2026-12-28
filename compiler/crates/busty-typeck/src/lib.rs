@@ -23417,7 +23417,9 @@ self.is_place(base)
             };
             if let Some(bounds) = bounds {
                 if let busty_resolve::NearestDeclared::One(trait_def, _, _) = self.res.nearest_declared_method(&bounds, item) {
-                    return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span, true, &[]);
+                    if matches!(self.res.trait_member_receiver(self.store, trait_def, item), Some(Some(_))) {
+                        return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span, true, &[]);
+                    }
                 }
             }
         }

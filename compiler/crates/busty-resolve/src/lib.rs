@@ -6391,9 +6391,12 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             let Some(mut binds) = self.header_binds_in(store, header, subject) else {
                 continue;
             };
-            let refuted = header.params().iter().zip(binds.iter()).any(|(param, bind)| match bind {
-                Some(arg) => !self.bounds_hold(store, std::slice::from_ref(param), &[*arg]),
-                None => false,
+            let refuted = header.params().iter().zip(binds.iter()).any(|(param, bind)| {
+                param.call.is_some()
+                    && match bind {
+                        Some(arg) => !self.bounds_hold(store, std::slice::from_ref(param), &[*arg]),
+                        None => false,
+                    }
             });
             if refuted {
                 continue;
@@ -6636,9 +6639,12 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             let mut found = None;
             for header in self.impls_of(trait_def) {
                 let Some(mut binds) = self.header_binds_in(store, header, ty) else { continue };
-                let refuted = header.params().iter().zip(binds.iter()).any(|(param, bind)| match bind {
-                    Some(arg) => !self.bounds_hold(store, std::slice::from_ref(param), &[*arg]),
-                    None => false,
+                let refuted = header.params().iter().zip(binds.iter()).any(|(param, bind)| {
+                    param.call.is_some()
+                        && match bind {
+                            Some(arg) => !self.bounds_hold(store, std::slice::from_ref(param), &[*arg]),
+                            None => false,
+                        }
                 });
                 if refuted {
                     continue;
