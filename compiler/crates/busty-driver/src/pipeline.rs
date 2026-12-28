@@ -2323,7 +2323,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     any: crate::prelude::names_any(texts.clone()),
                     num: crate::prelude::names_num(texts.clone()),
                     hint: crate::prelude::names_hint(texts.clone()),
-                    marker: crate::prelude::names_marker(texts.clone()),
+                    marker: crate::prelude::names_marker(texts.clone())
+                        || externs_mention(&externs, "core::marker::PhantomData"),
                     debug_format: crate::prelude::names_debug_format(texts.clone()),
                     display_rows: crate::prelude::names_display(texts.clone()),
                     radix: crate::prelude::names_radix(texts.clone()),

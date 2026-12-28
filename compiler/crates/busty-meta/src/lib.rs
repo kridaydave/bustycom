@@ -358,12 +358,12 @@ pub enum MetaTy {
     /// out. A v16 image had no spelling for the shape at all, so the field was
     /// written as its layout and every instantiation was that one layout.
     ArrayParam { elem: Box<MetaTy>, param: u32 },
+    /// A tuple by its element types: `ParsedArg::to_long` in `clap_lex`
+    /// returns `Option<(Result<&str, &OsStr>, Option<&OsStr>)>`, and a carried
+    /// generic body's local can hold `(usize, Option<usize>)`.
     Tuple { elems: Vec<MetaTy> },
     Vec { elem: Box<MetaTy> },
     Option { elem: Box<MetaTy> },
-    /// A tuple by its element types: `ParsedArg::to_long` in `clap_lex`
-    /// returns `Option<(Result<&str, &OsStr>, Option<&OsStr>)>`.
-    Tuple { elems: Vec<MetaTy> },
     /// `Result<T, E>`: the floor's enum, by its two arguments.
     ///
     /// It cannot be spelled as an [`MetaTy::Adt`] path, because a path carries no
@@ -4856,7 +4856,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY19\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY20\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());
@@ -5328,7 +5328,7 @@ return	copy	1
     /// reader has nothing to say about it.
     #[test]
     fn a_magic_the_table_does_not_name_is_corrupt() {
-        let text = "BUSTYBODY20\nbody\tf\t2\tu64\n";
+        let text = "BUSTYBODY21\nbody\tf\t2\tu64\n";
         assert!(matches!(read_bodies(text.as_bytes()), Err(MetaError::Corrupt)));
     }
 

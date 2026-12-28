@@ -2072,6 +2072,7 @@ pub struct Resolution {
     /// [`Resolution::bound_holds_args`] into the impl walk, where a parameter has no
     /// impl row and a bound its declaration wrote read as one nothing satisfies.
     pub scope_param_bounds: Vec<(u32, DefId, Vec<Ty>)>,
+    scope_traits: Vec<DefId>,
     /// The impls a dependency's image carries with none of their methods, for the
     /// same reason: the only row that could name one is in the other crate.
     pub foreign_impl_heads: Vec<ForeignImplHead>,
@@ -6296,6 +6297,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// else, so the name a method is dispatched by keeps the scope it was written
     /// in.
     pub fn trait_in_scope_owned(&self, store: &Store, trait_def: DefId, from: ModuleId, owner: Option<DefId>) -> bool {
+        if self.scope_traits.contains(&trait_def) {
+            return true;
+        }
         // The prelude's own traits: rustc puts their names in every module, so the
         // methods on `Clone`, `From`, `Default` and the comparison traits are
         // callable with no import. A trait the crate declares under one of those
@@ -8507,6 +8511,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// about to be checked. Empty for a def with no parameters.
     pub fn set_scope_param_bounds(&mut self, owner: DefId) {
         self.scope_param_bounds.clear();
+        self.scope_traits.clear();
         let mut rows: Vec<(u32, DefId, Vec<Ty>)> = Vec::new();
         for (index, param) in self.params(owner).iter().enumerate() {
             let bounds = Self::bounds_written(&param.bounds, &param.applied);
@@ -8514,6 +8519,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 rows.push((index as u32, bound, args.to_vec()));
             }
         }
+        self.scope_traits = rows.iter().map(|(_, bound, _)| *bound).collect();
+        self.scope_traits.sort_unstable();
+        self.scope_traits.dedup();
         self.scope_param_bounds = rows;
     }
 
@@ -17555,6 +17563,7 @@ pub fn register(
         foreign_methods: Vec::new(),
         generic_fns: Vec::new(),
         scope_param_bounds: Vec::new(),
+        scope_traits: Vec::new(),
         foreign_impl_heads: Vec::new(),
         text_eq_types: Vec::new(),
         ambiguous: Vec::new(),
