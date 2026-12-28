@@ -24646,6 +24646,7 @@ self.is_place(base)
         name_span: Span,
         args: &[ExprTree],
         span: Span,
+        expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
         // A `&T` names the parameter, so the receiver emitted is the value behind
         // the borrow: its type is one the image can spell, and the borrow the
@@ -24863,6 +24864,9 @@ self.is_place(base)
             })
             .collect();
         let checked = self.check_args(&declared, args, span, &hints, None)?;
+        if let Some(expected) = expected {
+            let _ = self.unify(ret, expected);
+        }
         let settled: Vec<Ty> = trait_inst.iter().map(|ty| self.settled(*ty)).collect();
         let new_ret = self.res.subst_shape(&mut *self.store, method.ret, &settled);
         let new_ret = self.projection(self.apply_bound_assoc(new_ret, trait_def, &assoc_bindings));
@@ -33057,7 +33061,7 @@ self.is_place(base)
         // candidate search runs: `fn f<T: A>(x: T) { x.m() }` is `A::m` whatever
         // impls the crate holds, and a search would answer by accident — right
         // while exactly one impl fits, wrong the moment a second is written.
-        if let Some(call) = self.declared_bound_call(receiver_expr.clone(), name, name_span, args, span)? {
+        if let Some(call) = self.declared_bound_call(receiver_expr.clone(), name, name_span, args, span, expected)? {
             return Ok(call);
         }
         // The method is looked up on the receiver's own type, with two
