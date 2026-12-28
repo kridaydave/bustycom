@@ -54,7 +54,8 @@ const DEP: &str = "\
 pub fn ident<T>(value: T) -> T { value }
 pub fn take<T>(a: T, b: T) -> T { let x = a; x }
 pub fn keep<T>(value: T) { let _held = value; }
-pub fn make_pair<T: Copy>(value: T) -> (T, T) { (value, value) }
+fn helper() {}
+pub fn make_pair<T: Copy>(value: T) -> (T, T) { let _f: fn() = helper; (value, value) }
 pub fn pick<T>(value: T) -> T { let next = |n: u64| n + 1; let _ = next(1); value }
 
 pub struct Tag(pub u64);
