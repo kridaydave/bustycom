@@ -2433,12 +2433,17 @@ fn uncovered_value(
             // `Result::Ok` as uncovered. The arguments the scrutinee's own def
             // carries are what the arms were written against.
             let enum_name = adt.name.clone();
-            let variants: Vec<(String, Option<Ty>)> = adt
+            let variant_rows: Vec<(String, Vec<Ty>)> = adt
                 .variants
                 .iter()
-                .map(|variant| (variant.name.clone(), variant.fields.first().map(|field| field.ty)))
+                .map(|variant| (variant.name.clone(), variant.fields.iter().map(|field| field.ty).collect()))
                 .collect();
-            for (index, (variant_name, payload)) in variants.into_iter().enumerate() {
+            for (index, (variant_name, fields)) in variant_rows.into_iter().enumerate() {
+                let payload = match fields.len() {
+                    0 => None,
+                    1 => Some(fields[0]),
+                    _ => Some(Ty::Tuple(store.intern_tuple(&fields))),
+                };
                 // A variant no value can have needs no arm: `match r { Ok(v) =>
                 // v }` over a `Result<T, Infallible>` is exhaustive in rustc,
                 // and `Err` is the arm the empty enum makes unreachable.
@@ -2462,6 +2467,17 @@ fn uncovered_value(
                     }
                 }
                 let payload = payload.map(|payload| res.subst_shape(store, payload, &instantiation));
+                if payload.is_some_and(|payload| !matches!(payload, Ty::Tuple(_))) {
+                    // A single-field variant: the columns are the field's own covers.
+                    let mut flat = Vec::new();
+                    for cover in inner.drain(..) {
+                        match cover {
+                            Cover::Tuple(columns) => flat.extend(columns.into_iter().flat_map(|(_, covers)| covers)),
+                            other => flat.push(other),
+                        }
+                    }
+                    inner = flat;
+                }
                 let covered_by_union = match (inner.is_empty(), payload) {
                     (false, Some(payload)) => uncovered_value(res, store, &inner, payload, &[]).is_none(),
                     _ => false,
@@ -2865,11 +2881,11 @@ fn note_cover(covered: &mut Vec<Cover>, pattern: &TPat) {
             covered.push(Cover::Variant(*variant))
         }
         TPat::Variant { variant, nested, .. } => {
-            let mut inner = Vec::new();
-            for field in nested.iter() {
-                note_cover(&mut inner, &field.inner);
-            }
-            covered.push(Cover::Nested { variant: *variant, inner });
+            // The variant's fields are a product: one cover-set per column holds
+            // the arm's alternatives for a multi-field tuple variant even when a
+            // field is a binding (it leaves the column wildcard, not a whole cover).
+            let columns = product_columns(nested);
+            covered.push(Cover::Nested { variant: *variant, inner: vec![Cover::Tuple(columns)] });
         }
         TPat::OptionSome { .. } | TPat::OptionTuple { .. } => covered.push(Cover::Variant(0)),
         // `Some(Ok(v))`: the `Some` tag is covered by the inner pattern's own
