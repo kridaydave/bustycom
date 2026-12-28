@@ -6140,7 +6140,25 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // `impl<T> Default for Vec<T>` cannot answer a call on `FlatMap` — and
         // offering it as one made a bare template name (`FlatMap::default`) read
         // as two impls when the crate declares exactly one.
-        found.extend(self.methods.blanket_named(name).filter(|method| blanket_reaches(method.self_ty, recv)).cloned());
+        let dedup = !matches!(
+            head,
+            Ty::Param(_)
+                | Ty::ParamRef { .. }
+                | Ty::GenVar(_)
+                | Ty::GenRef { .. }
+                | Ty::Assoc(_)
+                | Ty::AssocRef { .. }
+                | Ty::ConstParam(_)
+                | Ty::IntVar(_)
+                | Ty::FloatVar(_)
+        );
+        let seen: Vec<DefId> = found.iter().map(|method| method.def).collect();
+        found.extend(
+            self.methods
+                .blanket_named(name)
+                .filter(|method| blanket_reaches(method.self_ty, recv) && !(dedup && seen.contains(&method.def)))
+                .cloned(),
+        );
         // A box's own impl — `impl<T> Trait for Box<T>`, serde's `Serialize for
         // Box<T>` — is filed under the pointee row the block wrote, and a call's
         // receiver names another row (`Box<i64>` is not `Box<{type parameter}>`),
