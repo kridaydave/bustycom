@@ -31568,6 +31568,27 @@ self.is_place(base)
                             },
                         });
                     }
+                    // `o.ok_or_else(|| ..)` on `Option<&T>`: the payload is the
+                    // reference the option holds, and the error is built only on
+                    // the empty arm.
+                    ("ok_or_else", 1) => {
+                        let Some(prelude) = self.store.prelude else { return Err(()) };
+                        let opt_ty = Ty::OptRef { elem, mutable, raw };
+                        self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, opt_ty, span)?;
+                        let elem_ty = Ty::optref_payload(elem, mutable, raw);
+                        let fresh = self.fresh_generic(span);
+                        let hint = FnSig { unsafety: false, params: Vec::new(), ret: fresh };
+                        let closure = self.callable_argument(&args[0], &hint, true)?;
+                        let sig = self.callable_sig_with_args(&closure, span, 0)?;
+                        let err_ty = self.expect(span, sig.ret, None)?;
+                        let _ = self.unify(fresh, err_ty);
+                        let result = self.res.app(prelude.result, vec![elem_ty, err_ty]);
+                        return Ok(TExpr {
+                            ty: result,
+                            span,
+                            kind: TExprKind::OptionOkOrElse { option: Box::new(receiver_expr), closure: Box::new(closure) },
+                        });
+                    }
                     // `o.filter(|v| ..)` on `Option<&T>`: the payload is the
                     // reference the option holds, and the predicate reads it before
                     // the same option is handed back.
