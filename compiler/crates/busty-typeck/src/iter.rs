@@ -1250,8 +1250,11 @@ impl<'a> Checker<'a> {
             (template == def && args.len() == 1).then(|| args[0])
         });
         let Some(want) = want else { return Ok(None) };
-        let Ty::Option { elem } = self.representative(receiver.ty) else { return Ok(None) };
-        let elem_ty = elem.ty(self.store);
+        let elem_ty = match self.representative(receiver.ty) {
+            Ty::Option { elem } => elem.ty(self.store),
+            Ty::OptRef { elem, mutable, raw } => Ty::optref_payload(elem, mutable, raw),
+            _ => return Ok(None),
+        };
         let want = self.representative(want);
         if elem_ty != want && self.unify(elem_ty, want).is_none() {
             return self.mismatch(span, want, elem_ty);
