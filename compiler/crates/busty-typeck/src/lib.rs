@@ -107,6 +107,14 @@ fn names_box_from(callee: &[String]) -> bool {
     head == "Box" || busty_resolve::builtin_path_name(&head) == Some("Box")
 }
 
+/// Whether a call's argument is the path `Box::as_ref`, the function item syn's
+/// `Punctuated` iterators pass to `Option::map`.
+fn is_box_as_ref_path(expr: &ExprTree) -> bool {
+    let ExprKind::Path(payload) = &expr.kind else { return false };
+    let [qualifier, item] = payload.segments.as_slice() else { return false };
+    item == "as_ref" && (qualifier == "Box" || busty_resolve::builtin_path_name(qualifier) == Some("Box"))
+}
+
 /// The three `Box` associated functions that hand the allocation on rather than
 /// build one: `Box::leak`, `Box::into_raw` and `Box::from_raw`. `Box::new` and
 /// `Box::from(&[T])` allocate and are read elsewhere; these move a word the box
@@ -6721,6 +6729,16 @@ impl<'a> Checker<'a> {
         })
     }
 
+    /// The qualifier of a builtin associated function written as a value, with
+    /// `Box` included: its `as_ref` is the one function item syn's `Punctuated`
+    /// iterators hand to `map`, and it is never a type this table resolves.
+    fn builtin_assoc_qualifier(&self, name: &str) -> Option<Ty> {
+        if name == "Box" && self.lookup_type(name).is_none() && self.lookup_local(name).is_none() {
+            return Some(Ty::Box(0));
+        }
+        self.builtin_qualifier_ty(name)
+    }
+
     /// The floor function that stands for an associated function of a modelled
     /// type, when the crate carries one: the containers' own (`String`,
     /// `Vec`) and the four prelude text types'. Empty for every other name, so a
@@ -6731,6 +6749,7 @@ impl<'a> Checker<'a> {
             Ty::String => "String",
             Ty::Vec { .. } => "Vec",
             Ty::Option { .. } => "Option",
+            Ty::Box(_) => "Box",
             Ty::Adt(def) => {
                 let prelude = self.store.prelude?;
                 match def {
@@ -27278,6 +27297,25 @@ self.is_place(base)
         Ok((f, sig))
     }
 
+    /// `Option::map(Box::as_ref)` with the box's pointee settled from the
+    /// option's own element type, so the function item's generic parameter is
+    /// the one instantiation the position needs rather than one left open.
+    fn box_as_ref_argument(&mut self, arg: &ExprTree, elem_ty: Ty, span: Span) -> Result<Option<TExpr>, ()> {
+        if !is_box_as_ref_path(arg) {
+            return Ok(None);
+        }
+        let referent = match self.reference_pointee(self.representative(elem_ty)) {
+            Some(ty) => ty,
+            None => return Ok(None),
+        };
+        let Some(pointee) = self.box_compare_pointee(referent) else { return Ok(None) };
+        let Some(def) = self.assoc_value_fn(Ty::Box(0), "as_ref") else { return Ok(None) };
+        let Some(clone) = self.instantiate_checked(def, &[pointee], span) else {
+            return Err(());
+        };
+        Ok(Some(TExpr { ty: Ty::FnItem(clone), span, kind: TExprKind::FnItem(clone) }))
+    }
+
     /// `Option::map`'s answer type: a reference payload keeps its own shape, as
     /// the niche'd `OptRef` row, and anything else has to be an `Option` payload.
     fn option_map_result_ty(&mut self, out_ty: Ty, span: Span, answer: Ty) -> Result<Ty, ()> {
@@ -31505,7 +31543,13 @@ self.is_place(base)
                     self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     let fresh = self.fresh_generic(span);
-                    let (f, sig) = self.one_argument_closure(&args[0], elem_ty, fresh, span, true)?;
+                    let (f, sig) = match self.box_as_ref_argument(&args[0], elem_ty, span)? {
+                        Some(item) => {
+                            let sig = self.callable_sig_with_args(&item, span, 1)?;
+                            (item, sig)
+                        }
+                        None => self.one_argument_closure(&args[0], elem_ty, fresh, span, true)?,
+                    };
                     let out_ty = self.expect(span, sig.ret, None)?;
                     let out_ty = self.payload_instantiation(out_ty, span);
                     // A function answering a reference answers the `OptRef`
@@ -31898,7 +31942,13 @@ self.is_place(base)
                     ("map", 1) => {
                         let elem_ty = Ty::optref_payload(elem, mutable, raw);
                         let fresh = self.fresh_generic(span);
-                        let (f, sig) = self.one_argument_closure(&args[0], elem_ty, fresh, span, true)?;
+                        let (f, sig) = match self.box_as_ref_argument(&args[0], elem_ty, span)? {
+                            Some(item) => {
+                                let sig = self.callable_sig_with_args(&item, span, 1)?;
+                                (item, sig)
+                            }
+                            None => self.one_argument_closure(&args[0], elem_ty, fresh, span, true)?,
+                        };
                         let out_ty = self.expect(span, sig.ret, None)?;
                         let out_ty = self.payload_instantiation(out_ty, span);
                         let result_ty = self.option_map_result_ty(out_ty, span, sig.ret)?;
@@ -44206,7 +44256,7 @@ self.is_place(base)
                     // `Vec::as_slice` and `String::into_boxed_str` are shapes with
                     // no def, so the qualifier resolves as a builtin or not at all.
                     .or_else(|| match qualifier {
-                        [one] => self.builtin_qualifier_ty(one),
+                        [one] => self.builtin_assoc_qualifier(one),
                         _ => None,
                     });
                 // A prelude trait's name resolves the way a call's qualifier does:
@@ -54793,7 +54843,7 @@ self.function_item_of(segments)
                                 // itself — `cannot find type `String``, about a
                                 // prelude type. Their own associated functions are
                                 // named here instead.
-                                None => self.builtin_qualifier_ty(&qualifier[0]),
+                                None => self.builtin_assoc_qualifier(&qualifier[0]),
                             },
                         }
                     } else if let Some(head) = self.assoc_path_head(&qualifier[0]) {
