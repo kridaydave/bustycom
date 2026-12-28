@@ -53402,6 +53402,18 @@ self.is_place(base)
             // are `E0308`/`E0107` under rustc, which is a program built from an
             // answer this compiler invented.
             if !type_args.is_empty() && self.is_builtin_ctor(callee) {
+                if callee.len() == 2
+                    && callee[0] == "Vec"
+                    && matches!(callee[1].as_str(), "new" | "with_capacity" | "from")
+                    && type_args.len() == 1
+                {
+                    if let Some(element) = self.ty_of(&type_args[0], *callee_span).and_then(|ty| ElemTy::of(self.store, ty)) {
+                        let expected = Some(Ty::Vec { elem: element });
+                        if let Some(made) = self.check_vec_ctor(callee, args, expected, span) {
+                            return made;
+                        }
+                    }
+                }
                 self.diags.error(
                     Code::UNSUPPORTED,
                     *callee_span,
