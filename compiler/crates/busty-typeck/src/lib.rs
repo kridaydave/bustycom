@@ -21802,7 +21802,10 @@ self.is_place(base)
         // instantiation the app names has one. Settled here, beside the finaliser,
         // which reads the app the same way before it builds the table.
         let concrete = self.settle_app(concrete, span);
+        let before_peel = concrete;
         let concrete = transparent_inner(self.store, self.res, concrete);
+        let concrete = self.settle_app(concrete, span);
+        let peeled = concrete != before_peel;
         // A type this build gives no table has no object to make: an open
         // parameter or an instantiation that never settled is not a type a table
         // can name, and rustc's own answer for it is E0277 rather than a shape
@@ -21817,7 +21820,7 @@ self.is_place(base)
             );
             return Err(());
         }
-        if !self.res.implements_args(self.store, concrete, trait_def, &want, &[], &[]) {
+        if !peeled && !self.res.implements_args(self.store, concrete, trait_def, &want, &[], &[]) {
             let trait_name = self.res.trait_name(self.store, trait_def);
             let ty_name = self.shown(concrete);
             self.diags.error(
