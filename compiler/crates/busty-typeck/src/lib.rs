@@ -8155,6 +8155,8 @@ impl<'a> Checker<'a> {
                         *self.store.pointees.get(pointee as usize)?
                     }
                     Ty::ParamRef { index, mutable: mutability } if admits(mutability) => Ty::Param(index),
+                    Ty::AssocRef { assoc, mutable: mutability } if admits(mutability) => Ty::Assoc(assoc),
+                    Ty::GenRef { var: other_var, mutable: mutability } if admits(mutability) => Ty::GenVar(other_var),
                     // `&str` and `&mut str` are references to the unsized `str`, so
                     // `fn need<T: ?Sized>(x: &T)` called with one binds `T = str`.
                     // The mutability has to agree: `&mut str` does not satisfy a
@@ -24256,7 +24258,7 @@ self.is_place(base)
             inst.extend(args.iter().copied());
             inst
         });
-        let (method_params, ret) = match trait_inst {
+        let (method_params, ret, trait_inst) = match trait_inst {
             Some(mut inst) => {
                 // A trait method's own parameters sit after the trait's; a bound
                 // call instantiates each of them as a fresh variable for the
@@ -24265,9 +24267,10 @@ self.is_place(base)
                     inst.push(self.fresh_generic(span));
                 }
                 let params: Vec<Ty> = method.params.iter().map(|param| self.res.subst_shape(&mut *self.store, *param, &inst)).collect();
-                (params, self.res.subst_shape(&mut *self.store, method.ret, &inst))
+                let ret = self.res.subst_shape(&mut *self.store, method.ret, &inst);
+                (params, ret, inst)
             }
-            None => (method.params.clone(), method.ret),
+            None => (method.params.clone(), method.ret, Vec::new()),
         };
         // The receiver the declaration wrote decides how the value is handed over.
         let autoref = match method.receiver {
@@ -24312,7 +24315,10 @@ self.is_place(base)
             }
         }
         let declared = FnSig { unsafety: false, params: method_params, ret };
-        let checked = self.check_args(&declared, args, span, &[], None)?;
+        let mut all_params = self.res.params(trait_def).to_vec();
+        all_params.extend(method.own_params.iter().cloned());
+        let hints = self.call_hints(&all_params, &declared, &trait_inst);
+        let checked = self.check_args(&declared, args, span, &hints, None)?;
         let sig = self.store.intern_fn_ptr(declared);
         Ok(Some(TExpr {
             ty: ret,
