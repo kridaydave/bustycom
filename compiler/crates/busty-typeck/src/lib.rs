@@ -29373,7 +29373,30 @@ self.is_place(base)
                         // what arrived is what makes the receiver's row and the
                         // argument one type.
                         if elem.is_open() {
-                            let value = self.check_expr(&args[0], None)?;
+                            // An unannotated `let mut v = Vec::new();` takes its
+                            // element from the function's own return when that is
+                            // the only type in sight (syn's
+                            // `let mut attrs = Vec::new(); ... Ok(attrs)`).
+                            let hint = {
+                                let ret = self.representative(self.ret);
+                                let payload = match self.res.decompose(ret) {
+                                    Some((template, args))
+                                        if self.store.prelude.is_some_and(|prelude| template == prelude.result)
+                                            && args.len() == 2 =>
+                                    {
+                                        args[0]
+                                    }
+                                    _ => ret,
+                                };
+                                match self.representative(payload) {
+                                    Ty::Vec { elem } if !elem.is_open() => Some(elem),
+                                    _ => None,
+                                }
+                            };
+                            let value = match hint {
+                                Some(hint) => self.check_expr(&args[0], Some(hint.ty(self.store)))?,
+                                None => self.check_expr(&args[0], None)?,
+                            };
                             let represented = self.representative(value.ty);
                             let settled = ElemTy::of(self.store, represented)
                                 .and_then(|argument| self.unify_elem(elem, argument))
