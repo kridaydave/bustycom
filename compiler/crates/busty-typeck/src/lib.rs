@@ -35148,22 +35148,24 @@ self.is_place(base)
         // The context is taken only where the copy is the thing that cannot be
         // made: an output a copy is safe for is read by copy, so `s[0] + 1` and
         // `s[0] == 5` are the value rustc reads and not a `&T` in an operator.
-        // A match scrutinises a place without moving what it holds: the output
-        // is read where the `Index` impl left it, as the value the pattern's type
-        // names.
-        if self.owns_a_read_value(output) && self.place_base == 0 && !self.match_scrutinee {
-            if std::mem::take(&mut self.borrow_element) {
+        if self.owns_a_read_value(output) {
+            if self.place_base > 0 || std::mem::take(&mut self.borrow_element) {
                 return Ok(call);
             }
-            refusal(
-                self.diags,
-                span,
-                &format!(
-                    "an index whose output is `{}`, which owns a buffer: this build reads an `Index` output by copy, and a copy out of a reference is a second owner",
-                    self.shown(output)
-                ),
-            );
-            return Err(());
+            // A match scrutinises a place without moving what it holds: the
+            // output is read where the `Index` impl left it, as the value the
+            // pattern's type names.
+            if !self.match_scrutinee {
+                refusal(
+                    self.diags,
+                    span,
+                    &format!(
+                        "an index whose output is `{}`, which owns a buffer: this build reads an `Index` output by copy, and a copy out of a reference is a second owner",
+                        self.shown(output)
+                    ),
+                );
+                return Err(());
+            }
         }
         Ok(TExpr { ty: output, span, kind: TExprKind::Deref(Box::new(call)) })
     }
