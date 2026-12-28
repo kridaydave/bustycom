@@ -23203,7 +23203,7 @@ self.is_place(base)
         let Some(receiver_kind) = member else {
             if let Some(open) = hint.map(|ty| self.representative(ty)).filter(|ty| matches!(ty, Ty::Param(_))) {
                 if self.bound_reaches_trait(open, trait_def) {
-                    if let Some(call) = self.trait_decl_assoc_call(open, trait_def, item, args, span, callee_span)? {
+                    if let Some(call) = self.trait_decl_assoc_call(open, trait_def, item, args, span, callee_span, hint)? {
                         return Ok(call);
                     }
                 }
@@ -23217,7 +23217,7 @@ self.is_place(base)
                 (self.res.is_closed(ret) && self.res.impl_method(ret, trait_def, item).is_some()).then_some(ret)
             }) else {
                 let open = self.fresh_generic(callee_span);
-                if let Some(call) = self.trait_decl_assoc_call(open, trait_def, item, args, span, callee_span)? {
+                if let Some(call) = self.trait_decl_assoc_call(open, trait_def, item, args, span, callee_span, hint)? {
                     return Ok(call);
                 }
                 self.diags.error(
@@ -23592,6 +23592,7 @@ self.is_place(base)
         args: &[ExprTree],
         span: Span,
         _callee_span: Span,
+        hint: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
         let Some(declared) = self.res.trait_of(trait_def).cloned() else { return Ok(None) };
         let Some((slot, method)) = declared
@@ -23635,6 +23636,12 @@ self.is_place(base)
         let ret = self.res.subst_shape(&mut *self.store, method.ret, &inst);
         let sig = FnSig { unsafety: false, params, ret };
         let checked = self.check_args(&sig, args, span, &[], None)?;
+        if let Some(want) = hint {
+            let _ = self.unify(ret, want);
+        }
+        let settled: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+        let ret = self.res.subst_shape(&mut *self.store, method.ret, &settled);
+        let ret = self.projection(ret);
         Ok(Some(TExpr {
             ty: ret,
             span,
@@ -24005,7 +24012,7 @@ self.is_place(base)
                     match self.res.trait_member_receiver(self.store, trait_def, item) {
                         Some(Some(_)) => return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span, true, &[]),
                         Some(None) if self.res.trait_name(self.store, trait_def) == "Deserialize" => {
-                            if let Some(call) = self.trait_decl_assoc_call(self_ty, trait_def, item, args, span, callee_span)? {
+                            if let Some(call) = self.trait_decl_assoc_call(self_ty, trait_def, item, args, span, callee_span, hint)? {
                                 return Ok(call);
                             }
                         }
