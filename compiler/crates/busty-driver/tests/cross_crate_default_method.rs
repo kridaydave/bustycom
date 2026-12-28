@@ -48,3 +48,45 @@ fn a_local_impl_runs_the_dependencys_default_method_body() {
     assert!(run.status.success(), "the dependent compiles and runs:\n{}", String::from_utf8_lossy(&run.stderr));
     assert_eq!(String::from_utf8_lossy(&run.stdout), "5\n");
 }
+
+
+#[test]
+fn a_generic_bound_method_instantiates_from_the_carried_argument_type() {
+    let dir = std::env::temp_dir().join(format!("bustc-bound-generic-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (at, body) in [
+        ("Cargo.toml", "[workspace]\nmembers = [\"dep\", \"app\"]\nresolver = \"2\"\n"),
+        ("dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        (
+            "dep/src/lib.rs",
+            "pub trait Map {\n    fn collect<T>(&mut self, v: T);\n    fn entry<T>(&mut self, v: T) { self.collect(v); }\n}\n",
+        ),
+        (
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        ),
+        (
+            "app/src/main.rs",
+            "use dep::Map;\nstruct S;\nimpl Map for S { fn collect<T>(&mut self, _v: T) {} }\nfn main() { let mut s = S; s.entry(3u8); println!(\"ok\"); }\n",
+        ),
+    ] {
+        let target = dir.join(at);
+        std::fs::create_dir_all(target.parent().expect("a parent")).expect("a directory");
+        std::fs::write(&target, body).expect("a source file");
+    }
+    std::fs::create_dir_all(dir.join("tmp")).expect("a temporary directory");
+    let run = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
+        .args(["run", "--quiet"])
+        .current_dir(&dir)
+        .env("RUSTC", bustc())
+        .env("TMPDIR", dir.join("tmp"))
+        .env("CARGO_TARGET_DIR", dir.join("target"))
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("RUSTC_BOOTSTRAP")
+        .output()
+        .expect("cargo runs");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "the generic bound call instantiates:\n{}", String::from_utf8_lossy(&run.stderr));
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "ok\n");
+}

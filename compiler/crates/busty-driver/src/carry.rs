@@ -1565,6 +1565,13 @@ fn instantiate_body(
                 let Some(self_ty) = subst_with_closures(res, store, *self_ty, args_types, closure_map) else {
                     return Err(format!("a call's dispatch type `{}` does not settle at this instantiation", self_ty.name()));
                 };
+                let inferred;
+                let type_args: &[Ty] = if type_args.is_empty() {
+                    inferred = infer_method_type_args(res, store, *trait_def, method, &locals, written).unwrap_or_default();
+                    &inferred
+                } else {
+                    type_args.as_slice()
+                };
                 if method == "next" && matches!(self_ty, Ty::Vec { .. }) && type_args.is_empty() {
                     block.statements.push(Statement::Assign(
                         Local(*to),
@@ -2466,6 +2473,55 @@ fn absent_call_reason(
             self_ty.name()
         ),
     }
+}
+
+/// Infer a trait method's own generic arguments from the carried call's argument
+/// local types when the record had no explicit `boundtys` list.
+fn infer_method_type_args(
+    res: &busty_resolve::Resolution,
+    store: &Store,
+    trait_def: DefId,
+    method_name: &str,
+    locals: &[Ty],
+    written: &[busty_resolve::ImportedOperand],
+) -> Option<Vec<Ty>> {
+    let decl = res.trait_of(trait_def)?;
+    let method = decl
+        .methods
+        .iter()
+        .chain(decl.declared_methods.iter())
+        .find(|method| method.name == method_name)?;
+    if method.own_params.is_empty() {
+        return Some(Vec::new());
+    }
+    let own_offset = res.params(trait_def).len() as u32;
+    let mut inferred: Vec<Option<Ty>> = vec![None; method.own_params.len()];
+    for (param, arg) in method.params.iter().zip(written.iter()) {
+        let actual = match arg {
+            busty_resolve::ImportedOperand::Local(local) => *locals.get(*local as usize)?,
+            busty_resolve::ImportedOperand::Int { ty, .. } => *ty,
+        };
+        match *param {
+            Ty::Param(index) if index >= own_offset => {
+                let slot = inferred.get_mut((index - own_offset) as usize)?;
+                *slot = Some(actual);
+            }
+            Ty::ParamRef { index, mutable } if index >= own_offset => {
+                let pointee = match actual {
+                    Ty::Ref { def, mutable: m } if m == mutable => Ty::Adt(def),
+                    Ty::AppRef { app, mutable: m } if m == mutable => Ty::App(app),
+                    Ty::PrimRef { elem, mutable: m } if m == mutable => elem.ty(store),
+                    Ty::ParamRef { index, mutable: m } if m == mutable => Ty::Param(index),
+                    Ty::RefTo { pointee, mutable: m } if m == mutable => *store.pointees.get(pointee as usize)?,
+                    _ => return None,
+                };
+                let slot = inferred.get_mut((index - own_offset) as usize)?;
+                *slot = Some(pointee);
+            }
+            _ => {}
+        }
+    }
+    inferred.into_iter().collect()
 }
 
 /// The type `&T` (or `&mut T`) is for the receiver `ty` names, in the spelling this
