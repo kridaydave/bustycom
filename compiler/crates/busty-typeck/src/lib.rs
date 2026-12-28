@@ -22839,6 +22839,11 @@ self.is_place(base)
                             kind: TExprKind::Struct { def, variant: Some(0), inst, fields: Vec::new() },
                         });
                     }
+                    let mark = self.diags.checkpoint();
+                    if let Ok(call) = self.check_assoc_on(want, "Default", "default", callee_span, args, Some(want), span, &[]) {
+                        return Ok(call);
+                    }
+                    self.diags.rewind(mark);
                 }
             }
         }
