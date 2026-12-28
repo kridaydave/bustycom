@@ -35093,10 +35093,13 @@ self.is_place(base)
         // The context is taken only where the copy is the thing that cannot be
         // made: an output a copy is safe for is read by copy, so `s[0] + 1` and
         // `s[0] == 5` are the value rustc reads and not a `&T` in an operator.
-        if self.owns_a_read_value(output) && self.place_base == 0 && (std::mem::take(&mut self.borrow_element) || self.match_scrutinee) {
-            return Ok(call);
-        }
-        if self.owns_a_read_value(output) {
+        // A match scrutinises a place without moving what it holds: the output
+        // is read where the `Index` impl left it, as the value the pattern's type
+        // names.
+        if self.owns_a_read_value(output) && self.place_base == 0 && !self.match_scrutinee {
+            if std::mem::take(&mut self.borrow_element) {
+                return Ok(call);
+            }
             refusal(
                 self.diags,
                 span,
