@@ -218,7 +218,7 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
                 .get(&def)
                 .cloned()
                 .or_else(|| self.res.publishable_path(self.store, def))?;
-            return Some(busty_meta::MetaTy::DynObj { path, mutable: row.mutable() });
+            return Some(busty_meta::MetaTy::Ref { path: format!("dyn:{path}"), mutable: row.mutable() });
         }
         // A shipped generic application: the template's path plus the arguments
         // it was instantiated at. `Once<TokenTree>` is the shape quote's
@@ -698,8 +698,14 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             Ok(Some(busty_meta::BodyOp::MakeStr { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
         }
         Rvalue::MakeDyn { value, .. } => {
+            let ty = ctx.local_tys.get(to.0 as usize).copied().and_then(|ty| ctx.spell(ty));
+            let Some(ty) = ty else { return Err("a trait-object coercion whose type this image cannot spell".to_owned()) };
             let from = whole_local(value).ok_or_else(|| "a trait-object coercion whose value is not a local".to_owned())?;
-            Ok(Some(busty_meta::BodyOp::MakeDyn { to: ctx.at(to.0)?, from: ctx.at(from)? }))
+            Ok(Some(busty_meta::BodyOp::Cast {
+                to: ctx.at(to.0)?,
+                value: busty_meta::MetaOperand::Local(ctx.at(from)?),
+                ty,
+            }))
         }
         Rvalue::Call { callee: busty_mir::Callee::Intrinsic(intrinsic), args } => {
             let mut carried = Vec::with_capacity(args.len());
@@ -1551,32 +1557,6 @@ fn instantiate_body(
             busty_resolve::ImportedOp::MakeStr { to, from, deref, field } => {
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::MakeStr(carried_place(*from, *deref, *field))));
             }
-            busty_resolve::ImportedOp::MakeDyn { to, from } => {
-                let (trait_def, dyn_args) = match locals.get(*to as usize).copied() {
-                    Some(Ty::Dyn { def, row }) if !row.owned() => (def, row.args()),
-                    _ => return Err("a trait-object coercion without a trait-object destination".to_owned()),
-                };
-                let source = locals
-                    .get(*from as usize)
-                    .copied()
-                    .ok_or_else(|| "a trait-object coercion whose value is not a local".to_owned())?;
-                let concrete = match source {
-                    Ty::Ref { def, .. } => Ty::Adt(def),
-                    Ty::AppRef { app, .. } => Ty::App(app),
-                    Ty::RefTo { pointee, .. } => store
-                        .pointee_of(pointee)
-                        .ok_or_else(|| "a trait-object coercion over a reference whose pointee is unknown".to_owned())?,
-                    Ty::PrimRef { elem, .. } => elem.ty(store),
-                    Ty::RawPtr { elem, .. } => elem.ty(store),
-                    Ty::ParamRef { index, .. } => Ty::Param(index),
-                    other => other,
-                };
-                let vtable = build_vtable_for(store, res, trait_def, dyn_args, concrete)?;
-                block.statements.push(Statement::Assign(
-                    Local(*to),
-                    Rvalue::MakeDyn { value: Operand::Copy(Local(*from)), vtable },
-                ));
-            }
             busty_resolve::ImportedOp::IntrinsicCall { to, intrinsic, args } => {
                 let mut carried = Vec::with_capacity(args.len());
                 for arg in args {
@@ -1592,12 +1572,37 @@ fn instantiate_body(
                 ));
             }
             busty_resolve::ImportedOp::Cast { to, value, ty } => {
-                let operand = match value {
-                    busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
-                    busty_resolve::ImportedOperand::Int { value, ty } => Operand::Int(*value, *ty),
-                    busty_resolve::ImportedOperand::Unit => Operand::Unit,
-                };
-                block.statements.push(Statement::Assign(Local(*to), Rvalue::Cast { value: operand, to: *ty }));
+                if let Ty::Dyn { def: trait_def, row } = *ty {
+                    let busty_resolve::ImportedOperand::Local(from) = value else {
+                        return Err("a trait-object coercion whose value is not a local".to_owned());
+                    };
+                    let source = locals
+                        .get(*from as usize)
+                        .copied()
+                        .ok_or_else(|| "a trait-object coercion whose value is not a local".to_owned())?;
+                    let concrete = match source {
+                        Ty::Ref { def, .. } => Ty::Adt(def),
+                        Ty::AppRef { app, .. } => Ty::App(app),
+                        Ty::RefTo { pointee, .. } => store
+                            .pointee_of(pointee)
+                            .ok_or_else(|| "a trait-object coercion over an unknown pointee".to_owned())?,
+                        Ty::PrimRef { elem, .. } => elem.ty(store),
+                        Ty::RawPtr { elem, .. } => elem.ty(store),
+                        other => other,
+                    };
+                    let vtable = build_vtable_for(store, res, trait_def, row.args(), concrete)?;
+                    block.statements.push(Statement::Assign(
+                        Local(*to),
+                        Rvalue::MakeDyn { value: Operand::Copy(Local(*from)), vtable },
+                    ));
+                } else {
+                    let operand = match value {
+                        busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                        busty_resolve::ImportedOperand::Int { value, ty } => Operand::Int(*value, *ty),
+                        busty_resolve::ImportedOperand::Unit => Operand::Unit,
+                    };
+                    block.statements.push(Statement::Assign(Local(*to), Rvalue::Cast { value: operand, to: *ty }));
+                }
             }
             busty_resolve::ImportedOp::Copy { to, from } => {
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::Copy(Local(*from)))));
@@ -2402,7 +2407,6 @@ fn held_after(imported: &ImportedBody, at: usize, entering: &[bool]) -> Vec<bool
             | busty_resolve::ImportedOp::Cast { to, .. }
             | busty_resolve::ImportedOp::IntrinsicCall { to, .. }
             | busty_resolve::ImportedOp::MakeStr { to, .. }
-            | busty_resolve::ImportedOp::MakeDyn { to, .. }
             | busty_resolve::ImportedOp::Unit { to }
             | busty_resolve::ImportedOp::Binary { to, .. }
             | busty_resolve::ImportedOp::Closure { to, .. }
