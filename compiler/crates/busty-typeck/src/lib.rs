@@ -8207,7 +8207,12 @@ impl<'a> Checker<'a> {
             // not joined. Indexing the table made that a panic out of a call's
             // own hint (`Rc::new(boxed)` at an annotation, BUST-807), which is
             // the one class no diagnostic may be.
+            (Ty::GenVar(i), other) | (other, Ty::GenVar(i)) if other == Ty::GenVar(i) => Some(other),
             (Ty::GenVar(i), other) | (other, Ty::GenVar(i)) => match self.generic.get(i as usize).copied() {
+                Some((Some(bound), _)) if bound == Ty::GenVar(i) => {
+                    self.generic[i as usize].0 = Some(other);
+                    Some(other)
+                }
                 Some((Some(bound), _)) => self.unify(bound, other),
                 Some((None, _)) => {
                     self.generic[i as usize].0 = Some(other);

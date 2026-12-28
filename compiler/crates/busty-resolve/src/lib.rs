@@ -1986,6 +1986,12 @@ pub struct Resolution {
     /// are the size of the distinct `Result`s a crate builds, and the table that
     /// answers `4` cannot be recomputed later.
     result_instances: HashMap<DefId, (DefId, Ty, Ty)>,
+    /// The shipped generic ADT instantiations this crate built, kept only so the
+    /// metadata writer can spell one (`MaybeUninit<u8>`) after the instantiation
+    /// tables are freed. Every other instance is the declaring crate's to spell
+    /// from its published template; a shipped template has no published path to
+    /// give an instance its arguments.
+    floor_instances: HashMap<DefId, (DefId, Box<[Ty]>)>,
     /// The `Cow<str>` instantiations this crate built, by their clone defs. Like
     /// `result_instances`, the image writer reads this after the instantiation
     /// tables are freed: a public signature returning `Cow<str>` (or an opaque
@@ -10143,6 +10149,13 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         self.result_instances.get(&def).copied()
     }
 
+    /// A shipped generic ADT instantiation whose row was freed with the other
+    /// pass tables: the metadata writer needs its template and arguments to spell
+    /// the applied type the way a dependent resolves it.
+    pub fn floor_instance(&self, def: DefId) -> Option<(DefId, Vec<Ty>)> {
+        self.floor_instances.get(&def).map(|(template, args)| (*template, args.to_vec()))
+    }
+
     /// Whether `def` is a `Cow<str>` instantiation this crate built, so the image
     /// can spell the type after the instantiation rows are freed.
     pub fn is_cow_str_instance(&self, def: DefId) -> bool {
@@ -10454,6 +10467,13 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             if named_result && self.is_floor(self.module_of(template)) {
                 self.result_instances.insert(clone, (template, *ok, *err));
             }
+        }
+        if self.is_floor(self.module_of(template))
+            && store.defs.get(template as usize).is_some_and(|row| {
+                matches!(row.kind, def_kind::STRUCT | def_kind::ENUM | def_kind::UNION)
+            })
+        {
+            self.floor_instances.insert(clone, (template, args.to_vec().into_boxed_slice()));
         }
         if args.len() == 1 && args[0].is_text() && self.names_the_cow(store, template) {
             self.cow_str_instances.push(clone);
@@ -14292,6 +14312,10 @@ fn carried_types<'a>(krate: &'a busty_meta::MetaIndex) -> (Vec<&'a busty_meta::M
         written.push(&alias.rhs);
         written.extend(alias.params.iter().flatten());
     }
+    for item in &krate.trait_impls {
+        written.extend(item.trait_args.iter());
+        written.extend(item.assoc.iter().map(|(_, ty)| ty));
+    }
     let mut carried: Vec<&str> = Vec::new();
     carried.extend(krate.methods.iter().map(|method| method.ty.as_str()));
     carried.extend(krate.trait_methods.iter().map(|method| method.self_ty.as_str()));
@@ -14634,7 +14658,10 @@ fn resolve_elem_ty(
     opaques: &mut Opaques,
 ) -> Option<ElemTy> {
     let ty = resolve_meta_ty(store, res, ty, adts, opaques)?;
-    ElemTy::of(store, ty)
+    ElemTy::of(store, ty).or_else(|| match ty {
+        Ty::App(id) => res.apps.get(id as usize).map(|(def, _)| ElemTy::Adt(*def)),
+        _ => None,
+    })
 }
 
 fn bind_block_imports(
@@ -17230,6 +17257,7 @@ pub fn register(
         extern_images: Vec::new(),
         deferred: Vec::new(),
         result_instances: HashMap::new(),
+        floor_instances: HashMap::new(),
         cow_str_instances: Vec::new(),
         self_aliases: Vec::new(),
         reexport_roots: Vec::new(),

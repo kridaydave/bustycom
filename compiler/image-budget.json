@@ -131,6 +131,12 @@
       "reason": "capability landing naming its draw: the syn lit.rs walk (macro-expanded nested items, a parent module's `use` not leaking into children, carried `Into` bounds through `From`, `str: AsRef<[u8]>`, a `where` clause keeping `?Sized` after an unsettled bound, `Vec::extend_from_slice`, `String::split_off`, a smart pointer deref to builtin `Vec`/`String`, a smart pointer deref-coercion in argument position, a lifetime-only type argument list erased in a body, and `Cell<T>: Clone` for `Copy` elements). Measured +14,336 B against the base built from origin/master b8f0f9584; named for this branch alone, so it is spent when the landing is squashed and the allowance stays 4,096.",
       "ref": "bust-1043-macro-nested-fn",
       "repay": "none claimed; the next landing on this ladder absorbs the draw"
+    },
+    {
+      "bytes": 4096,
+      "reason": "serde_json campaign wall at itoa::Buffer::format: a private Sealed trait impl now crosses with its associated binding, its borrowed associated-type method signature, and shipped applied generic types (`[MaybeUninit<u8>; N]`) spelled as metadata applications. The dependent also demands the floor modules those carried impl types name, and unify guards a generic variable bound to itself. Measured +7,040 B against base a83b281fe (+6,976 .text, +64 .rodata), 2,944 B over the 4,096 B allowance; the 4,096 B cap leaves room for base drift. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "fix/itoa-sealed-impl",
+      "repay": "none claimed; the serde_json campaign absorbs the draw"
     }
   ]
 }
