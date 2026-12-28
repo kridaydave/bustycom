@@ -1332,13 +1332,24 @@ fn an_extern_crate_rename_reaches_a_macros_arms_at_impl_item_position() {
 #[test]
 fn an_item_the_image_withholds_is_refused_by_its_shape() {
     let dir = scratch("withheld");
-    compile_dependency(&dir, "pub fn pair() -> (i64, i64) { (1, 2) }\n");
-    let (code, stderr) = compile_dependent(&dir, "fn main() { println!(\"{:?}\", dep::pair()); }\n");
-    assert_ne!(code, Some(0), "a tuple return is not a shape the image spells:\n{stderr}");
+    compile_dependency(&dir, "fn one() -> i64 { 1 }\npub fn pair() -> fn() -> i64 { one }\n");
+    let (code, stderr) = compile_dependent(&dir, "fn main() { let f = dep::pair(); println!(\"{}\", f()); }\n");
+    assert_ne!(code, Some(0), "a function-pointer return is not a shape the image spells:\n{stderr}");
     assert!(
         stderr.contains("`dep` exports `pair`, which is of a shape this build's metadata image has no spelling for"),
         "the refusal names the function, the crate and the shape:\n{stderr}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_tuple_return_crosses_the_image() {
+    let dir = scratch("tuple-return");
+    compile_dependency(&dir, "pub fn pair() -> (i64, i64) { (1, 2) }\n");
+    let (code, stderr) = compile_dependent(&dir, "fn main() { println!(\"{:?}\", dep::pair()); }\n");
+    assert_eq!(code, Some(0), "a tuple return is a shape the image spells:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "(1, 2)\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1632,7 +1643,7 @@ fn a_generic_free_function_of_a_dependency_is_refused_by_name() {
     // is that acceptance, and its program prints rustc's bytes. The fixture used to
     // be `let _at: u8 = 0;`, a literal assigned to a local, until the format learned
     // to carry a constant.
-    compile_dependency(&dir, "pub fn id<T>(x: T) -> T { let _ = (0u8, 1u8); x }\npub fn three() -> u8 { 3 }\n");
+    compile_dependency(&dir, "fn helper() {}\npub fn id<T>(x: T) -> T { let _f: fn() = helper; x }\npub fn three() -> u8 { 3 }\n");
     let (code, stderr) = compile_dependent(&dir, "fn main() { println!(\"{}\", dep::id(3u8)); }\n");
     assert_ne!(code, Some(0), "an uninstantiated generic has no body to link:\n{stderr}");
     assert!(stderr.contains("error[BUSTY002]"), "it is a named refusal:\n{stderr}");
