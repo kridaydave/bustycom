@@ -1750,6 +1750,25 @@ fn instantiate_body(
                     }
                 }
                 let provided = res.method_by_def(callee).and_then(|row| row.provided.clone());
+                // A provided trait method's body def is shared by every impl that
+                // omits it, so `method_by_def` answers the first impl's row. Take
+                // the row for *this* receiver when one exists — its `provided`
+                // list is the implementing type this call is for.
+                let receiver_row = res
+                    .methods
+                    .iter()
+                    .find(|row| row.def == callee && row.trait_def == Some(*trait_def) && row.self_ty == self_ty)
+                    .or_else(|| {
+                        res.methods.iter().find(|row| {
+                            row.def == callee
+                                && row.trait_def == Some(*trait_def)
+                                && match (res.decompose(row.self_ty), res.decompose(self_ty)) {
+                                    (Some((left, _)), Some((right, _))) => left == right,
+                                    _ => false,
+                                }
+                        })
+                    });
+                let provided = receiver_row.and_then(|row| row.provided.clone()).or_else(|| res.method_by_def(callee).and_then(|row| row.provided.clone()));
                 let callee = if let Some(provided) = provided {
                     let mut concrete = Vec::with_capacity(provided.len() + type_args.len());
                     for arg in provided.iter() {
