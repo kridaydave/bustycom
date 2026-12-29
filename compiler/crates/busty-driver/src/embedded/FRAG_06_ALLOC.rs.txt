@@ -15,6 +15,14 @@ pub enum Cow<'a, B: ?Sized> {
 Borrowed(&'a B),
 Owned(String),
 }
+impl<'a, B: Clone> Cow<'a, B> {
+pub fn into_owned(self) -> B {
+match self {
+Cow::Borrowed(value) => (*value).clone(),
+Cow::Owned(value) => value,
+}
+}
+}
 /// `Clone`: the borrowed variant copies its reference, the owned one its
 /// bytes. A kernel body, because the pattern that would write it —
 /// `match self { Cow::Borrowed(b) => b, ... }` — binds a payload through
