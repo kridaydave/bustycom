@@ -158,27 +158,27 @@ fn for_each_kept_line(text: &str, mut keep: impl FnMut(&str)) {
 /// every crate rather than on demand: the names a demand scan would read are the
 /// method's own (`new`, `as_str`), which every crate writes for its own types.
 
-pub(crate) fn fragments() -> &'static [(&'static str, &'static str)] {
-    static CELL: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
+pub(crate) fn fragments() -> &'static [(&'static str, &'static LazyText)] {
+    static CELL: std::sync::OnceLock<Vec<(&'static str, &'static LazyText)>> = std::sync::OnceLock::new();
     CELL.get_or_init(|| vec![
-    ("", ALWAYS_0()),
-    ("cmp", CMP_REEXPORT()),
-    ("", ALWAYS_1()),
-    ("ops", OPS_REEXPORT()),
-    ("", ALWAYS_2()),
-    ("mem", MEM_REEXPORT()),
-    ("", ALWAYS_3()),
-    ("", ASSOC_VALUES()),
+    ("", &ALWAYS_0_LAZY),
+    ("cmp", &CMP_REEXPORT_LAZY),
+    ("", &ALWAYS_1_LAZY),
+    ("ops", &OPS_REEXPORT_LAZY),
+    ("", &ALWAYS_2_LAZY),
+    ("mem", &MEM_REEXPORT_LAZY),
+    ("", &ALWAYS_3_LAZY),
+    ("", &ASSOC_VALUES_LAZY),
     // sync
-    ("sync", FRAG_00_SYNC),
+    ("sync", &FRAG_00_SYNC_LAZY),
     // cell
-    ("cell", FRAG_01_CELL),
+    ("cell", &FRAG_01_CELL_LAZY),
     // always
-    ("", FRAG_02_ALWAYS),
+    ("", &FRAG_02_ALWAYS_LAZY),
     // collections
-    ("collections", FRAG_03_COLLECTIONS),
+    ("collections", &FRAG_03_COLLECTIONS_LAZY),
     // always
-    ("", FRAG_04_ALWAYS),
+    ("", &FRAG_04_ALWAYS_LAZY),
     // num
     //
     // `std::num` re-exports `core::num`, and that floor module is demand-only: a crate
@@ -186,7 +186,7 @@ pub(crate) fn fragments() -> &'static [(&'static str, &'static str)] {
     // `declared_names` reads a re-export from the line it is written on — a brace list
     // wrapped across two declares nothing, and the fragment is then kept only by the
     // word `num` rather than by every name it serves.
-    ("num", FRAG_05_NUM),
+    ("num", &FRAG_05_NUM_LAZY),
     // alloc
     //
     // The `alloc` crate's own surface, as `std` re-exports it: `Layout` and
@@ -197,40 +197,40 @@ pub(crate) fn fragments() -> &'static [(&'static str, &'static str)] {
     // and resolution refuses it. A crate that names none of these pays for
     // neither: `hello` was keeping 195 lines of allocator surface and two
     // trait impls it never reached.
-    ("alloc", FRAG_06_ALLOC),
+    ("alloc", &FRAG_06_ALLOC_LAZY),
 
     // rc
-    ("rc", FRAG_07_RC),
+    ("rc", &FRAG_07_RC_LAZY),
     // io
-    ("io", FRAG_08_IO),
+    ("io", &FRAG_08_IO_LAZY),
     // fs
-    ("fs", FRAG_09_FS),
+    ("fs", &FRAG_09_FS_LAZY),
     // env
-    ("env", FRAG_10_ENV),
+    ("env", &FRAG_10_ENV_LAZY),
     // ffi
-    ("ffi", FRAG_11_FFI),
+    ("ffi", &FRAG_11_FFI_LAZY),
     // path
-    ("path", FRAG_12_PATH),
+    ("path", &FRAG_12_PATH_LAZY),
     // os
-    ("os", FRAG_13_OS),
+    ("os", &FRAG_13_OS_LAZY),
     // text
     //
     // Not always-spliced: `std::str` is the surface's copy of what `core::str` holds, and
     // both are spliced together or not at all, so the demand name is one flag rather than
     // the word `str` — every crate writes `&str`, which is why a word scan cannot decide it
     // and [`names_text`] reads a crate's own names instead.
-    ("text", FRAG_14_TEXT),
+    ("text", &FRAG_14_TEXT_LAZY),
     // process
-        ("process", FRAG_15_PROCESS),
-    ("time", FRAG_16_TIME),
+        ("process", &FRAG_15_PROCESS_LAZY),
+    ("time", &FRAG_16_TIME_LAZY),
     // backtrace
-    ("backtrace", FRAG_17_BACKTRACE),
+    ("backtrace", &FRAG_17_BACKTRACE_LAZY),
     // thread
-    ("thread", FRAG_18_THREAD),
+    ("thread", &FRAG_18_THREAD_LAZY),
 
     // core num ops
-    ("core_num_ops", FRAG_19_CORE_NUM_OPS),
-    ("net", FRAG_20_NET),
+    ("core_num_ops", &FRAG_19_CORE_NUM_OPS_LAZY),
+    ("net", &FRAG_20_NET_LAZY),
 
     ])
     .as_slice()
@@ -291,7 +291,7 @@ pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool, with_p
     // the unstripped length would hold a block a quarter larger than the copy it
     // fills, and that slack is resident for the whole compile.
     let wanted = |name: &str| name.is_empty() || demanded.contains(&name);
-    let total = fragments().iter().filter(|(name, _)| wanted(name)).map(|(_, body)| without_comment_lines_len(body)).sum::<usize>()
+    let total = fragments().iter().filter(|(name, _)| wanted(name)).map(|(_, body)| body.with(without_comment_lines_len)).sum::<usize>()
         + if with_arch { without_comment_lines_len(STD_ARCH()) } else { 0 }
         + if with_ptr { without_comment_lines_len(STD_PTR()) } else { 0 }
         + if with_prim_mods { without_comment_lines_len(STD_PRIM_MODULES()) } else { 0 }
@@ -299,7 +299,7 @@ pub fn splice_text(into: &mut String, demanded: &[&str], with_arch: bool, with_p
     into.reserve(total);
     for (name, body) in fragments() {
         if wanted(name) {
-            push_without_comment_lines(into, body);
+            push_without_comment_lines(into, body.get());
         }
     }
     if with_arch {
@@ -327,22 +327,22 @@ pub fn source(demanded: &[&str]) -> String {
 /// Every fragment's text, whatever a crate needs: the word list a program's
 /// identifiers are matched against must not depend on the demand set, because a
 /// name this build declares is a name a program is allowed to write.
-pub fn every_fragment() -> impl Iterator<Item = &'static str> {
+pub fn every_fragment() -> impl Iterator<Item = &'static LazyText> {
     fragments().iter().map(|(_, body)| *body)
 }
 
 /// What a fragment offers a crate: the types and free functions its own text
 /// declares `pub`. Scanned from the text it describes, so a module cannot gain a
 /// public type without the demand rule learning its name.
-pub(crate) fn declared_names(body: &'static str) -> Vec<&'static str> {
-    let mut out: Vec<&'static str> = Vec::new();
-    let mut push = |name: &'static str, out: &mut Vec<&'static str>| {
+pub(crate) fn declared_names<'a>(body: &'a str) -> Vec<&'a str> {
+    let mut out: Vec<&'a str> = Vec::new();
+    let mut push = |name: &'a str, out: &mut Vec<&'a str>| {
         if !name.is_empty() && !out.contains(&name) {
             out.push(name);
         }
     };
     for line in body.lines() {
-        let line = line.trim_start();
+        let line: &'a str = line.trim_start();
         // A fragment whose public face is a re-export (`pub use
         // self::core::marker::PhantomData;`) offers the name the re-export
         // *binds*, not the path it names. Reading only `pub struct`-shaped lines
@@ -387,13 +387,13 @@ pub(crate) fn declared_names(body: &'static str) -> Vec<&'static str> {
 /// `{self, X}` declares the module the path names as well), and an alias
 /// (`pub use crate::std::option::Option as UpgradeResult;` declares the alias,
 /// which is the name a crate can actually write).
-fn re_exported_names(line: &'static str) -> Vec<&'static str> {
+fn re_exported_names<'a>(line: &'a str) -> Vec<&'a str> {
     let Some(rest) = line.strip_prefix("pub use ") else { return Vec::new() };
     let rest = rest.split(';').next().unwrap_or(rest).trim_end();
     if rest.is_empty() {
         return Vec::new();
     }
-    let last_segment = |path: &'static str| -> &'static str { path.trim().rsplit("::").next().unwrap_or(path).trim() };
+    let last_segment = |path: &'a str| -> &'a str { path.trim().rsplit("::").next().unwrap_or(path).trim() };
     if let Some((_, alias)) = rest.rsplit_once(" as ") {
         let alias = alias.trim();
         return if alias.is_empty() { Vec::new() } else { vec![alias] };
@@ -403,7 +403,7 @@ fn re_exported_names(line: &'static str) -> Vec<&'static str> {
     };
     let Some(close) = rest.rfind('}') else { return Vec::new() };
     let prefix = rest[..open].trim_end().trim_end_matches("::");
-    let mut out: Vec<&'static str> = Vec::new();
+    let mut out: Vec<&'a str> = Vec::new();
     for item in rest[open + 1..close].split(',') {
         let item = item.trim();
         let named = match item.rsplit_once(" as ") {
@@ -464,6 +464,12 @@ pub fn carried_modules(externs: &busty_resolve::Externs) -> Vec<&'static str> {
             if segment == "iter" {
                 if !out.contains(&"iter") {
                     out.push("iter");
+                }
+                continue;
+            }
+            if segment == "slice" {
+                if !out.contains(&"slice") {
+                    out.push("slice");
                 }
                 continue;
             }
@@ -530,7 +536,7 @@ pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<
             !name.is_empty()
                 && *name != "text"
                 && *name != "alloc"
-                && (declared_names(body).iter().any(|declared| words.contains(declared))
+                && (body.with(|text| declared_names(text).iter().any(|declared| words.contains(declared)))
                     || serves_of(name).iter().any(|served| words.contains(served)))
         })
         .map(|(name, _)| *name)
@@ -571,7 +577,7 @@ pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<
         let named = fragments()
             .iter()
             .filter(|(name, _)| name.is_empty() || kept.contains(name))
-            .any(|(_, body)| names_module(body, module));
+            .any(|(_, body)| body.with(|text| names_module(text, module)));
         if written || named {
             kept.push(module);
         }
@@ -602,13 +608,15 @@ pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<
             if !(name.is_empty() || kept.contains(name)) {
                 continue;
             }
-            for (other, _) in fragments() {
-                if other.is_empty() || kept.contains(other) || !names_module(body, other) {
-                    continue;
+            body.with(|text| {
+                for (other, _) in fragments() {
+                    if other.is_empty() || kept.contains(other) || !names_module(text, other) {
+                        continue;
+                    }
+                    kept.push(other);
+                    grew = true;
                 }
-                kept.push(other);
-                grew = true;
-            }
+            });
         }
         if !grew {
             return kept;
@@ -625,15 +633,17 @@ pub fn demanded_by(words: &std::collections::HashSet<&str>, floor: &str) -> Vec<
 /// scanned from the fragment's text rather than written down, the way
 /// [`declared_names`] reads the types a fragment offers — a fragment that declares
 /// its module under another name is not a second list to keep in step.
-pub fn omitted(demanded: &[&str]) -> Vec<(&'static str, &'static str)> {
-    let mut out: Vec<(&'static str, &'static str)> = Vec::new();
+pub fn omitted(demanded: &[&str]) -> Vec<(String, &'static str)> {
+    let mut out: Vec<(String, &'static str)> = Vec::new();
     for (name, body) in fragments() {
         if name.is_empty() || demanded.contains(name) {
             continue;
         }
-        for module in declared_modules(body) {
-            out.push((module, name));
-        }
+        body.with(|text| {
+            for module in declared_modules(text) {
+                out.push((module.to_owned(), name));
+            }
+        });
     }
     out
 }
@@ -654,8 +664,8 @@ pub fn omitted(demanded: &[&str]) -> Vec<(&'static str, &'static str)> {
 /// `mem`, `cmp`, `ops`): a re-exported module whose fragment is elided leaves a node
 /// the resolver has to answer as "the surface does not carry it", and without the row
 /// the resolver instead reported a missing item for every crate.
-fn declared_modules(body: &'static str) -> Vec<&'static str> {
-    let name_of = |rest: &'static str| {
+fn declared_modules<'a>(body: &'a str) -> Vec<&'a str> {
+    let name_of = |rest: &'a str| {
         let len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
         (len > 0).then(|| &rest[..len])
     };
@@ -663,7 +673,7 @@ fn declared_modules(body: &'static str) -> Vec<&'static str> {
     // `pub use crate::core::ptr`) and a private module that carries an impl set
     // (`mod core_num_ops`). A fragment that opens with one of those is that module
     // and nothing else, whichever order the rest of its text is in.
-    let mut declared: Vec<(usize, &'static str)> = Vec::new();
+    let mut declared: Vec<(usize, &'a str)> = Vec::new();
     for line in body.lines() {
         let trimmed = line.trim_start_matches(' ');
         if let Some(rest) = trimmed.strip_prefix("pub mod ") {
@@ -944,7 +954,7 @@ pub fn fragment_bodies_reach_scalar_rows(demanded: &[&'static str]) -> bool {
     fragments()
         .iter()
         .filter(|(name, _)| name.is_empty() || demanded.contains(name))
-        .any(|(_, body)| floor_body_reaches_scalar_rows(body))
+        .any(|(_, body)| body.with(floor_body_reaches_scalar_rows))
 }
 
 /// Whether the crate writes any of `keys`, by the same word scan the other `core`
@@ -1077,7 +1087,7 @@ pub fn names_atomic<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
     for text in texts {
         collect_words(text, &mut words);
     }
-    atomic_names().iter().any(|name| words.contains(name)) || words.contains("atomic") || words.contains("sync")
+    atomic_names().iter().any(|name| words.contains(name.as_str())) || words.contains("atomic") || words.contains("sync")
 }
 
 /// The names the atomics answer to: every `Atomic*` type the `sync` fragment
@@ -1085,11 +1095,11 @@ pub fn names_atomic<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
 /// without a second list to keep in step. `Ordering` is not one of them:
 /// `std::cmp::Ordering` is a different type with the same name, and a crate that
 /// writes that one alone needs no atomic.
-fn atomic_names() -> Vec<&'static str> {
+fn atomic_names() -> Vec<String> {
     fragments()
         .iter()
         .filter(|(module, _)| *module == "sync")
-        .flat_map(|(_, body)| declared_names(body))
+        .flat_map(|(_, body)| body.with(|text| declared_names(text).into_iter().map(str::to_owned).collect::<Vec<_>>()))
         .filter(|name| name.starts_with("Atomic"))
         .collect()
 }
@@ -1182,8 +1192,7 @@ pub fn names_hasher<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
         || fragments()
             .iter()
             .filter(|(module, _)| *module == "collections")
-            .flat_map(|(_, body)| declared_names(body))
-            .any(|name| words.contains(name))
+            .any(|(_, body)| body.with(|text| declared_names(text).iter().any(|name| words.contains(name))))
 }
 
 /// Whether the crate reaches `core::fmt`'s `Debug` builders and `Formatter::pad`.
@@ -2787,7 +2796,8 @@ mod tests {
     #[test]
     fn the_std_num_reexport_binds_every_nonzero_width() {
         let (_, num) = fragments().iter().find(|(name, _)| *name == "num").expect("the `std::num` fragment");
-        let bound: Vec<&str> = num
+        let text = num.with(|text| text.to_owned());
+        let bound: Vec<&str> = text
             .lines()
             .map(str::trim_start)
             .filter(|line| line.starts_with("pub use crate::core::num::{"))
@@ -3046,7 +3056,8 @@ mod tests {
             // a word every crate writes, so the flag is `text` while `omitted` records the
             // module the text declares, which is the resolver's question.
             let want = if name == "text" { "str" } else { name };
-            assert_eq!(declared_modules(body).first().copied(), Some(want), "the `{name}` fragment's first module");
+            let first: Option<String> = body.with(|text| declared_modules(text).first().map(|module| (*module).to_owned()));
+            assert_eq!(first.as_deref(), Some(want), "the `{name}` fragment's first module");
         }
     }
 }

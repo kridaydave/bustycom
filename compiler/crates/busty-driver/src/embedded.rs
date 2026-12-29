@@ -2,9 +2,9 @@
 //!
 //! Each literal lives in `src/embedded/<NAME>.rs.txt` as the Rust text a
 //! maintainer reads, comments and all. `build.rs` drops the comment lines — the
-//! copy a compile splices leaves them behind anyway — and emits one `&'static str`
-//! per file pointing at the stripped text, so the compiler's own image does not
-//! carry prose no compile parses.
+//! copy a compile splices leaves them behind anyway — packs the stripped text,
+//! and emits a `LazyText` accessor per file, so the compiler's own image holds
+//! neither prose no compile parses nor uncompressed copies.
 
 use std::sync::OnceLock;
 
@@ -27,6 +27,18 @@ impl LazyText {
                     .into_boxed_str(),
             )
         })
+    }
+
+    /// Read the text without keeping the unpacked copy: a scan that only asks a
+    /// question about a fragment (does it declare this name, does it name that
+    /// module) must not leave 100 kB of unpacked prose resident for every
+    /// fragment a crate never splices.
+    pub fn with<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        if let Some(text) = self.text.get() {
+            return f(text);
+        }
+        let text = unpack_bytes(self.packed);
+        f(std::str::from_utf8(&text).expect("embedded fragment is UTF-8"))
     }
 }
 
