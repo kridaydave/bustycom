@@ -20345,7 +20345,48 @@ self.is_place(base)
         let named = written.filter(|written| *written != trait_def).and_then(|written| {
             self.res.vtable_slot_of(trait_def, written, name).map(|(slot, index)| (slot, written, index))
         });
-        let Some((slot, declaring, index)) = named.or_else(|| self.res.vtable_slot(trait_def, name)) else {
+        let chosen = if written.is_none() {
+            let slots: Vec<(u32, DefId, u32)> = self
+                .res
+                .vtable_methods(trait_def)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(slot, (declaring, index))| {
+                    let method = self.res.trait_method(declaring, index)?;
+                    (method.name == name).then_some((slot as u32, declaring, index))
+                })
+                .collect();
+            if slots.len() > 1 {
+                let scoped: Vec<(u32, DefId, u32)> = if owned {
+                    slots
+                        .iter()
+                        .copied()
+                        .filter(|(_, declaring, _)| {
+                            self.owner_trait == Some(*declaring)
+                                || self.res.trait_in_scope_owned(self.store, *declaring, self.module, Some(self.scope_owner))
+                                || self.block_trait_in_scope(*declaring)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if scoped.len() == 1 {
+                    Some(scoped[0])
+                } else {
+                    self.diags.error(
+                        Code::MULTIPLE_APPLICABLE,
+                        name_span,
+                        format!("multiple applicable items in scope: `{name}` is defined by more than one trait"),
+                    );
+                    return Err(());
+                }
+            } else {
+                slots.first().copied().or_else(|| self.res.vtable_slot(trait_def, name))
+            }
+        } else {
+            named.or_else(|| self.res.vtable_slot(trait_def, name))
+        };
+        let Some((slot, declaring, index)) = chosen else {
             let trait_name = self.res.trait_name(self.store, trait_def);
             // A method the trait declares but a trait object does not carry: the
             // declaration restricted it with `where Self: Sized`, so it holds for
