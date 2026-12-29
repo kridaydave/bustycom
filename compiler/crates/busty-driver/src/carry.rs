@@ -1738,7 +1738,7 @@ fn instantiate_body(
                     });
                     let mut call_args: Vec<busty_resolve::ImportedOperand> = Vec::new();
                     if declared.is_some_and(|params| params > written.len()) {
-                        call_args.push(busty_resolve::ImportedOperand::Local(*self_local));
+                        call_args.push(busty_resolve::ImportedOperand::Local(self_local));
                     }
                     call_args.extend_from_slice(written);
                     inferred = infer_method_type_args(res, store, *trait_def, method, &locals, &call_args, result).unwrap_or_default();
