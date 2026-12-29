@@ -4616,7 +4616,8 @@ impl Builder<'_> {
                 }
                 Ok(Operand::Copy(temp))
             }
-            TExprKind::Call { callee, args, .. } => {
+            TExprKind::Call { callee, inst, args } => {
+                let callee = self.res.instantiation_in(*callee, inst).unwrap_or(*callee);
                 let mut operands = Vec::with_capacity(args.len());
                 for arg in args {
                     // A vector passed by value is moved into the callee: the
@@ -4631,11 +4632,11 @@ impl Builder<'_> {
                         None => operands.push(self.lower_expr(arg)?),
                     }
                 }
-                if let Some(intrinsic) = self.store.intrinsic(*callee) {
+                if let Some(intrinsic) = self.store.intrinsic(callee) {
                     return self.lower_intrinsic(intrinsic, expr.ty, operands);
                 }
                 let temp = self.temp(expr.ty);
-                self.assign(temp, Rvalue::Call { callee: Callee::Func(*callee), args: operands });
+                self.assign(temp, Rvalue::Call { callee: Callee::Func(callee), args: operands });
                 Ok(Operand::Copy(temp))
             }
             TExprKind::Assign { place, value } => {
@@ -6908,13 +6909,14 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::Aggregate { variant: *variant, fields: operands });
                 Ok(Operand::Copy(temp))
             }
-            TExprKind::MethodCall { callee, receiver, autoref, args, .. } => {
-                let (operands, borrowed_temp, borrowed_ty) = self.lower_call_operands(receiver, *autoref, args, Some(*callee))?;
-                if let Some(intrinsic) = self.store.intrinsic(*callee) {
+            TExprKind::MethodCall { callee, inst, receiver, autoref, args } => {
+                let callee = self.res.instantiation_in(*callee, inst).unwrap_or(*callee);
+                let (operands, borrowed_temp, borrowed_ty) = self.lower_call_operands(receiver, *autoref, args, Some(callee))?;
+                if let Some(intrinsic) = self.store.intrinsic(callee) {
                     return self.lower_intrinsic(intrinsic, expr.ty, operands);
                 }
                 let temp = self.temp(expr.ty);
-                self.assign(temp, Rvalue::Call { callee: Callee::Func(*callee), args: operands });
+                self.assign(temp, Rvalue::Call { callee: Callee::Func(callee), args: operands });
                 self.release_borrowed(borrowed_temp, borrowed_ty);
                 Ok(Operand::Copy(temp))
             }
