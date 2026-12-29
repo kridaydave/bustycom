@@ -1705,6 +1705,9 @@ fn instantiate_body(
                     ));
                     continue;
                 }
+                if method == "next" {
+                    eprintln!("DEBUG carry next self_ty={self_ty:?} local={:?}", locals.get(self_local as usize));
+                }
                 let (callee, inst) = match res.impl_method_in_exact(store, self_ty, *trait_def, method) {
                     Some(found) => found,
                     None => {
@@ -1856,19 +1859,6 @@ fn instantiate_body(
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Call { callee: busty_mir::Callee::Func(callee), args: operands }));
             }
             busty_resolve::ImportedOp::Call { to, def, type_args, args } => {
-                let mut operands = Vec::with_capacity(args.len());
-                for arg in args {
-                    operands.push(match arg {
-                        busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
-                        busty_resolve::ImportedOperand::Int { value, ty } => {
-                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
-                                return Err(format!("an argument's type `{}` does not settle at this instantiation", ty.name()));
-                            };
-                            Operand::Int(*value, ty)
-                        }
-                        busty_resolve::ImportedOperand::Unit => Operand::Unit,
-                    });
-                }
                 // A monomorphic callee is the def itself; a template is minted at
                 // the types this instantiation substitutes into its arguments, and
                 // the clone joins the work list the same way a local generic call's
@@ -1891,6 +1881,39 @@ fn instantiate_body(
                         })?
                     }
                 };
+                let expected: Vec<Ty> = res.sig(callee).map(|sig| sig.params.clone()).unwrap_or_default();
+                let mut operands = Vec::with_capacity(args.len());
+                for (position, arg) in args.iter().enumerate() {
+                    let mut operand = match arg {
+                        busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                        busty_resolve::ImportedOperand::Int { value, ty } => {
+                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                                return Err(format!("an argument's type `{}` does not settle at this instantiation", ty.name()));
+                            };
+                            Operand::Int(*value, ty)
+                        }
+                        busty_resolve::ImportedOperand::Unit => Operand::Unit,
+                    };
+                    if let (busty_resolve::ImportedOperand::Local(at), Some(want)) = (arg, expected.get(position).copied()) {
+                        let actual = locals.get(*at as usize).copied().unwrap_or(Ty::Unit);
+                        if let (Ty::RefTo { pointee, mutable }, Ty::Vec { elem: want_elem }) = (actual, want) {
+                            if let Some(Ty::Vec { elem }) = store.pointee_of(pointee) {
+                                if let Some(reference) = busty_resolve::referenced(store, elem.ty(store), mutable) {
+                                    if busty_store::ElemTy::of(store, reference) == Some(want_elem) {
+                                        let converted = locals.len() as u32;
+                                        locals.push(want);
+                                        block.statements.push(Statement::Assign(
+                                            Local(converted),
+                                            Rvalue::BorrowedElems(Operand::Copy(Local(*at))),
+                                        ));
+                                        operand = Operand::Copy(Local(converted));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    operands.push(operand);
+                }
                 block.statements.push(Statement::Assign(
                     Local(*to),
                     Rvalue::Call { callee: busty_mir::Callee::Func(callee), args: operands },

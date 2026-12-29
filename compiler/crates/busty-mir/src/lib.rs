@@ -362,6 +362,9 @@ pub enum Rvalue {
     /// `slice.to_vec()`: one block holding a copy of the slice's elements, as the
     /// block, length and capacity a `Vec<T>` is.
     VecFromSlice(Operand),
+    /// A borrowed sequence (`&Vec<T>` / `&[T]`) as the vector of references its
+    /// `IntoIterator` projection names.
+    BorrowedElems(Operand),
     /// `CString::into_boxed_c_str(self)`: the payload's block beside its length
     /// *plus the terminator*, moved out of the `CString` — the pair a
     /// [`Ty::BoxUnsized`] local holds. The vector's own words are emptied in the
@@ -748,7 +751,8 @@ pub fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
         | Rvalue::Deref(operand)
         | Rvalue::BoxSliceFrom(operand)
         | Rvalue::BoxUnsize { value: operand, .. }
-        | Rvalue::VecFromSlice(operand) => {
+        | Rvalue::VecFromSlice(operand)
+        | Rvalue::BorrowedElems(operand) => {
             vec![operand]
         }
         Rvalue::CStrBox(_) | Rvalue::StrBox(_) | Rvalue::VecBox(_) | Rvalue::StrIntoBytes(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) => Vec::new(),
@@ -10967,6 +10971,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                         | Rvalue::BoxSliceFrom(operand)
                         | Rvalue::BoxUnsize { value: operand, .. }
                         | Rvalue::VecFromSlice(operand)
+                        | Rvalue::BorrowedElems(operand)
                         | Rvalue::MakeDyn { value: operand, .. } => read.extend(operand_local(operand)),
                         Rvalue::MakeStr(place) => read.push(place.local),
                         Rvalue::CStrBox(place) | Rvalue::StrBox(place) | Rvalue::VecBox(place) | Rvalue::StrIntoBytes(place) | Rvalue::CStrRef(place) | Rvalue::CStrBytes(place) => read.push(place.local),
