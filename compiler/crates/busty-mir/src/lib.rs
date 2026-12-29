@@ -6606,6 +6606,9 @@ impl Builder<'_> {
             TExprKind::OptionPayloadEq { left, right, callee, negated, .. } => {
                 self.lower_option_payload_eq(expr, left, right, *callee, *negated)
             }
+            TExprKind::OptionTuplePayloadEq { left, right, members, negated } => {
+                self.lower_option_tuple_payload_eq(expr, left, right, members, *negated)
+            }
             TExprKind::ResultEq { left, right, negated } => self.lower_result_eq(expr, left, right, *negated),
             TExprKind::OptionOrd { left, right, op } => self.lower_option_ord(expr, left, right, *op),
             TExprKind::FnItem(def) => Ok(Operand::FnAddr(*def)),
@@ -7576,6 +7579,86 @@ impl Builder<'_> {
             Rvalue::Call { callee: Callee::Func(callee), args: vec![Operand::Copy(left_ref), Operand::Copy(right_ref)] },
         );
         self.assign(dest, Rvalue::Use(Operand::Copy(equal)));
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(join);
+        if !negated {
+            return Ok(Operand::Copy(dest));
+        }
+        let negated_dest = self.temp(expr.ty);
+        self.assign(negated_dest, Rvalue::Unary(UnOp::Not, Operand::Copy(dest)));
+        Ok(Operand::Copy(negated_dest))
+    }
+
+    fn lower_option_tuple_payload_eq(
+        &mut self,
+        expr: &TExpr,
+        left: &TExpr,
+        right: &TExpr,
+        members: &[DefId],
+        negated: bool,
+    ) -> Result<Operand, ()> {
+        let Ty::Option { elem } = left.ty else { return Err(()) };
+        let Ty::Tuple(row) = elem.ty(self.store) else { return Err(()) };
+        let fields = self.store.tuple_of(row).map(<[Ty]>::to_vec).unwrap_or_default();
+        if fields.len() != members.len() {
+            return Err(());
+        }
+        let left_value = self.lower_expr(left)?;
+        let right_value = self.lower_expr(right)?;
+        let left_local = self.materialise(left_value, left.ty);
+        let right_local = self.materialise(right_value, right.ty);
+        let left_tag = self.temp(Ty::Bool);
+        self.assign(left_tag, Rvalue::OptionTag { value: Place::of(left_local), negated: false });
+        let right_tag = self.temp(Ty::Bool);
+        self.assign(right_tag, Rvalue::OptionTag { value: Place::of(right_local), negated: false });
+        let agree = self.temp(Ty::Bool);
+        self.assign(agree, Rvalue::Binary(BinOp::Eq, Operand::Copy(left_tag), Operand::Copy(right_tag)));
+        let dest = self.temp(Ty::Bool);
+        let tags_bb = self.new_block();
+        let differ_bb = self.new_block();
+        let payload_bb = self.new_block();
+        let empty_bb = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Switch { cond: Operand::Copy(agree), then_bb: tags_bb, else_bb: differ_bb });
+        self.switch_to(differ_bb);
+        self.assign(dest, Rvalue::Use(Operand::Bool(false)));
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(tags_bb);
+        self.terminate(Terminator::Switch { cond: Operand::Copy(left_tag), then_bb: payload_bb, else_bb: empty_bb });
+        self.switch_to(empty_bb);
+        self.assign(dest, Rvalue::Use(Operand::Bool(true)));
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(payload_bb);
+        let payload_left = option_payload_place(&Place::of(left_local));
+        let payload_right = option_payload_place(&Place::of(right_local));
+        let fail_bb = self.new_block();
+        for (index, (field_ty, callee)) in fields.iter().zip(members.iter()).enumerate() {
+            let borrowed = match *field_ty {
+                Ty::Adt(def) => Ty::Ref { def, mutable: false },
+                Ty::App(app) => Ty::AppRef { app, mutable: false },
+                _ => return Err(()),
+            };
+            let mut left_field = payload_left.clone();
+            left_field.projections.push(Projection::Field(index as u32));
+            let mut right_field = payload_right.clone();
+            right_field.projections.push(Projection::Field(index as u32));
+            let left_ref = self.temp(borrowed);
+            self.assign(left_ref, Rvalue::Borrow(left_field));
+            let right_ref = self.temp(borrowed);
+            self.assign(right_ref, Rvalue::Borrow(right_field));
+            let equal = self.temp(Ty::Bool);
+            self.assign(
+                equal,
+                Rvalue::Call { callee: Callee::Func(*callee), args: vec![Operand::Copy(left_ref), Operand::Copy(right_ref)] },
+            );
+            let next = self.new_block();
+            self.terminate(Terminator::Switch { cond: Operand::Copy(equal), then_bb: next, else_bb: fail_bb });
+            self.switch_to(next);
+        }
+        self.assign(dest, Rvalue::Use(Operand::Bool(true)));
+        self.terminate(Terminator::Goto(join));
+        self.switch_to(fail_bb);
+        self.assign(dest, Rvalue::Use(Operand::Bool(false)));
         self.terminate(Terminator::Goto(join));
         self.switch_to(join);
         if !negated {
