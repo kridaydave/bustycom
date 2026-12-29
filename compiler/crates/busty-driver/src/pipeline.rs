@@ -5263,9 +5263,9 @@ fn metadata_image(
             // `impl<T: ToTokens> ToTokens for Option<T>` — crosses as its header
             // and its methods, each method's body carried in the side file like a
             // generic function's.
-            if res.params(header.def).len() == 1
+            if !res.params(header.def).is_empty()
                 && (busty_resolve::generic_container_name(store, header.self_ty).is_some()
-                    || matches!(header.self_ty, Ty::Param(0)))
+                    || matches!(header.self_ty, Ty::Param(0) | Ty::Adt(_)))
                 && !shipped_def(store, preludes, header.def)
             {
                 if let Some(trait_def) = header.trait_def {

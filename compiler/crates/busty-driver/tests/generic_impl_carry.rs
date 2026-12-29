@@ -291,3 +291,21 @@ fn main() {
     assert_eq!(code, Some(0), "the program compiles and runs:\n{stderr}");
     assert_eq!(stdout, "7 99\n", "the carried option impl dispatched on a reference payload");
 }
+
+/// A generic trait impl whose self type is a plain ADT, not a container over
+/// its parameter: `impl<I, T> From<I> for RawArgs` in clap_lex.
+#[test]
+fn a_generic_target_impl_crosses_and_runs() {
+    let dir = scratch("adt");
+    let out = dependency(
+        &dir,
+        "pub struct Pair(pub u64);\n\
+         impl<A: Into<u64>, B: Into<u64>> From<(A, B)> for Pair {\n\
+         fn from(v: (A, B)) -> Self { Pair(v.0.into() + v.1.into()) }\n\
+         }\n\
+         pub fn sum(a: u8, b: u8) -> u64 { Pair::from((a, b)).0 }\n",
+    );
+    let (code, stdout, stderr) = program(&dir, &out, "fn main() { println!(\"{}\", dep::sum(1, 2)); }\n");
+    assert_eq!(code, Some(0), "the generic target impl can be called:\n{stderr}");
+    assert_eq!(stdout, "3\n");
+}
