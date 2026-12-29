@@ -109,10 +109,17 @@ fn names_box_from(callee: &[String]) -> bool {
 
 /// Whether a call's argument is the path `Box::as_ref`, the function item syn's
 /// `Punctuated` iterators pass to `Option::map`.
-fn is_box_as_ref_path(expr: &ExprTree) -> bool {
-    let ExprKind::Path(payload) = &expr.kind else { return false };
-    let [qualifier, item] = payload.segments.as_slice() else { return false };
-    item == "as_ref" && (qualifier == "Box" || busty_resolve::builtin_path_name(qualifier) == Some("Box"))
+fn box_as_ref_kind(expr: &ExprTree) -> Option<bool> {
+    let ExprKind::Path(payload) = &expr.kind else { return None };
+    let [qualifier, item] = payload.segments.as_slice() else { return None };
+    if qualifier != "Box" && busty_resolve::builtin_path_name(qualifier) != Some("Box") {
+        return None;
+    }
+    match item.as_str() {
+        "as_ref" => Some(false),
+        "as_mut" => Some(true),
+        _ => None,
+    }
 }
 
 /// The type behind a chain of `#[repr(transparent)]` one-field wrappers and
@@ -27540,15 +27547,14 @@ self.is_place(base)
     /// option's own element type, so the function item's generic parameter is
     /// the one instantiation the position needs rather than one left open.
     fn box_as_ref_argument(&mut self, arg: &ExprTree, elem_ty: Ty, span: Span) -> Result<Option<TExpr>, ()> {
-        if !is_box_as_ref_path(arg) {
-            return Ok(None);
-        }
+        let Some(mutable) = box_as_ref_kind(arg) else { return Ok(None) };
         let referent = match self.reference_pointee(self.representative(elem_ty)) {
             Some(ty) => ty,
             None => return Ok(None),
         };
         let Some(pointee) = self.box_compare_pointee(referent) else { return Ok(None) };
-        let Some(def) = self.assoc_value_fn(Ty::Box(0), "as_ref") else { return Ok(None) };
+        let item_name = if mutable { "as_mut" } else { "as_ref" };
+        let Some(def) = self.assoc_value_fn(Ty::Box(0), item_name) else { return Ok(None) };
         let Some(clone) = self.instantiate_checked(def, &[pointee], span) else {
             return Err(());
         };
