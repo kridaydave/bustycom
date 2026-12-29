@@ -2698,9 +2698,15 @@ match name.as_str() {
             return Err(());
         }
         for (found, wanted) in sig.params.iter().zip(want.params.iter()) {
-            self.unify(*found, *wanted);
+            if self.unify(*found, *wanted).is_none() {
+                self.mismatch(span, *wanted, *found)?;
+                return Err(());
+            }
         }
-        self.unify(sig.ret, want.ret);
+        if self.unify(sig.ret, want.ret).is_none() {
+            self.mismatch(span, want.ret, sig.ret)?;
+            return Err(());
+        }
         let ret = self.settle(sig.ret, span)?;
         let asked = self.settle(want.ret, span)?;
         if asked != ret {
