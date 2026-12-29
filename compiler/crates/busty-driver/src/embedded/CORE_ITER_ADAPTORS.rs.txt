@@ -13,6 +13,17 @@ pub struct Cloned<I> {
 /// sequence model's empty vector.
 pub struct Empty<T> {
 }
+impl<T> Iterator for Empty<T> {
+type Item = T;
+fn next(&mut self) -> Option<T> { None }
+fn size_hint(&self) -> (usize, Option<usize>) { (0, Some(0)) }
+}
+impl<T> DoubleEndedIterator for Empty<T> {
+fn next_back(&mut self) -> Option<T> { None }
+}
+pub fn empty<T>() -> Empty<T> {
+Empty { }
+}
 /// `core::iter::Copied`: rustc's `copied` adapter, a walk over `&T` items that
 /// hands `T` where the element is copyable rather than cloneable.
 pub struct Copied<I> {
