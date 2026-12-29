@@ -19550,7 +19550,15 @@ self.is_place(base)
                 };
                 let Some(target) = target else { continue };
                 if matches!(self.representative(target), Ty::GenVar(_) | Ty::Param(_)) {
-                    if let Some(found) = self.res.assoc_unique(&mut *self.store, arg, binding.trait_def, &binding.name) {
+                    let found = self.res.assoc_unique(&mut *self.store, arg, binding.trait_def, &binding.name).or_else(|| {
+                        let is_into_iter = self.res.trait_of(binding.trait_def).is_some_and(|decl| decl.name == "IntoIterator");
+                        if is_into_iter && binding.name == "Item" {
+                            self.res.into_iterator_item(self.store, arg)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(found) = found {
                         let _ = self.unify(target, found);
                     }
                 }
@@ -33980,6 +33988,7 @@ self.is_place(base)
         // `format::<I: Integer>(7u8)` asks `u8: Integer`, which is what makes the
         // bound mean anything.
         self.check_own_bounds(&method, &inst, span)?;
+        let inst: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
         // A `core::fmt` leaf is lowered by the compiler, not emitted from the
         // prelude's placeholder body: the call becomes the intrinsic itself.
         if let Some(id) = self.res.builtins.methods.get(&callee).copied() {
