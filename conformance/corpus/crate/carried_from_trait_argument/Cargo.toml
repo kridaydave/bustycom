@@ -1,0 +1,13 @@
+[package]
+name = "carried_from_trait_argument"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "carried_from_trait_argument"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]
