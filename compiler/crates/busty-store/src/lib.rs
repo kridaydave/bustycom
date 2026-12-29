@@ -1658,6 +1658,7 @@ impl ElemTy {
             // A nested option's payload is an element as well, and the row that
             // names it is what the layout walk reads: `{ i1, { i1, T } }`.
             Ty::Option { elem } => Some(ElemTy::Option(store.intern_pointee(Ty::Option { elem }))),
+            Ty::OptRef { .. } => Some(ElemTy::Option(store.intern_pointee(ty))),
             // A fixed array is an element: `[[i32; 2]; 2]`, `Vec<[i64; 3]>`,
             // `Option<[u8; 4]>`. Its width is the row's own, and rustc lays one in
             // a slot like a field of its type.
