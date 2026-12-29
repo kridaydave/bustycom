@@ -26046,7 +26046,7 @@ self.is_place(base)
                 let relaxed = method.impl_params().iter().any(|param| param.markers.iter().any(|marker| marker == "?Sized"));
                 let _ = self.impl_shape_meets(method.self_ty, self_ty, &mut vars, relaxed);
             }
-            let settled: Vec<Ty> = vars.iter().map(|var| self.settled(*var)).collect();
+                let settled: Vec<Ty> = vars.iter().map(|var| self.settled(*var)).collect();
             let mut inst: Vec<Ty> = provided
                 .iter()
                 .map(|arg| self.res.subst_shape(&mut *self.store, *arg, &settled))
@@ -44456,6 +44456,7 @@ self.is_place(base)
                     self.res.trait_in_scope_owned(self.store, trait_def, self.module, Some(self.scope_owner))
                         || self.block_trait_in_scope(trait_def)
                         || self.owner_trait == Some(trait_def)
+                        || self.bound_reaches_trait(self_ty, trait_def)
                         || self.prelude_iterator(trait_def)
                 }
                 None => true,
