@@ -14734,6 +14734,11 @@ fn shipped_paths_in(ty: &busty_meta::MetaTy) -> Vec<String> {
             }
             paths
         }
+        // `Cow<str>` is carried as its own shape, and its declaration is the
+        // demand-only `std::alloc::borrow` floor: a dependent that never writes
+        // `Cow` still has to keep that surface for a dependency's method answer
+        // to cross.
+        busty_meta::MetaTy::CowStr => vec!["std::alloc::borrow::Cow".to_owned()],
         _ => Vec::new(),
     }
 }
