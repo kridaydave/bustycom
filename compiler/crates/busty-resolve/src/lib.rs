@@ -4822,6 +4822,16 @@ fn spell_internal_roots(mut path: String) -> String {
     /// also the answer `implements` gives for the trait. A `&[T]` yields `&T`, which
     /// is not the by-value item this build's slice iteration binds, so it is left
     /// out rather than answered with the wrong type.
+    pub fn into_iterator_item(&self, store: &Store, ty: Ty) -> Option<Ty> {
+        match ty {
+            Ty::Array { elem, .. } | Ty::Vec { elem } => Some(elem.ty(store)),
+            _ => self
+                .builtin_iter_item(ty)
+                .or_else(|| self.container_iter_item(ty))
+                .or_else(|| self.range_iter_item(ty)),
+        }
+    }
+
     fn builtin_iter_item(&self, ty: Ty) -> Option<Ty> {
         match ty {
             // A container element's own type is the store's row, so this answers
