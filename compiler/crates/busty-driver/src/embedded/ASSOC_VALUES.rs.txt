@@ -23,4 +23,7 @@ None => panic!("called `Option::unwrap()` on a `None` value"),
 pub fn __assoc_box_as_ref<T>(b: &Box<T>) -> &T {
 &**b
 }
+pub fn __assoc_box_as_mut<T>(b: &mut Box<T>) -> &mut T {
+&mut **b
+}
 }
