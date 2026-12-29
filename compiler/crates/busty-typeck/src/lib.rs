@@ -36427,8 +36427,12 @@ self.is_place(base)
         };
         let tuple_row = self.store.intern_tuple(&[elem_ref, slice_ty]);
         let tuple = TExpr { ty: Ty::Tuple(tuple_row), span, kind: TExprKind::Tuple(vec![first, rest]) };
-        let option_ty = Ty::Option { elem: ElemTy::Tuple(tuple_row) };
-        Ok(TExpr { ty: option_ty, span, kind: TExprKind::BoolThenSome { cond: Box::new(cond), value: Box::new(tuple) } })
+        let elem = ElemTy::Tuple(tuple_row);
+        let option_ty = Ty::Option { elem };
+        let some = TExpr { ty: option_ty, span, kind: TExprKind::Some(Box::new(tuple)) };
+        let none = TExpr { ty: option_ty, span, kind: TExprKind::None { elem } };
+        let then = TBlock { stmts: Vec::new(), tail: Some(Box::new(some)), ty: option_ty, diverges: false };
+        Ok(TExpr { ty: option_ty, span, kind: TExprKind::If { cond: Box::new(cond), then, otherwise: Some(Box::new(none)) } })
     }
 
     /// `[T]::split_at_mut`: the exclusive spelling of [`Self::split_at_slice`]. The
