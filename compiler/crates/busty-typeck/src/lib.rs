@@ -16314,19 +16314,6 @@ self.is_place(base)
         let builtins = self.res.builtins.clone();
         let debug = matches!(kind, FmtKind::Debug);
         let mut out: Vec<TFmtPart> = Vec::new();
-    // An element read through an address (`v[0]`, `for x in &v`) that is itself a
-    // container: formatting it reads the inner vector through its three words in
-    // place, and there is no borrow of an address-with-no-name here, so the shape
-    // is refused by name rather than printed from a copy that the sequence still
-    // owns — a copy of the header would free the inner block twice.
-    if let Ty::PrimRef { elem: ElemTy::Vec(_), .. } = ty {
-        refusal(
-            self.diags,
-            span,
-            "formatting a vector element that is itself a vector (an outer vector whose element type is `Vec<T>`)",
-        );
-        return Err(());
-    }
     // An element read through an address that is text at the address: the view
     // reads the pointee's buffer and length, and nothing is copied out of a
     // sequence that still owns it.
