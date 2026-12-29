@@ -22,7 +22,7 @@ fn apply<F: Fn(u32) -> bool>(f: F, x: u32) -> bool {
 }
 fn main() {
     println!("{}", apply(|x| x > 1, 3));
-    let even = |x: &u32| *x % 2 == 0;
+    let even = |x: &&u32| **x % 2 == 0;
     let values: Vec<u32> = vec![1, 2, 3, 4];
     println!("{}", values.iter().filter(&even).count());
 }
@@ -45,4 +45,30 @@ fn main() {
     );
     let ran = Command::new(out.join("probe")).output().expect("the program runs");
     assert_eq!(String::from_utf8_lossy(&ran.stdout), "true\n2\n");
+
+    let bad = dir.join("bad.rs");
+    std::fs::write(
+        &bad,
+        r#"
+fn main() {
+    let even = |x: &u32| *x % 2 == 0;
+    let values: Vec<u32> = vec![1, 2, 3, 4];
+    println!("{}", values.iter().filter(&even).count());
+}
+"#,
+    )
+    .expect("the bad program");
+    let refused = Command::new(bustc())
+        .args(["--crate-name", "probe_bad", "--edition=2024", "--crate-type", "bin", "--emit=link"])
+        .args(["--error-format=json", "--out-dir"])
+        .arg(&out)
+        .arg(&bad)
+        .output()
+        .expect("bustc runs");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "a predicate taking the wrong reference depth is refused; stderr: {stderr}");
+    assert!(
+        stderr.contains("mismatched types: expected `&&u32`, found `&u32`"),
+        "the refusal names the argument mismatch: {stderr}"
+    );
 }
