@@ -3282,11 +3282,12 @@ fn spell_internal_roots(mut path: String) -> String {
             if declared.foreign.is_some() || !declared.methods_read {
                 continue;
             }
-            let module = self.module_of(declared.def);
-            if !module_module_is_public(self, store, module) {
-                continue;
-            }
-            let Some(trait_path) = self.declared_path(store, declared.def) else { continue };
+            // A trait written in a private module and re-exported is published under
+            // the re-export path, and its provided bodies must be filed under that
+            // same path — a dependent's concrete impl of the trait reaches the body
+            // by the path its image names the trait by.
+            let trait_path = self.declared_path(store, declared.def).or_else(|| self.published_traits.get(&declared.def).cloned());
+            let Some(trait_path) = trait_path else { continue };
             for method in &declared.methods {
                 let Some(def) = method.default else { continue };
                 if self.params(def).is_empty() {

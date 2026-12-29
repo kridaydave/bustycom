@@ -1,0 +1,13 @@
+[package]
+name = "trait_provided_method_reexport_runs"
+version = "0.0.0"
+edition = "2024"
+
+[[bin]]
+name = "trait_provided_method_reexport_runs"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }
+
+[workspace]
