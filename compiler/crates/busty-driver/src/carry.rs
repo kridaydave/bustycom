@@ -231,6 +231,14 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
             return (!args.is_empty()).then_some(busty_meta::MetaTy::App { path, args });
         }
         if let Ty::Adt(def) = ty {
+            if let Some((template, ok, err)) = self.res.result_instance(def) {
+                if self.store.prelude.is_some_and(|prelude| prelude.result == template) {
+                    return Some(busty_meta::MetaTy::Result {
+                        ok: Box::new(self.spell(ok)?),
+                        err: Box::new(self.spell(err)?),
+                    });
+                }
+            }
             if let Some(row) = self.res.instance(def) {
                 let is_result = self.store.prelude.is_some_and(|prelude| prelude.result == row.template);
                 if !is_result {
@@ -1451,6 +1459,7 @@ fn subst_with_closures(
     closure_map: &[u32],
 ) -> Option<Ty> {
     let ty = res.subst_ty(store, ty, args)?;
+    let ty = settle_closed_app(res, store, ty);
     if let Ty::Assoc(id) = ty {
         if let Some(row) = res.projection_row(id) {
             if store.get_str(row.name) == Some("IntoIter") && matches!(row.self_ty, Ty::Vec { .. }) {
@@ -1465,6 +1474,32 @@ fn subst_with_closures(
         },
         _ => ty,
     })
+}
+
+/// An application whose arguments are all concrete names the instantiation its
+/// template builds; codegen has no open `App`/`AppRef` to emit, so settle it to
+/// the `Adt`/`Ref` clone. An argument still open leaves the application as it is.
+fn settle_closed_app(res: &mut busty_resolve::Resolution, store: &mut Store, ty: Ty) -> Ty {
+    match ty {
+        Ty::App(_) => {
+            let Some((def, args)) = res.decompose(ty) else { return ty };
+            if args.is_empty() || !args.iter().all(|arg| res.is_closed(*arg)) {
+                return ty;
+            }
+            res.instantiate(store, def, &args).map(Ty::Adt).unwrap_or(ty)
+        }
+        Ty::AppRef { app, mutable } => {
+            let Some((def, args)) = res.decompose(Ty::App(app)) else { return ty };
+            if args.is_empty() || !args.iter().all(|arg| res.is_closed(*arg)) {
+                return ty;
+            }
+            match res.instantiate(store, def, &args) {
+                Some(clone) => Ty::Ref { def: clone, mutable },
+                None => ty,
+            }
+        }
+        other => other,
+    }
 }
 
 fn instantiate_body(
@@ -1693,7 +1728,8 @@ fn instantiate_body(
                 };
                 let inferred;
                 let type_args: &[Ty] = if type_args.is_empty() {
-                    inferred = infer_method_type_args(res, store, *trait_def, method, &locals, written).unwrap_or_default();
+                    let result = locals.get(*to as usize).copied();
+                    inferred = infer_method_type_args(res, store, *trait_def, method, &locals, written, result).unwrap_or_default();
                     &inferred
                 } else {
                     type_args.as_slice()
@@ -1790,41 +1826,32 @@ fn instantiate_body(
                         format!("a call to `{method}` cannot be instantiated at this instantiation")
                     })?
                 } else {
-                    let callee = match inst.is_empty() {
+                    // One instantiation carries the impl's arguments and the method's
+                    // own: `SerializeMap::serialize_key` over
+                    // `impl SerializeMap for Compound` is `[W, F, T]`, the
+                    // `impl_method_in_exact` answers the first two and the body
+                    // carries the third.
+                    let mut concrete = Vec::with_capacity(inst.len() + type_args.len());
+                    for ty in inst {
+                        let Some(ty) = subst_with_closures(res, store, ty, args_types, closure_map) else {
+                            return Err(format!("a call's impl type argument `{}` does not settle at this instantiation", ty.name()));
+                        };
+                        concrete.push(ty);
+                    }
+                    for ty in type_args {
+                        let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                            return Err(format!(
+                                "a bound call's type argument `{}` does not settle at this instantiation",
+                                ty.name()
+                            ));
+                        };
+                        concrete.push(ty);
+                    }
+                    match concrete.is_empty() {
                         true => callee,
-                        false => {
-                            let mut concrete = Vec::with_capacity(inst.len());
-                            for ty in inst {
-                                let Some(ty) = subst_with_closures(res, store, ty, args_types, closure_map) else {
-                                    return Err(format!("a call's impl type argument `{}` does not settle at this instantiation", ty.name()));
-                                };
-                                concrete.push(ty);
-                            }
-                            res.instantiate(store, callee, &concrete).ok_or_else(|| {
-                                format!("a call to `{method}` cannot be instantiated at this instantiation")
-                            })?
-                        }
-                    };
-                    // A method that declares type parameters of its own — `Extend::extend<I>`
-                    // — is instantiated at the arguments the body carried, the same way a
-                    // generic free call is.
-                    match type_args.is_empty() {
-                        true => callee,
-                        false => {
-                            let mut concrete = Vec::with_capacity(type_args.len());
-                            for ty in type_args {
-                                let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
-                                    return Err(format!(
-                                        "a bound call's type argument `{}` does not settle at this instantiation",
-                                        ty.name()
-                                    ));
-                                };
-                                concrete.push(ty);
-                            }
-                            res.instantiate(store, callee, &concrete).ok_or_else(|| {
-                                format!("a call to `{method}` cannot be instantiated at this instantiation")
-                            })?
-                        }
+                        false => res.instantiate(store, callee, &concrete).ok_or_else(|| {
+                            format!("a call to `{method}` cannot be instantiated at this instantiation")
+                        })?,
                     }
                 };
                 let Some(receiver_ty) = locals.get(self_local as usize).copied() else {
@@ -2706,6 +2733,7 @@ fn infer_method_type_args(
     method_name: &str,
     locals: &[Ty],
     written: &[busty_resolve::ImportedOperand],
+    result: Option<Ty>,
 ) -> Option<Vec<Ty>> {
     let decl = res.trait_of(trait_def)?;
     let method = decl
@@ -2736,6 +2764,7 @@ fn infer_method_type_args(
                     Ty::PrimRef { elem, mutable: m } if m == mutable => elem.ty(store),
                     Ty::ParamRef { index, mutable: m } if m == mutable => Ty::Param(index),
                     Ty::RefTo { pointee, mutable: m } if m == mutable => *store.pointees.get(pointee as usize)?,
+                    Ty::RawPtr { elem, mutable: m } if m == mutable => elem.ty(store),
                     _ => return None,
                 };
                 let slot = inferred.get_mut((index - own_offset) as usize)?;
@@ -2744,7 +2773,34 @@ fn infer_method_type_args(
             _ => {}
         }
     }
+    if inferred.iter().any(|slot| slot.is_none()) {
+        if let Some(result) = result {
+            infer_method_shape(res, method.ret, result, own_offset, &mut inferred);
+        }
+    }
     inferred.into_iter().collect()
+}
+
+/// Fill method type parameters that appear only in the answer (`try_for_each`'s
+/// `E` in `Result<(), E>`) from the local the call's result is assigned to.
+fn infer_method_shape(res: &busty_resolve::Resolution, shape: Ty, actual: Ty, own_offset: u32, inferred: &mut [Option<Ty>]) {
+    if let Ty::Param(index) = shape {
+        if index >= own_offset {
+            if let Some(slot) = inferred.get_mut((index - own_offset) as usize) {
+                if slot.is_none() {
+                    *slot = Some(actual);
+                }
+            }
+        }
+        return;
+    }
+    if let (Some((shape_def, shape_args)), Some((actual_def, actual_args))) = (res.decompose(shape), res.decompose(actual)) {
+        if shape_def == actual_def && shape_args.len() == actual_args.len() {
+            for (shape_arg, actual_arg) in shape_args.into_iter().zip(actual_args) {
+                infer_method_shape(res, shape_arg, actual_arg, own_offset, inferred);
+            }
+        }
+    }
 }
 
 /// The type `&T` (or `&mut T`) is for the receiver `ty` names, in the spelling this
