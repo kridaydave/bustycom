@@ -12057,6 +12057,29 @@ fn names_a_result(params: &[busty_meta::MetaTy], ret: &busty_meta::MetaTy) -> bo
     params.iter().any(names_a_result_in) || names_a_result_in(ret)
 }
 
+/// A signature naming the floor's `Cow<str>`, which has parameters only after
+/// the floor is classified, travels through the same deferred path as `Result`.
+fn names_a_cow_str(params: &[busty_meta::MetaTy], ret: &busty_meta::MetaTy) -> bool {
+    params.iter().any(names_a_cow_str_in) || names_a_cow_str_in(ret)
+}
+
+fn names_a_cow_str_in(ty: &busty_meta::MetaTy) -> bool {
+    use busty_meta::MetaTy;
+    match ty {
+        MetaTy::CowStr => true,
+        MetaTy::Tuple { elems } => elems.iter().any(names_a_cow_str_in),
+        MetaTy::Slice { elem, .. }
+        | MetaTy::Array { elem, .. }
+        | MetaTy::ArrayParam { elem, .. }
+        | MetaTy::Vec { elem }
+        | MetaTy::Option { elem } => names_a_cow_str_in(elem),
+        MetaTy::Ptr { pointee, .. } => names_a_cow_str_in(pointee),
+        MetaTy::Result { ok, err } => names_a_cow_str_in(ok) || names_a_cow_str_in(err),
+        MetaTy::App { args, .. } => args.iter().any(names_a_cow_str_in),
+        _ => false,
+    }
+}
+
 fn names_a_result_in(ty: &busty_meta::MetaTy) -> bool {
     match ty {
         busty_meta::MetaTy::Result { .. } => true,
@@ -12819,7 +12842,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             // not demand, and one such row stopped a crate that never calls it. A
             // dependent that *names* the item is refused by name through the
             // withheld table instead.
-            let deferred = names_a_result(&function.params, &function.ret);
+            let deferred = names_a_result(&function.params, &function.ret) || names_a_cow_str(&function.params, &function.ret);
             // A signature that names the record's own type parameter is a function
             // declaring one. This build emits no body for an instantiation it never
             // made, so a call has no symbol to reach; binding the record anyway gave
@@ -12968,7 +12991,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 busty_meta::MetaReceiver::None => None,
             };
             let def = push_extern_def(store, &method.name, def_kind::FN);
-            if names_a_result(&method.params, &method.ret) {
+            if names_a_result(&method.params, &method.ret) || names_a_cow_str(&method.params, &method.ret) {
                 res.deferred.push(DeferredRecord::Method {
                     krate: krate.name.clone(),
                     record: format!("{}::{}", method.ty, method.name),
@@ -13751,7 +13774,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             };
             let def = push_extern_def(store, &method.name, def_kind::FN);
             let impl_def = method.impl_ix.and_then(|ix| impl_defs.get(ix).copied().flatten()).unwrap_or(def);
-            if names_a_result(&method.params, &method.ret) {
+            if names_a_result(&method.params, &method.ret) || names_a_cow_str(&method.params, &method.ret) {
                 res.deferred.push(DeferredRecord::TraitMethod {
                     krate: krate.name.clone(),
                     record: format!("{}::{}", method.self_ty, method.name),
