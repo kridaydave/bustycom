@@ -1425,7 +1425,11 @@ pub fn instantiate(
         let Some(ret) = subst_with_closures(res, store, closure.body.ret, args, &map) else {
             return Err("a closure's return type does not settle at this instantiation".to_owned());
         };
-        store.closures[map[at] as usize].sig = busty_store::FnSig { params: params.clone(), ret, unsafety: false };
+        // A captured closure's shim takes the environment pointer first; the
+        // `ClosureRow::sig` a call through the closure value reads is the user's
+        // parameters alone, while the shim def keeps the environment slot.
+        let call_params = if closure.env.is_none() { params.clone() } else { params[1..].to_vec() };
+        store.closures[map[at] as usize].sig = busty_store::FnSig { params: call_params, ret, unsafety: false };
         res.sigs.push(shims[at], busty_store::FnSig { params, ret, unsafety: false });
     }
     let main = instantiate_body(store, res, imported, args, owner, &map)?;
