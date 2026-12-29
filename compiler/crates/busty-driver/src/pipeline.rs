@@ -6268,6 +6268,7 @@ fn meta_struct_beneath<F: Fn(DefId) -> Option<String>>(
     dispatch_only: bool,
 ) -> Option<busty_meta::MetaStruct> {
     let adt = res.adt(def)?;
+    let template = res.instance(def).map(|row| row.template).unwrap_or(def);
     let mut structure = busty_meta::MetaStruct {
         path: path.to_owned(),
         symbol: String::new(),
@@ -6275,8 +6276,10 @@ fn meta_struct_beneath<F: Fn(DefId) -> Option<String>>(
         // entry like any other because it occupies an argument position, and a
         // default the image cannot spell is written as none so that a use omitting
         // it is `E0107` rather than a substitution of a type the image invented.
+        // An instantiation clone has no parameter row of its own: it inherits the
+        // declaration's from the template it was made from.
         params: res
-            .params(def)
+            .params(template)
             .iter()
             .map(|param| busty_meta::MetaParam {
                 default: param.default.and_then(|ty| ty_to_meta(ty, adt_name, store)),

@@ -1647,11 +1647,11 @@ fn a_trait_method_of_a_dependency_runs_through_its_impl() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The same call where no record covers the impl: a **blanket** `impl<T>` is a
-/// generic the image does not carry, so the refusal still names the trait and the
-/// crate rather than claiming no method of that name exists.
+/// A **blanket** `impl<T>` whose parameter has no bounds crosses with its
+/// parameter list: the metadata keeps one empty bounds slot rather than reading
+/// back as an impl with no parameters.
 #[test]
-fn a_generic_trait_impl_of_a_dependency_is_refused_by_name() {
+fn a_blanket_trait_impl_of_a_dependency_crosses() {
     let dir = scratch("trait-method-generic");
     compile_dependency(
         &dir,
@@ -1667,12 +1667,9 @@ fn a_generic_trait_impl_of_a_dependency_is_refused_by_name() {
         &dir,
         "use dep::{Named, Point};\nfn main() { let p = Point { x: 1 }; println!(\"{}\", p.name()); }\n",
     );
-    assert_ne!(code, Some(0), "a blanket impl is not in the image:\n{stderr}");
-    assert!(
-        stderr.contains("a call to `name`, a method of the trait `Named` that `dep` declares and implements"),
-        "the refusal names the method, the trait and the crate:\n{stderr}"
-    );
-    assert!(!stderr.contains("no method named"), "and not rustc's E0599, which would be false:\n{stderr}");
+    assert_eq!(code, Some(0), "a blanket impl crosses the image:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

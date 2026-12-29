@@ -48,6 +48,11 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA30` spells a generic impl parameter with no bounds as `-` in its
+/// `bounds` field, so a parameter list whose entries are all empty keeps its
+/// length instead of decoding as none. `clap_builder`'s two `Resettable` `From`
+/// impls then keep their parameters and do not look like an `E0119` pair.
+///
 /// `BUSTYMETA29` adds a tuple type token so a signature returning
 /// `Option<(Result<&str, &OsStr>, Option<&OsStr>)>` crosses a crate boundary.
 ///
@@ -299,7 +304,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA29";
+pub const MAGIC: &str = "BUSTYMETA30";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -1878,14 +1883,15 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
                 .join("|"),
         );
         out.push('\t');
-        out.push_str(
-            &item
-                .bounds
-                .iter()
-                .map(|list| list.iter().map(MetaBound::encode).collect::<Vec<_>>().join("|"))
-                .collect::<Vec<_>>()
-                .join(";"),
-        );
+        let groups: Vec<String> = item
+            .bounds
+            .iter()
+            .map(|list| {
+                let encoded = list.iter().map(MetaBound::encode).collect::<Vec<_>>().join("|");
+                if encoded.is_empty() { "-".to_owned() } else { encoded }
+            })
+            .collect();
+        out.push_str(&groups.join(";"));
         out.push('\n');
     }
     for method in &index.generic_trait_methods {
@@ -2352,7 +2358,7 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                     text => text
                         .split(';')
                         .map(|list| match list {
-                            "" => Ok(Vec::new()),
+                            "" | "-" => Ok(Vec::new()),
                             text => text
                                 .split('|')
                                 .map(|bound| MetaBound::decode(bound).ok_or_else(|| MetaError::Record(line.to_owned())))
@@ -5586,6 +5592,13 @@ return	copy	1
                 bindings: Vec::new(),
             }]],
         });
+        index.generic_impls.push(MetaGenericImpl {
+            trait_path: "From".to_owned(),
+            self_ty: MetaTy::Adt("Resettable".to_owned()),
+            trait_args: vec![MetaTy::Param(0)],
+            assoc: Vec::new(),
+            bounds: vec![Vec::new()],
+        });
         index.generic_trait_methods.push(MetaTraitMethod {
             impl_ix: Some(0),
             trait_path: "ToTokens".to_owned(),
@@ -5603,6 +5616,7 @@ return	copy	1
         let read = read_meta(&bytes).unwrap();
         assert_eq!(read, index);
         assert_eq!(read.generic_impls[0].self_ty.encode(), "Option<param:0>");
+        assert_eq!(read.generic_impls[1].bounds, vec![Vec::new()]);
         assert_eq!(read.generic_trait_methods_of("Option<param:0>").map(|row| row.name.as_str()).collect::<Vec<_>>(), ["to_tokens"]);
     }
 
