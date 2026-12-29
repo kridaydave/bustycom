@@ -11791,6 +11791,31 @@ fn emit_float_method(
             { crate::text::w(format_args!("  %{} = icmp ne {} %{}, {}\n", finite, bits_ty, exp, exp_mask), ir); };
             { crate::text::w(format_args!("  store i1 %{}, ptr %l{}\n", finite, dest.0), ir); };
         }
+        busty_mir::FloatMethod::IsInfinite => {
+            // A full exponent and an empty mantissa: the same integer read
+            // `is_finite` and `classify` make, without a float comparison that
+            // would need an infinity constant.
+            let (bits_ty, float_ty, exp_shift, exp_mask, mant_mask) = if is_f32 {
+                ("i32", "float", 23u32, 255u64, 8_388_607u64)
+            } else {
+                ("i64", "double", 52u32, 2047u64, 4_503_599_627_370_495u64)
+            };
+            let bits = temps.next();
+            { crate::text::w(format_args!("  %{} = bitcast {} {} to {}\n", bits, float_ty, v, bits_ty), ir); };
+            let shifted = temps.next();
+            { crate::text::w(format_args!("  %{} = lshr {} %{}, {}\n", shifted, bits_ty, bits, exp_shift), ir); };
+            let exp = temps.next();
+            { crate::text::w(format_args!("  %{} = and {} %{}, {}\n", exp, bits_ty, shifted, exp_mask), ir); };
+            let exp_max = temps.next();
+            { crate::text::w(format_args!("  %{} = icmp eq {} %{}, {}\n", exp_max, bits_ty, exp, exp_mask), ir); };
+            let mant = temps.next();
+            { crate::text::w(format_args!("  %{} = and {} %{}, {}\n", mant, bits_ty, bits, mant_mask), ir); };
+            let mant_zero = temps.next();
+            { crate::text::w(format_args!("  %{} = icmp eq {} %{}, 0\n", mant_zero, bits_ty, mant), ir); };
+            let infinite = temps.next();
+            { crate::text::w(format_args!("  %{} = and i1 %{}, %{}\n", infinite, exp_max, mant_zero), ir); };
+            { crate::text::w(format_args!("  store i1 %{}, ptr %l{}\n", infinite, dest.0), ir); };
+        }
         busty_mir::FloatMethod::IsSignNegative | busty_mir::FloatMethod::IsSignPositive => {
             // The sign bit and nothing else: `-0.0` is negative and `-NaN` is too,
             // which no comparison answers — `-0.0 < 0.0` is false — so the read is
