@@ -14175,6 +14175,9 @@ self.is_place(base)
             (Ty::Ref { def: a, .. }, Ty::PrimRef { elem, .. }) => {
                 self.operand_impl_exists(Ty::Adt(a), elem.ty(self.store))
             }
+            (Ty::Ref { def: a, .. }, Ty::RefTo { pointee, .. }) => {
+                self.store.pointee_of(pointee).is_some_and(|rhs| self.operand_impl_exists(Ty::Adt(a), rhs))
+            }
             // An applied type (`Wrap<i64>` still open at the comparison) reads
             // as its template with its arguments, the instance def's shape:
             // comparable exactly when both sides name the same instantiation.
@@ -14805,6 +14808,7 @@ self.is_place(base)
                 (Ty::Adt(a), Ty::Ref { def: a, mutable: false })
             }
             (Ty::Ref { def: a, .. }, Ty::PrimRef { .. }) => (Ty::Adt(a), Ty::Ref { def: a, mutable: false }),
+            (Ty::Ref { def: a, .. }, Ty::RefTo { .. }) => (Ty::Adt(a), Ty::Ref { def: a, mutable: false }),
             _ => {
                 let (ldef, largs) = self.comparison_shape(left_ty)?;
                 let (rdef, rargs) = self.comparison_shape(right_ty)?;
@@ -14857,6 +14861,7 @@ self.is_place(base)
                     Ty::Ref { def, .. } => Ty::Adt(def),
                     Ty::AppRef { app, .. } => Ty::App(app),
                     Ty::PrimRef { elem, .. } => elem.ty(self.store),
+                    Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee)?,
                     other => other,
                 };
                 self.res.impl_method_for_operand_written(subject, trait_def, method, operand, operand_str)
