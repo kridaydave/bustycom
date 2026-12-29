@@ -532,6 +532,8 @@ impl Code {
     /// [`Self::BORROW_CONFLICT`] under the word rustc uses for a store into a
     /// place, where E0502's is a borrow the program asks for.
     pub const ASSIGN_WHILE_BORROWED: Code = Code("E0506");
+    /// A use of a place while its mutable borrow is still live: rustc's E0503.
+    pub const USE_WHILE_BORROWED: Code = Code("E0503");
     /// An element moved out of an array: rustc's `E0508`, "cannot move out of
     /// type `[T; N]`, a non-copy array" — an array is not indexed into by value,
     /// so the element is copied by an index read and the array still owns it.
