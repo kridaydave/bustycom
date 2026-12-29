@@ -26,7 +26,7 @@ use busty_resolve::Resolution;
 use busty_span::Footprint;
 use busty_store::{BodyId, DefId, ElemTy, IntTy, Intrinsic, Prelude, Store, Ty};
 use busty_syntax::{BinOp, FmtSpec, UnOp};
-use busty_typeck::{CheckedBody, ElemEq, SliceTest, TArm, TBlock, TFmtPart, TFmtTarget, TExpr, TExprKind, TPat, TPlace, TProjection, TStmt, TupleMemberEq};
+use busty_typeck::{CheckedBody, ElemEq, SliceTest, TArm, TBlock, TFmtPart, TFmtTarget, TExpr, TExprKind, TPat, TPlace, TProjection, TStmt};
 pub use busty_typeck::FloatMethod;
 pub use busty_typeck::IntMethod;
 
@@ -7594,7 +7594,7 @@ impl Builder<'_> {
         expr: &TExpr,
         left: &TExpr,
         right: &TExpr,
-        members: &[TupleMemberEq],
+        members: &[DefId],
         negated: bool,
     ) -> Result<Operand, ()> {
         let Ty::Option { elem } = left.ty else { return Err(()) };
@@ -7632,7 +7632,7 @@ impl Builder<'_> {
         let payload_left = option_payload_place(&Place::of(left_local));
         let payload_right = option_payload_place(&Place::of(right_local));
         let fail_bb = self.new_block();
-        for (index, (field_ty, member)) in fields.iter().zip(members.iter()).enumerate() {
+        for (index, (field_ty, callee)) in fields.iter().zip(members.iter()).enumerate() {
             let borrowed = match *field_ty {
                 Ty::Adt(def) => Ty::Ref { def, mutable: false },
                 Ty::App(app) => Ty::AppRef { app, mutable: false },
@@ -7647,10 +7647,9 @@ impl Builder<'_> {
             let right_ref = self.temp(borrowed);
             self.assign(right_ref, Rvalue::Borrow(right_field));
             let equal = self.temp(Ty::Bool);
-            let callee = self.res.instantiation_in(member.callee, &member.inst).unwrap_or(member.callee);
             self.assign(
                 equal,
-                Rvalue::Call { callee: Callee::Func(callee), args: vec![Operand::Copy(left_ref), Operand::Copy(right_ref)] },
+                Rvalue::Call { callee: Callee::Func(*callee), args: vec![Operand::Copy(left_ref), Operand::Copy(right_ref)] },
             );
             let next = self.new_block();
             self.terminate(Terminator::Switch { cond: Operand::Copy(equal), then_bb: next, else_bb: fail_bb });

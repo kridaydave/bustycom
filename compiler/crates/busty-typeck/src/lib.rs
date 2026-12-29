@@ -715,12 +715,6 @@ pub enum ElemEq {
 }
 
 #[derive(Clone, Debug)]
-pub struct TupleMemberEq {
-    pub callee: DefId,
-    pub inst: Vec<Ty>,
-}
-
-#[derive(Clone, Debug)]
 pub enum TExprKind {
     /// An integer literal, kept at full width so a range check against its
     /// resolved type is exact; codegen narrows it to the type's own width.
@@ -1380,7 +1374,7 @@ pub enum TExprKind {
     /// `a == b` / `a != b` on two `Option`s whose payload is a tuple of owning
     /// values: tags agree and, when set, each position is compared by reference
     /// through its own `PartialEq::eq`.
-    OptionTuplePayloadEq { left: Box<TExpr>, right: Box<TExpr>, members: Vec<TupleMemberEq>, negated: bool },
+    OptionTuplePayloadEq { left: Box<TExpr>, right: Box<TExpr>, members: Vec<DefId>, negated: bool },
     /// `a < b` on two `Option`s of one payload type — rustc's `PartialOrd`, which
     /// is the tag first (`None` is below every `Some`) and then the payloads' own
     /// order. Its own shape for the same reason equality is: an unset tag has no
@@ -16995,7 +16989,7 @@ self.is_place(base)
     /// Each tuple position's own `PartialEq::eq`, for an `Option` whose payload
     /// is a tuple of owning values: `None` unless every position answers an
     /// equality method this build can call with two references.
-    fn option_tuple_payload_eq(&mut self, elem_ty: Ty, span: Span) -> Option<Vec<TupleMemberEq>> {
+    fn option_tuple_payload_eq(&mut self, elem_ty: Ty, span: Span) -> Option<Vec<DefId>> {
         let Ty::Tuple(row) = self.representative(elem_ty) else { return None };
         let members = self.store.tuple_of(row)?.to_vec();
         let mut out = Vec::with_capacity(members.len());
@@ -17003,8 +16997,8 @@ self.is_place(base)
             if !matches!(self.representative(member), Ty::Adt(_) | Ty::App(_)) {
                 return None;
             }
-            let (callee, inst) = self.option_payload_eq_method(member, span)?;
-            out.push(TupleMemberEq { callee, inst });
+            let (callee, _) = self.option_payload_eq_method(member, span)?;
+            out.push(callee);
         }
         Some(out)
     }
