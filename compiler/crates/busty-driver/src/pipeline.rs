@@ -4296,6 +4296,7 @@ fn shipped_def(store: &Store, preludes: &[FileId], def: DefId) -> bool {
 ///
 /// `impl_ix` is `-` (no impl) and the self type is written `Self`, which is what
 /// tells the reader this row is the declaration's.
+#[inline(never)]
 fn publish_declared_trait_methods(
     index: &mut busty_meta::MetaIndex,
     res: &busty_resolve::Resolution,
@@ -4303,16 +4304,16 @@ fn publish_declared_trait_methods(
     prefix: &str,
     declared_path: &str,
     trait_def: DefId,
-    published_name: &impl Fn(DefId) -> Option<String>,
+    published_name: &dyn Fn(DefId) -> Option<String>,
 ) {
     let Some(declaration) = res.trait_of(trait_def) else { return };
     for method in &declaration.methods {
         let spelled = method
             .params
             .iter()
-            .map(|param| declaration_ty(res, store, *param, published_name, 0))
+            .map(|param| declaration_ty(res, store, *param, &published_name, 0))
             .collect::<Option<Vec<_>>>();
-        let (Some(params), Some(ret)) = (spelled, declaration_ty(res, store, method.ret, published_name, 0)) else {
+        let (Some(params), Some(ret)) = (spelled, declaration_ty(res, store, method.ret, &published_name, 0)) else {
             // A signature the image cannot spell is one this row does not carry:
             // the dependent keeps the refusal it had, and the `trait` record still
             // names the method.
@@ -4324,7 +4325,7 @@ fn publish_declared_trait_methods(
         let type_params: Vec<Option<busty_meta::MetaTy>> = method
             .own_params
             .iter()
-            .map(|param| param.default.and_then(|ty| ty_to_meta(ty, published_name, store)))
+            .map(|param| param.default.and_then(|ty| ty_to_meta(ty, &published_name, store)))
             .collect();
         index.trait_methods.push(busty_meta::MetaTraitMethod {
             impl_ix: None,
