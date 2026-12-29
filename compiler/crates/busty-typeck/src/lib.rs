@@ -715,6 +715,12 @@ pub enum ElemEq {
 }
 
 #[derive(Clone, Debug)]
+pub struct TupleMemberEq {
+    pub callee: DefId,
+    pub inst: Vec<Ty>,
+}
+
+#[derive(Clone, Debug)]
 pub enum TExprKind {
     /// An integer literal, kept at full width so a range check against its
     /// resolved type is exact; codegen narrows it to the type's own width.
@@ -1371,6 +1377,10 @@ pub enum TExprKind {
     /// its own `PartialEq`: the tags agree and, when set, the payloads are
     /// compared through their `eq` by reference.
     OptionPayloadEq { left: Box<TExpr>, right: Box<TExpr>, callee: DefId, inst: Vec<Ty>, negated: bool },
+    /// `a == b` / `a != b` on two `Option`s whose payload is a tuple of owning
+    /// values: tags agree and, when set, each position is compared by reference
+    /// through its own `PartialEq::eq`.
+    OptionTuplePayloadEq { left: Box<TExpr>, right: Box<TExpr>, members: Vec<TupleMemberEq>, negated: bool },
     /// `a < b` on two `Option`s of one payload type — rustc's `PartialOrd`, which
     /// is the tag first (`None` is below every `Some`) and then the payloads' own
     /// order. Its own shape for the same reason equality is: an unset tag has no
@@ -3730,6 +3740,7 @@ fn shift_expr(expr: &mut TExpr) {
         | TExprKind::ResultUnwrapUnchecked { value } => shift_expr(value),
         TExprKind::OptionEq { left, right, .. }
         | TExprKind::OptionPayloadEq { left, right, .. }
+        | TExprKind::OptionTuplePayloadEq { left, right, .. }
         | TExprKind::OptionOrd { left, right, .. }
         | TExprKind::ResultEq { left, right, .. } => {
             shift_expr(left);
@@ -14496,6 +14507,20 @@ self.is_place(base)
                                 )));
                             }
                         }
+                        if let Some(members) = self.option_tuple_payload_eq(elem.ty(self.store), span) {
+                            let option = Ty::Option { elem };
+                            let left = left.value(option, span);
+                            let right = right.value(option, span);
+                            return Some(Ok((
+                                Ty::Bool,
+                                TExprKind::OptionTuplePayloadEq {
+                                    left: Box::new(left),
+                                    right: Box::new(right),
+                                    members,
+                                    negated: op == BinOp::Ne,
+                                },
+                            )));
+                        }
                         refusal(
                             self.diags,
                             span,
@@ -16965,6 +16990,23 @@ self.is_place(base)
             Some(Ok((_, TExprKind::MethodCall { callee, inst, .. }))) => Some((callee, inst)),
             _ => None,
         }
+    }
+
+    /// Each tuple position's own `PartialEq::eq`, for an `Option` whose payload
+    /// is a tuple of owning values: `None` unless every position answers an
+    /// equality method this build can call with two references.
+    fn option_tuple_payload_eq(&mut self, elem_ty: Ty, span: Span) -> Option<Vec<TupleMemberEq>> {
+        let Ty::Tuple(row) = self.representative(elem_ty) else { return None };
+        let members = self.store.tuple_of(row)?.to_vec();
+        let mut out = Vec::with_capacity(members.len());
+        for member in members {
+            if !matches!(self.representative(member), Ty::Adt(_) | Ty::App(_)) {
+                return None;
+            }
+            let (callee, inst) = self.option_payload_eq_method(member, span)?;
+            out.push(TupleMemberEq { callee, inst });
+        }
+        Some(out)
     }
 
     /// `a < b` and `a == b` on two `Option`s whose payload has no instruction of
@@ -61645,6 +61687,7 @@ impl Finalize<'_> {
             | TExprKind::ResultUnwrapUnchecked { value } => self.expr(value, false),
             TExprKind::OptionEq { left, right, .. }
             | TExprKind::OptionPayloadEq { left, right, .. }
+            | TExprKind::OptionTuplePayloadEq { left, right, .. }
             | TExprKind::OptionOrd { left, right, .. }
             | TExprKind::ResultEq { left, right, .. } => {
                 self.expr(left, false);
