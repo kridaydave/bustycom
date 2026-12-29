@@ -1714,9 +1714,6 @@ fn instantiate_body(
                     ));
                     continue;
                 }
-                if method == "next" {
-                    eprintln!("DEBUG carry next self_ty={self_ty:?} local={:?}", locals.get(self_local as usize));
-                }
                 let (callee, inst) = match res.impl_method_in_exact(store, self_ty, *trait_def, method) {
                     Some(found) => found,
                     None => {
@@ -1927,31 +1924,14 @@ fn instantiate_body(
                     Some(found) => found,
                     None => return Err(absent_call_reason(res, store, self_ty, *trait_def, method)),
                 };
-                let callee = match inst.is_empty() {
+                let args: &[Ty] = if type_args.is_empty() { &inst } else { &type_args };
+                let callee = match args.is_empty() {
                     true => callee,
                     false => {
-                        let mut concrete = Vec::with_capacity(inst.len());
-                        for ty in inst {
-                            let Some(ty) = subst_with_closures(res, store, ty, args_types, closure_map) else {
-                                return Err(format!("a call's impl type argument `{}` does not settle at this instantiation", ty.name()));
-                            };
-                            concrete.push(ty);
-                        }
-                        res.instantiate(store, callee, &concrete).ok_or_else(|| {
-                            format!("a call to `{method}` cannot be instantiated at this instantiation")
-                        })?
-                    }
-                };
-                let callee = match type_args.is_empty() {
-                    true => callee,
-                    false => {
-                        let mut concrete = Vec::with_capacity(type_args.len());
-                        for ty in type_args {
+                        let mut concrete = Vec::with_capacity(args.len());
+                        for ty in args {
                             let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
-                                return Err(format!(
-                                    "a bound call's type argument `{}` does not settle at this instantiation",
-                                    ty.name()
-                                ));
+                                return Err(format!("a call's type argument `{}` does not settle at this instantiation", ty.name()));
                             };
                             concrete.push(ty);
                         }
