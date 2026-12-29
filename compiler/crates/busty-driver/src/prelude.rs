@@ -2720,9 +2720,9 @@ mod tests {
                 unsafety: false,
                 sized_self: false,
             });
-            busty_resolve::Externs { crates: vec![("dep".to_owned(), index)], reexported: Vec::new(), body_files: Default::default() }
+            busty_resolve::Externs { crates: vec![("dep".to_owned(), index)], dependencies: Vec::new(), body_files: Default::default() }
         };
-        let nothing = busty_resolve::Externs { crates: Vec::new(), reexported: Vec::new(), body_files: Default::default() };
+        let nothing = busty_resolve::Externs { crates: Vec::new(), dependencies: Vec::new(), body_files: Default::default() };
         assert_eq!(image_demand(&nothing), Vec::<&str>::new());
         assert_eq!(image_demand(&image("std::ffi::CString")), ["ffi"]);
         // A path the crate's own records carry, or one inside a module that is always
