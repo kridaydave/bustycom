@@ -24784,8 +24784,9 @@ self.is_place(base)
             .collect();
         let checked = self.check_args(&declared, args, span, &hints, None)?;
         let settled: Vec<Ty> = trait_inst.iter().map(|ty| self.settled(*ty)).collect();
-        let ret = self.res.subst_shape(&mut *self.store, method.ret, &settled);
-        let ret = self.projection(self.apply_bound_assoc(ret, trait_def, &assoc_bindings));
+        let new_ret = self.res.subst_shape(&mut *self.store, method.ret, &settled);
+        let new_ret = self.projection(self.apply_bound_assoc(new_ret, trait_def, &assoc_bindings));
+        let ret = if self.res.is_closed(ret) && !self.res.is_closed(new_ret) { ret } else { new_ret };
         let sig = self.store.intern_fn_ptr(declared);
         Ok(Some(TExpr {
             ty: ret,
