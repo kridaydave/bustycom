@@ -2420,6 +2420,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         wants.cmp = named.contains(&"cmp");
         wants.alloc_rc = wants.alloc_rc || named.contains(&"rc") || image_modules.contains(&"rc");
         wants.iter_adaptors = wants.iter_adaptors || image_modules.contains(&"iter");
+        wants.slice_iter = wants.slice_iter || image_modules.contains(&"slice");
         // A range value walked by a `for` reaches `impl IntoIterator for Range<T>`,
         // and the literal that builds it (`0..4`) is no word the scan can see.
         wants.ops = named.contains(&"ops") || crate_texts(s).is_some_and(|t| crate::prelude::names_range_syntax(t.into_iter()));

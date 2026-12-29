@@ -516,6 +516,55 @@ fn a_type_of_a_transitive_dependency_crosses_the_image() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A dependency's image spells `core::slice::Iter`, and the dependent never names
+/// the slice module: the floor's slice surface still has to carry the record's
+/// answer type.
+#[test]
+fn a_slice_iter_answer_crosses_an_image_the_dependent_never_names() {
+    let dir = scratch("slice-iter-answer");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(
+        dir.join("dep.rs"),
+        "pub struct Parser;\n\nimpl Parser {\n    pub fn new() -> Parser { Parser }\n    pub fn iter<'a>(&'a self, xs: &'a [i64]) -> std::slice::Iter<'a, i64> { xs.iter() }\n    pub fn count(&self, xs: &[i64]) -> i64 { self.iter(xs).len() as i64 }\n}\n",
+    )
+    .expect("the dependency");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "dep".as_ref(),
+        "--edition=2024".as_ref(),
+        "--crate-type".as_ref(),
+        "lib".as_ref(),
+        "--emit=metadata,link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("dep.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the dependency compiles:\n{stderr}");
+    std::fs::write(
+        dir.join("app.rs"),
+        "fn main() { let v: Vec<i64> = vec![1, 2, 3]; let parser = dep::Parser::new(); println!(\"{}\", parser.count(&v)); }\n",
+    )
+    .expect("the app");
+    let dep_extern = format!("dep={}", out.join("libdep.rlib").display());
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "app".as_ref(),
+        "--edition=2024".as_ref(),
+        "--emit=link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        "--extern".as_ref(),
+        dep_extern.as_ref(),
+        dir.join("app.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the app compiles without naming the slice module:\n{stderr}");
+    let output = Command::new(out.join("app")).output().expect("the app runs");
+    assert!(output.status.success(), "the app exits cleanly");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "3\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A `pub fn` whose signature names a private type is left out of the image; it
 /// must not make the whole image unreadable for a dependent that never calls it.
 #[test]

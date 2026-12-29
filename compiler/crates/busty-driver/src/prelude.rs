@@ -467,6 +467,12 @@ pub fn carried_modules(externs: &busty_resolve::Externs) -> Vec<&'static str> {
                 }
                 continue;
             }
+            if segment == "slice" {
+                if !out.contains(&"slice") {
+                    out.push("slice");
+                }
+                continue;
+            }
             let Some(module) = DEMANDED.iter().find(|module| **module == segment) else { continue };
             if matches!(*module, "text" | "alloc") || out.contains(module) {
                 continue;
