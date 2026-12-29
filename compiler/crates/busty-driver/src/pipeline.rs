@@ -2735,7 +2735,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // phase asks about one: a demand-only module the crate does not need has a node
     // in the surface table and no text in the crate, and a path through it must not
     // answer as though the emitted crate contained it.
-    resolution.mark_unspliced(&crate::prelude::omitted(&demanded));
+    let omitted = crate::prelude::omitted(&demanded);
+    resolution.mark_unspliced(&omitted.iter().map(|(module, fragment)| (module.as_str(), *fragment)).collect::<Vec<_>>());
     // A derive is a declaration about the artifact: `#[proc_macro_derive]` on a
     // function is an expander, and only a `--crate-type proc-macro` build has a
     // loader that would ever call it. rustc refuses the attribute in any other
@@ -9283,7 +9284,7 @@ fn writes_a_shape(text: &str) -> bool {
 }
 
 /// Whether a file names one of the words the preludes hold.
-fn names_a_word(text: &str, words: &std::collections::HashSet<&'static str>) -> bool {
+fn names_a_word(text: &str, words: &std::collections::HashSet<String>) -> bool {
     let bytes = text.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
@@ -9307,10 +9308,15 @@ fn names_a_word(text: &str, words: &std::collections::HashSet<&'static str>) -> 
 /// list cannot drift from the source it describes. A superset of the identifiers
 /// they declare — the comments' words are in it too, which only makes the answer
 /// above more eager, never less.
-fn prelude_words() -> &'static std::collections::HashSet<&'static str> {
-    static WORDS: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
+fn prelude_words() -> &'static std::collections::HashSet<String> {
+    static WORDS: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
     WORDS.get_or_init(|| {
-        let mut words = std::collections::HashSet::new();
+        let mut words: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut add = |source: &str| {
+            let mut local = std::collections::HashSet::new();
+            crate::prelude::collect_words(source, &mut local);
+            words.extend(local.into_iter().map(str::to_owned));
+        };
         let surface = std::iter::once(CORE_PRELUDE())
             .chain(std::iter::once(CORE_FMT_BUILDERS()))
             .chain(std::iter::once(CORE_PRELUDE_AFTER_FMT()))
@@ -9320,13 +9326,15 @@ fn prelude_words() -> &'static std::collections::HashSet<&'static str> {
             .chain(std::iter::once(CORE_ALLOC_REEXPORTS()))
             .chain(std::iter::once(ALLOC_CRATE_BASE()))
             .chain(std::iter::once(ALLOC_CRATE_MEMBERS()))
-            .chain(std::iter::once(ALLOC_CRATE_CLOSE()))
-            .chain(crate::prelude::every_fragment());
+            .chain(std::iter::once(ALLOC_CRATE_CLOSE()));
         // One scanner for this question too: `collect_words` is the answer the
         // demand rule reads, and a second walk here drifted from it the moment the
         // first learned to skip comments and literals.
         for source in surface {
-            crate::prelude::collect_words(source, &mut words);
+            add(source);
+        }
+        for bundle in crate::prelude::every_fragment() {
+            bundle.with(|text| add(text));
         }
         words
     })
@@ -11167,17 +11175,28 @@ mod tests {
     /// alone for one landing.
     #[test]
     fn the_word_scan_reads_the_whole_floor_including_the_tail() {
-        let mut in_head = std::collections::HashSet::new();
+        let mut in_head: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut add_head = |text: &str| {
+            let mut local = std::collections::HashSet::new();
+            crate::prelude::collect_words(text, &mut local);
+            in_head.extend(local.into_iter().map(str::to_owned));
+        };
         for text in std::iter::once(CORE_PRELUDE())
             .chain(std::iter::once(CORE_FMT_BUILDERS()))
             .chain(std::iter::once(CORE_PRELUDE_AFTER_FMT()))
-            .chain(crate::prelude::every_fragment())
         {
-            crate::prelude::collect_words(text, &mut in_head);
+            add_head(text);
         }
-        let mut in_tail = std::collections::HashSet::new();
-        crate::prelude::collect_words(ALLOC_CRATE_MEMBERS(), &mut in_tail);
-        let only_tail: Vec<&&str> = in_tail.difference(&in_head).collect();
+        for bundle in crate::prelude::every_fragment() {
+            bundle.with(|text| add_head(text));
+        }
+        let mut in_tail: std::collections::HashSet<String> = std::collections::HashSet::new();
+        {
+            let mut local = std::collections::HashSet::new();
+            crate::prelude::collect_words(ALLOC_CRATE_MEMBERS(), &mut local);
+            in_tail.extend(local.into_iter().map(str::to_owned));
+        }
+        let only_tail: Vec<&String> = in_tail.difference(&in_head).collect();
         // The count is a guard against a vacuous test, not a fact about the tail: it
         // read 10 while the scan counted words inside comments, and 9 once it stopped,
         // because the tenth was a word the tail's prose carried.
@@ -12464,10 +12483,10 @@ mod tests {
         assert_eq!(missing.message, "could not find `nosuchmod` in `std`");
         // A shipped name no fragment declares is still walkable: naming it is how a
         // crate asks what this build has, and the answer is the surface it owes.
-        let declared: Vec<&str> = crate::prelude::omitted(&[]).into_iter().map(|(module, _)| module).collect();
+        let declared: Vec<String> = crate::prelude::omitted(&[]).into_iter().map(|(module, _)| module).collect();
         let owed_name = ["task", "prelude", "alloc", "ascii", "char", "hint", "marker", "ptr"]
             .into_iter()
-            .find(|name| !declared.contains(name))
+            .find(|name| !declared.iter().any(|module| module == name))
             .expect("every candidate shipped module has a fragment, so this row has no example");
         let owed = path(&s.store, &res, &["std", owed_name])
             .unwrap_or_else(|miss| panic!("`std::{owed_name}` is a surface this build owes: {}", miss.message));
@@ -12503,7 +12522,8 @@ mod tests {
             &[],
             &mut s.diags,
         );
-        res.mark_unspliced(&crate::prelude::omitted(&demanded));
+        let omitted = crate::prelude::omitted(&demanded);
+        res.mark_unspliced(&omitted.iter().map(|(module, fragment)| (module.as_str(), *fragment)).collect::<Vec<_>>());
         res
     }
 
