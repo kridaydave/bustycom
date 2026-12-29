@@ -35995,7 +35995,8 @@ self.is_place(base)
             }
             return Ok(value);
         }
-        let value = self.str_arg(arg, span)?;
+        let value = self.check_expr_temp_ok(arg, Some(Ty::Str))?;
+        let value = self.coerce(span, Ty::Str, value)?;
         if self.representative(value.ty) != Ty::Str {
             self.diags.error(
                 Code::TYPE_MISMATCH,
