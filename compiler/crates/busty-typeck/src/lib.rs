@@ -28424,7 +28424,7 @@ self.is_place(base)
         }
         // The receiver's own type is what the method is looked up on: a reference
         // receiver is the pointee's type, an applied type its template.
-        let base_ty = match receiver_ty {
+        let mut base_ty = match receiver_ty {
             Ty::Ref { def, .. } => Ty::Adt(def),
             Ty::AppRef { app, .. } => Ty::App(app),
             // `&u8` is looked up as `u8`: `LEAF.get_unchecked(i).wrapping_shr(n)`
@@ -28434,6 +28434,16 @@ self.is_place(base)
             Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).unwrap_or(receiver_ty),
             other => other,
         };
+        if matches!(base_ty, Ty::IntVar(_)) && matches!(name, "min" | "max" | "clamp") && !args.is_empty() {
+            let arg_ty = self
+                .probe_rolled_back(|checker| checker.check_expr(&args[0], None).map(|value| checker.representative(value.ty)))
+                .ok();
+            if let Some(ty @ Ty::Int(_)) = arg_ty {
+                if self.unify(base_ty, ty).is_some() {
+                    base_ty = self.representative(base_ty);
+                }
+            }
+        }
         if name == "size_hint" && args.is_empty() && type_args.is_empty()
             && matches!(self.representative(base_ty), Ty::Vec { .. } | Ty::ChainSeq { .. } | Ty::Slice { .. } | Ty::Array { .. })
         {
