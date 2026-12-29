@@ -4286,6 +4286,73 @@ fn shipped_def(store: &Store, preludes: &[FileId], def: DefId) -> bool {
 /// against — the methods, which of them are provided, the associated types, and
 /// whether the declaration was read whole — and not one signature: a call through
 /// a foreign trait runs an impl that lives in the crate this image belongs to.
+/// The declaration's own methods, as rows: the **signatures** a dependent needs to
+/// type a call through a `dyn` of this trait, and the order a trait object's vtable
+/// puts them in. The `trait` record carries their names and which are provided; a
+/// name is not a signature, and an imported declaration had none — so a dependent
+/// could not type a call through its object nor lay its table out. A provided
+/// method also carries its body's symbol so a concrete impl that leaves it out runs
+/// the declaration's body across the crate boundary.
+///
+/// `impl_ix` is `-` (no impl) and the self type is written `Self`, which is what
+/// tells the reader this row is the declaration's.
+fn publish_declared_trait_methods(
+    index: &mut busty_meta::MetaIndex,
+    res: &busty_resolve::Resolution,
+    store: &Store,
+    prefix: &str,
+    declared_path: &str,
+    trait_def: DefId,
+    published_name: &impl Fn(DefId) -> Option<String>,
+) {
+    let Some(declaration) = res.trait_of(trait_def) else { return };
+    for method in &declaration.methods {
+        let spelled = method
+            .params
+            .iter()
+            .map(|param| declaration_ty(res, store, *param, published_name, 0))
+            .collect::<Option<Vec<_>>>();
+        let (Some(params), Some(ret)) = (spelled, declaration_ty(res, store, method.ret, published_name, 0)) else {
+            // A signature the image cannot spell is one this row does not carry:
+            // the dependent keeps the refusal it had, and the `trait` record still
+            // names the method.
+            continue;
+        };
+        // The declaration's own type parameters, the same way an impl's row spells
+        // them: a method generic over its own parameters is one a dependent checks
+        // arity against.
+        let type_params: Vec<Option<busty_meta::MetaTy>> = method
+            .own_params
+            .iter()
+            .map(|param| param.default.and_then(|ty| ty_to_meta(ty, published_name, store)))
+            .collect();
+        index.trait_methods.push(busty_meta::MetaTraitMethod {
+            impl_ix: None,
+            trait_path: declared_path.to_owned(),
+            self_ty: "Self".to_owned(),
+            name: method.name.clone(),
+            symbol: method
+                .default
+                .map(|def| busty_codegen::item_symbol(prefix, def))
+                .unwrap_or_else(|| "-".to_owned()),
+            receiver: match method.receiver {
+                Some(busty_syntax::ReceiverKind::Value) => busty_meta::MetaReceiver::Value,
+                Some(busty_syntax::ReceiverKind::Ref) => busty_meta::MetaReceiver::Ref,
+                Some(busty_syntax::ReceiverKind::MutRef) => busty_meta::MetaReceiver::MutRef,
+                None => busty_meta::MetaReceiver::None,
+            },
+            type_params,
+            params,
+            ret,
+            // A provided method's body is the declaration's; an `unsafe fn`
+            // declaration's is unsafe. The flag is the record's, not the body's, so
+            // it is read off the declaration either way.
+            unsafety: false,
+            sized_self: method.sized_self,
+        });
+    }
+}
+
 fn meta_trait(
     path: String,
     def: DefId,
@@ -5106,65 +5173,7 @@ fn metadata_image(
             match kind {
                 Some(busty_store::def_kind::TRAIT) => {
                     let declared_path = item_path.join("::");
-                    // The declaration's own methods, as rows: the **signatures** a
-                    // dependent needs to type a call through a `dyn` of this trait, and
-                    // the order a trait object's vtable puts them in. The `trait` record
-                    // carries their names and which are provided; a name is not a
-                    // signature, and an imported declaration had none — so a dependent
-                    // could not type a call through its object nor lay its table out.
-                    // `impl_ix` is `-` (no impl) and the self type is written `Self`,
-                    // which is what tells the reader this row is the declaration's.
-                    if let Some(declaration) = res.trait_of(entry.def) {
-                        for method in &declaration.methods {
-                            let spelled = method
-                                .params
-                                .iter()
-                                .map(|param| declaration_ty(res, store, *param, &published_name, 0))
-                                .collect::<Option<Vec<_>>>();
-                            let (Some(params), Some(ret)) =
-                                (spelled, declaration_ty(res, store, method.ret, &published_name, 0))
-                            else {
-                                // A signature the image cannot spell is one this row does
-                                // not carry: the dependent keeps the refusal it had, and
-                                // the `trait` record still names the method.
-                                continue;
-                                continue;
-                            };
-                            // The declaration's own type parameters, the same way an
-                            // impl's row spells them: a method generic over its own
-                            // parameters is one a dependent checks arity against.
-                            let type_params: Vec<Option<busty_meta::MetaTy>> = method
-                                .own_params
-                                .iter()
-                                .map(|param| param.default.and_then(|ty| ty_to_meta(ty, &published_name, store)))
-                                .collect();
-                            index.trait_methods.push(busty_meta::MetaTraitMethod {
-                                impl_ix: None,
-                                trait_path: declared_path.clone(),
-                                self_ty: "Self".to_owned(),
-                                name: method.name.clone(),
-                                symbol: method
-                                    .default
-                                    .map(|def| busty_codegen::item_symbol(&prefix, def))
-                                    .unwrap_or_else(|| "-".to_owned()),
-                                receiver: match method.receiver {
-                                    Some(busty_syntax::ReceiverKind::Value) => busty_meta::MetaReceiver::Value,
-                                    Some(busty_syntax::ReceiverKind::Ref) => busty_meta::MetaReceiver::Ref,
-                                    Some(busty_syntax::ReceiverKind::MutRef) => busty_meta::MetaReceiver::MutRef,
-                                    None => busty_meta::MetaReceiver::None,
-                                },
-                                type_params,
-                                params,
-                                ret,
-                                // A provided method's body is the declaration's; an
-                                // `unsafe fn` declaration's is unsafe. The flag is the
-                                // record's, not the body's, so it is read off the
-                                // declaration either way.
-                                unsafety: false,
-                                sized_self: method.sized_self,
-                            });
-                        }
-                    }
+                    publish_declared_trait_methods(&mut index, res, store, &prefix, &declared_path, entry.def, &published_name);
                     index.traits.push(meta_trait(
                         declared_path,
                         entry.def,
@@ -5791,6 +5800,7 @@ fn publish_reexports(
                 };
                 match kind {
                     busty_store::def_kind::TRAIT => {
+                        publish_declared_trait_methods(index, res, store, &prefix, &path, *def, &published_name);
                         new_traits.push(meta_trait(
                             path.clone(),
                             *def,
