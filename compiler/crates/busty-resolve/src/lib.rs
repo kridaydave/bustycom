@@ -5679,6 +5679,17 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// mismatch on `T`), the same element of `Ty::Slice`/`Ty::RawPtr`, and
     /// `Ty::Closure`, `Ty::Dyn`, `Ty::GenRef` and `Ty::Assoc`/`Ty::AssocRef` past the
     /// normalisation in front of the substitution.
+    /// An applied generic name substituted in place: when every argument is in
+    /// hand, the application is the instantiation it names, not the open template.
+    fn settle_substituted(&mut self, store: &mut Store, ty: Ty) -> Ty {
+        let Ty::App(id) = ty else { return ty };
+        let Some((def, args)) = self.apps.get(id as usize).map(|(def, args)| (*def, args.to_vec())) else { return ty };
+        match self.instantiate(store, def, &args) {
+            Some(clone) => Ty::Adt(clone),
+            None => ty,
+        }
+    }
+
     pub fn subst_shape(&mut self, store: &mut Store, ty: Ty, args: &[Ty]) -> Ty {
         // A projection is resolved before the empty-argument return: its self type
         // may already be concrete, and then there is nothing left to substitute.
@@ -5921,8 +5932,16 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // which is what `OnceLock::get_or_init` is called with.
             Ty::FnPtr(id) => match store.fn_ptrs.get(id as usize).cloned() {
                 Some(sig) => {
-                    let params: Vec<Ty> = sig.params.iter().map(|param| self.subst_shape(store, *param, args)).collect();
+                    let params: Vec<Ty> = sig
+                        .params
+                        .iter()
+                        .map(|param| {
+                            let mapped = self.subst_shape(store, *param, args);
+                            self.settle_substituted(store, mapped)
+                        })
+                        .collect();
                     let ret = self.subst_shape(store, sig.ret, args);
+                    let ret = self.settle_substituted(store, ret);
                     Ty::FnPtr(store.intern_fn_ptr(FnSig { unsafety: sig.unsafety, params, ret }))
                 }
                 None => ty,
@@ -9964,9 +9983,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 let sig = store.fn_ptrs.get(id as usize)?.clone();
                 let mut mapped = FnSig { unsafety: sig.unsafety, params: Vec::with_capacity(sig.params.len()), ret: Ty::Unit };
                 for param in &sig.params {
-                    mapped.params.push(self.subst_ty(store, *param, args)?);
+                    let one = self.subst_ty(store, *param, args)?;
+                    mapped.params.push(self.settle_substituted(store, one));
                 }
-                mapped.ret = self.subst_ty(store, sig.ret, args)?;
+                let ret = self.subst_ty(store, sig.ret, args)?;
+                mapped.ret = self.settle_substituted(store, ret);
                 Some(Ty::FnPtr(store.intern_fn_ptr(mapped)))
             }
             // An option substitutes its payload: `Option<Self::Item>` under
