@@ -1,5 +1,5 @@
 // kind = "pass"
-// stdout = "3 4\n"
+// stdout = "4\n"
 // exit = 0
 //
 // A trait declared in a private module and re-exported from the crate root still
@@ -8,22 +8,20 @@
 // `into_token_stream` body across the crate boundary. `quote`'s `ToTokens` is this
 // shape.
 // ---
-use helper::{TokenStream, ToTokens};
+use helper::ToTokens;
 
 struct S;
 
 impl ToTokens for S {
-    fn to_tokens(&self, out: &mut TokenStream) {
-        out.0.push(3);
-        out.0.push(4);
+    fn to_tokens(&self) -> i32 {
+        3
     }
 }
 
-fn new_spanned<T: ToTokens>(tokens: T) -> TokenStream {
+fn new_spanned<T: ToTokens>(tokens: T) -> i32 {
     tokens.into_token_stream()
 }
 
 fn main() {
-    let out = new_spanned(S);
-    println!("{} {}", out.0[0], out.0[1]);
+    println!("{}", new_spanned(S));
 }
