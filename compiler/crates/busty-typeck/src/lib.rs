@@ -59824,6 +59824,24 @@ impl Finalize<'_> {
                 }
                 Ty::Int(IntTy::I32)
             }
+            // A function item whose generic arguments were still open when the
+            // address was taken settles into the item at the arguments the body
+            // now names: a bare `Token![..=]` passed to `peek` is one
+            // instantiation's address, and the open one belonged to the body's
+            // variable space, not to the body the clone is checked in.
+            Ty::FnItem(def) => match self.res.instance(def).map(|row| (row.template, row.args.to_vec())) {
+                Some((template, args)) if args.iter().any(|arg| self.mentions_var(*arg, 0) || mentions_application(*arg, &*self.store, self.res, 0)) => {
+                    let settled: Vec<Ty> = args.iter().map(|arg| self.resolve(*arg)).collect();
+                    match self.res.instantiate(self.store, template, &settled) {
+                        Some(clone) if clone != def => {
+                            self.res.pending.retain(|job| job.def != def);
+                            Ty::FnItem(clone)
+                        }
+                        _ => self.representative(ty),
+                    }
+                }
+                _ => self.representative(ty),
+            },
             // An address settles its pointee: a body may hold `__ptr<?0>` from one
             // path and `__ptr<Config>` from another, and the two are one type once
             // `?0` is known. Interning is what makes them one.
@@ -61163,8 +61181,14 @@ impl Finalize<'_> {
             TExprKind::Local(local) => self.read_of_a_dropped_temporary(*local, expr.span),
             TExprKind::Move { place } => self.read_of_a_dropped_temporary(place.local, expr.span),
             // A function item's type is its own and a coercion's is the pointer it
-            // became; the value they name needs no further checking.
-            TExprKind::FnItem(_) => {}
+            // became; the value they name needs no further checking. A clone that
+            // settled from open variables to its concrete arguments is the one the
+            // value names now.
+            TExprKind::FnItem(def) => {
+                if let Ty::FnItem(settled) = expr.ty {
+                    *def = settled;
+                }
+            }
             TExprKind::BoxNew(inner) | TExprKind::BoxRetype(inner) | TExprKind::BoxSliceFrom(inner) | TExprKind::BoxStrFrom(inner) | TExprKind::VecFromSlice(inner) => self.expr(inner, false),
             TExprKind::TextView(inner) => self.expr(inner, false),
             TExprKind::BoxUnsize { value, .. } => self.expr(value, false),
