@@ -25605,6 +25605,10 @@ self.is_place(base)
             // the argument is known, and two addresses of the same type are one
             // type — which is what keeps `OnceLock<Config>::get`'s return type and
             // the value its body builds the same instantiation.
+            Ty::Option { elem: ElemTy::GenVar(index) } => {
+                let inner = self.settled(Ty::GenVar(index));
+                Self::option_of_payload(inner).unwrap_or(rep)
+            }
             Ty::Ptr(pointee) => match self.store.pointees.get(pointee as usize).copied() {
                 Some(target) => {
                     let settled = self.settled(target);
@@ -58647,7 +58651,15 @@ self.function_item_of(segments)
                         return Err(());
                     }
                     Some(value) => {
-                        let checked = self.check_coercion_site(value, Some(ret), CoercionSite::Return)?;
+                        let checked = if matches!(ret, Ty::GenVar(_))
+                            && matches!(&value.kind, ExprKind::Path(payload) if payload.segments.as_slice() == ["None"])
+                        {
+                            let checked = self.check_expr(value, None)?;
+                            let _ = self.unify(ret, checked.ty);
+                            checked
+                        } else {
+                            self.check_coercion_site(value, Some(ret), CoercionSite::Return)?
+                        };
                         Some(Box::new(self.coerce_return(span, ret, checked)?))
                     }
                 };
