@@ -24593,6 +24593,15 @@ self.is_place(base)
                 let deref = TExpr { ty, span: receiver.span, kind: TExprKind::Deref(Box::new(receiver)) };
                 (deref, bounds)
             }
+            Ty::GenVar(var) => {
+                let Some(index) = self.subst.iter().position(|ty| matches!(ty, Ty::GenVar(seen) if *seen == var)) else {
+                    return Ok(None);
+                };
+                let index = index as u32;
+                let Some(param) = self.res.params(self.param_owner).get(index as usize).cloned() else { return Ok(None) };
+                let bounds = self.res.param_bounds(&param).into_iter().map(|(bound, args)| (bound, args.to_vec(), Vec::new())).collect();
+                (receiver, bounds)
+            }
             // A method on an **associated type** comes from that type's own declared
             // bound: `<I as IntoIterator>::IntoIter` is `Iterator` because
             // `IntoIterator` writes `type IntoIter: Iterator`, and `next` is that
