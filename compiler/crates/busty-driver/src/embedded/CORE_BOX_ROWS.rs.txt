@@ -77,3 +77,8 @@ fn from(err: &str) -> Box<dyn crate::core::error::Error + Send + Sync> {
 Box::new(StrError { text: String::from(err) })
 }
 }
+impl From<String> for Box<dyn crate::core::error::Error + Send + Sync> {
+fn from(err: String) -> Box<dyn crate::core::error::Error + Send + Sync> {
+Box::new(StrError { text: err })
+}
+}
