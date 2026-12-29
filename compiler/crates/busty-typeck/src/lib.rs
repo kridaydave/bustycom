@@ -21827,7 +21827,13 @@ self.is_place(base)
         // which reads the app the same way before it builds the table.
         let concrete = self.settle_app(concrete, span);
         let before_peel = concrete;
-        let concrete = transparent_inner(self.store, self.res, concrete);
+        let keeps_own_table = self
+            .res
+            .decompose(concrete)
+            .and_then(|(def, _)| self.res.adt(def))
+            .is_some_and(|adt| adt.transparent)
+            && self.res.implements_args(self.store, concrete, trait_def, &want, &[], &[]);
+        let concrete = if keeps_own_table { concrete } else { transparent_inner(self.store, self.res, concrete) };
         let mut concrete = self.settle_app(concrete, span);
         if let Some((def, args)) = self.res.decompose(concrete) {
             if self.res.adt_name(def) == Some("Empty") && args.len() == 1 {
@@ -61204,11 +61210,18 @@ impl Finalize<'_> {
                         _ => other,
                     },
                 };
-                let concrete = transparent_inner(self.store, self.res, concrete);
                 let dyn_args = match expr.ty {
                     Ty::Dyn { row, .. } => row.args(),
                     _ => 0,
                 };
+                let want: Vec<Ty> = self.store.dyn_args_of(dyn_args).to_vec();
+                let keeps_own_table = self
+                    .res
+                    .decompose(concrete)
+                    .and_then(|(def, _)| self.res.adt(def))
+                    .is_some_and(|adt| adt.transparent)
+                    && self.res.implements_args(self.store, concrete, *trait_def, &want, &[], &[]);
+                let concrete = if keeps_own_table { concrete } else { transparent_inner(self.store, self.res, concrete) };
                 let open = matches!(
                     self.resolve(concrete),
                     Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenRef { .. }
