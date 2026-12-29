@@ -3255,7 +3255,7 @@ fn spell_internal_roots(mut path: String) -> String {
             if !matches!(method.vis, busty_syntax::Vis::Public) && !private_type {
                 continue;
             }
-            if !self.params(method.impl_def).is_empty() && !private_type {
+            if !self.params(method.impl_def).is_empty() && !private_type && method.trait_def.is_none() {
                 continue;
             }
             // A type behind a private module is a candidate too, under the braced
@@ -10634,6 +10634,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     self.instance_params.insert(template, stripped);
                 }
                 self.instantiated_from.insert(def, template);
+                if let Some(source) = self.carried_sources.get(&template).cloned() {
+                    self.carried_sources.insert(def, source);
+                }
                 self.pending.push(InstanceJob { def, template, args: args.to_vec(), chain });
                 def
             }
