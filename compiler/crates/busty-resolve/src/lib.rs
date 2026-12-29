@@ -7249,20 +7249,10 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 if sig.params.len() != call.sig.params.len() {
                     continue;
                 }
-                for (written, found) in call.sig.params.iter().zip(sig.params.iter()) {
-                    if let Ty::Param(at) = *written {
-                        if let Some(slot) = binds.get_mut(at as usize) {
-                            if slot.is_none() {
-                                *slot = Some(*found);
-                            }
-                        }
-                    }
-                }
-                if let Ty::Param(at) = call.sig.ret {
-                    if let Some(slot) = binds.get_mut(at as usize) {
-                        if slot.is_none() {
-                            *slot = Some(sig.ret);
-                        }
+                for (written, found) in call.sig.params.iter().zip(sig.params.iter()).chain(std::iter::once((&call.sig.ret, &sig.ret))) {
+                    let mut trial = binds.to_vec();
+                    if self.match_template_in(&store.pointees, *written, *found, &mut trial, &[]) {
+                        binds.copy_from_slice(&trial);
                     }
                 }
             }
@@ -8248,23 +8238,21 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             return true;
         }
         for (want, have) in written.params.iter().zip(asker.params.iter()).chain(std::iter::once((&written.ret, &asker.ret))) {
-            if let Ty::Param(slot) = *want {
-                let slot = slot as usize;
-                if slot == index || slot >= binds.len() {
-                    continue;
-                }
-                match binds[slot] {
-                    None => binds[slot] = Some(*have),
-                    Some(held) if held == *have => {}
-                    Some(_) => return false,
-                }
+            let mut trial = binds.to_vec();
+            let matched = self.match_template_in(&store.pointees, *want, *have, &mut trial, &[]);
+            // This signature may not settle the parameter whose own bound it is,
+            // and a pair it cannot read leaves the slot open rather than refuting
+            // the row: the call site judges what the binder does not decide.
+            let settled_itself = trial.get(index).copied().flatten() != binds.get(index).copied().flatten();
+            if matched && !settled_itself {
+                binds.copy_from_slice(&trial);
                 continue;
             }
-            // A closed part of the row's signature whose counterpart differs is a
-            // pair the binder does not decide: the call site refutes it, and
-            // `call_bound_refutes` is where coherence reads the same field.
-            if want != have {
-                return true;
+            if let Ty::Param(slot) = *want {
+                let slot = slot as usize;
+                if slot != index && slot < binds.len() && binds[slot].is_some() && !matched {
+                    return false;
+                }
             }
         }
         true
