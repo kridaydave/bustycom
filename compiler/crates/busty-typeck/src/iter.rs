@@ -2426,6 +2426,7 @@ match name.as_str() {
                 };
                 let want = FnSig { unsafety: false, params: vec![item], ret: option_ret };
                 let (f, ret) = self.iter_closure(&args[0], &want, None, span)?;
+                let ret = self.settled(ret);
                 // What the chain hands on is `B`, the payload of the closure's
                 // answer — the reading `find_map`'s terminal asks for too, so it is
                 // `option_item`'s to answer. The refusal it owes is the step's: this
