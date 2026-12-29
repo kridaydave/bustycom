@@ -2052,6 +2052,7 @@ fn meta_ty_paths<'a>(ty: &'a busty_meta::MetaTy, note: &mut impl FnMut(&'a str))
                 meta_ty_paths(arg, note);
             }
         }
+        MetaTy::CowStr => note("std::alloc::borrow::Cow"),
         _ => {}
     }
 }

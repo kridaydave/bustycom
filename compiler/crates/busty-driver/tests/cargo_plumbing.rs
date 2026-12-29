@@ -565,6 +565,55 @@ fn a_slice_iter_answer_crosses_an_image_the_dependent_never_names() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A dependency's image spells `Cow<str>` on a method, and the dependent never
+/// writes `Cow`: the floor's alloc surface still has to carry the record's answer
+/// type for the image to read.
+#[test]
+fn a_cow_str_answer_crosses_an_image_the_dependent_never_names() {
+    let dir = scratch("cow-str-answer");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(
+        dir.join("dep.rs"),
+        "pub struct Parser;\n\npub fn new() -> Parser { Parser }\n\nimpl Parser {\n    pub fn display(&self) -> std::borrow::Cow<'static, str> {\n        std::borrow::Cow::Borrowed(\"from dep\")\n    }\n    pub fn len(&self) -> i64 { self.display().len() as i64 }\n}\n",
+    )
+    .expect("the dependency");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "dep".as_ref(),
+        "--edition=2024".as_ref(),
+        "--crate-type".as_ref(),
+        "lib".as_ref(),
+        "--emit=metadata,link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("dep.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the dependency compiles:\n{stderr}");
+    std::fs::write(
+        dir.join("app.rs"),
+        "fn main() { let parser = dep::new(); println!(\"{}\", parser.len()); }\n",
+    )
+    .expect("the app");
+    let dep_extern = format!("dep={}", out.join("libdep.rlib").display());
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "app".as_ref(),
+        "--edition=2024".as_ref(),
+        "--emit=link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        "--extern".as_ref(),
+        dep_extern.as_ref(),
+        dir.join("app.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the app compiles without naming Cow:\n{stderr}");
+    let output = Command::new(out.join("app")).output().expect("the app runs");
+    assert!(output.status.success(), "the app exits cleanly");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "8\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A `pub fn` whose signature names a private type is left out of the image; it
 /// must not make the whole image unreadable for a dependent that never calls it.
 #[test]
