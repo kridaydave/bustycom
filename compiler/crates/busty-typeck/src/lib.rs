@@ -44293,6 +44293,15 @@ self.is_place(base)
             false => "a generic associated function",
         };
         if !method.impl_params().is_empty() || !method.own_params().is_empty() {
+            if method.own_params().is_empty() {
+                if let Some(trait_def) = method.trait_def {
+                    if let Some((def, inst)) = self.res.impl_method_args_at(self.store, self_ty, trait_def, None, name) {
+                        if let Some(clone) = self.res.instantiate(self.store, def, &inst) {
+                            return Ok(Some(TExpr { ty: Ty::FnItem(clone), span, kind: TExprKind::FnItem(clone) }));
+                        }
+                    }
+                }
+            }
             refusal(
                 self.diags,
                 span,
