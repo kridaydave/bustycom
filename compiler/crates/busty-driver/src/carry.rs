@@ -2435,6 +2435,26 @@ fn possibly_held_at_exit(imported: &ImportedBody, store: &Store, res: &busty_res
     for param in 0..(imported.params as usize).min(count) {
         entry[param] = true;
     }
+    let edge_out = |at: usize, target: usize, output: &[Vec<bool>]| -> Vec<bool> {
+        let mut out = output[at].clone();
+        let block = &imported.blocks[at];
+        if let busty_resolve::ImportedTerm::Switch { cond, then_bb, else_bb } = &block.term {
+            for op in block.ops.iter().rev() {
+                if let busty_resolve::ImportedOp::OptionTag { to, from, negated, .. } = op {
+                    if to == cond {
+                        let none = if *negated { *then_bb } else { *else_bb };
+                        if none as usize == target {
+                            if let Some(slot) = out.get_mut(*from as usize) {
+                                *slot = false;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    };
     let mut input: Vec<Vec<bool>> = vec![vec![false; count]; imported.blocks.len()];
     input[0] = entry;
     let mut output: Vec<Vec<bool>> = vec![vec![false; count]; imported.blocks.len()];
@@ -2444,7 +2464,8 @@ fn possibly_held_at_exit(imported: &ImportedBody, store: &Store, res: &busty_res
         for at in 1..imported.blocks.len() {
             let mut held = vec![false; count];
             for pred in &preds[at] {
-                for (slot, there) in held.iter_mut().zip(&output[*pred]) {
+                let out = edge_out(*pred, at, &output);
+                for (slot, there) in held.iter_mut().zip(&out) {
                     *slot = *slot || *there;
                 }
             }
@@ -2496,11 +2517,14 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
         }
     }
     let mut held = entering.to_vec();
+    // A receiver temporary copied out of a dereference (`*self` as a method's
+    // `self_local`) is a borrow of the place, not a value this frame owns; its
+    // id is carried through the one `move` that puts it in the call.
+    let mut deref_copies = vec![false; held.len()];
     for op in &imported.blocks[at].ops {
         match op {
             busty_resolve::ImportedOp::Copy { to, .. }
             | busty_resolve::ImportedOp::Borrow { to, .. }
-            | busty_resolve::ImportedOp::Deref { to, .. }
             | busty_resolve::ImportedOp::Disc { to, .. }
             | busty_resolve::ImportedOp::Const { to, .. }
             | busty_resolve::ImportedOp::AssocConst { to, .. }
@@ -2512,8 +2536,19 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
             | busty_resolve::ImportedOp::Closure { to, .. }
             | busty_resolve::ImportedOp::OptionNone { to, .. }
             | busty_resolve::ImportedOp::OptionTag { to, .. }
-            | busty_resolve::ImportedOp::OptionPayload { to, .. }
             | busty_resolve::ImportedOp::Panic { to, .. } => took(&mut held, *to),
+            // Reading the payload out of an `Option` moves its one owning value
+            // into the destination, leaving nothing for the option local to hold.
+            busty_resolve::ImportedOp::OptionPayload { to, from, .. } => {
+                took(&mut held, *to);
+                give(&mut held, *from);
+            }
+            busty_resolve::ImportedOp::Deref { to, .. } => {
+                took(&mut held, *to);
+                if let Some(slot) = deref_copies.get_mut(*to as usize) {
+                    *slot = true;
+                }
+            }
             // `Some(v)` stores the operand in the option: the local it was read
             // from no longer holds it. Without this the value is counted as left
             // behind at the return and the instantiation is refused as a leak
@@ -2559,6 +2594,11 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
             busty_resolve::ImportedOp::Move { to, from } => {
                 took(&mut held, *to);
                 give(&mut held, *from);
+                if deref_copies.get(*from as usize).copied().unwrap_or(false) {
+                    if let Some(slot) = deref_copies.get_mut(*to as usize) {
+                        *slot = true;
+                    }
+                }
             }
             busty_resolve::ImportedOp::Call { to, args, .. } => {
                 took(&mut held, *to);
@@ -2570,7 +2610,7 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
             }
             busty_resolve::ImportedOp::MethodCall { to, self_local, autoref, args, .. } => {
                 took(&mut held, *to);
-                if autoref.is_none() {
+                if autoref.is_none() || deref_copies.get(*self_local as usize).copied().unwrap_or(false) {
                     give(&mut held, *self_local);
                 }
                 for arg in args {
@@ -2599,7 +2639,7 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
             // itself when the declaration takes it by value.
             busty_resolve::ImportedOp::BoundCall { to, self_local, autoref, args, .. } => {
                 took(&mut held, *to);
-                if autoref.is_none() {
+                if autoref.is_none() || deref_copies.get(*self_local as usize).copied().unwrap_or(false) {
                     give(&mut held, *self_local);
                 }
                 for arg in args {
