@@ -59,9 +59,9 @@ const ADAPTERS: [&str; 14] = [
     "flatten", "peekable",
 ];
 /// The calls that end a sequence with a value.
-const CONSUMERS: [&str; 18] = [
+const CONSUMERS: [&str; 20] = [
     "collect", "count", "sum", "for_each", "last", "next", "nth", "find", "find_map", "fold", "try_fold", "any", "all",
-    "position", "product", "peek", "max", "min",
+    "position", "product", "peek", "max", "min", "min_by_key", "max_by_key",
 ];
 
 /// Whether an expression names the conversion trait method used as a value:
@@ -450,6 +450,8 @@ enum Ask {
     All(TExpr),
     /// The position of the first item the closure answers `true` for.
     Position(TExpr),
+    /// `min_by_key`/`max_by_key`: keep the item whose key is least/greatest.
+    ExtremeByKey { f: TExpr, key: Ty, later_wins: bool },
 }
 
 /// One step after the block's declarations are laid down: each closure and each
@@ -517,6 +519,8 @@ enum Terminal {
     /// The answer `position` starts at (no item yet), the test, and the counter
     /// it answers with.
     Position { r: LocalId, f: LocalId, f_ty: Ty, count: LocalId },
+    /// `min_by_key`/`max_by_key`: the selected item, its key, and the closure.
+    BestByKey { r: LocalId, best: LocalId, best_key: LocalId, seen: LocalId, f: LocalId, f_ty: Ty, key: Ty, later_wins: bool },
 }
 
 /// What a loop walks: the chain's own source, or the vector `rev` materialised.
@@ -3220,6 +3224,28 @@ match name.as_str() {
                 self.iter_no_args(args, span)?;
                 self.chain_block(chain, Ask::Last, span, expected)
             }
+            "min_by_key" | "max_by_key" => {
+                if args.len() != 1 {
+                    self.diags.error(
+                        Code::WRONG_ARG_COUNT,
+                        span,
+                        format!("this method takes 1 argument but {} were supplied", args.len()),
+                    );
+                    return Err(());
+                }
+                let want = FnSig { unsafety: false, params: vec![reference_to(self.store, chain.elem(), false)], ret: self.fresh_generic(span) };
+                let (f, key) = self.iter_closure(&args[0], &want, None, span)?;
+                let key = self.settled(key);
+                if !orders(self.store, key) {
+                    self.diags.error(
+                        Code::TRAIT_BOUND_NOT_SATISFIED,
+                        span,
+                        format!("the trait bound `{}: Ord` is not satisfied", self.shown(key)),
+                    );
+                    return Err(());
+                }
+                self.chain_block(chain, Ask::ExtremeByKey { f, key, later_wins: name == "max_by_key" }, span, expected)
+            }
             "max" | "min" => {
                 self.iter_no_args(args, span)?;
                 // rustc's bound is `Item: Ord`, not `PartialOrd`, so a float is
@@ -3847,6 +3873,22 @@ match name.as_str() {
                 };
                 (terminal, summed)
             }
+            Ask::ExtremeByKey { f, key, later_wins } => {
+                let (option, payload) = self.option_of(item);
+                let r = self.mint(option, true, span);
+                let none = TExpr { ty: option, span, kind: TExprKind::None { elem: payload } };
+                block.push(TStmt::Let { local: r, init: Some(none) });
+                let best = self.mint(item.ty(self.store), true, span);
+                block.push(TStmt::Let { local: best, init: None });
+                let best_key = self.mint(key, true, span);
+                block.push(TStmt::Let { local: best_key, init: None });
+                let seen = self.mint(Ty::Bool, true, span);
+                block.push(TStmt::Let { local: seen, init: Some(flag(false, span)) });
+                let f_ty = f.ty;
+                let f_local = self.mint(f_ty, true, span);
+                block.push(TStmt::Let { local: f_local, init: Some(f) });
+                (Terminal::BestByKey { r, best, best_key, seen, f: f_local, f_ty, key, later_wins }, option)
+            }
             Ask::Max | Ask::Min => {
                 // The best item is held at the item's own type — the *address* for
                 // a chain over a borrowed sequence, which is what makes the answer
@@ -3949,7 +3991,7 @@ match name.as_str() {
         // `max`/`min` lift the accumulator into the answer once, after the walk:
         // a chain that walked nothing never wrote it, and the answer is `None` —
         // rustc's `[].iter().max()` rather than a read of a slot nothing filled.
-        if let Terminal::Best { r, best, seen, .. } = &terminal {
+        if let Terminal::Best { r, best, seen, .. } | Terminal::BestByKey { r, best, seen, .. } = &terminal {
             let item_ty = item.ty(self.store);
             let lifted = self.some_of(read(*best, item_ty, span), item, span);
             let lift = TBlock { stmts: vec![assign(*r, lifted, span)], tail: None, ty: Ty::Unit, diverges: false };
@@ -4020,7 +4062,8 @@ match name.as_str() {
                     | Terminal::Next { r }
                     | Terminal::Find { r, .. }
                     | Terminal::FindMap { r, .. }
-                    | Terminal::Best { r, .. } => *r,
+                    | Terminal::Best { r, .. }
+                    | Terminal::BestByKey { r, .. } => *r,
                     Terminal::Any { r, .. } | Terminal::All { r, .. } | Terminal::Position { r, .. } => *r,
                     Terminal::ForEach { .. } => unreachable!("a `for_each` has no value"),
                 };
@@ -4579,6 +4622,52 @@ match name.as_str() {
                 let replace = TBlock { stmts: vec![assign(*best, value.clone(), span)], tail: None, ty: Ty::Unit, diverges: false };
                 let first = TBlock {
                     stmts: vec![assign(*best, value, span), assign(*seen, flag(true, span), span)],
+                    tail: None,
+                    ty: Ty::Unit,
+                    diverges: false,
+                };
+                body.push(if_stmt(
+                    read(*seen, Ty::Bool, span),
+                    TBlock { stmts: vec![if_stmt(better, replace, false, span)], tail: None, ty: Ty::Unit, diverges: false },
+                    false,
+                    span,
+                ));
+                body.push(if_stmt(read(*seen, Ty::Bool, span), first, true, span));
+            }
+            Terminal::BestByKey { best, best_key, seen, f, f_ty, key, later_wins, .. } => {
+                let arg = self.closure_item(*f_ty, cur, cur_ty, span);
+                let key_value = call(read(*f, *f_ty, span), arg, *key, span);
+                let op = match later_wins { true => BinOp::Ge, false => BinOp::Lt };
+                let held = read(*best_key, *key, span);
+                let better = match (self.text_view(span, key_value.clone()), self.text_view(span, held.clone())) {
+                    (Some(here), Some(there)) => {
+                        let (ty, kind) = self.text_comparison(op, here, there, span);
+                        TExpr { ty, span, kind }
+                    }
+                    _ => {
+                        let (here, ordered) = self.behind_references(key_value.clone(), *key);
+                        let (there, _) = self.behind_references(held, *key);
+                        match ordered.is_text() {
+                            true => {
+                                let (ty, kind) = self.text_comparison(op, here, there, span);
+                                TExpr { ty, span, kind }
+                            }
+                            false => compare(op, here, there, span),
+                        }
+                    }
+                };
+                let replace = TBlock {
+                    stmts: vec![assign(*best, value.clone(), span), assign(*best_key, key_value.clone(), span)],
+                    tail: None,
+                    ty: Ty::Unit,
+                    diverges: false,
+                };
+                let first = TBlock {
+                    stmts: vec![
+                        assign(*best, value.clone(), span),
+                        assign(*best_key, key_value, span),
+                        assign(*seen, flag(true, span), span),
+                    ],
                     tail: None,
                     ty: Ty::Unit,
                     diverges: false,
