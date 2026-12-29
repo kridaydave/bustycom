@@ -538,7 +538,9 @@ struct PendingWrite {
     span: Span,
     place: TPlace,
     assignment: bool,
+    borrowed_read: bool,
 }
+
 
 /// One binding's move state, as a branch or a loop join compares it: whether the
 /// whole of it went, and the fields that left without it.
@@ -5568,6 +5570,7 @@ struct Checker<'a> {
     /// `let r = &v; v.push(1);` and `let r = &v; v.push(1); use(r);` differ in
     /// exactly that, and rustc refuses only the second.
     pending_writes: Vec<PendingWrite>,
+    noting_borrow: bool,
     /// Set while a probe is walking a shape for its type. A probe's own findings
     /// are thrown away with the diagnostics it rewinded, so a conflict found there
     /// must not consume the record the real walk needs.
@@ -6656,6 +6659,7 @@ impl<'a> Checker<'a> {
             shared_borrows: Vec::new(),
             mut_borrows: Vec::new(),
             pending_writes: Vec::new(),
+            noting_borrow: false,
             in_probe: 0,
             borrows: Vec::new(),
             frame: 0,
@@ -10131,7 +10135,10 @@ impl<'a> Checker<'a> {
         if !self.is_place(inner) && element_of.is_none() {
             return Ok(());
         }
-        let Ok((place, _)) = self.check_place_quietly(element_of.unwrap_or(inner)) else { return Ok(()) };
+        let outer_noting = std::mem::replace(&mut self.noting_borrow, true);
+        let checked_place = self.check_place_quietly(element_of.unwrap_or(inner));
+        self.noting_borrow = outer_noting;
+        let Ok((place, _)) = checked_place else { return Ok(()) };
         if self
             .stmt_borrows
             .iter()
@@ -43653,6 +43660,7 @@ self.is_place(base)
             shared_borrows: Vec::new(),
             mut_borrows: Vec::new(),
             pending_writes: Vec::new(),
+            noting_borrow: false,
             in_probe: 0,
             borrows: Vec::new(),
             frame: 0,
@@ -47177,13 +47185,13 @@ self.is_place(base)
                 .find(|borrow| self.scopes.contains(&borrow.scope) && places_overlap(&borrow.place, place))
                 .and_then(|borrow| borrow.holder);
             if let Some(holder) = blocked {
-                self.pending_writes.push(PendingWrite { holder, span, place: place.clone(), assignment });
+                self.pending_writes.push(PendingWrite { holder, span, place: place.clone(), assignment, borrowed_read: false });
                 return Ok(());
             }
         }
         let Some(borrow) = self.live_shared_borrow_of(place) else { return Ok(()) };
         let Some(holder) = borrow.holder else { return Ok(()) };
-        self.pending_writes.push(PendingWrite { holder, span, place: place.clone(), assignment });
+        self.pending_writes.push(PendingWrite { holder, span, place: place.clone(), assignment, borrowed_read: false });
         Ok(())
     }
 
@@ -47199,11 +47207,42 @@ self.is_place(base)
             self.last_read.resize(index + 1, 0);
         }
         self.last_read[index] = self.last_read[index].max(span.hi());
+        let is_borrow_operand = self.stmt_borrows.iter().any(|(place, _, frame)| *frame == self.frame && place.local == local);
+        if !self.noting_borrow && !is_borrow_operand {
+            if let Some(holder) = self
+                .mut_borrows
+                .iter()
+                .find(|borrow| {
+                    self.scopes.contains(&borrow.scope)
+                        && borrow.holder.is_some_and(|holder| holder != local)
+                        && borrow.place.local == local
+                        && borrow.place.projections.is_empty()
+                })
+                .and_then(|borrow| borrow.holder)
+            {
+                if !self.pending_writes.iter().any(|pending| pending.holder == holder && pending.span == span && pending.borrowed_read) {
+                    self.pending_writes.push(PendingWrite {
+                        holder,
+                        span,
+                        place: TPlace { local, projections: Vec::new() },
+                        assignment: false,
+                        borrowed_read: true,
+                    });
+                }
+            }
+        }
         let Some(at) = self.pending_writes.iter().position(|pending| pending.holder == local) else { return Ok(()) };
         let fired = self.pending_writes[at].clone();
-        // rustc reports the conflict once per borrow, at the first write the
-        // borrow's region covers.
         self.pending_writes.retain(|pending| pending.holder != local);
+        if fired.borrowed_read {
+            let name = self.place_field_text(&fired.place);
+            self.diags.error(
+                Code::USE_WHILE_BORROWED,
+                fired.span,
+                format!("cannot use `{name}` because it was mutably borrowed"),
+            );
+            return Ok(());
+        }
         let name = self.place_field_text(&fired.place);
         let (code, message) = match fired.assignment {
             true => (Code::ASSIGN_WHILE_BORROWED, format!("cannot assign to `{name}` because it is borrowed")),
