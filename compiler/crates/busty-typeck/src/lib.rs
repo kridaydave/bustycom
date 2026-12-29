@@ -42852,6 +42852,8 @@ self.is_place(base)
         for local in rebound {
             if let Some(decl) = self.locals.get_mut(local as usize) {
                 decl.moved = false;
+                decl.moved_paths.clear();
+                decl.init = true;
             }
         }
         self.moved_across_back_edge(&before, span)?;
