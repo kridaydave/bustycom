@@ -82,12 +82,14 @@ pub struct Externs {
     /// it, because an image is read by every dependent and a body is only ever read
     /// by one that instantiates it. Nothing is opened here.
     pub body_files: std::collections::HashMap<String, std::path::PathBuf>,
-    /// The crates a direct dependency re-exported as a whole — `syn`'s `pub use
-    /// quote;` — read from the archives the dependency was linked against because
-    /// cargo hands a dependent only its *direct* dependencies as `--extern`. A
-    /// dependent that was handed one of these itself keeps its own image; this list
-    /// is what answers the re-exported path when it was not.
-    pub reexported: Vec<(String, MetaIndex)>,
+    /// The crates the direct dependencies were linked against, read from the
+    /// archives their images name because cargo hands a dependent only its
+    /// *direct* dependencies as `--extern`. Their roots are private metadata
+    /// namespaces: a dependent cannot spell them, but a record from a direct
+    /// dependency that names one of their types resolves through them. A direct
+    /// dependency that re-exported one as a whole binds its public re-export
+    /// path to the same hidden root.
+    pub dependencies: Vec<(String, MetaIndex)>,
 }
 
 /// One module of the tree. The crate root is [`CRATE_ROOT`]; every other module
@@ -12258,14 +12260,8 @@ fn bind_extern_crates(
 /// `--extern` order is alphabetical and says nothing about who declares what. A
 /// cycle is one cargo would not have built; the caller's order is kept for the
 /// crates left in it rather than looping.
-fn image_order(crates: &[(String, busty_meta::MetaIndex)]) -> Vec<usize> {
-    let names: Vec<&str> = crates
-        .iter()
-        .map(|(addressed_as, krate)| match addressed_as.is_empty() {
-            true => krate.name.as_str(),
-            false => addressed_as.as_str(),
-        })
-        .collect();
+fn image_order(crates: &[(&str, &busty_meta::MetaIndex)]) -> Vec<usize> {
+    let names: Vec<&str> = crates.iter().map(|(name, _)| *name).collect();
     let edges: Vec<Vec<usize>> = crates.iter().map(|(_, krate)| named_images(krate, &names)).collect();
     let mut order: Vec<usize> = Vec::with_capacity(crates.len());
     let mut placed = vec![false; crates.len()];
@@ -12407,17 +12403,16 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
     // a row may name a type another image declares — and then the crates a
     // dependency re-exported wholesale, under a name no source can spell, which a
     // dependent names through the re-export path and nowhere else.
-    let mut plan: Vec<(String, &MetaIndex, bool)> = Vec::new();
-    for index in image_order(&externs.crates) {
-        let (addressed_as, krate) = &externs.crates[index];
+    let mut images: Vec<(String, String, &MetaIndex, bool)> = Vec::new();
+    for (addressed_as, krate) in &externs.crates {
         let extern_name = match addressed_as.is_empty() {
             true => krate.name.clone(),
             false => addressed_as.clone(),
         };
-        plan.push((extern_name, krate, true));
+        images.push((extern_name.clone(), extern_name, krate, true));
     }
-    for (name, krate) in &externs.reexported {
-        if plan.iter().any(|(direct, _, _)| direct == name || direct == &krate.name) {
+    for (name, krate) in &externs.dependencies {
+        if images.iter().any(|(lookup, _, seen, _)| lookup == name || seen.name == krate.name) {
             continue;
         }
         // The root is created here rather than by the registration below, because a
@@ -12432,8 +12427,14 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             imported: false,
         });
         res.reexport_roots.push((name.clone(), root));
-        plan.push((hidden, krate, false));
+        images.push((name.clone(), hidden, krate, false));
     }
+    let order: Vec<usize> = {
+        let names: Vec<(&str, &MetaIndex)> = images.iter().map(|(lookup, _, krate, _)| (lookup.as_str(), *krate)).collect();
+        image_order(&names)
+    };
+    let plan: Vec<(String, &MetaIndex, bool)> =
+        order.into_iter().map(|at| (images[at].1.clone(), images[at].2, images[at].3)).collect();
     for (extern_name, krate, visible) in plan {
         let extern_name = extern_name.as_str();
         // The name the dependent spells. `--extern other=libdep.rlib` renames the
@@ -12534,7 +12535,22 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 }
                 _ => None,
             };
-            let written = res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY);
+            let written = res
+                .item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY)
+                .or_else(|error| {
+                    let Some(hidden) = res
+                        .reexport_roots
+                        .iter()
+                        .find(|(name, _)| segments.first() == Some(name))
+                        .map(|(_, root)| *root)
+                    else {
+                        return Err(error);
+                    };
+                    if segments.len() < 2 {
+                        return Err(error);
+                    }
+                    res.item_path(store, hidden, &segments[1..], false, Namespace::Type, Span::DUMMY)
+                });
             let found = match (written, &spliced) {
                 (Ok(def), _) => Ok(def),
                 (Err(_), Some(spelled)) => res.item_path(store, CRATE_ROOT, spelled, false, Namespace::Type, Span::DUMMY),
@@ -14302,10 +14318,22 @@ fn extern_adt(
             }
         }
     }
+    let mut hidden_root: Option<ModuleId> = None;
     let root = res.child(store, CRATE_ROOT, &segments[0]).map(|child| child.module);
     let root = match root {
         Some(root) => root,
-        None => res.child(store, CRATE_ROOT, &rewritten[0]).map(|child| child.module)?,
+        None => match res.child(store, CRATE_ROOT, &rewritten[0]).map(|child| child.module) {
+            Some(root) => root,
+            None => {
+                let hidden = res
+                    .reexport_roots
+                    .iter()
+                    .find(|(name, _)| name == &segments[0] || name == &rewritten[0])
+                    .map(|(_, root)| *root)?;
+                hidden_root = Some(hidden);
+                hidden
+            }
+        },
     };
     if res.module(root).def.is_some()
         && !matches!(segments[0].as_str(), "core" | "std")
@@ -14313,16 +14341,23 @@ fn extern_adt(
     {
         return None;
     }
-    let found = res
-        .item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY)
-        .or_else(|_| res.item_path(store, CRATE_ROOT, &rewritten, false, Namespace::Type, Span::DUMMY))
-        .ok()
-        .filter(|def| {
-            matches!(
-                store.defs.get(*def as usize).map(|row| row.kind),
-                Some(def_kind::STRUCT | def_kind::ENUM | def_kind::UNION)
-            )
-        });
+    let found = if let Some(hidden) = hidden_root {
+        if segments.len() < 2 {
+            None
+        } else {
+            res.item_path(store, hidden, &segments[1..], false, Namespace::Type, Span::DUMMY).ok()
+        }
+    } else {
+        res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY)
+            .or_else(|_| res.item_path(store, CRATE_ROOT, &rewritten, false, Namespace::Type, Span::DUMMY))
+            .ok()
+    }
+    .filter(|def| {
+        matches!(
+            store.defs.get(*def as usize).map(|row| row.kind),
+            Some(def_kind::STRUCT | def_kind::ENUM | def_kind::UNION)
+        )
+    });
     if found.is_some() {
         return found;
     }
@@ -14472,6 +14507,22 @@ fn extern_trait_def(
     segments.push(trait_name.to_owned());
     let def = res
         .item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY)
+        .or_else(|error| {
+            let Some(hidden) = res
+                .reexport_roots
+                .iter()
+                .find(|(name, _)| trait_module_path.first() == Some(name))
+                .map(|(_, root)| *root)
+            else {
+                return Err(error);
+            };
+            if trait_module_path.is_empty() {
+                return Err(error);
+            }
+            let mut tail = trait_module_path[1..].to_vec();
+            tail.push(trait_name.to_owned());
+            res.item_path(store, hidden, &tail, false, Namespace::Type, Span::DUMMY)
+        })
         .ok()
         .filter(|def| res.trait_of(*def).is_some())?;
     Some((trait_module, def))

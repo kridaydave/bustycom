@@ -445,6 +445,77 @@ fn a_transitive_dependency_reaches_the_link_line() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "12\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
+/// A three-crate graph whose middle signature names a type the leaf declares:
+/// `app` is handed only `mid`, so the leaf image has to travel through the link
+/// records for the dependent to spell `leaf::Leaf`.
+#[test]
+fn a_type_of_a_transitive_dependency_crosses_the_image() {
+    let dir = scratch("transitive-type");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(
+        dir.join("leaf.rs"),
+        "pub struct Leaf { pub value: i64 }\n\npub fn make() -> Leaf { Leaf { value: 41 } }\n",
+    )
+    .expect("the leaf");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "leaf".as_ref(),
+        "--edition=2024".as_ref(),
+        "--crate-type".as_ref(),
+        "lib".as_ref(),
+        "--emit=metadata,link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("leaf.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the leaf compiles:\n{stderr}");
+    std::fs::write(
+        dir.join("mid.rs"),
+        "pub fn get() -> leaf::Leaf { leaf::make() }\n",
+    )
+    .expect("the middle");
+    let leaf_extern = format!("leaf={}", out.join("libleaf.rlib").display());
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "mid".as_ref(),
+        "--edition=2024".as_ref(),
+        "--crate-type".as_ref(),
+        "lib".as_ref(),
+        "--emit=metadata,link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        "--extern".as_ref(),
+        leaf_extern.as_ref(),
+        dir.join("mid.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the middle compiles:\n{stderr}");
+    std::fs::write(
+        dir.join("app.rs"),
+        "fn main() { println!(\"{}\", mid::get().value); }\n",
+    )
+    .expect("the app");
+    let mid_extern = format!("mid={}", out.join("libmid.rlib").display());
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "app".as_ref(),
+        "--edition=2024".as_ref(),
+        "--emit=link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        "-L".as_ref(),
+        format!("dependency={}", out.display()).as_ref(),
+        "--extern".as_ref(),
+        mid_extern.as_ref(),
+        dir.join("app.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the app compiles without being handed the leaf:\n{stderr}");
+    let output = Command::new(out.join("app")).output().expect("the test binary runs");
+    assert!(output.status.success(), "the app exits cleanly");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "41\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A `pub fn` whose signature names a private type is left out of the image; it
 /// must not make the whole image unreadable for a dependent that never calls it.
 #[test]
