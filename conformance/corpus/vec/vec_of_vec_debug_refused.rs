@@ -1,16 +1,10 @@
-// kind = "refuse"
-// code = "BUSTY002"
+// kind = "pass"
 // stdout = "[\"a\", \"b\"]\n"
 // exit = 0
 //
 // `{:?}` of an element that is itself a vector. The element is an address into
-// the outer vector, and printing it would have to read the inner three words
-// through that address; a copy of the header is what this build can make, and a
-// copy frees the inner block that the outer vector still owns — a double free that
-// valgrind reports as an invalid free at exit. Refused by name until the print
-// reads through the address the way `v[0].len()` already does.
-//
-// The `stdout` and `exit` lines are what rustc does with this program.
+// the outer vector; formatting it now reads the inner three words through the
+// shared, read-only view so the outer vector still owns the block.
 // ---
 fn main() {
     let mut text: Vec<Vec<String>> = Vec::new();
