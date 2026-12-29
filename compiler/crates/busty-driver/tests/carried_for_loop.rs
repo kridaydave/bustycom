@@ -199,3 +199,40 @@ fn main() {
     assert_eq!(stdout, "5\n", "the carried loop summed rustc's answer");
 }
 
+
+/// The same carried `append_all` shape called with a *borrowed* vector: the
+/// inferred iterator type settles to `&Vec<T>`, and the nested helper's
+/// `IntoIterator::IntoIter` projection has to normalize to the borrowed walk
+/// rather than reaching the instance as an open generic.
+#[test]
+fn a_carried_trait_method_reached_with_a_borrowed_vec_runs() {
+    let dir = scratch("append-all-borrowed");
+    let out = dependency(&dir, APPEND_DEP);
+    let app = "\
+use dep::Append;
+
+struct Num(u64);
+
+impl dep::Item for Num {
+    fn emit(&self, sink: &mut dep::Sink) {
+        sink.total = sink.total + self.0;
+    }
+}
+
+impl<'a> dep::Item for &'a Num {
+    fn emit(&self, sink: &mut dep::Sink) {
+        (**self).emit(sink);
+    }
+}
+
+fn main() {
+    let items = vec![Num(2), Num(3)];
+    let mut sink = dep::Sink { total: 0 };
+    sink.append_all(&items);
+    println!(\"{}\", sink.total);
+}
+";
+    let (code, stdout, stderr) = program(&dir, &out, app);
+    assert_eq!(code, Some(0), "the program compiles and runs:\n{stderr}");
+    assert_eq!(stdout, "5\n", "the carried loop summed rustc's answer");
+}

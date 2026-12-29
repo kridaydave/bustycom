@@ -416,6 +416,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::BoxSliceFrom(operand)
                     | Rvalue::BoxUnsize { value: operand, .. }
                     | Rvalue::VecFromSlice(operand)
+                    | Rvalue::BorrowedElems(operand)
                     | Rvalue::MakeDyn { value: operand, .. } => vec![operand],
                     Rvalue::CStrBox(_) | Rvalue::StrBox(_) | Rvalue::VecBox(_) | Rvalue::StrIntoBytes(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) | Rvalue::AssocConst { .. } => Vec::new(),
                     Rvalue::Binary(_, left, right) => vec![left, right],
@@ -2088,7 +2089,7 @@ impl LlvmBackend {
                 if matches!(rvalue, Rvalue::PopFront(_)) && !needed_libc.contains(&"llvm.memmove") {
                     needed_libc.push("llvm.memmove");
                 }
-                if matches!(rvalue, Rvalue::VecFromSlice(_)) {
+                if matches!(rvalue, Rvalue::VecFromSlice(_) | Rvalue::BorrowedElems(_)) {
                     needs_allocator = true;
                 }
                 if matches!(rvalue, Rvalue::Remove { .. }) && !needed_libc.contains(&"llvm.memmove") {
@@ -2506,7 +2507,7 @@ impl LlvmBackend {
                     let ty = item.mir.locals.get(place.local.0 as usize).copied();
                     ty.is_some_and(|ty| needs_glue(item, ty))
                 }
-                Statement::Assign(_, Rvalue::Heap(_) | Rvalue::BoxSliceFrom(_) | Rvalue::VecFromSlice(_)) | Statement::FreeBox(_) => true,
+                Statement::Assign(_, Rvalue::Heap(_) | Rvalue::BoxSliceFrom(_) | Rvalue::VecFromSlice(_) | Rvalue::BorrowedElems(_)) | Statement::FreeBox(_) => true,
                 // A release the carried body brings in frees a buffer with `free`,
                 // even when this module allocates nothing of its own.
                 Statement::DropVec { .. } | Statement::ReleaseVec { .. } => true,
@@ -3694,6 +3695,64 @@ impl LlvmBackend {
                     // capacity. An empty slice is the vector `Vec::new` makes, with
                     // no block to free, which is why the copy is guarded rather
                     // than sized zero.
+                    Rvalue::BorrowedElems(operand) => {
+                        let (pointer, ty) = value_of(item, operand, &mut temps, &mut ir)?;
+                        let source_elem = match ty {
+                            Ty::RefTo { pointee, .. } => match item.pointees.get(pointee as usize).copied() {
+                                Some(Ty::Vec { elem }) | Some(Ty::Slice { elem, .. }) => elem,
+                                other => return Err(format!("a borrowed `&{}` has no elements", other.unwrap_or(Ty::Unit).name())),
+                            },
+                            other => return Err(format!("a borrowed sequence from `{}`", other.name())),
+                        };
+                        let dest_elem = match dest_ty {
+                            Ty::Vec { elem } => elem,
+                            other => return Err(format!("borrowed elements into a `{}`", other.name())),
+                        };
+                        let stride = elem_bytes(item, source_elem);
+                        let words = temps.next();
+                        crate::text::w(format_args!("  %{words} = load {{ ptr, i64, i64 }}, ptr {pointer}\n"), ir);
+                        let data = temps.next();
+                        crate::text::w(format_args!("  %{data} = extractvalue {{ ptr, i64, i64 }} %{words}, 0\n"), ir);
+                        let len = temps.next();
+                        crate::text::w(format_args!("  %{len} = extractvalue {{ ptr, i64, i64 }} %{words}, 1\n"), ir);
+                        let elem_ir = item.value_llvm(elem_ty(item, dest_elem));
+                        let pre = temps.label();
+                        let loopb = temps.label();
+                        let empty = temps.label();
+                        let done = temps.label();
+                        let none = temps.next();
+                        crate::text::w(format_args!("  %{none} = icmp eq i64 %{len}, 0\n"), ir);
+                        crate::text::w(format_args!("  br i1 %{none}, label %{empty}, label %{pre}\n{pre}:\n"), ir);
+                        let bytes = temps.next();
+                        crate::text::w(format_args!("  %{bytes} = mul i64 %{len}, 8\n"), ir);
+                        let buf = temps.next();
+                        crate::text::w(format_args!("  %{buf} = call ptr @malloc(i64 %{bytes})\n"), ir);
+                        crate::text::w(format_args!("  br label %{loopb}\n{loopb}:\n"), ir);
+                        let i = temps.next();
+                        let next = temps.next();
+                        crate::text::w(format_args!("  %{i} = phi i64 [ 0, %{pre} ], [ %{next}, %{loopb} ]\n"), ir);
+                        let off = temps.next();
+                        crate::text::w(format_args!("  %{off} = mul i64 %{i}, {stride}\n"), ir);
+                        let src = temps.next();
+                        crate::text::w(format_args!("  %{src} = getelementptr inbounds i8, ptr %{data}, i64 %{off}\n"), ir);
+                        let dst = temps.next();
+                        crate::text::w(format_args!("  %{dst} = getelementptr inbounds {elem_ir}, ptr %{buf}, i64 %{i}\n"), ir);
+                        crate::text::w(format_args!("  store {elem_ir} %{src}, ptr %{dst}\n"), ir);
+                        crate::text::w(format_args!("  %{next} = add i64 %{i}, 1\n"), ir);
+                        let more = temps.next();
+                        crate::text::w(format_args!("  %{more} = icmp ult i64 %{next}, %{len}\n"), ir);
+                        crate::text::w(format_args!("  br i1 %{more}, label %{loopb}, label %{done}\n{empty}:\n"), ir);
+                        crate::text::w(format_args!("  br label %{done}\n{done}:\n"), ir);
+                        let block = temps.next();
+                        crate::text::w(format_args!("  %{block} = phi ptr [ %{buf}, %{loopb} ], [ null, %{empty} ]\n"), ir);
+                        let first = temps.next();
+                        crate::text::w(format_args!("  %{first} = insertvalue {{ ptr, i64, i64 }} zeroinitializer, ptr %{block}, 0\n"), ir);
+                        let second = temps.next();
+                        crate::text::w(format_args!("  %{second} = insertvalue {{ ptr, i64, i64 }} %{first}, i64 %{len}, 1\n"), ir);
+                        let third = temps.next();
+                        crate::text::w(format_args!("  %{third} = insertvalue {{ ptr, i64, i64 }} %{second}, i64 %{len}, 2\n"), ir);
+                        crate::text::w(format_args!("  store {{ ptr, i64, i64 }} %{third}, ptr %l{}\n", dest.0), ir);
+                    }
                     Rvalue::VecFromSlice(operand) => {
                         let (value, _) = value_of(item, operand, &mut temps, &mut ir)?;
                         let elem = match dest_ty {

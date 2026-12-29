@@ -7095,8 +7095,34 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                         return vec![built];
                     }
                 }
+                if let Ty::RefTo { pointee, mutable } = self_ty {
+                    let elem = match store.pointee_of(pointee) {
+                        Some(Ty::Vec { elem }) => Some(elem),
+                        Some(Ty::Slice { elem, mutable: false, raw: false }) => Some(elem),
+                        _ => None,
+                    };
+                    if let Some(elem) = elem {
+                        if let Some(reference) = referenced(store, elem.ty(store), mutable) {
+                            if let Some(element) = busty_store::ElemTy::of(store, reference) {
+                                return vec![Ty::Vec { elem: element }];
+                            }
+                        }
+                    }
+                }
             }
             if (is_into_iter || is_iter) && name == "Item" {
+                if let Ty::RefTo { pointee, mutable } = self_ty {
+                    let elem = match store.pointee_of(pointee) {
+                        Some(Ty::Vec { elem }) => Some(elem),
+                        Some(Ty::Slice { elem, mutable: false, raw: false }) => Some(elem),
+                        _ => None,
+                    };
+                    if let Some(elem) = elem {
+                        if let Some(reference) = referenced(store, elem.ty(store), mutable) {
+                            return vec![reference];
+                        }
+                    }
+                }
                 if let Some(item) = self.builtin_iter_item(self_ty) {
                     return vec![item];
                 }
@@ -7688,6 +7714,10 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         if self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator")
             && (self.builtin_iter_item(ty).is_some()
                 || matches!(ty, Ty::Vec { .. } | Ty::Array { .. })
+                || matches!(ty, Ty::RefTo { pointee, .. } if matches!(
+                    store.pointee_of(pointee),
+                    Some(Ty::Vec { .. } | Ty::Slice { raw: false, .. })
+                ))
                 || self.range_iter_item(ty).is_some()
                 || self.shipped_collection(ty))
         {

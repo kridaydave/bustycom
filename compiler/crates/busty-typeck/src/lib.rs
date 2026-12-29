@@ -59692,11 +59692,11 @@ impl Finalize<'_> {
                 Some(target) => {
                     let settled = self.resolve(target);
                     match settled == target {
-                        true => ty,
+                        true => Ty::RefTo { pointee, mutable },
                         false => Ty::RefTo { pointee: self.store.intern_pointee(settled), mutable },
                     }
                 }
-                None => ty,
+                None => self.representative(ty),
             },
             Ty::App(id) => {
                 let Some((def, args)) = self.res.apps.get(id as usize).map(|(d, a)| (*d, a.to_vec())) else { return ty };
