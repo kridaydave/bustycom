@@ -2313,7 +2313,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     // `core::str` and the surface's `std::str` are one decision.
                     text: false,
                     exact_size: crate::prelude::names_exact_size(texts.clone()),
-                    iter_adaptors: crate::prelude::names_iter_adaptors(texts.clone()),
+                    iter_adaptors: crate::prelude::names_iter_adaptors(texts.clone())
+                        || crate::prelude::names_exact_size(texts.clone()),
                     prim_mods: crate::prelude::names_primitive_modules(texts.clone()),
                     slice_iter: crate::prelude::names_slice_iter(texts.clone()),
                     slice_parts: crate::prelude::names_slice_parts(texts.clone()),
@@ -2363,6 +2364,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 alloc_crate: true,
                 alloc_rc: true,
                 exact_size: true,
+                iter_adaptors: true,
                 builders: true,
                 scalar_rows: true,
                 text: true,

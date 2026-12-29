@@ -21809,7 +21809,34 @@ self.is_place(base)
         let concrete = self.settle_app(concrete, span);
         let before_peel = concrete;
         let concrete = transparent_inner(self.store, self.res, concrete);
-        let concrete = self.settle_app(concrete, span);
+        let mut concrete = self.settle_app(concrete, span);
+        if let Some((def, args)) = self.res.decompose(concrete) {
+            if self.res.adt_name(def) == Some("Empty") && args.len() == 1 {
+                if let Ty::GenVar(var) = args[0] {
+                    let want = self.store.dyn_args_of(dyn_args).to_vec();
+                    let bound = self.res.trait_of(trait_def).and_then(|declared| {
+                        declared.supertraits.iter().find_map(|super_trait| {
+                            let name = self.res.trait_of(super_trait.def).map(|t| t.name.clone()).unwrap_or_default();
+                            if name != "Iterator" {
+                                return None;
+                            }
+                            super_trait.bindings.iter().find(|(name, _)| name == "Item").map(|(_, ty)| *ty)
+                        })
+                    });
+                    let item = if want.len() == 1 {
+                        Some(self.reference_of(want[0], false))
+                    } else {
+                        bound.map(|bound| self.res.subst_shape(self.store, bound, &want))
+                    };
+                    if let Some(item) = item {
+                        if let Some(cell) = self.generic.get_mut(var as usize) {
+                            cell.0 = Some(item);
+                        }
+                        concrete = self.res.instantiate(self.store, def, &[item]).map(Ty::Adt).unwrap_or_else(|| self.res.app(def, vec![item]));
+                    }
+                }
+            }
+        }
         let peeled = concrete != before_peel;
         // A type this build gives no table has no object to make: an open
         // parameter or an instantiation that never settled is not a type a table
