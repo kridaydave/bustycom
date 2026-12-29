@@ -14387,6 +14387,7 @@ fn builtin_prelude_macro(
                 } else {
                     None
                 };
+                let _: Option<syn::Token![,]> = input.parse()?;
                 Ok((scrutinee, pattern, guard))
             };
             let parsed = parse.parse2(tokens.clone());
