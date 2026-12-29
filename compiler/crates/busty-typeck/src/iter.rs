@@ -862,6 +862,9 @@ impl<'a> Checker<'a> {
             }
         }
         if name == "into_iter" {
+            if let Some(value) = self.array_into_iter_value(receiver.clone(), expected, span)? {
+                return Ok(Some(value));
+            }
             if let Some(value) = self.vec_into_iter_value(receiver.clone(), expected, span)? {
                 return Ok(Some(value));
             }
@@ -1267,6 +1270,73 @@ impl<'a> Checker<'a> {
             ty: Ty::Adt(inst),
             span,
             kind: TExprKind::Struct { def, inst: vec![elem_ty], variant: None, fields: vec![receiver.clone()] },
+        }))
+    }
+
+    /// `arr.into_iter()` where the position names `core::array::IntoIter<T, N>`:
+    /// rustc's owned walk over an array, built as the two-field value it is — the
+    /// array itself and the cursor at nought.
+    fn array_into_iter_value(&mut self, receiver: TExpr, expected: Option<Ty>, span: Span) -> Result<Option<TExpr>, ()> {
+        let Some(def) = self.res.builtins.array_into_iter else { return Ok(None) };
+        let demanded = expected.map(|ty| self.representative(ty));
+        let want = demanded.and_then(|ty| {
+            let (template, args) = self.res.decompose(ty)?;
+            (template == def && args.len() == 2).then(|| args)
+        });
+        if demanded.is_none() || want.is_none() {
+            return Ok(None);
+        }
+        let (elem, len) = match self.representative(receiver.ty) {
+            Ty::Array { elem, len } => (elem, Ty::Const(len)),
+            Ty::ArrayParam { elem, param } => (elem, Ty::ConstParam(param)),
+            _ => return Ok(None),
+        };
+        let elem_ty = elem.ty(self.store);
+        if let Some(args) = want {
+            let want_elem = self.representative(args[0]);
+            if elem_ty != want_elem && self.unify(elem_ty, want_elem).is_none() {
+                return self.mismatch(span, want_elem, elem_ty);
+            }
+        }
+        let built = match &receiver.kind {
+            TExprKind::Local(local) => {
+                let local = *local;
+                self.move_out(local, span)?;
+                Some(TExpr { ty: receiver.ty, span, kind: TExprKind::Local(local) })
+            }
+            TExprKind::Read { place } if place.projections.is_empty() => {
+                let local = place.local;
+                self.move_out(local, span)?;
+                Some(TExpr { ty: receiver.ty, span, kind: TExprKind::Local(local) })
+            }
+            TExprKind::Array { .. } | TExprKind::Block(_) | TExprKind::Call { .. } | TExprKind::MethodCall { .. } | TExprKind::CallValue { .. } | TExprKind::Move { .. } => Some(receiver.clone()),
+            _ => None,
+        };
+        let Some(inner) = built else {
+            if demanded.is_some() {
+                refusal(
+                    self.diags,
+                    span,
+                    "an `into_iter()` by value on an array that is not a name (a field of a place, or an element), which has no binding to empty",
+                );
+                return Err(());
+            }
+            return Ok(None);
+        };
+        let inst = vec![elem_ty, len];
+        let Some(inst_def) = self.res.instantiate(&mut *self.store, def, &inst) else {
+            refusal(
+                self.diags,
+                span,
+                &format!("an owned walk over `{}` whose instantiation does not settle", self.shown(receiver.ty)),
+            );
+            return Err(());
+        };
+        let at = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Int(0) };
+        Ok(Some(TExpr {
+            ty: Ty::Adt(inst_def),
+            span,
+            kind: TExprKind::Struct { def, inst, variant: None, fields: vec![inner, at] },
         }))
     }
 

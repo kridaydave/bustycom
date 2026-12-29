@@ -5562,13 +5562,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // `[T; N]` whose `N` is the const parameter at `param`: open in the
             // same sense `Ty::Param` is, and no pass may guess the length.
             Ty::ArrayParam { .. } => false,
-            // A const parameter standing in an argument slot the instantiation
-            // fills, and a written constant (`Cell<Mark, 3>`) in that same slot:
-            // this build reads a type carrying either as unsettled today —
-            // `<Cell<u8, 3> as Pick>::Out` refuses — and settling the written one
-            // would be an acceptance change owing its own measurement, not a side
-            // effect of closing this match.
-            Ty::ConstParam(_) | Ty::Const(_) => false,
+            // A written constant (`cell::Cell<Mark, 3>`, `array::IntoIter<T, N>`)
+            // is a value the type already carries; a const *parameter* stands in an
+            // argument slot the instantiation still fills, so that one stays open.
+            Ty::Const(_) => true,
+            Ty::ConstParam(_) => false,
             // `[T]` bare: an unsized slice is a pointee or a `?Sized` argument, and
             // no bound is decided from one here. A case that finds one should answer
             // from the element the way `Ty::Slice` does above.
@@ -7075,6 +7073,19 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // item `IntoIterator` does: the element, by value.
             let is_into_iter = self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "IntoIterator");
             let is_iter = self.traits.iter().any(|decl| decl.def == trait_def && decl.name == "Iterator");
+            if is_into_iter && name == "IntoIter" {
+                if let Some(def) = self.builtins.array_into_iter {
+                    let args = match self_ty {
+                        Ty::Array { elem, len } => Some(vec![elem.ty(store), Ty::Const(len)]),
+                        Ty::ArrayParam { elem, param } => Some(vec![elem.ty(store), Ty::ConstParam(param)]),
+                        _ => None,
+                    };
+                    if let Some(args) = args {
+                        let built = self.instantiate(store, def, &args).map(Ty::Adt).unwrap_or_else(|| self.app(def, args));
+                        return vec![built];
+                    }
+                }
+            }
             if (is_into_iter || is_iter) && name == "Item" {
                 if let Some(item) = self.builtin_iter_item(self_ty) {
                     return vec![item];
@@ -8938,6 +8949,16 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         };
         match template {
             Ty::Param(index) => match binds.get(index as usize).copied().flatten() {
+                Some(bound) => bound == actual,
+                None => match binds.get_mut(index as usize) {
+                    Some(slot) => {
+                        *slot = Some(actual);
+                        true
+                    }
+                    None => false,
+                },
+            },
+            Ty::ConstParam(index) => match binds.get(index as usize).copied().flatten() {
                 Some(bound) => bound == actual,
                 None => match binds.get_mut(index as usize) {
                     Some(slot) => {
@@ -28747,6 +28768,7 @@ mod tests {
             Ty::FnItem(0),
             Ty::Dyn { def: 7, row: ObjectRow::of(0, false, false, busty_store::AutoTraits::default()) },
             Ty::DynPointee { def: 7, row: ObjectRow::default() },
+            Ty::Const(3),
         ] {
             assert!(res.is_closed(ty), "{ty:?} is settled");
         }
@@ -28763,7 +28785,6 @@ mod tests {
             Ty::GenRef { var: 0, mutable: false },
             Ty::ArrayParam { elem: u8_int, param: 0 },
             Ty::ConstParam(0),
-            Ty::Const(3),
             Ty::SlicePointee { elem: u8_int },
             Ty::Box(0),
             Ty::BoxUnsized(0),

@@ -1609,7 +1609,17 @@ fn instantiate_body(
                 }
             }
             busty_resolve::ImportedOp::Copy { to, from } => {
-                block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::Copy(Local(*from)))));
+                if array_into_iter_conversion(res, &locals, *to, *from) {
+                    block.statements.push(Statement::Assign(
+                        Local(*to),
+                        Rvalue::Aggregate {
+                            variant: None,
+                            fields: vec![Operand::Copy(Local(*from)), Operand::Int(0, Ty::Int(busty_store::IntTy::Usize))],
+                        },
+                    ));
+                } else {
+                    block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::Copy(Local(*from)))));
+                }
             }
             // A buffer's move is the statement that leaves one owner: a copy would
             // leave two slots freeing one allocation.
@@ -1618,7 +1628,16 @@ fn instantiate_body(
                 // destination. Any other owning value is copied and its source cut
                 // inert, which is the move `let b = a;` lowers to.
                 let buffered = matches!(locals.get(*to as usize), Some(Ty::Vec { .. } | Ty::String));
-                if buffered {
+                if array_into_iter_conversion(res, &locals, *to, *from) {
+                    block.statements.push(Statement::Assign(
+                        Local(*to),
+                        Rvalue::Aggregate {
+                            variant: None,
+                            fields: vec![Operand::Copy(Local(*from)), Operand::Int(0, Ty::Int(busty_store::IntTy::Usize))],
+                        },
+                    ));
+                    block.statements.push(Statement::Inert(busty_mir::Place { local: Local(*from), projections: Vec::new() }));
+                } else if buffered {
                     block.statements.push(Statement::MoveVec {
                         from: busty_mir::Place { local: Local(*from), projections: Vec::new() },
                         to: Local(*to),
@@ -1668,6 +1687,7 @@ fn instantiate_body(
             // type to dispatch at is known, so the callee is the impl's own function
             // — the declaring crate emitted it, and its symbol crosses in the image.
             busty_resolve::ImportedOp::BoundCall { to, self_local, trait_def, method, self_ty, type_args, autoref, args: written } => {
+                let mut self_local = *self_local;
                 let Some(self_ty) = subst_with_closures(res, store, *self_ty, args_types, closure_map) else {
                     return Err(format!("a call's dispatch type `{}` does not settle at this instantiation", self_ty.name()));
                 };
@@ -1681,7 +1701,7 @@ fn instantiate_body(
                 if method == "next" && matches!(self_ty, Ty::Vec { .. }) && type_args.is_empty() {
                     block.statements.push(Statement::Assign(
                         Local(*to),
-                        Rvalue::PopFront(busty_mir::Place { local: Local(*self_local), projections: Vec::new() }),
+                        Rvalue::PopFront(busty_mir::Place { local: Local(self_local), projections: Vec::new() }),
                     ));
                     continue;
                 }
@@ -1712,6 +1732,23 @@ fn instantiate_body(
                 // the trait arguments bound, then its own method arguments. The
                 // row's `provided` list carries the first group; `type_args` the
                 // second.
+                if let Some(def) = res.builtins.array_into_iter {
+                    let is_array_iter = res.decompose(self_ty).is_some_and(|(template, _)| template == def);
+                    let holds_array = matches!(locals.get(self_local as usize), Some(Ty::Array { .. } | Ty::ArrayParam { .. }));
+                    if is_array_iter && holds_array {
+                        let original = self_local;
+                        let converted = locals.len() as u32;
+                        locals.push(self_ty);
+                        block.statements.push(Statement::Assign(
+                            Local(converted),
+                            Rvalue::Aggregate {
+                                variant: None,
+                                fields: vec![Operand::Copy(Local(original)), Operand::Int(0, Ty::Int(busty_store::IntTy::Usize))],
+                            },
+                        ));
+                        self_local = converted;
+                    }
+                }
                 let provided = res.method_by_def(callee).and_then(|row| row.provided.clone());
                 let callee = if let Some(provided) = provided {
                     let mut concrete = Vec::with_capacity(provided.len() + type_args.len());
@@ -1768,19 +1805,19 @@ fn instantiate_body(
                         }
                     }
                 };
-                let Some(receiver_ty) = locals.get(*self_local as usize).copied() else {
+                let Some(receiver_ty) = locals.get(self_local as usize).copied() else {
                     return Err("a call whose receiver is not a local this body declares".to_owned());
                 };
                 let mut operands = Vec::with_capacity(written.len() + 1);
                 match autoref {
-                    None => operands.push(Operand::Copy(Local(*self_local))),
+                    None => operands.push(Operand::Copy(Local(self_local))),
                     Some(mutable) => {
                         let Some(borrow_ty) = reference_to(store, receiver_ty, *mutable) else {
                             return Err(format!("a receiver of type `{}` cannot be borrowed here", receiver_ty.name()));
                         };
                         let at = locals.len() as u32;
                         locals.push(borrow_ty);
-                        let place = busty_mir::Place { local: Local(*self_local), projections: Vec::new() };
+                        let place = busty_mir::Place { local: Local(self_local), projections: Vec::new() };
                         block.statements.push(Statement::Assign(Local(at), Rvalue::Borrow(place)));
                         operands.push(Operand::Copy(Local(at)));
                     }
@@ -2659,6 +2696,18 @@ fn reference_to(store: &mut Store, ty: Ty, mutable: bool) -> Option<Ty> {
             _ => store.pointee_index(other).map(|pointee| Ty::RefTo { pointee, mutable }),
         },
     }
+}
+
+/// Whether this carried assignment builds the shipped `core::array::IntoIter`
+/// from the array it walked: the template's `into_iter()` was the identity the
+/// projection lowering gives a parameter, and at this instantiation the receiver
+/// is a concrete array whose iterator is the two-field value.
+fn array_into_iter_conversion(res: &busty_resolve::Resolution, locals: &[Ty], to: u32, from: u32) -> bool {
+    let Some(def) = res.builtins.array_into_iter else { return false };
+    let target = locals.get(to as usize).copied();
+    let source = locals.get(from as usize).copied();
+    target.is_some_and(|ty| res.decompose(ty).is_some_and(|(template, _)| template == def))
+        && matches!(source, Some(Ty::Array { .. } | Ty::ArrayParam { .. }))
 }
 
 /// Whether a type may hold storage of its own, so that a frame which does not
