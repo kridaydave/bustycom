@@ -2419,7 +2419,12 @@ match name.as_str() {
                 // source. That is the one thing this step does that `map` does not,
                 // and it is why it cannot be lowered as `filter` and `map` over the
                 // same closure: two calls per item would run the closure twice.
-                let want = FnSig { unsafety: false, params: vec![item], ret: self.fresh_generic(span) };
+                let payload = self.fresh_generic(span);
+                let option_ret = match payload {
+                    Ty::GenVar(index) => Ty::Option { elem: ElemTy::GenVar(index) },
+                    _ => payload,
+                };
+                let want = FnSig { unsafety: false, params: vec![item], ret: option_ret };
                 let (f, ret) = self.iter_closure(&args[0], &want, None, span)?;
                 // What the chain hands on is `B`, the payload of the closure's
                 // answer — the reading `find_map`'s terminal asks for too, so it is
