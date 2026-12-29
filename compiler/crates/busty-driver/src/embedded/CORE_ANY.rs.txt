@@ -14,4 +14,11 @@ fn type_id(&self) -> TypeId {
 TypeId::of::<T>()
 }
 }
+pub fn any_downcast_ref<'a, T: Any>(value: &'a dyn Any) -> Option<&'a T> {
+if value.type_id() == TypeId::of::<T>() {
+Some(unsafe { &*(value as *const dyn Any as *const T) })
+} else {
+None
+}
+}
 }

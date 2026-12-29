@@ -32665,6 +32665,20 @@ self.is_place(base)
             // `vtable_methods`, which is the same order the backend emits, so the
             // slot number is the whole contract.
             Ty::Dyn { def: trait_def, row } => {
+                if name == "downcast_ref" && args.is_empty() && type_args.len() == 1 && self.res.trait_name(self.store, trait_def) == "Any" {
+                    let deref = ExprTree { span: receiver.span, kind: ExprKind::Unary(UnOp::Deref, Box::new(receiver.clone())) };
+                    let borrowed = ExprTree { span: receiver.span, kind: ExprKind::Ref { mutable: false, inner: Box::new(deref) } };
+                    let call = ExprTree {
+                        span,
+                        kind: ExprKind::Call(Box::new(CallExpr {
+                            callee: vec!["core".to_owned(), "any".to_owned(), "any_downcast_ref".to_owned()],
+                            callee_span: span,
+                            type_args: type_args.to_vec(),
+                            args: vec![borrowed],
+                        })),
+                    };
+                    return self.check_expr(&call, expected);
+                }
                 let (dyn_args, dyn_markers, mutable, owned) = (row.args(), row.markers(), row.mutable(), row.owned());
                 // `&dyn` written by hand *is* the two-word object, but a view of
                 // one is a pointer to the pair: `v[0]` read through an address and
@@ -32877,6 +32891,20 @@ self.is_place(base)
             // value carries, so it is dispatched here rather than looked up as an
             // impl.
             if let Ty::Dyn { def: trait_def, row } = base_ty {
+                if name == "downcast_ref" && args.is_empty() && type_args.len() == 1 && self.res.trait_name(self.store, trait_def) == "Any" {
+                    let deref = ExprTree { span: receiver.span, kind: ExprKind::Unary(UnOp::Deref, Box::new(receiver.clone())) };
+                    let borrowed = ExprTree { span: receiver.span, kind: ExprKind::Ref { mutable: false, inner: Box::new(deref) } };
+                    let call = ExprTree {
+                        span,
+                        kind: ExprKind::Call(Box::new(CallExpr {
+                            callee: vec!["core".to_owned(), "any".to_owned(), "any_downcast_ref".to_owned()],
+                            callee_span: span,
+                            type_args: type_args.to_vec(),
+                            args: vec![borrowed],
+                        })),
+                    };
+                    return self.check_expr(&call, expected);
+                }
                 let (dyn_args, dyn_markers, mutable, owned) = (row.args(), row.markers(), row.mutable(), row.owned());
                 // The object this dispatch reads may be held behind one or more
                 // boxes: `Box<Box<dyn T>>` is a word pointing at the object's pair,
