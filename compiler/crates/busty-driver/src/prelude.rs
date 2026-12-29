@@ -474,7 +474,7 @@ pub fn carried_modules(externs: &busty_resolve::Externs) -> Vec<&'static str> {
             out.push(*module);
         }
     };
-    for (_, krate) in externs.crates.iter().chain(externs.reexported.iter()) {
+    for (_, krate) in externs.crates.iter().chain(externs.dependencies.iter()) {
         for path in busty_resolve::carried_paths(krate) {
             note(&path);
         }
@@ -500,7 +500,7 @@ pub fn carried_proc_macro(externs: &busty_resolve::Externs) -> bool {
     externs
         .crates
         .iter()
-        .chain(externs.reexported.iter())
+        .chain(externs.dependencies.iter())
         .any(|(_, krate)| busty_resolve::carried_paths(krate).iter().any(|path| path.starts_with("proc_macro::")))
 }
 
@@ -1947,7 +1947,7 @@ pub fn image_demand(externs: &busty_resolve::Externs) -> Vec<&'static str> {
         image_paths(image, &mut note);
     }
     let mut modules: Vec<&str> = Vec::new();
-    for (_, image) in externs.crates.iter().chain(externs.reexported.iter()) {
+    for (_, image) in externs.crates.iter().chain(externs.dependencies.iter()) {
         collect(image, &mut modules);
     }
     let mut out: Vec<&'static str> = Vec::new();
@@ -2720,9 +2720,9 @@ mod tests {
                 unsafety: false,
                 sized_self: false,
             });
-            busty_resolve::Externs { crates: vec![("dep".to_owned(), index)], reexported: Vec::new(), body_files: Default::default() }
+            busty_resolve::Externs { crates: vec![("dep".to_owned(), index)], dependencies: Vec::new(), body_files: Default::default() }
         };
-        let nothing = busty_resolve::Externs { crates: Vec::new(), reexported: Vec::new(), body_files: Default::default() };
+        let nothing = busty_resolve::Externs { crates: Vec::new(), dependencies: Vec::new(), body_files: Default::default() };
         assert_eq!(image_demand(&nothing), Vec::<&str>::new());
         assert_eq!(image_demand(&image("std::ffi::CString")), ["ffi"]);
         // A path the crate's own records carry, or one inside a module that is always

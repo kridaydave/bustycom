@@ -4128,52 +4128,44 @@ fn read_externs(inv: &Invocation, diags: &mut Diags) -> Option<busty_resolve::Ex
     if !ok {
         return None;
     }
-    // The crates a direct dependency re-exported as a whole: `syn`'s `pub use
-    // quote;` is a path a dependent of `syn` may name, and cargo hands a dependent
-    // only its *direct* dependencies, so the archive is found the way the link line
-    // finds it — by the base name the image recorded, in the `-L` search paths and
-    // beside the archive that named it. An image that resolves nowhere is left out:
-    // a dependent that names that path is then told the re-exported crate is not
-    // one this build was handed, rather than handed a name that resolves to nothing.
-    let mut reexported: Vec<(String, busty_meta::MetaIndex)> = Vec::new();
-    let mut wanted: Vec<(String, Vec<String>)> = crates
-        .iter()
-        .flat_map(|(_, index)| index.reexport_crates.iter().map(move |item| (item.krate.clone(), index.deps.clone())))
-        .collect();
-    let mut at = 0;
-    while at < wanted.len() {
-        let (name, deps) = wanted[at].clone();
-        at += 1;
-        if crates.iter().any(|(_, index)| index.name == name) || reexported.iter().any(|(seen, _)| seen == &name) {
+    // The crates the direct dependencies were linked against: cargo hands a
+    // dependent only its *direct* dependencies as `--extern`, while an image's
+    // record may name a type of any image its crate linked. Each archive is found
+    // the way the link line finds it — by the base name the image recorded, in the
+    // `-L` search paths and beside the archive that named it — and read as a hidden
+    // dependency image. An image that resolves nowhere is left out: a dependent
+    // that names its path is then told the crate is not one this build was handed,
+    // rather than handed a name that resolves to nothing.
+    let mut dependencies: Vec<(String, busty_meta::MetaIndex)> = Vec::new();
+    let mut pending: Vec<String> = crates.iter().flat_map(|(_, index)| index.deps.clone()).collect();
+    let mut seen_bases: std::collections::HashSet<String> = std::collections::HashSet::new();
+    while let Some(base) = pending.pop() {
+        if !seen_bases.insert(base.clone()) {
             continue;
         }
-        // Cargo writes `lib<name>-<hash>.rlib`; a build with no `-C extra-filename`
-        // writes `lib<name>.rlib`. Both are the same crate whose image named it.
-        let base = deps.iter().find(|base| {
-            base.strip_prefix("lib")
-                .and_then(|rest| rest.strip_prefix(name.as_str()))
-                .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('.'))
-        });
-        let Some(base) = base else { continue };
         let candidates = inv
             .codegen
             .link_search
             .iter()
-            .map(|dir| std::path::Path::new(dir).join(base))
-            .chain(inv.externs.iter().filter_map(|extern_crate| extern_crate.path.parent().map(|dir| dir.join(base))));
+            .map(|dir| std::path::Path::new(dir).join(&base))
+            .chain(inv.externs.iter().filter_map(|extern_crate| extern_crate.path.parent().map(|dir| dir.join(&base))));
         let Some(archive) = candidates.into_iter().find(|candidate| candidate.is_file()) else { continue };
         let Ok(bytes) = std::fs::read(meta_path(&archive)) else { continue };
         let Ok(index) = busty_meta::read_meta(&bytes) else { continue };
+        pending.extend(index.deps.iter().cloned());
+        if crates.iter().any(|(_, direct)| direct.name == index.name)
+            || dependencies.iter().any(|(_, seen)| seen.name == index.name)
+        {
+            continue;
+        }
         let side = body_path(&archive);
         if side.is_file() {
             body_files.insert(index.name.clone(), side);
         }
-        for item in &index.reexport_crates {
-            wanted.push((item.krate.clone(), index.deps.clone()));
-        }
-        reexported.push((name, index));
+        let name = index.name.clone();
+        dependencies.push((name, index));
     }
-    ok.then_some(busty_resolve::Externs { crates, reexported, body_files })
+    ok.then_some(busty_resolve::Externs { crates, dependencies, body_files })
 }
 
 /// The shape that keeps a public item out of the image: a generic item's
