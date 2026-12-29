@@ -2681,6 +2681,14 @@ match name.as_str() {
             );
             return Err(());
         };
+        let mut value = value;
+        if let Ty::RefTo { pointee, .. } = self.representative(value.ty) {
+            if let Some(inner) = self.store.pointee_of(pointee).map(|inner| self.representative(inner)) {
+                if matches!(inner, Ty::Closure(_) | Ty::FnPtr(_) | Ty::FnItem(_)) {
+                    value = TExpr { ty: inner, span: value.span, kind: TExprKind::Deref(Box::new(value)) };
+                }
+            }
+        }
         if sig.params.len() != want.params.len() {
             self.diags.error(
                 Code::WRONG_ARG_COUNT,
@@ -2707,6 +2715,8 @@ match name.as_str() {
             Ty::Closure(id) => self.store.closures.get(id as usize).map(|row| row.sig.clone()),
             Ty::FnPtr(id) => self.store.fn_ptrs.get(id as usize).cloned(),
             Ty::FnItem(def) => self.res.sig(def).cloned(),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).and_then(|inner| self.callable_sig(inner)),
+            Ty::PrimRef { elem, .. } => self.callable_sig(elem.ty(self.store)),
             _ => None,
         }
     }

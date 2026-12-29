@@ -43106,7 +43106,16 @@ self.is_place(base)
             error
         })?;
         self.no_move = was;
-        let ty = self.representative(checked.ty);
+        let mut checked = checked;
+        let mut ty = self.representative(checked.ty);
+        if let Ty::RefTo { pointee, .. } = ty {
+            if let Some(inner) = self.store.pointee_of(pointee).map(|inner| self.representative(inner)) {
+                if matches!(inner, Ty::Closure(_) | Ty::FnPtr(_) | Ty::FnItem(_)) {
+                    checked = TExpr { ty: inner, span: checked.span, kind: TExprKind::Deref(Box::new(checked)) };
+                    ty = inner;
+                }
+            }
+        }
         // A reference to a function item is a call of that item. rustc's `&F: Fn`
         // reaches the item by dereferencing the reference, and the item here is
         // one specific `def` whose address is known at this point, so the call is
