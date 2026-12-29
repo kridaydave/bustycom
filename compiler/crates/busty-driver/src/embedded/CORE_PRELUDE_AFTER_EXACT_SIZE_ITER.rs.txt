@@ -90,6 +90,27 @@ if self.value.is_some() {
 }
 }
 }
+// `core::array::IntoIter`: rustc's owned walk over an array. An array taken by
+// value yields its elements in order, and its iterator type is this one — named
+// by a projection (`<[T; N] as IntoIterator>::IntoIter`) or written directly.
+pub mod array {
+pub struct IntoIter<T, const N: usize> {
+items: [T; N],
+pos: usize,
+}
+impl<T, const N: usize> core::iter::Iterator for IntoIter<T, N> {
+type Item = T;
+fn next(&mut self) -> Option<T> {
+if self.pos >= N {
+None
+} else {
+let i = self.pos;
+self.pos = i + 1;
+Some(self.items[i])
+}
+}
+}
+}
 // `core::hash`: the sink a `Hash` implementation mixes a value into, and the
 // trait that mixes it. rustc's `Hasher` is a trait and `Hash::hash` is generic
 // over it; both are declarations here, and the sink shipped under

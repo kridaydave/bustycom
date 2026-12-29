@@ -195,6 +195,9 @@ pub struct Builtins {
     /// template: nothing in `templates()` lowers it by name, so the checker
     /// instantiates it at the caller's element itself.
     pub vec_into_iter: Option<DefId>,
+    /// `core::array::IntoIter<T, N>`: the owned walk of an array, built by the
+    /// checker for an array taken by value and named by the `IntoIter` projection.
+    pub array_into_iter: Option<DefId>,
     /// `core::option::IntoIter<T>`: the by-value walk of an `Option`, declared in
     /// the prelude source's `std::option` and re-exported at `core::option`,
     /// which the checker builds where an `Option`'s `.into_iter()` sits in a

@@ -407,3 +407,23 @@ fn main() {
         "result-boundary",
     );
 }
+
+/// A dependency's generic body over `IntoIterator` instantiated on an array:
+/// its `IntoIter` is the shipped `core::array::IntoIter`, and the dependent
+/// emits that type's `Iterator::next` instantiation at the concrete length.
+#[test]
+fn an_arrays_into_iter_crosses_a_generic_body() {
+    agrees_with_rustc(
+        r#"
+pub fn count<I: IntoIterator<Item = u8>>(it: I) -> usize {
+    it.into_iter().count()
+}
+"#,
+        r#"
+fn main() {
+    println!("{}", dep::count([1u8, 2, 3]));
+}
+"#,
+        "array-into-iter",
+    );
+}
