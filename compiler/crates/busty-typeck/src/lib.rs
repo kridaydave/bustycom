@@ -23229,7 +23229,14 @@ self.is_place(base)
                     }
                 }
             }
-            let Some(want) = hint.map(|ty| self.representative(ty)).filter(|ty| self.res.is_closed(*ty)) else {
+            let Some(want) = hint.map(|ty| self.representative(ty)).filter(|ty| self.res.is_closed(*ty)).or_else(|| {
+                // A `let` whose value is the function's answer — `let err = match … { … Error::invalid_type(…) }` —
+                // has no expected type at the initialiser, but the answer's own
+                // type is the function's return, and that is the Self this
+                // associated function is called at.
+                let ret = self.representative(self.ret);
+                (self.res.is_closed(ret) && self.res.impl_method(ret, trait_def, item).is_some()).then_some(ret)
+            }) else {
                 let open = self.fresh_generic(callee_span);
                 if let Some(call) = self.trait_decl_assoc_call(open, trait_def, item, args, span, callee_span)? {
                     return Ok(call);
