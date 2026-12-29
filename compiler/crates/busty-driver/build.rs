@@ -83,13 +83,16 @@ fn main() {
 }
 
 /// The embedded Rust source the compiler splices into a crate: one file per
-/// literal under `src/embedded/`, with its comment lines dropped into
-/// `OUT_DIR/<NAME>.txt` and emitted into `embedded_text.rs` as a `&'static str`.
+/// literal under `src/embedded/`, with its comment lines dropped, packed, and
+/// emitted into `embedded_text.rs` as a `LazyText` accessor.
 ///
 /// The comment lines are the quarter of that text no compile ever splices, and
 /// the image is the `portable:2k` peak: leaving them in `.rodata` costs that row
 /// a kilobyte per kilobyte of prose. The source file keeps them — they document
-/// the surface — and the copy the image carries does not.
+/// the surface — and the copy the image carries does not. Every fragment is
+/// packed, including the `FRAG_` module fragments: the prefix carries its own
+/// comment-free bytes after the same minify pass and the same scanner, and the
+/// accessor hands back exactly that text on first use.
 fn embedded_texts(src_dir: &Path, out_dir: &Path) {
     let dir = src_dir.join("embedded");
     println!("cargo:rerun-if-changed={}", dir.display());
@@ -110,21 +113,13 @@ fn embedded_texts(src_dir: &Path, out_dir: &Path) {
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("could not read {}: {e}", path.display()));
         let stripped = minify_rust(&strip_comment_lines(&text));
-        if name.starts_with("FRAG_") {
-            std::fs::write(out_dir.join(format!("{name}.txt")), &stripped)
-                .unwrap_or_else(|e| panic!("could not write {name}.txt: {e}"));
-            module.push_str(&format!(
-                "pub static {name}: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/{name}.txt\"));\n"
-            ));
-        } else {
-            let packed = pack_bytes(stripped.as_bytes());
-            std::fs::write(out_dir.join(format!("{name}.packed")), &packed)
-                .unwrap_or_else(|e| panic!("could not write {name}.packed: {e}"));
-            module.push_str(&format!(
-                "static {name}_PACKED: LazyText = LazyText::new(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{name}.packed\")));\n\
-                 pub fn {name}() -> &'static str {{ {name}_PACKED.get() }}\n"
-            ));
-        }
+        let packed = pack_bytes(stripped.as_bytes());
+        std::fs::write(out_dir.join(format!("{name}.packed")), &packed)
+            .unwrap_or_else(|e| panic!("could not write {name}.packed: {e}"));
+        module.push_str(&format!(
+            "#[allow(non_snake_case)]\npub static {name}_LAZY: LazyText = LazyText::new(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{name}.packed\")));\n\
+             #[allow(non_snake_case)]\npub fn {name}() -> &'static str {{ {name}_LAZY.get() }}\n"
+        ));
     }
     std::fs::write(out_dir.join("embedded_text.rs"), module)
         .unwrap_or_else(|e| panic!("could not write embedded_text.rs: {e}"));
