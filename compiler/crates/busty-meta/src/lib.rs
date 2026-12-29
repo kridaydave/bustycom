@@ -1413,7 +1413,7 @@ impl MetaBound {
         let mut args = Vec::new();
         let mut bindings = Vec::new();
         if !inner.is_empty() {
-            for part in inner.split(',') {
+            for part in split_top_level(inner, ',')? {
                 match part.split_once('=') {
                     Some((name, ty)) => bindings.push((name.to_owned(), MetaTy::decode(ty)?)),
                     None => args.push(MetaTy::decode(part)?),
@@ -6248,5 +6248,15 @@ return	copy	1
         };
         assert_eq!(wide.encode(), "core::ops::Add(*mut u8)");
         assert_eq!(MetaBound::decode(&wide.encode()), Some(wide));
+        let tuple = MetaBound {
+            path: "core::iter::IntoIterator".to_owned(),
+            args: Some(Vec::new()),
+            bindings: vec![(
+                "Item".to_owned(),
+                MetaTy::Tuple { elems: vec![MetaTy::Param(0), MetaTy::Param(1), MetaTy::Param(2)] },
+            )],
+        };
+        assert_eq!(tuple.encode(), "core::iter::IntoIterator(Item=(param:0,param:1,param:2))");
+        assert_eq!(MetaBound::decode(&tuple.encode()), Some(tuple));
     }
 }
