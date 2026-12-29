@@ -3232,6 +3232,10 @@ fn spell_internal_roots(mut path: String) -> String {
                 }
                 continue;
             }
+            if matches!(head, Ty::Adt(def) if store.def_name(def).as_deref() == Some("PhantomData")) && !self.params(method.impl_def).is_empty() {
+                out.push((method.def, format!("core::marker::PhantomData<param:0>::{}", method.name), head));
+                continue;
+            }
             if let Ty::Param(index) = head {
                 out.push((method.def, format!("param:{index}::{}", method.name), head));
                 continue;
