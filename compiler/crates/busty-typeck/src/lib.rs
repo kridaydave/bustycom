@@ -34111,13 +34111,13 @@ self.is_place(base)
         // prelude's placeholder body: the call becomes the intrinsic itself.
         if let Some(id) = self.res.builtins.methods.get(&callee).copied() {
             return Ok(TExpr {
-                ty: args_sig.ret,
+                ty: self.call_answer(callee, args_sig.ret, &inst),
                 span,
                 kind: TExprKind::Intrinsic { id, receiver: Some(Box::new(receiver_expr)), args: checked },
             });
         }
         Ok(TExpr {
-            ty: args_sig.ret,
+            ty: self.call_answer(callee, args_sig.ret, &inst),
             span,
             kind: TExprKind::MethodCall { callee, inst, receiver: Box::new(receiver_expr), autoref, args: checked },
         })
