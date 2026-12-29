@@ -42776,6 +42776,13 @@ self.is_place(base)
         // A pair-destructured loop reads its two names out of the item the walk
         // handed it: the statements go in front of the body the crate wrote, so
         // they run once per element and the names are ordinary bindings from there.
+        let destructured_locals: Vec<LocalId> = destructure
+            .iter()
+            .filter_map(|stmt| match stmt {
+                TStmt::Let { local, .. } => Some(*local),
+                _ => None,
+            })
+            .collect();
         let checked = match destructure.is_empty() {
             true => checked,
             false => {
@@ -42784,7 +42791,7 @@ self.is_place(base)
                 body
             }
         };
-        let mut rebound: Vec<LocalId> = Vec::new();
+        let mut rebound: Vec<LocalId> = destructured_locals;
         match &mut kind {
             TExprKind::ForRange { body, var, .. }
             | TExprKind::ForSlice { body, var, .. }
