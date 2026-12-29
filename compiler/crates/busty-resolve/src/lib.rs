@@ -12710,9 +12710,23 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             // *is* inside the library is not in the image — a foreign generic's
             // members arrive as their layout — so the name here is the position's
             // own and never a type a dependent could write.
-            if !structure.params.is_empty() {
-                let mut params = Vec::with_capacity(structure.params.len());
-                for (at, param) in structure.params.iter().enumerate() {
+            let mut structure_params = structure.params.clone();
+            // A carried-body clone may arrive without a parameter row while its
+            // fields still name `param:0`; the arity is then recoverable from them.
+            if structure_params.is_empty() {
+                let ceiling = structure
+                    .variants
+                    .iter()
+                    .flat_map(|variant| variant.fields.iter())
+                    .filter_map(|field| meta_ty_param_ceiling(&field.ty))
+                    .max();
+                if let Some(last) = ceiling {
+                    structure_params = (0..=last).map(|_| busty_meta::MetaParam { default: None, is_const: false }).collect();
+                }
+            }
+            if !structure_params.is_empty() {
+                let mut params = Vec::with_capacity(structure_params.len());
+                for (at, param) in structure_params.iter().enumerate() {
                     let default = param.default.as_ref().and_then(|ty| resolve_meta_ty(store, res, ty, &adts, &mut opaques));
                     params.push(GenericParam {
                         name: format!("P{at}"),
@@ -14773,6 +14787,30 @@ fn floor_cow(store: &Store, res: &Resolution) -> Option<DefId> {
         return None;
     }
     res.lookup_type(store, borrow, "Cow")
+}
+
+/// The highest declaration parameter position a record type names, when its
+/// holder lost the parameter list an instantiation's clone has no row of its own.
+fn meta_ty_param_ceiling(ty: &busty_meta::MetaTy) -> Option<u32> {
+    use busty_meta::MetaTy;
+    let merge = |a: Option<u32>, b: Option<u32>| match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    match ty {
+        MetaTy::Param(index) => Some(*index),
+        MetaTy::ArrayParam { elem, param } => merge(Some(*param), meta_ty_param_ceiling(elem)),
+        MetaTy::Slice { elem, .. } | MetaTy::Array { elem, .. } | MetaTy::Vec { elem } | MetaTy::Option { elem } => {
+            meta_ty_param_ceiling(elem)
+        }
+        MetaTy::Result { ok, err } => merge(meta_ty_param_ceiling(ok), meta_ty_param_ceiling(err)),
+        MetaTy::Tuple { elems } => elems.iter().filter_map(meta_ty_param_ceiling).max(),
+        MetaTy::Ptr { pointee, .. } | MetaTy::CaptureRef(pointee) => meta_ty_param_ceiling(pointee),
+        MetaTy::Ref { path, .. } => path.strip_prefix("param:").and_then(|at| at.parse().ok()),
+        MetaTy::Assoc { self_ty, .. } => meta_ty_param_ceiling(self_ty),
+        MetaTy::App { args, .. } => args.iter().filter_map(meta_ty_param_ceiling).max(),
+        _ => None,
+    }
 }
 
 /// One record's type as a type this compilation holds. A path in a record is the
