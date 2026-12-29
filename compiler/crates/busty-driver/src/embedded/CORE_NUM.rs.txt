@@ -134,4 +134,15 @@ NonZeroIsize(isize),
 pub struct TryFromIntError {
 _private: u8,
 }
+impl crate::core::fmt::Display for TryFromIntError {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str("out of range integral type conversion attempted")
+}
+}
+impl crate::core::fmt::Debug for TryFromIntError {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str("TryFromIntError(())")
+}
+}
+impl crate::core::error::Error for TryFromIntError {}
 }

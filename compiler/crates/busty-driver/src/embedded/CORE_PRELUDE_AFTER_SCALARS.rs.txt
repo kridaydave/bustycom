@@ -43,6 +43,17 @@ pub trait RefUnwindSafe {}
 // empty enum already has.
 pub mod convert {
 pub enum Infallible {}
+impl crate::core::fmt::Display for Infallible {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str("")
+}
+}
+impl crate::core::fmt::Debug for Infallible {
+fn fmt(&self, f: &mut crate::core::fmt::Formatter) -> crate::core::fmt::Result {
+f.write_str("Infallible")
+}
+}
+impl crate::core::error::Error for Infallible {}
 }
 // The names a crate reaches through `core` that this build declares elsewhere.
 //
