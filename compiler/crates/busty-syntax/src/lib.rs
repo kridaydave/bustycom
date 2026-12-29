@@ -5450,12 +5450,12 @@ fn return_writes_a_lifetime(ty: &syn::Type) -> bool {
     }
 }
 
-fn fn_tree_of_sig<S: SpanSource>(
+fn fn_tree_of_sig(
     sig: &syn::Signature,
     attrs: Attrs,
     visibility: Vis,
     block: Option<&syn::Block>,
-    lines: &S,
+    lines: &dyn SpanSource,
     file: FileId,
 ) -> FnTree {
     // A stripped body arrives as `{}` at its real address (`stripped_body_span`
@@ -5650,7 +5650,7 @@ fn anonymous_param_name(index: usize) -> String {
 }
 
 #[cfg(feature = "syn-frontend")]
-fn param_tree<S: SpanSource>(pat: &syn::PatType, lines: &S, file: FileId) -> ParamTree {
+fn param_tree(pat: &syn::PatType, lines: &dyn SpanSource, file: FileId) -> ParamTree {
     use syn::spanned::Spanned;
     let cfg = lines.cfg_set();
     // `fn f(mut x: i32)` binds an assignable parameter; `fn f(x: i32)` binds one
@@ -5669,9 +5669,9 @@ fn param_tree<S: SpanSource>(pat: &syn::PatType, lines: &S, file: FileId) -> Par
 /// carries (none belongs there in this language) is appended to `extra` so the
 /// item's own judgement refuses it by name rather than dropping it.
 #[cfg(feature = "syn-frontend")]
-fn fields_tree<S: SpanSource>(
+fn fields_tree(
     fields: &syn::Fields,
-    lines: &S,
+    lines: &dyn SpanSource,
     file: FileId,
     cfg: &CfgSet,
     extra: &mut Attrs,
@@ -5717,7 +5717,7 @@ fn fields_tree<S: SpanSource>(
 /// unknown derive points at. A derive list this build cannot read is left in the
 /// item's [`Attrs`] instead, so the refusal names the attribute it met.
 #[cfg(feature = "syn-frontend")]
-fn derives_of<S: SpanSource>(attrs: &[syn::Attribute], spans: &S, file: FileId, cfg: &CfgSet) -> Vec<Derive> {
+fn derives_of(attrs: &[syn::Attribute], spans: &dyn SpanSource, file: FileId, cfg: &CfgSet) -> Vec<Derive> {
     use syn::spanned::Spanned;
     let mut derives = Vec::new();
     {
@@ -5890,7 +5890,7 @@ fn pattern_attr_refusal(attr: &Attr) -> String {
 /// verdict for one node, for the positions items do not cover: a call argument, a
 /// statement.
 #[cfg(feature = "syn-frontend")]
-fn cfg_keeps<S: SpanSource>(lines: &S, attrs: &[syn::Attribute]) -> bool {
+fn cfg_keeps(lines: &dyn SpanSource, attrs: &[syn::Attribute]) -> bool {
     let cfg = lines.cfg_set();
     attrs.iter().all(|attr| {
         walk_attr(&attr.meta, cfg, &mut |meta| match dotted(meta_path(meta)).as_str() {
@@ -6192,7 +6192,7 @@ impl SpanSource for SpanMap<'_> {
 /// One item, positioned at the span source it came from. `None` means its own
 /// `#[cfg]` does not hold, so the item is not part of this crate.
 #[cfg(feature = "syn-frontend")]
-fn item_tree<S: SpanSource>(item: &syn::Item, lines: &S, file: FileId, cfg: &CfgSet) -> Option<ItemTree> {
+fn item_tree(item: &syn::Item, lines: &dyn SpanSource, file: FileId, cfg: &CfgSet) -> Option<ItemTree> {
     let mut tree = item_tree_spans(item, lines, file, cfg)?;
     tree.origin = None;
     Some(tree)
@@ -6546,7 +6546,7 @@ fn walk_nested_items(body: &BodyTree, each: &mut impl FnMut(&ItemTree, Option<Sp
 }
 
 #[cfg(feature = "syn-frontend")]
-fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg: &CfgSet) -> Option<ItemTree> {
+fn item_tree_spans(item: &syn::Item, spans: &dyn SpanSource, file: FileId, cfg: &CfgSet) -> Option<ItemTree> {
     use quote::ToTokens;
     use syn::spanned::Spanned;
     // Every item kind's attributes are decided here, so no kind can keep the
@@ -6605,7 +6605,7 @@ fn item_tree_spans<S: SpanSource>(item: &syn::Item, spans: &S, file: FileId, cfg
 /// its own def row — so a block is flattened here rather than carried as a
 /// container no later phase has a shape for.
 #[cfg(feature = "syn-frontend")]
-fn item_trees<S: SpanSource>(item: &syn::Item, lines: &S, file: FileId, cfg: &CfgSet) -> Vec<ItemTree> {
+fn item_trees(item: &syn::Item, lines: &dyn SpanSource, file: FileId, cfg: &CfgSet) -> Vec<ItemTree> {
     match item {
         syn::Item::ForeignMod(block) => foreign_trees(block, lines, file, cfg),
         _ => item_tree(item, lines, file, cfg).into_iter().collect(),
@@ -6619,7 +6619,7 @@ fn item_trees<S: SpanSource>(item: &syn::Item, lines: &S, file: FileId, cfg: &Cf
 /// is linked (`#[link]`) is one this build does not honour, so it is carried to
 /// the declaration it is refused at rather than dropped with the container.
 #[cfg(feature = "syn-frontend")]
-fn foreign_trees<S: SpanSource>(block: &syn::ItemForeignMod, lines: &S, file: FileId, cfg: &CfgSet) -> Vec<ItemTree> {
+fn foreign_trees(block: &syn::ItemForeignMod, lines: &dyn SpanSource, file: FileId, cfg: &CfgSet) -> Vec<ItemTree> {
     use syn::spanned::Spanned;
     let Some(block_attrs) = attrs_of(&block.attrs, cfg) else { return Vec::new() };
     let mut out = Vec::new();
@@ -6872,7 +6872,7 @@ fn const_param_type(constant: &syn::ConstParam) -> Option<()> {
 }
 
 #[cfg(feature = "syn-frontend")]
-fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileId) -> GenericsTree {
+fn generics_tree(generics: &syn::Generics, lines: &dyn SpanSource, file: FileId) -> GenericsTree {
     let cfg = lines.cfg_set();
     let mut params = Vec::new();
     let mut unsupported = None;
@@ -6924,7 +6924,7 @@ fn generics_tree<S: SpanSource>(generics: &syn::Generics, lines: &S, file: FileI
 }
 
 #[cfg(feature = "syn-frontend")]
-fn type_alias_tree<S: SpanSource>(item: &syn::ItemType, lines: &S, file: FileId) -> TypeAliasTree {
+fn type_alias_tree(item: &syn::ItemType, lines: &dyn SpanSource, file: FileId) -> TypeAliasTree {
     use syn::spanned::Spanned;
     let cfg = lines.cfg_set();
     TypeAliasTree {
@@ -6940,9 +6940,9 @@ fn type_alias_tree<S: SpanSource>(item: &syn::ItemType, lines: &S, file: FileId)
 /// subject that is one of the parameters is folded into that parameter's bounds, and
 /// everything else keeps its source text so a refusal can name it.
 #[cfg(feature = "syn-frontend")]
-fn where_preds_tree<S: SpanSource>(
+fn where_preds_tree(
     clause: &syn::WhereClause,
-    lines: &S,
+    lines: &dyn SpanSource,
     file: FileId,
 ) -> Vec<WherePredTree> {
     use quote::ToTokens;
@@ -7010,10 +7010,10 @@ fn where_preds_tree<S: SpanSource>(
 }
 
 #[cfg(feature = "syn-frontend")]
-fn struct_tree<S: SpanSource>(
+fn struct_tree(
     s: &syn::ItemStruct,
     mut attrs: Attrs,
-    lines: &S,
+    lines: &dyn SpanSource,
     file: FileId,
     cfg: &CfgSet,
 ) -> StructTree {
@@ -7045,10 +7045,10 @@ fn struct_tree<S: SpanSource>(
 /// carries `FieldsNamed`), and every other fact — generics, derives, visibility
 /// — is a struct's, so the tree is a [`StructTree`] whose style is `Named`.
 #[cfg(feature = "syn-frontend")]
-fn union_tree<S: SpanSource>(
+fn union_tree(
     u: &syn::ItemUnion,
     mut attrs: Attrs,
-    lines: &S,
+    lines: &dyn SpanSource,
     file: FileId,
     cfg: &CfgSet,
 ) -> StructTree {
@@ -7075,10 +7075,10 @@ fn union_tree<S: SpanSource>(
 }
 
 #[cfg(feature = "syn-frontend")]
-fn enum_tree<S: SpanSource>(
+fn enum_tree(
     e: &syn::ItemEnum,
     mut attrs: Attrs,
-    lines: &S,
+    lines: &dyn SpanSource,
     file: FileId,
     cfg: &CfgSet,
 ) -> EnumTree {
@@ -7122,7 +7122,7 @@ fn enum_tree<S: SpanSource>(
 }
 
 #[cfg(feature = "syn-frontend")]
-fn const_tree<S: SpanSource>(constant: &syn::ImplItemConst, attrs: Attrs, lines: &S, file: FileId) -> ConstTree {
+fn const_tree(constant: &syn::ImplItemConst, attrs: Attrs, lines: &dyn SpanSource, file: FileId) -> ConstTree {
     use syn::spanned::Spanned;
     let cfg = lines.cfg_set();
     ConstTree {
@@ -7143,7 +7143,7 @@ fn const_tree<S: SpanSource>(constant: &syn::ImplItemConst, attrs: Attrs, lines:
 
 /// A module-level `const NAME: T = expr;`.
 #[cfg(feature = "syn-frontend")]
-fn item_const<S: SpanSource>(constant: &syn::ItemConst, attrs: Attrs, lines: &S, file: FileId) -> ConstTree {
+fn item_const(constant: &syn::ItemConst, attrs: Attrs, lines: &dyn SpanSource, file: FileId) -> ConstTree {
     use syn::spanned::Spanned;
     let cfg = lines.cfg_set();
     ConstTree {
@@ -7161,7 +7161,7 @@ fn item_const<S: SpanSource>(constant: &syn::ItemConst, attrs: Attrs, lines: &S,
 
 /// A module-level `static NAME: T = expr;`.
 #[cfg(feature = "syn-frontend")]
-fn item_static<S: SpanSource>(constant: &syn::ItemStatic, attrs: Attrs, lines: &S, file: FileId) -> ConstTree {
+fn item_static(constant: &syn::ItemStatic, attrs: Attrs, lines: &dyn SpanSource, file: FileId) -> ConstTree {
     use syn::spanned::Spanned;
     let cfg = lines.cfg_set();
     ConstTree {
@@ -7178,10 +7178,10 @@ fn item_static<S: SpanSource>(constant: &syn::ItemStatic, attrs: Attrs, lines: &
 }
 
 #[cfg(feature = "syn-frontend")]
-fn trait_tree<S: SpanSource>(
+fn trait_tree(
     item: &syn::ItemTrait,
     attrs: Attrs,
-    lines: &S,
+    lines: &dyn SpanSource,
     file: FileId,
     cfg: &CfgSet,
 ) -> TraitTree {
@@ -7278,7 +7278,7 @@ struct ImplItems {
 }
 
 #[cfg(feature = "syn-frontend")]
-fn impl_items<S: SpanSource>(items: &[syn::ImplItem], lines: &S, file: FileId, cfg: &CfgSet) -> ImplItems {
+fn impl_items(items: &[syn::ImplItem], lines: &dyn SpanSource, file: FileId, cfg: &CfgSet) -> ImplItems {
     use syn::spanned::Spanned;
     let mut read = ImplItems {
         methods: Vec::new(),
@@ -7343,10 +7343,10 @@ fn impl_items<S: SpanSource>(items: &[syn::ImplItem], lines: &S, file: FileId, c
 }
 
 #[cfg(feature = "syn-frontend")]
-fn impl_tree<S: SpanSource>(
+fn impl_tree(
     block: &syn::ItemImpl,
     attrs: Attrs,
-    lines: &S,
+    lines: &dyn SpanSource,
     file: FileId,
     cfg: &CfgSet,
 ) -> ImplTree {
@@ -8032,10 +8032,10 @@ fn vis_of(vis: &syn::Visibility) -> Vis {
 /// One `mod` item. An inline body's items are parsed here, recursively, so the
 /// resolver sees one tree whichever spelling the source used.
 #[cfg(feature = "syn-frontend")]
-fn mod_tree<S: SpanSource>(
+fn mod_tree(
     m: &syn::ItemMod,
     attrs: Attrs,
-    lines: &S,
+    lines: &dyn SpanSource,
     file: FileId,
     cfg: &CfgSet,
 ) -> ModTree {
@@ -8056,7 +8056,7 @@ fn mod_tree<S: SpanSource>(
 /// same list of full paths, so `use a::{b, c::{d, e as f}};` is four leaves with
 /// the prefixes already joined.
 #[cfg(feature = "syn-frontend")]
-fn use_tree<S: SpanSource>(u: &syn::ItemUse, attrs: Attrs, lines: &S, file: FileId) -> UseTree {
+fn use_tree(u: &syn::ItemUse, attrs: Attrs, lines: &dyn SpanSource, file: FileId) -> UseTree {
     let mut leaves = Vec::new();
     let leading_colon = u.leading_colon.is_some();
     let mut prefix = Vec::new();
@@ -8065,11 +8065,11 @@ fn use_tree<S: SpanSource>(u: &syn::ItemUse, attrs: Attrs, lines: &S, file: File
 }
 
 #[cfg(feature = "syn-frontend")]
-fn flatten_use<S: SpanSource>(
+fn flatten_use(
     tree: &syn::UseTree,
     leading_colon: bool,
     prefix: &mut Vec<String>,
-    lines: &S,
+    lines: &dyn SpanSource,
     file: FileId,
     out: &mut Vec<UseLeaf>,
 ) {
@@ -8118,7 +8118,7 @@ fn flatten_use<S: SpanSource>(
 }
 
 #[cfg(feature = "syn-frontend")]
-fn block_tree<S: SpanSource>(block: &syn::Block, lines: &S, file: FileId) -> BodyTree {
+fn block_tree(block: &syn::Block, lines: &dyn SpanSource, file: FileId) -> BodyTree {
     let depth = BLOCK_DEPTH.with(|open| {
         let depth = open.get() + 1;
         open.set(depth);
@@ -8131,7 +8131,7 @@ fn block_tree<S: SpanSource>(block: &syn::Block, lines: &S, file: FileId) -> Bod
 }
 
 #[cfg(feature = "syn-frontend")]
-fn block_tree_at<S: SpanSource>(block: &syn::Block, lines: &S, file: FileId, depth: usize) -> BodyTree {
+fn block_tree_at(block: &syn::Block, lines: &dyn SpanSource, file: FileId, depth: usize) -> BodyTree {
     if depth > MAX_BLOCK_DEPTH {
         // Refused here, before the cost, and by name: the walk of a deeply nested
         // block is what makes this build's front end slow, and a refusal is what
@@ -8187,7 +8187,7 @@ fn block_tree_at<S: SpanSource>(block: &syn::Block, lines: &S, file: FileId, dep
 /// the statement's own shape. An expression statement's attributes live on
 /// the expression; a binding's on the local; a nested item's on the item.
 #[cfg(feature = "syn-frontend")]
-fn stmt_keeps<S: SpanSource>(lines: &S, s: &syn::Stmt) -> bool {
+fn stmt_keeps(lines: &dyn SpanSource, s: &syn::Stmt) -> bool {
     match s {
         syn::Stmt::Local(local) => cfg_keeps(lines, &local.attrs),
         syn::Stmt::Item(item) => cfg_keeps(lines, &item_attrs(item)),
@@ -8222,14 +8222,14 @@ fn item_attrs(item: &syn::Item) -> Vec<syn::Attribute> {
 }
 
 #[cfg(feature = "syn-frontend")]
-fn stmt_tree<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> StmtTree {
+fn stmt_tree(s: &syn::Stmt, lines: &dyn SpanSource, file: FileId) -> StmtTree {
     let built = stmt_tree_inner(s, lines, file);
     census::record_stmt(&built.form);
     built
 }
 
 #[cfg(feature = "syn-frontend")]
-fn stmt_tree_inner<S: SpanSource>(s: &syn::Stmt, lines: &S, file: FileId) -> StmtTree {
+fn stmt_tree_inner(s: &syn::Stmt, lines: &dyn SpanSource, file: FileId) -> StmtTree {
     use syn::spanned::Spanned;
     let cfg = lines.cfg_set();
     // A `#[cfg]`/`#[cfg_attr]` on a statement has already decided whether the
@@ -8422,7 +8422,7 @@ pub(crate) fn macro_arguments(
 
 /// A macro invocation, with its token stream read as `"format", args…`.
 #[cfg(feature = "syn-frontend")]
-fn macro_expr<S: SpanSource>(mac: &syn::Macro, lines: &S, file: FileId) -> ExprKind {
+fn macro_expr(mac: &syn::Macro, lines: &dyn SpanSource, file: FileId) -> ExprKind {
     use syn::parse::Parser;
     use syn::spanned::Spanned;
     let path: Vec<String> = mac.path.segments.iter().map(|seg| seg.ident.to_string()).collect();
@@ -8597,7 +8597,7 @@ fn lifetime_name(label: Option<&syn::Lifetime>) -> Option<String> {
 }
 
 #[cfg(feature = "syn-frontend")]
-fn expr_tree<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> ExprTree {
+fn expr_tree(expr: &syn::Expr, lines: &dyn SpanSource, file: FileId) -> ExprTree {
     use syn::spanned::Spanned;
     let depth = EXPR_DEPTH.with(|open| {
         let depth = open.get() + 1;
@@ -8631,7 +8631,7 @@ fn path_segments(path: &syn::Path) -> Vec<String> {
 }
 
 #[cfg(feature = "syn-frontend")]
-fn expr_tree_at<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> ExprTree {
+fn expr_tree_at(expr: &syn::Expr, lines: &dyn SpanSource, file: FileId) -> ExprTree {
     use quote::ToTokens;
     use syn::spanned::Spanned;
     let cfg = lines.cfg_set();
@@ -9325,12 +9325,12 @@ fn condition_has_let(cond: &syn::Expr) -> bool {
 /// the pattern does not hold. `ELSE` is `None` for a `while`, which is why the
 /// caller always supplies the `break`.
 #[cfg(feature = "syn-frontend")]
-fn condition_tree<S: SpanSource>(
+fn condition_tree(
     cond: &syn::Expr,
     then: BodyTree,
     otherwise: Option<Box<ExprTree>>,
     span: Span,
-    lines: &S,
+    lines: &dyn SpanSource,
     file: FileId,
 ) -> ExprKind {
     match cond {
@@ -9427,7 +9427,7 @@ fn field_base_is_index(expr: &syn::Expr) -> bool {
 /// is not a place this layer writes, and the caller refuses it by name rather
 /// than lowering half of it.
 #[cfg(feature = "syn-frontend")]
-fn place_tree<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Option<PlaceTree> {
+fn place_tree(expr: &syn::Expr, lines: &dyn SpanSource, file: FileId) -> Option<PlaceTree> {
     use syn::spanned::Spanned;
     let mut derefs = 0;
     let mut fields = Vec::new();
@@ -9491,7 +9491,7 @@ fn place_tree<S: SpanSource>(expr: &syn::Expr, lines: &S, file: FileId) -> Optio
 /// or an enum variant with its payload bound or ignored. Every other pattern is
 /// carried by name so the refusal says which one it met.
 #[cfg(feature = "syn-frontend")]
-fn pat_tree<S: SpanSource>(pat: &syn::Pat, lines: &S, file: FileId) -> PatTree {
+fn pat_tree(pat: &syn::Pat, lines: &dyn SpanSource, file: FileId) -> PatTree {
     use quote::ToTokens;
     use syn::spanned::Spanned;
     match pat {
@@ -16789,10 +16789,10 @@ pub fn kept_arena_bytes() -> u64 {
 /// with the span it is at, so the census can say how much of a crate the arena
 /// covers instead of pretending it covers all of it.
 #[cfg(feature = "syn-frontend")]
-fn arena_block<S: SpanSource>(
+fn arena_block(
     builder: &mut arena::Builder,
     block: &syn::Block,
-    lines: &S,
+    lines: &dyn SpanSource,
     file: FileId,
 ) -> arena::Built<arena::BodyId> {
     let mut stmts: Vec<arena::NodeId> = Vec::with_capacity(block.stmts.len());
@@ -16844,10 +16844,10 @@ fn statement_name(stmt: &syn::Stmt) -> &'static str {
 /// `let name [= init];`. An annotation and a pattern are refused: the arena carries
 /// a binding's name and its initialiser, and a type has no node in the subset.
 #[cfg(feature = "syn-frontend")]
-fn arena_local<S: SpanSource>(
+fn arena_local(
     builder: &mut arena::Builder,
     local: &syn::Local,
-    lines: &S,
+    lines: &dyn SpanSource,
     file: FileId,
 ) -> arena::Built<arena::NodeId> {
     use syn::spanned::Spanned;
@@ -16891,10 +16891,10 @@ fn pattern_name(pat: &syn::Pat) -> &'static str {
 }
 
 #[cfg(feature = "syn-frontend")]
-fn arena_expr<S: SpanSource>(
+fn arena_expr(
     builder: &mut arena::Builder,
     expr: &syn::Expr,
-    lines: &S,
+    lines: &dyn SpanSource,
     file: FileId,
 ) -> arena::Built<arena::NodeId> {
     use syn::spanned::Spanned;
