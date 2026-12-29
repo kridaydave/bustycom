@@ -2970,6 +2970,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // first: bounded, so a cycle of opaque owners that call each other
     // ends in the ordinary refusal at the unsettled type, not a loop here.
     let mut opaque_attempts: std::collections::HashMap<DefId, u32> = std::collections::HashMap::new();
+    let mut abandoned_bodies: std::collections::HashSet<DefId> = std::collections::HashSet::new();
     let mut scheduled: std::collections::HashSet<DefId> = work.iter().map(|job| job.instance).collect();
     // The `std` primitives the backend emits itself, by def. The names come from
     // the prelude, and an instantiation clones the row it was built from — so the
@@ -3229,6 +3230,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             // `impl Trait`". The instantiation that settles it was queued by this
             // attempt, so the body is set aside exactly as the unify case is.
             let opaque_waits_before = resolution.opaque_waiting;
+            let bodies_before = s.store.counts().bodies;
             let checked = check_body(
                 &mut s.store,
                 &mut resolution,
@@ -3254,6 +3256,11 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     && (checked.as_ref().is_some_and(|checked| checked.opaque_needed)
                         || resolution.opaque_waiting != opaque_waits_before);
                 if met_unsettled && attempts < 8 {
+                    for body in bodies_before..s.store.counts().bodies {
+                        if let Some(row) = s.store.bodies.get(body as usize) {
+                            abandoned_bodies.insert(row.owner);
+                        }
+                    }
                     opaque_attempts.insert(job.instance, attempts + 1);
                     // The instantiations this attempt asked for join the list first:
                     // one of them is the body that settles the opaque this attempt
@@ -3754,7 +3761,7 @@ fn open_projection_in(res: &busty_resolve::Resolution, store: &busty_store::Stor
     // index strings) from stacking on top of parse-era retention.
     crate::trim_heap();
     let preludes = s.preludes();
-    if wants_objects && bodies_without_objects(&s.store, &resolution, &items_with_objects, &preludes, &scheduled, crate_bodies) {
+    if wants_objects && bodies_without_objects(&s.store, &resolution, &items_with_objects, &preludes, &scheduled, &abandoned_bodies, crate_bodies) {
         // Unreachable while every body is codegen'd; kept as a check so a body
         // that silently skipped codegen cannot pass as a finished crate.
         s.diags.error(Code::NOT_BUILT, Span::DUMMY, "a body was lowered and never emitted");
@@ -6880,6 +6887,7 @@ fn bodies_without_objects(
     emitted: &[DefId],
     preludes: &[busty_span::FileId],
     scheduled: &std::collections::HashSet<DefId>,
+    abandoned: &std::collections::HashSet<DefId>,
     crate_bodies: u32,
 ) -> bool {
     (0..crate_bodies as DefId).any(|body| {
@@ -6895,6 +6903,9 @@ fn bodies_without_objects(
                 let from_prelude =
                     store.defs.get(row.owner as usize).map(|def| preludes.contains(&def.file)).unwrap_or(false);
                 if from_prelude && !scheduled.contains(&row.owner) {
+                    return false;
+                }
+                if abandoned.contains(&row.owner) {
                     return false;
                 }
                 res.params(row.owner).is_empty()
@@ -6989,18 +7000,19 @@ fn build_closure_mirs(
     resolution: &busty_resolve::Resolution,
     body: &busty_typeck::CheckedBody,
     out: &mut std::collections::HashMap<u32, busty_mir::MirBody>,
+    diags: &mut Diags,
 ) -> bool {
     for closure in &body.closures {
         let Some(id) = closure.closure else { return false };
-        let Some(mut mir) = busty_mir::build(&s.store, resolution, closure, closure.body, &mut s.diags) else {
+        let Some(mut mir) = busty_mir::build(&s.store, resolution, closure, closure.body, diags) else {
             return false;
         };
-        if !busty_mir::borrow_check(&mut mir, &mut s.diags) {
+        if !busty_mir::borrow_check(&mut mir, diags) {
             return false;
         }
         s.resolve_panic_sites(&mut mir);
         out.insert(id, mir);
-        if !build_closure_mirs(s, resolution, closure, out) {
+        if !build_closure_mirs(s, resolution, closure, out, diags) {
             return false;
         }
     }
@@ -7238,8 +7250,14 @@ fn carry_generic_bodies(
         // can spell: the library's own line map is here and gone everywhere else.
         s.resolve_panic_sites(&mut mir);
         let mut closure_mirs: std::collections::HashMap<u32, busty_mir::MirBody> = std::collections::HashMap::new();
-        if !build_closure_mirs(s, resolution, &checked, &mut closure_mirs) {
-            withhold(&mut file, "its closure's body cannot be lowered to MIR", &path);
+        if !build_closure_mirs(s, resolution, &checked, &mut closure_mirs, &mut mir_diags) {
+            let why = match mir_diags.items().iter().find(|item| matches!(item.level, busty_diag::Level::Error)) {
+                Some(first) => {
+                    format!("its closure's body cannot be lowered to MIR with its parameters open: {}", first.message)
+                }
+                None => "its closure's body cannot be lowered to MIR with its parameters open".to_owned(),
+            };
+            withhold(&mut file, &why, &path);
             continue;
         }
         let spell = |def: DefId| resolution.carried_path(&s.store, def);
@@ -10756,19 +10774,25 @@ mod tests {
             &mut diags,
         );
         let scheduled = std::collections::HashSet::new();
+        let abandoned = std::collections::HashSet::new();
         let crate_bodies = store.counts().bodies;
 
         assert!(
-            bodies_without_objects(&store, &res, &[], &[], &scheduled, crate_bodies),
+            bodies_without_objects(&store, &res, &[], &[], &scheduled, &abandoned, crate_bodies),
             "a body of this crate's own that reached no object is `BUSTY001`, not a finished crate"
         );
         assert!(
-            !bodies_without_objects(&store, &res, &[def], &[], &scheduled, crate_bodies),
+            !bodies_without_objects(&store, &res, &[def], &[], &scheduled, &abandoned, crate_bodies),
             "an emitted body is the whole of what the check asks for"
         );
         assert!(
-            !bodies_without_objects(&store, &res, &[], &[], &scheduled, body),
+            !bodies_without_objects(&store, &res, &[], &[], &scheduled, &abandoned, body),
             "a body the carry walk lowered is not the crate's to emit"
+        );
+        let abandoned = std::iter::once(def).collect();
+        assert!(
+            !bodies_without_objects(&store, &res, &[], &[], &scheduled, &abandoned, crate_bodies),
+            "a body from a discarded check attempt is not the crate's to emit"
         );
     }
 
