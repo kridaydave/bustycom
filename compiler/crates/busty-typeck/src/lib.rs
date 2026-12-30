@@ -15814,10 +15814,13 @@ self.is_place(base)
             kind
         } else if matches!(op, BinOp::Eq | BinOp::Ne)
             && matches!(self.representative(container), Ty::Vec { .. })
-            && matches!(self.representative(elem.ty(self.store)), Ty::Adt(_) | Ty::App(_))
+            && matches!(self.representative(elem.ty(self.store)), Ty::Adt(_) | Ty::App(_) | Ty::Tuple(_))
         {
+            if matches!(self.representative(elem.ty(self.store)), Ty::Tuple(_)) {
+                return self.element_sequence_comparison(op, elem, left, right, None, Vec::new(), span);
+            }
             if let Some((callee, inst)) = self.element_eq_method(elem.ty(self.store), span) {
-                return self.element_sequence_comparison(op, elem, left, right, callee, inst, span);
+                return self.element_sequence_comparison(op, elem, left, right, Some(callee), inst, span);
             }
             let what = match self.representative(container) {
                 Ty::Slice { .. } => "slices",
@@ -15910,7 +15913,7 @@ self.is_place(base)
         elem: ElemTy,
         left: ComparisonOperand,
         right: ComparisonOperand,
-        callee: DefId,
+        callee: Option<DefId>,
         inst: Vec<Ty>,
         span: Span,
     ) -> Option<Result<(Ty, TExprKind), ()>> {
@@ -15918,6 +15921,7 @@ self.is_place(base)
         let borrowed = match self.representative(elem_ty) {
             Ty::Adt(def) => Ty::Ref { def, mutable: false },
             Ty::App(app) => Ty::AppRef { app, mutable: false },
+            Ty::Tuple(_) => self.reference_of(elem_ty, false),
             _ => return None,
         };
         let container = Ty::Vec { elem };
@@ -15935,10 +15939,57 @@ self.is_place(base)
         let index_expr = || TExpr { ty: usize_ty, span, kind: TExprKind::Local(index) };
         let left_ref = TExpr { ty: borrowed, span, kind: TExprKind::IndexRef { base: left_place.clone(), index: Box::new(index_expr()), mutable: false } };
         let right_ref = TExpr { ty: borrowed, span, kind: TExprKind::IndexRef { base: right_place.clone(), index: Box::new(index_expr()), mutable: false } };
-        let call = TExpr {
-            ty: Ty::Bool,
-            span,
-            kind: TExprKind::MethodCall { callee, inst, receiver: Box::new(left_ref), autoref: None, args: vec![right_ref] },
+        let call = match callee {
+            Some(callee) => TExpr {
+                ty: Ty::Bool,
+                span,
+                kind: TExprKind::MethodCall { callee, inst, receiver: Box::new(left_ref), autoref: None, args: vec![right_ref] },
+            },
+            None => {
+                let Ty::Tuple(row) = self.representative(elem_ty) else { return None };
+                let members = self.store.tuple_of(row).map(|row| row.to_vec()).unwrap_or_default();
+                let mut combined: Option<TExpr> = None;
+                for (at, member_ty) in members.into_iter().enumerate() {
+                    let borrowed = self.reference_of(member_ty, false);
+                    let left_field = TExpr {
+                        ty: borrowed,
+                        span,
+                        kind: TExprKind::FieldRef { base: Box::new(left_ref.clone()), deref: true, index: at as u32, mutable: false },
+                    };
+                    let right_field = TExpr {
+                        ty: borrowed,
+                        span,
+                        kind: TExprKind::FieldRef { base: Box::new(right_ref.clone()), deref: true, index: at as u32, mutable: false },
+                    };
+                    let member_eq = if let Some((callee, inst)) = self.element_eq_method(member_ty, span) {
+                        TExpr {
+                            ty: Ty::Bool,
+                            span,
+                            kind: TExprKind::MethodCall { callee, inst, receiver: Box::new(left_field), autoref: None, args: vec![right_field] },
+                        }
+                    } else {
+                        match self.comparison_call(
+                            BinOp::Eq,
+                            ComparisonOperand::Value(left_field, borrowed),
+                            ComparisonOperand::Value(right_field, borrowed),
+                            span,
+                        ) {
+                            Some(Ok((_, kind))) => TExpr { ty: Ty::Bool, span, kind },
+                            Some(Err(())) => return Some(Err(())),
+                            None => return None,
+                        }
+                    };
+                    combined = Some(match combined {
+                        None => member_eq,
+                        Some(prev) => TExpr {
+                            ty: Ty::Bool,
+                            span,
+                            kind: TExprKind::Binary(BinOp::And, Box::new(prev), Box::new(member_eq)),
+                        },
+                    });
+                }
+                combined.unwrap_or_else(|| TExpr { ty: Ty::Bool, span, kind: TExprKind::Bool(true) })
+            }
         };
         let current = TExpr { ty: Ty::Bool, span, kind: TExprKind::Read { place: result_place.clone() } };
         let both = TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::And, Box::new(current), Box::new(call)) };
