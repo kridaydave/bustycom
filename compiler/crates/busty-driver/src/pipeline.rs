@@ -6170,7 +6170,8 @@ fn publish_methods(
             // signature names both lists as `param:<pos>`, and one argument list
             // cannot fill two. A method that declares parameters *itself* is
             // published with them, the way a free function is.
-            if !res.params(method.impl_def).is_empty() && !res.params(method.def).is_empty() && !private_type {
+            let impl_params = res.params(method.impl_def).len();
+            if impl_params > 0 && res.params(method.def).len() > impl_params && !private_type {
                 let item_path = format!("{type_path}::{}", method.name);
                 diags.push(busty_diag::Diagnostic::warning(
                     None,
@@ -6183,7 +6184,7 @@ fn publish_methods(
                 continue;
             }
             let item_path = format!("{type_path}::{}", method.name);
-            let declared = match res.params(method.def).is_empty() {
+            let declared = match res.params(method.def).len() <= impl_params {
                 true => res.params(method.impl_def),
                 false => res.params(method.def),
             };
@@ -6654,6 +6655,10 @@ fn spell_signature_ty(
         Ty::AssocRef { .. } => {
             let resolved = res.subst_ty(store, ty, &[]).filter(|resolved| *resolved != ty)?;
             spell_signature_ty(res, store, resolved, adt_name, depth + 1)
+        }
+        Ty::Ref { def, mutable } => {
+            let inner = spell_signature_ty(res, store, Ty::Adt(def), adt_name, depth + 1)?;
+            Some(busty_meta::MetaTy::Ref { path: inner.encode(), mutable })
         }
         ty => match result_operands(res, store, ty) {
             Some((ok, err)) => Some(busty_meta::MetaTy::Result {

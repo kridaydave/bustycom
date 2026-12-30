@@ -25850,6 +25850,18 @@ self.is_place(base)
             _ => self.pointee_head(ty),
         };
         if method.impl_params().is_empty() {
+            if method.receiver.is_some() && let Ty::Adt(def) = method.self_ty {
+                if self.res.instance(def).is_none() && !self.res.params(def).is_empty() && !method.own_params().is_empty() {
+                    let head = match self.representative(ty) {
+                        Ty::Adt(rdef) | Ty::Ref { def: rdef, .. } => self.res.template_of(rdef),
+                        Ty::App(id) => self.res.apps.get(id as usize).map(|(d, _)| *d).unwrap_or(def),
+                        _ => def,
+                    };
+                    if head == def {
+                        return true;
+                    }
+                }
+            }
             // An impl with no parameters is one type, and it applies to that type
             // and no other: `impl Show for Wrap<bool>` is not a candidate for a
             // `Wrap<i64>` receiver.
@@ -26157,6 +26169,18 @@ self.is_place(base)
             let _ = self.impl_shape_meets(method.self_ty, self_ty, &mut vars, relaxed);
         }
         vars.extend((0..own).map(|_| self.fresh_generic(span)));
+        if method.receiver.is_some() && !method.sig.params.is_empty() {
+            let recv = self.representative(method.sig.params[0]);
+            let stripped = match recv {
+                Ty::Ref { def, .. } => Ty::Adt(def),
+                Ty::AppRef { app, .. } => Ty::App(app),
+                Ty::PrimRef { elem, .. } => elem.ty(self.store),
+                Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).unwrap_or(recv),
+                other => other,
+            };
+            let expected = self.res.subst_shape(&mut *self.store, stripped, &vars);
+            let _ = self.unify(self.pointee_head(self_ty), self.pointee_head(expected));
+        }
         vars
     }
 

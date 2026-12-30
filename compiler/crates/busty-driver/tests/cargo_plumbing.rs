@@ -2466,3 +2466,17 @@ fn main() {\n\
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An inherent method declared in a generic `impl` crosses the image and infers
+/// the impl parameter from the receiver.
+#[test]
+fn a_generic_inherent_impl_method_is_callable() {
+    let (code, stderr, binary) = compile_pair(
+        "generic-inherent",
+        "pub struct W<T> { pub v: T }\nimpl<T> W<T> { pub fn get(&self) -> &T { &self.v } }\n",
+        "fn main() { let w = dep::W { v: 7u64 }; println!(\"{}\", *w.get()); }\n",
+    );
+    assert_eq!(code, Some(0), "a generic inherent method crosses and runs:\n{stderr}");
+    let output = Command::new(&binary).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "7\n");
+}
