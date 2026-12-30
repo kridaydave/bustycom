@@ -1107,6 +1107,7 @@ pub enum ImportedOp {
     Len { to: u32, from: u32, deref: bool, field: Option<u32> },
     Index { to: u32, base: u32, deref: bool, field: Option<u32>, index: ImportedOperand },
     Store { into: u32, deref: bool, field: Option<u32>, value: ImportedOperand },
+    StorePath { into: u32, place: String, value: ImportedOperand },
     ClosureEnv { to: u32, id: u32, env: u32 },
     Aggregate { to: u32, ty: Ty, variant: Option<u32>, fields: Vec<ImportedOperand> },
     BorrowPath { to: u32, from: u32, place: String },
@@ -2864,6 +2865,17 @@ fn install_body(
                     };
                     ops.push(ImportedOp::Store { into: *into, deref: *deref, field: *field, value })
                 }
+                busty_meta::BodyOp::StorePath { into, place, value } => {
+                    let value = match value {
+                        busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                        busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                            ImportedOperand::Int { value: *value, ty }
+                        }
+                    };
+                    ops.push(ImportedOp::StorePath { into: *into, place: place.clone(), value })
+                }
                 busty_meta::BodyOp::ClosureEnv { to, id, env } => {
                     ops.push(ImportedOp::ClosureEnv { to: *to, id: *id, env: *env })
                 }
@@ -3037,6 +3049,7 @@ fn install_body(
                 | busty_meta::BodyOp::Len { .. }
                 | busty_meta::BodyOp::Index { .. }
                 | busty_meta::BodyOp::Store { .. }
+                | busty_meta::BodyOp::StorePath { .. }
                 | busty_meta::BodyOp::ClosureEnv { .. }
                 | busty_meta::BodyOp::Aggregate { .. }
                 | busty_meta::BodyOp::BorrowPath { .. }
@@ -3296,6 +3309,32 @@ fn spell_internal_roots(mut path: String) -> String {
         Some(format!("&{}{path}<{}>", if mutable { "mut " } else { "" }, args.join(",")))
     }
 
+    fn generic_instance_self_name(&self, store: &Store, ty: Ty) -> Option<String> {
+        let (template, args) = match ty {
+            Ty::Adt(def) => {
+                let row = self.instance(def)?;
+                (row.template, row.args.to_vec())
+            }
+            Ty::App(id) => {
+                let (def, args) = self.apps.get(id as usize)?;
+                (*def, args.to_vec())
+            }
+            _ => return None,
+        };
+        if args.is_empty() || !args.iter().all(|arg| matches!(arg, Ty::Param(_))) {
+            return None;
+        }
+        let path = self.body_path(store, template).or_else(|| self.item_path_of(store, template))?;
+        let args: Vec<String> = args
+            .iter()
+            .map(|arg| match arg {
+                Ty::Param(index) => format!("param:{index}"),
+                _ => unreachable!(),
+            })
+            .collect();
+        Some(format!("{path}<{}>", args.join(",")))
+    }
+
     pub fn public_generic_methods(&self, store: &Store) -> Vec<(DefId, String, Ty)> {
         let mut out = Vec::new();
         for method in self.methods.iter() {
@@ -3311,6 +3350,12 @@ fn spell_internal_roots(mut path: String) -> String {
             // is filed under the same spelling the image's generic-impl record
             // writes for the self type.
             if let Some(spelled) = self.generic_reference_self_name(store, method.self_ty) {
+                if !self.params(method.impl_def).is_empty() {
+                    out.push((method.def, format!("{spelled}::{}", method.name), method.self_ty));
+                }
+                continue;
+            }
+            if let Some(spelled) = self.generic_instance_self_name(store, method.self_ty) {
                 if !self.params(method.impl_def).is_empty() {
                     out.push((method.def, format!("{spelled}::{}", method.name), method.self_ty));
                 }

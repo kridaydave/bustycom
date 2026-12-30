@@ -469,8 +469,20 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             return Ok(Some(busty_meta::BodyOp::Inert { from: ctx.at(from)?, deref, field }));
         }
         Statement::Store { place, value } => {
-            let (into, deref, field) = place_shape(place)?;
-            return Ok(Some(busty_meta::BodyOp::Store { into: ctx.at(into)?, deref, field, value: carried_operand(value, ctx)? }));
+            let value = carried_operand(value, ctx)?;
+            return Ok(Some(match place_shape(place) {
+                Ok((into, deref, field)) => busty_meta::BodyOp::Store { into: ctx.at(into)?, deref, field, value },
+                Err(_) => {
+                    let mut parts = Vec::new();
+                    for projection in &place.projections {
+                        match projection {
+                            busty_mir::Projection::Deref => parts.push("d".to_owned()),
+                            busty_mir::Projection::Field(index) => parts.push(format!("f{index}")),
+                        }
+                    }
+                    busty_meta::BodyOp::StorePath { into: ctx.at(place.local.0)?, place: parts.join("."), value }
+                }
+            }));
         }
         Statement::Drop(place) => {
             let (from, deref, field) = place_shape(place)?;
@@ -2347,6 +2359,31 @@ fn instantiate_body(
                 };
                 block.statements.push(Statement::Store { place: carried_place(*into, *deref, *field), value });
             }
+            busty_resolve::ImportedOp::StorePath { into, place, value } => {
+                let value = match value {
+                    busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                    busty_resolve::ImportedOperand::Int { value, ty } => {
+                        let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                            return Err(format!("a stored value's type `{}` does not settle at this instantiation", ty.name()));
+                        };
+                        Operand::Int(*value, ty)
+                    }
+                    busty_resolve::ImportedOperand::Unit => Operand::Unit,
+                };
+                let mut projections = Vec::new();
+                if place != "-" {
+                    for part in place.split('.') {
+                        if part == "d" {
+                            projections.push(busty_mir::Projection::Deref);
+                        } else if let Some(index) = part.strip_prefix('f').and_then(|text| text.parse::<u32>().ok()) {
+                            projections.push(busty_mir::Projection::Field(index));
+                        } else {
+                            return Err(format!("a carried place names an unknown projection `{part}`"));
+                        }
+                    }
+                }
+                block.statements.push(Statement::Store { place: busty_mir::Place { local: Local(*into), projections }, value });
+            }
             busty_resolve::ImportedOp::Aggregate { to, ty, variant, fields } => {
                 let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
                     return Err(format!("an aggregate's type `{}` does not settle at this instantiation", ty.name()));
@@ -2849,7 +2886,7 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
             }
             busty_resolve::ImportedOp::Len { to, .. } => took(&mut held, *to),
             busty_resolve::ImportedOp::Index { to, .. } => took(&mut held, *to),
-            busty_resolve::ImportedOp::Store { value, .. } => {
+            busty_resolve::ImportedOp::Store { value, .. } | busty_resolve::ImportedOp::StorePath { value, .. } => {
                 if let busty_resolve::ImportedOperand::Local(local) = value {
                     give(&mut held, *local);
                 }
