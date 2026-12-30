@@ -172,6 +172,12 @@
       "bytes": 2048,
       "reason": "borrow-check defect fix for a place read under a live mutable reborrow: the pending-read bookkeeping and E0503 diagnostic add 5,168 B against the 4,096 B allowance on a base tree; 1,072 B over, with 976 B drift allowance. Named for this branch alone.",
       "ref": "fix/reborrow-mut-mut"
+    },
+    {
+      "bytes": 6144,
+      "reason": "serde_json serialization campaign: the `to_string(&42u32)` wall. Measured +9,136 B against the base built on the memory lane (over the 4,096 B allowance) for carried `Vec::with_capacity` (`BUSTYBODY21`), generic-reference metadata spelling, `Write` through `&mut Vec<u8>`/`&mut W`, and the inference that settles `Vec<_>` from an implementor's head. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "fix/serde-json-to-string",
+      "repay": "none claimed; the serde_json campaign absorbs the draw"
     }
   ]
 }
