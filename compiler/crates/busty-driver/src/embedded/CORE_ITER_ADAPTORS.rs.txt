@@ -21,6 +21,9 @@ fn size_hint(&self) -> (usize, Option<usize>) { (0, Some(0)) }
 impl<T> DoubleEndedIterator for Empty<T> {
 fn next_back(&mut self) -> Option<T> { None }
 }
+impl<T> Clone for Empty<T> {
+fn clone(&self) -> Empty<T> { Empty { } }
+}
 pub fn empty<T>() -> Empty<T> {
 Empty { }
 }
