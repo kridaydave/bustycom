@@ -24183,7 +24183,10 @@ self.is_place(base)
                 if let busty_resolve::NearestDeclared::One(trait_def, _, method) = self.res.nearest_declared_method(&bounds, item) {
                     match self.res.trait_member_receiver(self.store, trait_def, item) {
                         Some(Some(_)) => return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span, true, &[]),
-                        Some(None) if method.default.is_none() || self.res.trait_name(self.store, trait_def) == "Deserialize" => {
+                        Some(None)
+                            if !matches!(item, "from" | "into")
+                                && (method.default.is_none() || self.res.trait_name(self.store, trait_def) == "Deserialize") =>
+                        {
                             if let Some(call) = self.trait_decl_assoc_call(self_ty, trait_def, item, args, span, callee_span, hint)? {
                                 return Ok(call);
                             }
