@@ -2841,6 +2841,14 @@ impl Builder<'_> {
             self.assign(read, Rvalue::Deref(operand));
             return self.write_debug_payload(formatter, Operand::Copy(read), behind);
         }
+        if let Ty::Box(row) = ty {
+            if let Some(inner) = self.store.pointee_of(row) {
+                let read = self.temp(inner);
+                self.assign(read, Rvalue::Deref(operand));
+                self.set_flag(read, false);
+                return self.write_debug_payload(formatter, Operand::Copy(read), inner);
+            }
+        }
         match ty {
             Ty::Bool => self.intrinsic(Intrinsic::WriteBool, vec![formatter, operand]),
             Ty::Int(int) => {

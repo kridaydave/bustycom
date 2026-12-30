@@ -16316,6 +16316,10 @@ self.is_place(base)
                 }
                 self.debug_printable(elem.ty(self.store), span)
             }
+            Ty::Box(row) => match self.store.pointee_of(row) {
+                Some(inner) => self.debug_printable(inner, span),
+                None => Ok(false),
+            },
             _ => Ok(false),
         }
     }
