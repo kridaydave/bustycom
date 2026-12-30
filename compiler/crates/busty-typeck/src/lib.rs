@@ -7028,10 +7028,24 @@ impl<'a> Checker<'a> {
         // The instantiation: the expected type when it names this struct, and
         // otherwise one open parameter per generic, which the position settles — the
         // rule a generic unit struct's value already follows.
-        let inst: Vec<Ty> = match expected.map(|ty| self.decompose(self.representative(ty))) {
+        let mut inst: Vec<Ty> = match expected.map(|ty| self.decompose(self.representative(ty))) {
             Some(Some((want, args))) if want == adt_def && args.len() == params => args,
             _ => (0..params).map(|_| self.fresh_generic(span)).collect(),
         };
+        // The position's own callable signature pins the enum's parameters
+        // before the closure is built: `Option::map(RefG::B)` hands the
+        // constructor a `&str` parameter, and a field still spelled `&{generic}`
+        // would give the closure a thin argument and lose the string's length.
+        if let Some(hint) = self.fn_item_hint.clone() {
+            if hint.params.len() == declared.fields.len() {
+                for (field, actual) in declared.fields.iter().zip(hint.params.iter()) {
+                    if let Some(pattern) = self.res.subst_ty(self.store, field.ty, &inst) {
+                        let _ = self.unify(pattern, *actual);
+                    }
+                }
+                inst = inst.into_iter().map(|ty| self.representative(ty)).collect();
+            }
+        }
         let mut want = FnSig { unsafety: false, params: Vec::with_capacity(declared.fields.len()), ret: Ty::Unit };
         let mut ctor_params = Vec::with_capacity(declared.fields.len());
         let mut ctor_args = Vec::with_capacity(declared.fields.len());
@@ -8170,6 +8184,18 @@ impl<'a> Checker<'a> {
         let b = self.projection(self.representative(b));
         let b = self.option_assoc(b);
         let b = self.representative(b);
+        // A reference to an open generic has two spellings — the `GenRef` a
+        // written reference makes and the `PrimRef` a substituted field keeps —
+        // and the two are one reference: `Option::map(RefG::B)` meets the
+        // constructor's `&{generic}` with the position's `&str` through this
+        // shape, and only the `GenRef` arm knew how to bind the generic to the
+        // unsized pointee.
+        let as_generic_ref = |ty: Ty| match ty {
+            Ty::PrimRef { elem: ElemTy::GenVar(var), mutable } => Ty::GenRef { var, mutable },
+            other => other,
+        };
+        let a = as_generic_ref(a);
+        let b = as_generic_ref(b);
         // Two names for one type agree, and saying so is what keeps a variable from
         // being bound to itself: a chain that leads back to its own start would
         // otherwise recurse forever (`fn probe<T>() -> T { loop {} }` with `let f =
