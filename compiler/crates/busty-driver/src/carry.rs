@@ -1854,10 +1854,13 @@ fn instantiate_body(
                     type_args.as_slice()
                 };
                 if method == "next" && matches!(self_ty, Ty::Vec { .. }) && type_args.is_empty() {
-                    block.statements.push(Statement::Assign(
-                        Local(*to),
-                        Rvalue::PopFront(busty_mir::Place { local: Local(self_local), projections: Vec::new() }),
-                    ));
+                    let mut place = busty_mir::Place { local: Local(self_local), projections: Vec::new() };
+                    if let Some(Ty::RefTo { pointee, .. }) = locals.get(self_local as usize).copied() {
+                        if store.pointee_of(pointee).is_some_and(|ty| matches!(ty, Ty::Vec { .. })) {
+                            place.projections.push(busty_mir::Projection::Deref);
+                        }
+                    }
+                    block.statements.push(Statement::Assign(Local(*to), Rvalue::PopFront(place)));
                     continue;
                 }
                 let (callee, inst) = match res.impl_method_in_exact(store, self_ty, *trait_def, method) {
