@@ -5986,12 +5986,12 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             Ty::Dyn { def, row: packed } => {
                 let listed = store.dyn_args_of(packed.args()).to_vec();
                 let mapped: Vec<Ty> = listed.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
-                Ty::Dyn { def, row: ObjectRow::of(store.intern_dyn_args(&mapped), packed.mutable(), packed.owned(), packed.markers()) }
+                Ty::Dyn { def, row: packed.of_like(store.intern_dyn_args(&mapped), packed.mutable(), packed.owned(), packed.markers()) }
             }
             Ty::DynPointee { def, row: packed } => {
                 let listed = store.dyn_args_of(packed.args()).to_vec();
                 let mapped: Vec<Ty> = listed.iter().map(|arg| self.subst_shape(store, *arg, args)).collect();
-                Ty::DynPointee { def, row: ObjectRow::of(store.intern_dyn_args(&mapped), false, false, packed.markers()) }
+                Ty::DynPointee { def, row: packed.of_like(store.intern_dyn_args(&mapped), false, false, packed.markers()) }
             }
             // `Closure` is one row per closure expression; `GenVar`/`GenRef` are the
             // checker's own open variables, settled by unification rather than by an
@@ -10224,13 +10224,13 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             Ty::Dyn { def, row: packed } => {
                 let listed = store.dyn_args_of(packed.args()).to_vec();
                 let mapped = self.subst_all(store, &listed, args)?;
-                let row = ObjectRow::of(store.intern_dyn_args(&mapped), packed.mutable(), packed.owned(), packed.markers());
+                let row = packed.of_like(store.intern_dyn_args(&mapped), packed.mutable(), packed.owned(), packed.markers());
                 Some(Ty::Dyn { def, row })
             }
             Ty::DynPointee { def, row: packed } => {
                 let listed = store.dyn_args_of(packed.args()).to_vec();
                 let mapped = self.subst_all(store, &listed, args)?;
-                let row = ObjectRow::of(store.intern_dyn_args(&mapped), false, false, packed.markers());
+                let row = packed.of_like(store.intern_dyn_args(&mapped), false, false, packed.markers());
                 Some(Ty::DynPointee { def, row })
             }
             other => Some(other),
@@ -12156,7 +12156,7 @@ fn extern_receiver_ty(store: &mut Store, self_ty: Ty, kind: ReceiverKind) -> Opt
         // `&self` on an object type is the reference to it: `impl Display for dyn
         // Expected` writes `fn fmt(&self, …)`, and the receiver a dependent's call
         // hands over is the `&dyn Expected` value — the same two words.
-        (Ty::DynPointee { def, row: packed }, _) => Some(Ty::Dyn { def, row: ObjectRow::of(packed.args(), mutable, false, packed.markers()) }),
+        (Ty::DynPointee { def, row: packed }, _) => Some(Ty::Dyn { def, row: packed.of_like(packed.args(), mutable, false, packed.markers()) }),
         (Ty::StrPointee, ReceiverKind::Ref) => Some(Ty::Str),
         (Ty::StrPointee, _) => Some(Ty::StrMut),
         // A generic impl keyed on a container — `impl<T> Trait for Option<T>`
@@ -22621,7 +22621,7 @@ fn ty_of(
                 return None;
             };
             if let Some(Ty::DynPointee { def, row }) = transparent_dyn_inner(store, res, pointee) {
-                return Some(Ty::Dyn { def, row: ObjectRow::of(row.args(), false, true, row.markers()) });
+                return Some(Ty::Dyn { def, row: ObjectRow::of_wrapped(row.args(), false, true, row.markers()) });
             }
             // A `Box` of a type with no size is rustc's box of an unsized type:
             // the block's address beside the pointee's length, which is its own
@@ -23175,7 +23175,7 @@ pub fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
         // reference to the value `&dyn Trait` — `&&dyn Trait` — is answered where
         // the value is known to be one: a written reference's pointee
         // (`spells_a_reference`) or a place borrow.
-        Ty::Dyn { def, row: packed } if !packed.owned() => Ty::Dyn { def, row: ObjectRow::of(packed.args(), mutable, false, packed.markers()) },
+        Ty::Dyn { def, row: packed } if !packed.owned() => Ty::Dyn { def, row: packed.of_like(packed.args(), mutable, false, packed.markers()) },
         // The value spelling of a slice is the same fat pair: the unsized `[T]` a
         // `?Sized` parameter's argument list carries is `Ty::SlicePointee`, and a
         // `&T` at it is the pair above. This arm is the one a `&T` at a *written*
@@ -23184,7 +23184,7 @@ pub fn referenced(store: &mut Store, arg: Ty, mutable: bool) -> Option<Ty> {
         Ty::Slice { elem, raw: false, .. } => Ty::Slice { elem, mutable, raw: false },
         // The object *type* itself — `type Target = dyn Trait;` — and the
         // reference to it is the same fat pair a written `&dyn Trait` is.
-        Ty::DynPointee { def, row: packed } => Ty::Dyn { def, row: ObjectRow::of(packed.args(), mutable, false, packed.markers()) },
+        Ty::DynPointee { def, row: packed } => Ty::Dyn { def, row: packed.of_like(packed.args(), mutable, false, packed.markers()) },
         // A unit value is sized and has no bytes, which is the same shape a
         // zero-sized struct has: the reference is one word over a pointee row the
         // backend sizes as a pointer and never addresses. It is the answer a `&U`
@@ -26786,8 +26786,8 @@ fn register_impl(
                     // the two-word value a `&dyn Trait` parameter already is, so
                     // the receiver is that row and the body's `Expected::fmt(self,
                     // f)` dispatches through the table the caller's value carries.
-                    (ReceiverKind::Ref, Ty::DynPointee { def, row: packed }) => Ty::Dyn { def, row: ObjectRow::of(packed.args(), false, false, packed.markers()) },
-                    (ReceiverKind::MutRef, Ty::DynPointee { def, row: packed }) => Ty::Dyn { def, row: ObjectRow::of(packed.args(), true, false, packed.markers()) },
+                    (ReceiverKind::Ref, Ty::DynPointee { def, row: packed }) => Ty::Dyn { def, row: packed.of_like(packed.args(), false, false, packed.markers()) },
+                    (ReceiverKind::MutRef, Ty::DynPointee { def, row: packed }) => Ty::Dyn { def, row: packed.of_like(packed.args(), true, false, packed.markers()) },
                     (ReceiverKind::MutRef, Ty::StrPointee) => Ty::StrMut,
                     (ReceiverKind::MutRef, Ty::Str) | (ReceiverKind::MutRef, Ty::StrMut) => Ty::StrMut,
                     // `impl<K: Kernel> Carrier<K> for u64` with `fn carry(&self)`:
