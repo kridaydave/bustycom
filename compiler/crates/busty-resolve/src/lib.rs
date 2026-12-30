@@ -9814,6 +9814,8 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // (`Item = T`): judged under the instantiation's arguments, not as
             // spelled.
             let want = self.subst_shape(store, binding.ty, args);
+            let want = self.settle_closed_app(store, want);
+            let found = found.map(|found| self.settle_closed_app(store, found));
             let same = found.is_some_and(|found| self.representative_arg(found) == self.representative_arg(want));
             // One break, one diagnostic: the same instantiation is reached from the
             // call and from the type it names.
