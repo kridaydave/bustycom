@@ -9816,7 +9816,17 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             let want = self.subst_shape(store, binding.ty, args);
             let want = self.settle_closed_app(store, want);
             let found = found.map(|found| self.settle_closed_app(store, found));
-            let same = found.is_some_and(|found| self.representative_arg(found) == self.representative_arg(want));
+            let same = found.is_some_and(|found| {
+                let found = self.representative_arg(found);
+                let want = self.representative_arg(want);
+                found == want
+                    || match (self.decompose(found), self.decompose(want)) {
+                        (Some((found_def, found_args)), Some((want_def, want_args))) => {
+                            found_def == want_def && (want_args.is_empty() || found_args == want_args)
+                        }
+                        _ => false,
+                    }
+            });
             // One break, one diagnostic: the same instantiation is reached from the
             // call and from the type it names.
             let key = (carrier, binding.trait_def, binding.name.clone());
