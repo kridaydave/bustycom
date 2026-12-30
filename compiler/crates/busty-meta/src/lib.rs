@@ -2857,7 +2857,15 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// `BUSTYBODY21` adds `vecwithcap`: a vector built with a capacity, carrying
 /// the capacity operand beside the element type.
 /// `BUSTYBODY22` adds `storepath`: a store into a place with more than one field.
-pub const BODY_MAGIC: &str = "BUSTYBODY22";
+/// `BUSTYBODY23` adds `global`: a static value carried with the body that names it.
+/// `BUSTYBODY24` adds `slicerange`: a slice range over a carried place.
+/// `BUSTYBODY25` adds `elementref`: a bounds-checked element address over a carried place.
+/// `BUSTYBODY26` adds `unary`: a unary operator over a carried operand.
+/// `BUSTYBODY27` adds `byteslit`: a byte-string literal carried with its body.
+/// `BUSTYBODY28` adds `constlit`: a constant value carried with its type and data.
+/// `BUSTYBODY29` adds `arraylit`: a fixed array literal carried with its operands.
+/// `BUSTYBODY30` adds `makeslice`: a slice view over a carried array place.
+pub const BODY_MAGIC: &str = "BUSTYBODY30";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -2885,8 +2893,16 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 20] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 28] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY29", BodyVersion::Reads),
+    ("BUSTYBODY28", BodyVersion::Reads),
+    ("BUSTYBODY27", BodyVersion::Reads),
+    ("BUSTYBODY26", BodyVersion::Reads),
+    ("BUSTYBODY25", BodyVersion::Reads),
+    ("BUSTYBODY24", BodyVersion::Reads),
+    ("BUSTYBODY23", BodyVersion::Reads),
+    ("BUSTYBODY22", BodyVersion::Reads),
     ("BUSTYBODY21", BodyVersion::Reads),
     ("BUSTYBODY20", BodyVersion::Reads),
     ("BUSTYBODY18", BodyVersion::Reads),
@@ -2909,7 +2925,99 @@ const BODY_VERSIONS: [(&str, BodyVersion); 20] = [
 ];
 
 /// One generic item's body, as much of it as this format spells.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A static's initial value in the side file: an integer, scalar or aggregate.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MetaData {
+    Int(String, i128),
+    Bool(bool),
+    Char(u32),
+    Unit,
+    Float(f64),
+    Bytes(Vec<u8>),
+    Agg(Vec<MetaData>),
+    Variant(u32, Vec<MetaData>),
+    Repeat(Box<MetaData>, u64),
+    Option(Option<Box<MetaData>>),
+}
+
+impl MetaData {
+    pub fn encode(&self) -> String {
+        match self {
+            MetaData::Int(name, value) => format!("I{name}:{value}"),
+            MetaData::Bool(true) => "B1".to_owned(),
+            MetaData::Bool(false) => "B0".to_owned(),
+            MetaData::Char(value) => format!("C{value}"),
+            MetaData::Unit => "U".to_owned(),
+            MetaData::Float(value) => format!("F{:016x}", value.to_bits()),
+            MetaData::Bytes(bytes) => format!("S{}", hex_encode(bytes)),
+            MetaData::Agg(items) => format!("A[{}]", items.iter().map(MetaData::encode).collect::<Vec<_>>().join(",")),
+            MetaData::Variant(index, items) => {
+                format!("V{index}[{}]", items.iter().map(MetaData::encode).collect::<Vec<_>>().join(","))
+            }
+            MetaData::Repeat(value, len) => format!("R{len}{{{}}}", value.encode()),
+            MetaData::Option(Some(value)) => format!("O{{{}}}", value.encode()),
+            MetaData::Option(None) => "N".to_owned(),
+        }
+    }
+
+    pub fn decode(text: &str) -> Option<MetaData> {
+        if let Some(rest) = text.strip_prefix('I') {
+            let (name, value) = rest.split_once(':')?;
+            return Some(MetaData::Int(name.to_owned(), value.parse::<i128>().ok()?));
+        }
+        if text == "B1" {
+            return Some(MetaData::Bool(true));
+        }
+        if text == "B0" {
+            return Some(MetaData::Bool(false));
+        }
+        if let Some(rest) = text.strip_prefix('C') {
+            return Some(MetaData::Char(rest.parse::<u32>().ok()?));
+        }
+        if text == "U" {
+            return Some(MetaData::Unit);
+        }
+        if let Some(rest) = text.strip_prefix('F') {
+            return Some(MetaData::Float(f64::from_bits(u64::from_str_radix(rest, 16).ok()?)));
+        }
+        if let Some(rest) = text.strip_prefix('S') {
+            return Some(MetaData::Bytes(hex_decode(rest)?));
+        }
+        if let Some(rest) = text.strip_prefix("A[") {
+            let inner = rest.strip_suffix(']')?;
+            let items = if inner.is_empty() { Vec::new() } else { split_top_level(inner, ',')?.into_iter().map(MetaData::decode).collect::<Option<Vec<_>>>()? };
+            return Some(MetaData::Agg(items));
+        }
+        if let Some(rest) = text.strip_prefix('V') {
+            let (idx, rest) = rest.split_once('[')?;
+            let inner = rest.strip_suffix(']')?;
+            let items = if inner.is_empty() { Vec::new() } else { split_top_level(inner, ',')?.into_iter().map(MetaData::decode).collect::<Option<Vec<_>>>()? };
+            return Some(MetaData::Variant(idx.parse::<u32>().ok()?, items));
+        }
+        if let Some(rest) = text.strip_prefix('R') {
+            let (len, rest) = rest.split_once('{')?;
+            let inner = rest.strip_suffix('}')?;
+            return Some(MetaData::Repeat(Box::new(MetaData::decode(inner)?), len.parse::<u64>().ok()?));
+        }
+        if let Some(rest) = text.strip_prefix("O{") {
+            let inner = rest.strip_suffix('}')?;
+            return Some(MetaData::Option(Some(Box::new(MetaData::decode(inner)?))));
+        }
+        if text == "N" {
+            return Some(MetaData::Option(None));
+        }
+        None
+    }
+}
+
+/// One static a carried body names, by its local index and initial value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CarriedGlobal {
+    pub local: u32,
+    pub data: MetaData,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct CarriedBody {
     /// The path the image publishes the item under, `module::path::name`.
     pub path: String,
@@ -2931,6 +3039,8 @@ pub struct CarriedBody {
     /// The closures this body builds, in the order its `closureval` operations name
     /// them. A `BUSTYBODY8` file has none.
     pub closures: Vec<CarriedClosure>,
+    /// The statics this body names, by local index.
+    pub globals: Vec<CarriedGlobal>,
 }
 
 /// One closure a carried body builds: the shape of its shim, and the shim's own
@@ -2941,7 +3051,7 @@ pub struct CarriedBody {
 /// this body must emit the shim's object under its own symbol. The nested body's
 /// parameters are the closure's own — a capturing closure is withheld, so there is
 /// no environment parameter in front of them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CarriedClosure {
     /// `Fn`, `FnMut` or `FnOnce`, the kind the declaring crate inferred.
     pub kind: String,
@@ -2978,7 +3088,7 @@ pub struct CarriedRelease {
 
 /// One block of a carried body: its statements, and where control goes after
 /// them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CarriedBlock {
     pub ops: Vec<BodyOp>,
     pub term: BodyTerm,
@@ -2990,7 +3100,7 @@ pub struct CarriedBlock {
 /// hands control to another, a block that picks between two by a condition the
 /// body has already computed into a local, and the block control converges on —
 /// which is not a record of its own but the block more than one `Goto` names.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum BodyTerm {
     /// Leave the frame with this operand, or with `()` for `None`.
     Return(Option<BodyOp>),
@@ -3008,7 +3118,7 @@ pub enum BodyTerm {
 /// One operation a carried body spells: a value moved or copied from a local into
 /// a local, a call to a method a declared bound promised, and the return's own
 /// operand in the first shape.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum BodyOp {
     Copy { to: u32, from: u32 },
     /// `to = move from`: a **buffer's** three words changed hands, leaving the source
@@ -3128,6 +3238,20 @@ pub enum BodyOp {
     VecInsert { base: u32, deref: bool, field: Option<u32>, index: u32, value: u32 },
     /// `to = remove <base>, <index>`: the item removed from a vector local.
     VecRemove { to: u32, base: u32, deref: bool, field: Option<u32>, index: u32 },
+    /// `to = <base>[<start>..<end>]`, a slice range over a carried place.
+    SliceRange { to: u32, base: u32, place: String, start: MetaOperand, end: MetaOperand, inclusive: bool },
+    /// `to = &<base>[<index>]`, a bounds-checked element address.
+    ElementRef { to: u32, base: u32, place: String, index: MetaOperand },
+    /// `to = <op><value>`, a unary operator over a carried operand.
+    Unary { to: u32, op: String, value: MetaOperand },
+    /// `to = b"..."`: a byte-string literal, by its exact bytes.
+    BytesLit { to: u32, hex: String },
+    /// `to = <constant>`: a promoted constant by its type and value.
+    ConstLit { to: u32, ty: MetaTy, data: MetaData },
+    /// `to = [<items>]`: a fixed array literal.
+    ArrayLit { to: u32, items: Vec<MetaOperand> },
+    /// `to = &<base>[..<len>]`: a slice view over a carried array place.
+    MakeSlice { to: u32, base: u32, place: String, elem: MetaTy, len: u64 },
     /// `to = <constant>`: a value a statement spells without a local — `let x = 5;`
     /// — or the value a **return** carries, which is what `return 7` is. It is the
     /// same operand an operator's constant side uses, so it keeps its type.
@@ -3249,7 +3373,7 @@ pub struct WithheldBody {
     pub why: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BodyFile {
     pub bodies: Vec<CarriedBody>,
     pub withheld: Vec<WithheldBody>,
@@ -3301,6 +3425,13 @@ fn write_body(out: &mut String, body: &CarriedBody) {
     for local in &body.locals {
         out.push_str("local\t");
         out.push_str(&local.encode());
+        out.push('\n');
+    }
+    for global in &body.globals {
+        out.push_str("global\t");
+        out.push_str(&global.local.to_string());
+        out.push('\t');
+        out.push_str(&global.data.encode());
         out.push('\n');
     }
     for release in &body.releases {
@@ -3741,6 +3872,77 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&value.encode());
                     out.push('\n');
                 }
+                BodyOp::SliceRange { to, base, place, start, end, inclusive } => {
+                    out.push_str("slicerange\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&base.to_string());
+                    out.push('\t');
+                    out.push_str(place);
+                    out.push('\t');
+                    out.push_str(&start.encode());
+                    out.push('\t');
+                    out.push_str(&end.encode());
+                    out.push('\t');
+                    out.push_str(if *inclusive { "1" } else { "0" });
+                    out.push('\n');
+                }
+                BodyOp::ElementRef { to, base, place, index } => {
+                    out.push_str("elementref\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&base.to_string());
+                    out.push('\t');
+                    out.push_str(place);
+                    out.push('\t');
+                    out.push_str(&index.encode());
+                    out.push('\n');
+                }
+                BodyOp::Unary { to, op, value } => {
+                    out.push_str("unary\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(op);
+                    out.push('\t');
+                    out.push_str(&value.encode());
+                    out.push('\n');
+                }
+                BodyOp::BytesLit { to, hex } => {
+                    out.push_str("byteslit\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(hex);
+                    out.push('\n');
+                }
+                BodyOp::ConstLit { to, ty, data } => {
+                    out.push_str("constlit\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&ty.encode());
+                    out.push('\t');
+                    out.push_str(&data.encode());
+                    out.push('\n');
+                }
+                BodyOp::ArrayLit { to, items } => {
+                    out.push_str("arraylit\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&items.iter().map(MetaOperand::encode).collect::<Vec<_>>().join("|"));
+                    out.push('\n');
+                }
+                BodyOp::MakeSlice { to, base, place, elem, len } => {
+                    out.push_str("makeslice\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&base.to_string());
+                    out.push('\t');
+                    out.push_str(place);
+                    out.push('\t');
+                    out.push_str(&elem.encode());
+                    out.push('\t');
+                    out.push_str(&len.to_string());
+                    out.push('\n');
+                }
                 BodyOp::OptionSome { to, value } => {
                     out.push_str("optionsome\t");
                     out.push_str(&to.to_string());
@@ -3940,6 +4142,13 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::Push { .. }
                 | BodyOp::VecInsert { .. }
                 | BodyOp::VecRemove { .. }
+                | BodyOp::SliceRange { .. }
+                | BodyOp::ElementRef { .. }
+                | BodyOp::Unary { .. }
+                | BodyOp::BytesLit { .. }
+                | BodyOp::ConstLit { .. }
+                | BodyOp::ArrayLit { .. }
+                | BodyOp::MakeSlice { .. }
                 | BodyOp::OptionSome { .. }
                 | BodyOp::OptionNone { .. }
                 | BodyOp::OptionTag { .. }
@@ -4007,6 +4216,13 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::Push { .. }
         | BodyOp::VecInsert { .. }
         | BodyOp::VecRemove { .. }
+        | BodyOp::SliceRange { .. }
+        | BodyOp::ElementRef { .. }
+        | BodyOp::Unary { .. }
+        | BodyOp::BytesLit { .. }
+        | BodyOp::ConstLit { .. }
+        | BodyOp::ArrayLit { .. }
+        | BodyOp::MakeSlice { .. }
         | BodyOp::OptionSome { .. }
         | BodyOp::OptionNone { .. }
         | BodyOp::OptionTag { .. }
@@ -4035,6 +4251,7 @@ struct BodyBuilder {
     releases: Vec<CarriedRelease>,
     blocks: Vec<(Vec<BodyOp>, Option<BodyTerm>)>,
     closures: Vec<CarriedClosure>,
+    globals: Vec<CarriedGlobal>,
 }
 
 /// End the body being read: every block has its terminator, and every terminator
@@ -4079,6 +4296,13 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::Push { .. }
                 | BodyOp::VecInsert { .. }
                 | BodyOp::VecRemove { .. }
+                | BodyOp::SliceRange { .. }
+                | BodyOp::ElementRef { .. }
+                | BodyOp::Unary { .. }
+                | BodyOp::BytesLit { .. }
+                | BodyOp::ConstLit { .. }
+                | BodyOp::ArrayLit { .. }
+                | BodyOp::MakeSlice { .. }
                 | BodyOp::OptionSome { .. }
                 | BodyOp::OptionNone { .. }
                 | BodyOp::OptionTag { .. }
@@ -4119,6 +4343,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
         blocks,
         releases: builder.releases,
         closures: builder.closures,
+        globals: builder.globals,
     });
     Ok(())
 }
@@ -4191,6 +4416,7 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     releases: Vec::new(),
                     blocks: Vec::new(),
                     closures: Vec::new(),
+                    globals: Vec::new(),
                 });
             }
             Some("local") => {
@@ -4211,6 +4437,12 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     return Err(MetaError::Record(format!("line {line_no}: {line}")));
                 }
                 body.blocks.push((Vec::new(), None));
+            }
+            Some("global") => {
+                let local = parts.next().and_then(|text| text.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let data = MetaData::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let body = open.as_mut().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                body.globals.push(CarriedGlobal { local, data });
             }
             Some("release") => {
                 let number = |parts: &mut std::str::Split<'_, char>| {
@@ -4359,6 +4591,80 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let value = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::StrToString { to, value });
+            }
+            Some("slicerange") => {
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let to = number(&mut parts)?;
+                let base = number(&mut parts)?;
+                let place = parts.next().unwrap_or("-").to_owned();
+                let start = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let end = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let inclusive = match parts.next().unwrap_or("0") {
+                    "1" => true,
+                    "0" => false,
+                    _ => return Err(MetaError::Record(format!("line {line_no}: {line}"))),
+                };
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::SliceRange { to, base, place, start, end, inclusive });
+            }
+            Some("elementref") => {
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let to = number(&mut parts)?;
+                let base = number(&mut parts)?;
+                let place = parts.next().unwrap_or("-").to_owned();
+                let index = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::ElementRef { to, base, place, index });
+            }
+            Some("unary") => {
+                let to = parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let op = parts.next().unwrap_or("").to_owned();
+                let value = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::Unary { to, op, value });
+            }
+            Some("byteslit") => {
+                let to = parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let hex = parts.next().unwrap_or("").to_owned();
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::BytesLit { to, hex });
+            }
+            Some("constlit") => {
+                let to = parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let data = MetaData::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::ConstLit { to, ty, data });
+            }
+            Some("arraylit") => {
+                let to = parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let items_field = parts.next().unwrap_or("");
+                let items = if items_field.is_empty() {
+                    Vec::new()
+                } else {
+                    items_field
+                        .split('|')
+                        .map(|item| MetaOperand::decode(item).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}"))))
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::ArrayLit { to, items });
+            }
+            Some("makeslice") => {
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let to = number(&mut parts)?;
+                let base = number(&mut parts)?;
+                let place = parts.next().unwrap_or("-").to_owned();
+                let elem = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let len = parts.next().and_then(|t| t.parse::<u64>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::MakeSlice { to, base, place, elem, len });
             }
             Some("optionsome") => {
                 let to = parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
@@ -4896,6 +5202,7 @@ mod tests {
             blocks: vec![CarriedBlock { ops: Vec::new(), term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 0 })) }],
             releases: Vec::new(),
             closures: Vec::new(),
+            globals: Vec::new(),
         };
         let file = BodyFile {
             bodies: vec![body.clone()],
@@ -4937,6 +5244,7 @@ mod tests {
             }],
             releases: Vec::new(),
             closures: Vec::new(),
+            globals: Vec::new(),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -4952,7 +5260,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY22\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY30\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());
@@ -4989,6 +5297,7 @@ mod tests {
             ],
             releases: Vec::new(),
             closures: Vec::new(),
+            globals: Vec::new(),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -5029,6 +5338,7 @@ mod tests {
             }],
             releases: Vec::new(),
             closures: Vec::new(),
+            globals: Vec::new(),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -5065,6 +5375,7 @@ mod tests {
             }],
             releases: Vec::new(),
             closures: Vec::new(),
+            globals: Vec::new(),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -5095,6 +5406,7 @@ mod tests {
             ],
             releases: Vec::new(),
             closures: Vec::new(),
+            globals: Vec::new(),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -5125,6 +5437,7 @@ mod tests {
             }],
             releases: Vec::new(),
             closures: Vec::new(),
+            globals: Vec::new(),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -5203,6 +5516,7 @@ mod tests {
             ],
             releases: vec![CarriedRelease { local: 1, flag: Some(2), from: Some(3) }],
             closures: Vec::new(),
+            globals: Vec::new(),
         };
         let file = BodyFile { bodies: vec![body.clone()], withheld: Vec::new() };
         let written = write_bodies(&file);
@@ -5322,6 +5636,7 @@ mod tests {
             }],
             releases: Vec::new(),
             closures: Vec::new(),
+            globals: Vec::new(),
         };
         let bytes = write_bodies(&BodyFile { bodies: vec![body.clone()], withheld: Vec::new() });
         let read = read_bodies(&bytes).expect("a written body reads");
@@ -5353,6 +5668,7 @@ mod tests {
             }],
             releases: Vec::new(),
             closures: Vec::new(),
+            globals: Vec::new(),
         };
         let bytes = write_bodies(&BodyFile { bodies: vec![body.clone()], withheld: Vec::new() });
         let text = String::from_utf8(bytes.clone()).expect("text");
@@ -5414,6 +5730,7 @@ return	copy	1
                 term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 2 })),
             }],
             closures: Vec::new(),
+            globals: Vec::new(),
         };
         let written = write_bodies(&BodyFile { bodies: vec![body.clone()], withheld: Vec::new() });
         let read = read_bodies(&written).expect("round trip");
