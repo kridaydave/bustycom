@@ -12724,7 +12724,10 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             let mut structure_params = structure.params.clone();
             // A carried-body clone may arrive without a parameter row while its
             // fields still name `param:0`; the arity is then recoverable from them.
-            if structure_params.is_empty() {
+            // Hidden dispatch-only structs keep the zero arity they carried: giving
+            // them a parameter changes how a carried body matches their generic
+            // impls (`RcVecIntoIter`'s `Iterator::Item` stopped substituting).
+            if structure_params.is_empty() && (structure.kind == busty_meta::MetaKind::Enum || !structure.path.contains('{')) {
                 let ceiling = structure
                     .variants
                     .iter()
