@@ -6948,12 +6948,21 @@ impl Builder<'_> {
                 let Some(kind) = self.res.trait_method(*trait_def, *slot).and_then(|method| method.receiver) else {
                     return Err(());
                 };
-                let autoref = match kind {
-                    busty_syntax::ReceiverKind::Value => None,
-                    busty_syntax::ReceiverKind::Ref => Some(false),
-                    busty_syntax::ReceiverKind::MutRef => Some(true),
+                // A `&Self` / `&mut Self` parameter is already the pointer the
+                // method's own reference receiver wants; borrowing it again would
+                // make a pointer to the pointer and dispatch at `&Self` rather
+                // than `Self`.
+                let (autoref, self_ty) = match receiver.ty {
+                    Ty::ParamRef { index, .. } if !matches!(kind, busty_syntax::ReceiverKind::Value) => (None, Ty::Param(index)),
+                    other => (
+                        match kind {
+                            busty_syntax::ReceiverKind::Value => None,
+                            busty_syntax::ReceiverKind::Ref => Some(false),
+                            busty_syntax::ReceiverKind::MutRef => Some(true),
+                        },
+                        other,
+                    ),
                 };
-                let self_ty = receiver.ty;
                 let (operands, borrowed_temp, borrowed_ty) = self.lower_call_operands(receiver, autoref, args, None)?;
                 let temp = self.temp(expr.ty);
                 let callee = Callee::Bound { trait_def: *trait_def, slot: *slot, self_ty };
