@@ -584,6 +584,32 @@ pub fn lock(&self) -> StdoutLock {
 StdoutLock
 }
 }
+impl Write for Vec<u8> {
+fn write(&mut self, buf: &[u8]) -> Result<usize> {
+let mut i = 0;
+while i < buf.len() {
+self.push(buf[i]);
+i = i + 1;
+}
+Result::Ok(buf.len())
+}
+fn flush(&mut self) -> Result<()> {
+Result::Ok(())
+}
+}
+impl Write for &mut Vec<u8> {
+fn write(&mut self, buf: &[u8]) -> Result<usize> {
+let mut i = 0;
+while i < buf.len() {
+(**self).push(buf[i]);
+i = i + 1;
+}
+Result::Ok(buf.len())
+}
+fn flush(&mut self) -> Result<()> {
+Result::Ok(())
+}
+}
 impl Write for StdoutLock {
 fn write(&mut self, buf: &[u8]) -> Result<usize> {
 Result::Ok(buf.len())

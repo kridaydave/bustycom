@@ -324,15 +324,17 @@ fn take(w: &mut dyn Write) -> io::Result<()> {
     w.write_all(b"x")
 }
 
+struct Sink;
+
 fn main() {
-    let mut v: Vec<u8> = Vec::new();
+    let mut v = Sink;
     let _ = take(&mut v);
 }
 "#,
         "no-impl",
     );
     assert!(stderr.contains("E0277"), "expected rustc's E0277, got:\n{stderr}");
-    assert!(stderr.contains("Vec<u8>: Write"), "the refusal must name the missing impl:\n{stderr}");
+    assert!(stderr.contains("Sink: Write"), "the refusal must name the missing impl:\n{stderr}");
 }
 
 /// A shared borrow where an exclusive object is wanted stays rustc's refusal:

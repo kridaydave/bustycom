@@ -3242,6 +3242,45 @@ fn spell_internal_roots(mut path: String) -> String {
     /// whose `impl` declares parameters (one `param:<pos>` cannot name two lists),
     /// and one whose self type has no path of its own — a `str` impl, a primitive.
     /// Both keep the refusal they have, and the withholding says why.
+    /// The image spelling of a generic impl self type that is a reference to an
+    /// application of a generic template: `&mut ser::Serializer<param:0,param:1>`.
+    fn generic_reference_self_name(&self, store: &Store, ty: Ty) -> Option<String> {
+        let (mutable, template, args) = match ty {
+            Ty::Ref { def, mutable } => {
+                let row = self.instance(def)?;
+                (mutable, row.template, row.args.to_vec())
+            }
+            Ty::AppRef { app, mutable } => {
+                let (def, args) = self.apps.get(app as usize)?;
+                (mutable, *def, args.to_vec())
+            }
+            Ty::RefTo { pointee, mutable } => match store.pointee_of(pointee)? {
+                Ty::Adt(def) => {
+                    let row = self.instance(def)?;
+                    (mutable, row.template, row.args.to_vec())
+                }
+                Ty::App(app) => {
+                    let (def, args) = self.apps.get(app as usize)?;
+                    (mutable, *def, args.to_vec())
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if self.params(template).is_empty() {
+            return None;
+        }
+        let path = self.body_path(store, template).or_else(|| self.item_path_of(store, template))?;
+        let args = args
+            .iter()
+            .map(|arg| match arg {
+                Ty::Param(index) => Some(format!("param:{index}")),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(format!("&{}{path}<{}>", if mutable { "mut " } else { "" }, args.join(",")))
+    }
+
     pub fn public_generic_methods(&self, store: &Store) -> Vec<(DefId, String, Ty)> {
         let mut out = Vec::new();
         for method in self.methods.iter() {
@@ -3252,6 +3291,16 @@ fn spell_internal_roots(mut path: String) -> String {
                 continue;
             }
             let head = self.head(method.self_ty);
+            // A generic impl keyed on a reference to a generic container:
+            // `impl<'a, W, F> Serializer for &'a mut Serializer<W, F>`. Its body
+            // is filed under the same spelling the image's generic-impl record
+            // writes for the self type.
+            if let Some(spelled) = self.generic_reference_self_name(store, method.self_ty) {
+                if !self.params(method.impl_def).is_empty() {
+                    out.push((method.def, format!("{spelled}::{}", method.name), method.self_ty));
+                }
+                continue;
+            }
             // A generic impl keyed on a container over its parameters:
             // `impl<T: ToTokens> ToTokens for Option<T>`. Its self type has no
             // declared path of its own, so the body is filed under the spelling
@@ -6111,6 +6160,18 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     let ret = self.subst_shape(store, sig.ret, args);
                     ElemTy::FnPtr(store.intern_fn_ptr(FnSig { unsafety: sig.unsafety, params, ret }))
                 }
+                None => elem,
+            },
+            // A reference value as an element — `&&T` is a `PrimRef` over the
+            // `RefTo` row that holds the inner `&T` — substitutes its pointee too:
+            // left open, the inner reference kept the template's parameter and
+            // dereferencing the outer reference twice reached codegen as
+            // `a dereference of a &{type parameter}`.
+            ElemTy::RefTo(row) => match store.pointees.get(row as usize).copied() {
+                Some(inner) => match self.subst_ty(store, inner, args) {
+                    Some(mapped) => ElemTy::of(store, mapped).unwrap_or(elem),
+                    None => elem,
+                },
                 None => elem,
             },
             // A boxed payload: `Option<Box<T>>` in a template is a box over the
@@ -15007,14 +15068,10 @@ fn resolve_meta_ty(
             // after the `&`.
             let inner = busty_meta::MetaTy::decode(path)
                 .and_then(|ty| resolve_meta_ty(store, res, &ty, adts, opaques))?;
-            // A reference to a reference value is the `PrimRef` row the local
-            // checker builds for `&(&T)`, not a second `RefTo`.
-            if inner.is_reference()
-                && let Some(elem) = busty_store::ElemTy::of(store, inner)
-            {
-                return Some(Ty::PrimRef { elem, mutable: *mutable });
-            }
-            Some(Ty::RefTo { pointee: store.intern_pointee(inner), mutable: *mutable })
+            // The reference row the local checker itself builds for this
+            // pointee: `&(&T)` and `&u32` are `PrimRef`, a generic application is
+            // `AppRef`, and a container is `RefTo`.
+            referenced(store, inner, *mutable)
         }
         MetaTy::Slice { elem, mutable } => {
             Some(Ty::Slice { elem: resolve_elem_ty(store, res, elem, adts, opaques)?, mutable: *mutable, raw: false })
