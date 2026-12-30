@@ -2853,8 +2853,45 @@ pub fn option_niche(ty: Ty, layouts: &[(DefId, AdtLayout)]) -> Option<Niche> {
     }
 }
 
+#[derive(Default)]
+struct LayoutMemo {
+    depth: usize,
+    sizes: std::collections::HashMap<Ty, u64>,
+    aligns: std::collections::HashMap<Ty, u64>,
+}
+
+thread_local! {
+    static LAYOUT_MEMO: std::cell::RefCell<LayoutMemo> = std::cell::RefCell::new(LayoutMemo::default());
+}
+
+struct LayoutMemoGuard;
+
+impl Drop for LayoutMemoGuard {
+    fn drop(&mut self) {
+        LAYOUT_MEMO.with(|memo| {
+            memo.borrow_mut().depth -= 1;
+        });
+    }
+}
+
+fn layout_memo_scope() -> LayoutMemoGuard {
+    LAYOUT_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if memo.depth == 0 {
+            memo.sizes.clear();
+            memo.aligns.clear();
+        }
+        memo.depth += 1;
+    });
+    LayoutMemoGuard
+}
+
 pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], pointees: &[Ty]) -> u64 {
-    match ty {
+    let _memo = layout_memo_scope();
+    if let Some(value) = LAYOUT_MEMO.with(|memo| memo.borrow().sizes.get(&ty).copied()) {
+        return value;
+    }
+    let value = match ty {
         Ty::Unit | Ty::Never => 0,
         Ty::Bool => 1,
         Ty::Char => 4,
@@ -3008,13 +3045,21 @@ pub fn size_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], poi
         // layout is taken of it; an unsettled one reads a word here exactly
         // as the other open types do, and no checked body may carry one on.
         Ty::Opaque(_) => 8,
-    }
+    };
+    LAYOUT_MEMO.with(|memo| {
+        memo.borrow_mut().sizes.insert(ty, value);
+    });
+    value
 }
 
 /// How much a value of `ty` has to be aligned: an aggregate is as aligned as its
 /// most aligned member, and a reference, a pointer and a function is a word.
 pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], pointees: &[Ty]) -> u64 {
-    match ty {
+    let _memo = layout_memo_scope();
+    if let Some(value) = LAYOUT_MEMO.with(|memo| memo.borrow().aligns.get(&ty).copied()) {
+        return value;
+    }
+    let value = match ty {
         Ty::Unit | Ty::Never => 1,
         Ty::Bool => 1,
         Ty::Char => 4,
@@ -3051,7 +3096,11 @@ pub fn align_of(ty: Ty, layouts: &[(DefId, AdtLayout)], tuples: &[Box<[Ty]>], po
             None => 1,
         },
         _ => 8,
-    }
+    };
+    LAYOUT_MEMO.with(|memo| {
+        memo.borrow_mut().aligns.insert(ty, value);
+    });
+    value
 }
 
 /// The size a payload occupies when its fields are stored in `order`, each at its
@@ -3569,6 +3618,7 @@ impl AdtLayout {
         tuples: &[Box<[Ty]>],
         pointees: &[Ty],
     ) -> Vec<u32> {
+        let _memo = layout_memo_scope();
         let Some(payload) = self.variants.get(variant as usize) else { return Vec::new() };
         let mut order: Vec<u32> = (0..payload.fields.len() as u32).collect();
         // One field has no order to decide, which is most of the structs a program
@@ -4373,6 +4423,31 @@ mod tests {
         // One element list is one type: the same pair written twice is one row.
         assert_eq!(store.intern_tuple(&[wide, narrow]), store.intern_tuple(&[wide, narrow]));
         assert_eq!(store.tuples.len(), 4);
+    }
+
+    #[test]
+    fn layout_walks_a_shared_type_dag_once() {
+        let mut layouts: Vec<(DefId, AdtLayout)> = Vec::new();
+        for level in 0..40u32 {
+            let fields = if level == 0 {
+                vec![Ty::Int(IntTy::U64)]
+            } else {
+                vec![Ty::Adt(level - 1), Ty::Adt(level - 1)]
+            };
+            layouts.push((
+                level,
+                AdtLayout {
+                    has_tag: false,
+                    union: false,
+                    variants: vec![VariantLayout { first: 0, fields, tag: 0 }],
+                    reorder: false,
+                    align: 0,
+                    no_size: false,
+                },
+            ));
+        }
+        assert_eq!(align_of(Ty::Adt(39), &layouts, &[], &[]), 8);
+        assert_eq!(size_of(Ty::Adt(39), &layouts, &[], &[]), 8u64 << 39);
     }
 
     #[test]
