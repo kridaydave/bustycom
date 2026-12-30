@@ -60376,7 +60376,7 @@ impl Finalize<'_> {
         let settled = self.res.is_closed(self_ty)
             || matches!(self_ty, Ty::Box(row) if self.store.pointee_of(row).is_some_and(|inner| self.res.is_closed(inner)));
         if settled {
-            if let Some((mut callee, mut inst)) = self.res.impl_method_in(self.store, self_ty, trait_def, &method.name) {
+            if let Some((mut callee, mut inst)) = self.res.impl_method_in_fitting(self.store, self_ty, trait_def, &method.name) {
                 inst.extend(own_args);
                 self.instantiate_callee(&mut callee, &mut inst, span);
                 expr.kind = TExprKind::Call { callee, inst, args };

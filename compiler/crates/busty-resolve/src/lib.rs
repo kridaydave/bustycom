@@ -6507,20 +6507,25 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// object of a generic trait carries its impl only at the arguments it was
     /// written with.
     pub fn impl_method_in_exact(&self, store: &Store, ty: Ty, trait_def: DefId, name: &str) -> Option<(DefId, Vec<Ty>)> {
-        self.impl_method_in_at_subject(store, ty, trait_def, None, name)
+        self.impl_method_in_matching(store, ty, trait_def, None, name, false)
     }
 
     pub fn impl_method_in_at(&self, store: &Store, ty: Ty, trait_def: DefId, want: Option<&[Ty]>, name: &str) -> Option<(DefId, Vec<Ty>)> {
-        self.impl_method_in_at_subject(store, ty_matched(self, ty), trait_def, want, name)
+        self.impl_method_in_matching(store, ty_matched(self, ty), trait_def, want, name, false)
     }
 
-    fn impl_method_in_at_subject(&self, store: &Store, subject: Ty, trait_def: DefId, want: Option<&[Ty]>, name: &str) -> Option<(DefId, Vec<Ty>)> {
+    pub fn impl_method_in_fitting(&self, store: &Store, ty: Ty, trait_def: DefId, name: &str) -> Option<(DefId, Vec<Ty>)> {
+        self.impl_method_in_matching(store, ty_matched(self, ty), trait_def, None, name, true)
+    }
+
+    fn impl_method_in_matching(&self, store: &Store, subject: Ty, trait_def: DefId, want: Option<&[Ty]>, name: &str, fit_bounds: bool) -> Option<(DefId, Vec<Ty>)> {
         for header in self.impls_of(trait_def) {
             let Some(mut binds) = self.header_binds_in(store, header, subject) else {
                 continue;
             };
             let refuted = header.params().iter().zip(binds.iter()).any(|(param, bind)| match bind {
-                Some(arg) => !self.bounds_hold(store, std::slice::from_ref(param), &[*arg]),
+                Some(arg) => (fit_bounds || param.call.is_some())
+                    && !self.bounds_hold(store, std::slice::from_ref(param), &[*arg]),
                 None => false,
             });
             if refuted {
