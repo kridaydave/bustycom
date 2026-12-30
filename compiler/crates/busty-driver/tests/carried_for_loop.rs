@@ -236,3 +236,35 @@ fn main() {
     assert_eq!(code, Some(0), "the program compiles and runs:\n{stderr}");
     assert_eq!(stdout, "5\n", "the carried loop summed rustc's answer");
 }
+
+/// `for x in it` where `it: &mut I` and `I: Iterator<Item = u32>`: rustc's
+/// `impl<I: Iterator + ?Sized> Iterator for &mut I` makes the loop bind `u32`,
+/// so the body checks with its parameters open and the bound call steps through
+/// the reference rather than a copy of the pointee.
+#[test]
+fn a_carried_loop_over_a_mutably_borrowed_iterator_runs() {
+    let dep = "\
+pub fn hint<I: Iterator<Item = u32>>(it: &mut I) -> u32 {
+    let mut n = 0u32;
+    for x in it { n += x; }
+    n
+}
+
+pub fn go<I: Iterator<Item = u32>>(it: I) -> u32 {
+    let mut it = it;
+    hint(&mut it)
+}
+";
+    let dir = scratch("mut-ref-iter");
+    let out = dependency(&dir, dep);
+    let text = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
+    assert!(text.lines().any(|line| line.starts_with("body\thint\t")), "the body crossed: {text}");
+    assert!(
+        !text.lines().any(|line| line.starts_with("withheld\thint\t")),
+        "and is not withheld: {text}"
+    );
+    let app = "fn main() {\n    println!(\"{}\", dep::go(vec![1u32, 2, 3].into_iter()));\n}\n";
+    let (code, stdout, stderr) = program(&dir, &out, app);
+    assert_eq!(code, Some(0), "the program compiles and runs:\n{stderr}");
+    assert_eq!(stdout, "6\n", "the loop summed rustc's answer");
+}

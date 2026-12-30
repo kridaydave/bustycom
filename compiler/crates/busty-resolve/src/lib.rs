@@ -8641,6 +8641,24 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 return true;
             }
         }
+        // rustc's `impl<I: Iterator + ?Sized> Iterator for &mut I`: an exclusive
+        // borrow of an iterator is an iterator, so the blanket
+        // `impl<I: Iterator> IntoIterator for I` may be instantiated at `&mut I`
+        // when `I` is bounded by `Iterator`.
+        if bound_args.is_empty() && self.trait_of(bound).is_some_and(|decl| decl.name == "Iterator" && (decl.prelude || self.is_floor(self.module_of(bound)))) {
+            let pointee = match arg {
+                Ty::ParamRef { index, mutable: true } => Some(Ty::Param(index)),
+                Ty::RefTo { pointee, mutable: true } => store.pointee_of(pointee),
+                Ty::Ref { def, mutable: true } => Some(Ty::Adt(def)),
+                Ty::AppRef { app, mutable: true } => Some(Ty::App(app)),
+                _ => None,
+            };
+            if let Some(pointee) = pointee {
+                if self.bound_holds_args(store, pointee, bound, bound_args, subst) {
+                    return true;
+                }
+            }
+        }
         // `Send` and `Sync` are auto traits: rustc implements both for every type
         // whose fields are likewise, and an `unsafe impl` exists to *withdraw* that
         // implicit promise rather than add one. This build has one thread of control,
