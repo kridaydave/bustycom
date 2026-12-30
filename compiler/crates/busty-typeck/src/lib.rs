@@ -26291,9 +26291,21 @@ self.is_place(base)
         // instantiation from the one the callee's own body was checked at.
         let inst: Vec<Ty> = inst
             .iter()
-            .map(|ty| match self.representative(*ty) {
-                Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_) => self.settled(*ty),
-                other => other,
+            .map(|ty| {
+                let value = match self.representative(*ty) {
+                    Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_) => self.settled(*ty),
+                    other => other,
+                };
+                if let Ty::App(id) = value {
+                    if let Some((def, args)) = self.res.apps.get(id as usize).map(|(def, args)| (*def, args.to_vec())) {
+                        if args.iter().all(|arg| self.res.is_closed(*arg)) {
+                            if let Some(clone) = self.res.instantiate(self.store, def, &args) {
+                                return Ty::Adt(clone);
+                            }
+                        }
+                    }
+                }
+                value
             })
             .collect();
         let inst = inst.as_slice();
