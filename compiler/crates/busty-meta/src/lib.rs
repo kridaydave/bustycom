@@ -2852,7 +2852,9 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// `BUSTYBODY19` adds the `dyn:<path>` reference token: a carried body's
 /// coercion of a borrow of a type parameter to a trait object, whose table the
 /// dependent builds at its instantiation.
-pub const BODY_MAGIC: &str = "BUSTYBODY19";
+/// `BUSTYBODY20` adds `strlit` and `strview`: a string literal and a `String`
+/// viewed as text, so a provided trait body that formats a value crosses.
+pub const BODY_MAGIC: &str = "BUSTYBODY20";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -3183,6 +3185,10 @@ pub enum BodyOp {
     ReadPath { to: u32, from: u32, place: String },
     /// `push (*base).field, value`: one item appended to a vector behind a place.
     PushPath { base: u32, deref: bool, field: Option<u32>, value: MetaOperand },
+    /// `to = <str literal>`: the bytes of a string literal as a `&str`.
+    StrLit { to: u32, text: String },
+    /// `to = <from>.as_str()`: a `String`'s buffer and length as text.
+    StringView { to: u32, from: u32, deref: bool, field: Option<u32> },
 }
 
 /// One operand of a carried operator: a local the body keeps, or an integer
@@ -3642,6 +3648,22 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&listed.join(","));
                     out.push('\n');
                 }
+                BodyOp::StrLit { to, text } => {
+                    out.push_str("strlit\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&hex_encode(text.as_bytes()));
+                    out.push('\n');
+                }
+                BodyOp::StringView { to, from, deref, field } => {
+                    out.push_str("strview\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&from.to_string());
+                    out.push('\t');
+                    out.push_str(&place_text(*deref, *field));
+                    out.push('\n');
+                }
                 BodyOp::MakeStr { to, from, deref, field } => {
                     out.push_str("makestr\t");
                     out.push_str(&to.to_string());
@@ -3893,7 +3915,7 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::Aggregate { .. }
                 | BodyOp::BorrowPath { .. }
                 | BodyOp::ReadPath { .. }
-                | BodyOp::PushPath { .. } => "",
+                | BodyOp::PushPath { .. } | BodyOp::StrLit { .. } | BodyOp::StringView { .. } => "",
             });
             out.push('\t');
             out.push_str(&op_from(op).to_string());
@@ -3958,7 +3980,7 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::Aggregate { .. }
         | BodyOp::BorrowPath { .. }
         | BodyOp::ReadPath { .. }
-        | BodyOp::PushPath { .. } => u32::MAX,
+        | BodyOp::PushPath { .. } | BodyOp::StrLit { .. } | BodyOp::StringView { .. } => u32::MAX,
     }
 }
 
@@ -4028,7 +4050,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::Aggregate { .. }
                 | BodyOp::BorrowPath { .. }
                 | BodyOp::ReadPath { .. }
-                | BodyOp::PushPath { .. } => false,
+                | BodyOp::PushPath { .. } | BodyOp::StrLit { .. } | BodyOp::StringView { .. } => false,
             },
             BodyTerm::Goto(bb) => *bb < count,
             BodyTerm::Switch { cond, then_bb, else_bb } => *cond < locals && *then_bb < count && *else_bb < count,
@@ -4564,6 +4586,29 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::IntrinsicCall { to, code, args });
             }
+            Some("strlit") => {
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let bytes = hex_decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let text = String::from_utf8(bytes).map_err(|_| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::StrLit { to, text });
+            }
+            Some("strview") => {
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let from = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (deref, field) = read_place(parts.next().unwrap_or("-")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::StringView { to, from, deref, field });
+            }
             Some("makestr") => {
                 let to = parts
                     .next()
@@ -4875,7 +4920,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY19\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY20\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());
@@ -5347,7 +5392,7 @@ return	copy	1
     /// reader has nothing to say about it.
     #[test]
     fn a_magic_the_table_does_not_name_is_corrupt() {
-        let text = "BUSTYBODY20\nbody\tf\t2\tu64\n";
+        let text = "BUSTYBODY999\nbody\tf\t2\tu64\n";
         assert!(matches!(read_bodies(text.as_bytes()), Err(MetaError::Corrupt)));
     }
 
