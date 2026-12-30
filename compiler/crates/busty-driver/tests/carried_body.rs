@@ -341,6 +341,31 @@ fn a_program_calls_a_dependencys_generic_function() {
     assert_eq!(stdout, "3 7\nhello\n", "which is what rustc prints for it");
 }
 
+/// A generic function whose only use of its type parameter is behind a reference
+/// (`fn hint<I>(iter: &I)`): its signature spells `&param:0`, which must still
+/// classify it as carried. Recorded as an ordinary external instead, its empty
+/// metadata symbol reached the dependent's object and the linker rejected the
+/// symbol table.
+#[test]
+fn a_generic_function_behind_a_borrowed_parameter_is_carried() {
+    let dep = "\
+pub fn hint<I>(iter: &I) -> u64 {
+    let _ = iter;
+    7
+}
+
+pub fn go<I: IntoIterator<Item = u64>>(items: I) -> u64 {
+    let it = items.into_iter();
+    hint(&it)
+}
+";
+    agrees_with_rustc(
+        dep,
+        "fn main() {\n    println!(\"{} {}\", dep::hint(&5u64), dep::go(vec![1u64, 2, 3]));\n}\n",
+        "borrowed-generic-param",
+    );
+}
+
 /// A body with a **branch** crosses and runs: `if` lowers to blocks, a switch and a
 /// join, and those three are what the side file spells now — so a body with control
 /// flow is carried instead of withheld.
