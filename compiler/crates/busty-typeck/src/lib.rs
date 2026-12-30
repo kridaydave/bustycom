@@ -24730,6 +24730,11 @@ self.is_place(base)
         // A `&T` names the parameter, so the receiver emitted is the value behind
         // the borrow: its type is one the image can spell, and the borrow the
         // method's own receiver asks for is `autoref`'s job below.
+        // A `&Self` / `&mut Self` receiver may be handed straight through to a
+        // reference-taking bound method: dereferencing it into a `Self` value and
+        // re-borrowing would mutate a copy. The deref is kept for by-value methods
+        // and for a `&Self` receiver meeting a `&mut self` method.
+        let mut param_ref_parts: Option<(Ty, TExpr, bool)> = None;
         let (receiver, bounds) = match self.representative(receiver.ty) {
             Ty::Param(index) => {
                 let Some(param) = self.res.params(self.param_owner).get(index as usize).cloned() else { return Ok(None) };
@@ -24744,7 +24749,7 @@ self.is_place(base)
                 }
                 (receiver, bounds)
             }
-            Ty::ParamRef { index, .. } => {
+            Ty::ParamRef { index, mutable } => {
                 let ty = Ty::Param(index);
                 let Some(param) = self.res.params(self.param_owner).get(index as usize).cloned() else { return Ok(None) };
                 let mut bounds: Vec<(DefId, Vec<Ty>, Vec<(String, Ty)>)> =
@@ -24756,11 +24761,9 @@ self.is_place(base)
                         }
                     }
                 }
-                // Read the parameter through the reference as a *place*, so the
-                // method's own `&mut self` borrows `*the_reference` and writes
-                // through it: copying the referent into a temporary first would
-                // hand the method a copy, and a loop stepping that copy never
-                // advances.
+                // Read the parameter through the reference as a *place*, so a
+                // by-value or re-borrowed call writes through it rather than into
+                // a copy; the reference-taking path keeps the reference itself.
                 let deref = match &receiver.kind {
                     TExprKind::Local(local) => TExpr {
                         ty,
@@ -24772,9 +24775,10 @@ self.is_place(base)
                         place.projections.push(TProjection::Deref);
                         TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } }
                     }
-                    _ => TExpr { ty, span: receiver.span, kind: TExprKind::Deref(Box::new(receiver)) },
+                    _ => TExpr { ty, span: receiver.span, kind: TExprKind::Deref(Box::new(receiver.clone())) },
                 };
-                (deref, bounds)
+                param_ref_parts = Some((ty, deref, mutable));
+                (receiver, bounds)
             }
             Ty::GenVar(var) => {
                 let Some(index) = self.subst.iter().position(|ty| matches!(ty, Ty::GenVar(seen) if *seen == var)) else {
@@ -24867,9 +24871,10 @@ self.is_place(base)
         // `Tree`, not `{type parameter}`, which is what `iter::once(token.into())`
         // has to know to pick the `Extend` impl.
         let bound_entry = bounds.iter().find(|(bound, _, _)| *bound == trait_def).map(|(_, args, bindings)| (args.clone(), bindings.clone()));
+        let self_dispatch_ty = param_ref_parts.as_ref().map(|(ty, _, _)| *ty).unwrap_or(receiver.ty);
         let trait_inst: Option<Vec<Ty>> = bound_entry.as_ref().map(|(args, _)| {
             let mut inst = Vec::with_capacity(args.len() + 1);
-            inst.push(receiver.ty);
+            inst.push(self_dispatch_ty);
             inst.extend(args.iter().copied());
             inst
         });
@@ -24895,6 +24900,17 @@ self.is_place(base)
                 (params, ret, inst)
             }
             None => (method.params.clone(), method.ret, Vec::new()),
+        };
+        // A `&mut Self` / `&Self` parameter passed to a reference-taking method
+        // keeps the reference it is: dereferencing it into a `Self` copy and
+        // re-borrowing would write through a copy and lose the mutation.
+        let receiver = match &param_ref_parts {
+            Some((_, deref, mutable)) => match method.receiver {
+                Some(busty_syntax::ReceiverKind::Ref) => receiver,
+                Some(busty_syntax::ReceiverKind::MutRef) if *mutable => receiver,
+                _ => deref.clone(),
+            },
+            None => receiver,
         };
         // The receiver the declaration wrote decides how the value is handed over.
         let autoref = match method.receiver {

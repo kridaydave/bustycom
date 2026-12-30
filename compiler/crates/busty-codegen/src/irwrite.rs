@@ -51,6 +51,10 @@ pub(crate) fn ty(out: &mut String, item: &CodegenItem<'_>, ty: Ty) {
         // [`busty_store::size_of`] measures at 16. Every other reference is one
         // word — which is what a `&T` of a sized `T` has always been.
         Ty::Ref { .. } => out.push_str(fat_ref(item, ty).then_some("{ ptr, i64 }").unwrap_or("ptr")),
+        // An applied generic's reference is still one pointer: the template's
+        // layout may be an `App` row rather than its specialised `Adt`, but the
+        // reference is the address of that value, never a 32-bit placeholder.
+        Ty::AppRef { .. } => out.push_str("ptr"),
         Ty::Array { elem, len } => {
             out.push('[');
             dec(out, len);
