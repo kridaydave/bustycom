@@ -4237,13 +4237,10 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let trait_path = field(&mut parts).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let method = field(&mut parts).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let self_ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
-                let mut type_args = Vec::new();
-                for text in parts.next().unwrap_or("").split(',') {
-                    if text.is_empty() {
-                        continue;
-                    }
-                    type_args.push(MetaTy::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
-                }
+                let type_args = match parts.next().unwrap_or("-") {
+                    "-" => Vec::new(),
+                    field => decode_ty_list(field).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?,
+                };
                 let autoref = match parts.next().unwrap_or("") {
                     "-" => None,
                     "&" => Some(false),
@@ -4457,19 +4454,11 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 // `-` for a monomorphic callee. A three-field record is a
                 // `BUSTYBODY3` file's, and that magic is refused before this reader
                 // ever sees one: the field is an argument list there.
-                let mut type_args = Vec::new();
-                match parts.next() {
-                    Some("-") => {}
-                    Some(field) => {
-                        for text in field.split(',') {
-                            if text.is_empty() {
-                                continue;
-                            }
-                            type_args.push(MetaTy::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
-                        }
-                    }
+                let type_args = match parts.next() {
+                    Some("-") => Vec::new(),
+                    Some(field) => decode_ty_list(field).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?,
                     None => return Err(MetaError::Record(format!("line {line_no}: {line}"))),
-                }
+                };
                 let listed = parts.next().unwrap_or("");
                 let mut args = Vec::new();
                 for text in listed.split(',') {
@@ -4489,18 +4478,10 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let self_local = number(&mut parts)?;
                 let self_ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let method = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
-                let mut type_args = Vec::new();
-                match parts.next().unwrap_or("-") {
-                    "-" => {}
-                    field => {
-                        for text in field.split(',') {
-                            if text.is_empty() {
-                                continue;
-                            }
-                            type_args.push(MetaTy::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
-                        }
-                    }
-                }
+                let type_args = match parts.next().unwrap_or("-") {
+                    "-" => Vec::new(),
+                    field => decode_ty_list(field).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?,
+                };
                 let autoref = match parts.next().unwrap_or("") {
                     "-" => None,
                     "&" => Some(false),
@@ -4525,16 +4506,10 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let trait_path = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
                 let method = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
                 let self_ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
-                let mut type_args = Vec::new();
-                let typed = parts.next().unwrap_or("-");
-                if typed != "-" {
-                    for text in typed.split(',') {
-                        if text.is_empty() {
-                            continue;
-                        }
-                        type_args.push(MetaTy::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
-                    }
-                }
+                let type_args = match parts.next().unwrap_or("-") {
+                    "-" => Vec::new(),
+                    field => decode_ty_list(field).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?,
+                };
                 let mut args = Vec::new();
                 for text in parts.next().unwrap_or("").split(',') {
                     if text.is_empty() {
@@ -4677,18 +4652,10 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let self_ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let method = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
-                let mut type_args = Vec::new();
-                match parts.next().unwrap_or("-") {
-                    "-" => {}
-                    field => {
-                        for text in field.split(',') {
-                            if text.is_empty() {
-                                continue;
-                            }
-                            type_args.push(MetaTy::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
-                        }
-                    }
-                }
+                let type_args = match parts.next().unwrap_or("-") {
+                    "-" => Vec::new(),
+                    field => decode_ty_list(field).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?,
+                };
                 let mut args = Vec::new();
                 for text in parts.next().unwrap_or("").split(',') {
                     if text.is_empty() {
