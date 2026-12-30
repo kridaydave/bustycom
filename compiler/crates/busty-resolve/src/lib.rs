@@ -3231,7 +3231,10 @@ fn spell_internal_roots(mut path: String) -> String {
     pub fn public_generic_methods(&self, store: &Store) -> Vec<(DefId, String, Ty)> {
         let mut out = Vec::new();
         for method in self.methods.iter() {
-            if self.params(method.def).is_empty() {
+            if store.defs.get(method.def as usize).is_none_or(|row| row.file == busty_span::FileId::DUMMY) {
+                continue;
+            }
+            if self.params(method.def).is_empty() && self.params(method.impl_def).is_empty() {
                 continue;
             }
             let head = self.head(method.self_ty);
@@ -3270,9 +3273,6 @@ fn spell_internal_roots(mut path: String) -> String {
             let Ty::Adt(self_def) = head else { continue };
             let private_type = self.body_path(store, self_def).is_some_and(|path| path.contains('{'));
             if !matches!(method.vis, busty_syntax::Vis::Public) && !private_type {
-                continue;
-            }
-            if !self.params(method.impl_def).is_empty() && !private_type && method.trait_def.is_none() {
                 continue;
             }
             // A type behind a private module is a candidate too, under the braced
