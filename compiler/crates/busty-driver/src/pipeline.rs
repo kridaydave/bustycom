@@ -4735,7 +4735,7 @@ fn metadata_image(
             let representable = res.adt(*def).is_some_and(|adt| {
                 adt.variants.iter().all(|variant| {
                     variant.fields.iter().all(|field| {
-                        ty_to_meta(field.ty, &name, store).is_some()
+                        stored_ty_to_meta(res, store, field.ty, &name).is_some()
                             || !matches!(field.vis, busty_store::FieldVis::Public)
                     })
                 })
@@ -6287,6 +6287,25 @@ fn meta_struct_of<F: Fn(DefId) -> Option<String>>(
     meta_struct_beneath(res, def, path, adt_name, store, false)
 }
 
+/// Whether a spelled field type names an architecture vector type that a
+/// dependent without `core::arch` spliced cannot resolve. A private field of
+/// one is carried by its layout instead, like every other unspellable private
+/// field.
+fn meta_names_arch(ty: &busty_meta::MetaTy) -> bool {
+    use busty_meta::MetaTy;
+    match ty {
+        MetaTy::Adt(path) => path.starts_with("core::arch::") || path.starts_with("std::arch::"),
+        MetaTy::App { path, args } => {
+            path.starts_with("core::arch::") || path.starts_with("std::arch::") || args.iter().any(meta_names_arch)
+        }
+        MetaTy::Ref { path, .. } => path.starts_with("core::arch::") || path.starts_with("std::arch::"),
+        MetaTy::Option { elem } | MetaTy::Vec { elem } | MetaTy::Slice { elem, .. } | MetaTy::Array { elem, .. } | MetaTy::ArrayParam { elem, .. } | MetaTy::Ptr { pointee: elem, .. } => meta_names_arch(elem),
+        MetaTy::Result { ok, err } => meta_names_arch(ok) || meta_names_arch(err),
+        MetaTy::Tuple { elems } => elems.iter().any(meta_names_arch),
+        _ => false,
+    }
+}
+
 /// The same record, for a type the image publishes **for dispatch only** — the
 /// braced path a carried body names.
 ///
@@ -6354,7 +6373,13 @@ fn meta_struct_beneath<F: Fn(DefId) -> Option<String>>(
             // field is a different question and still withholds the type: a
             // dependent could have written that name, and answering it with a
             // shape that has no name would be an answer to something else.
-            let ty = match ty_to_meta(field.ty, adt_name, store) {
+            let spelled = ty_to_meta(field.ty, adt_name, store)
+                .or_else(|| public.then(|| stored_ty_to_meta(res, store, field.ty, adt_name)).flatten());
+            let ty = match spelled {
+                Some(ty) if !public && meta_names_arch(&ty) => busty_meta::MetaTy::Opaque {
+                    size: busty_store::size_of(field.ty, &res.layouts, &store.tuples, &store.pointees),
+                    align: busty_store::align_of(field.ty, &res.layouts, &store.tuples, &store.pointees),
+                },
                 Some(ty) => ty,
                 None if !public || dispatch_only => busty_meta::MetaTy::Opaque {
                     size: busty_store::size_of(field.ty, &res.layouts, &store.tuples, &store.pointees),
@@ -6485,11 +6510,12 @@ fn declaration_ty(
 /// [`signature_ty`] gives a signature without its associated-type arm, which is
 /// a *signature* rule: a right-hand side was written by the declaration, and
 /// nothing projects into it.
+#[inline(never)]
 fn stored_ty_to_meta(
     res: &busty_resolve::Resolution,
     store: &Store,
     ty: Ty,
-    adt_name: &impl Fn(DefId) -> Option<String>,
+    adt_name: &dyn Fn(DefId) -> Option<String>,
 ) -> Option<busty_meta::MetaTy> {
     match result_operands(res, store, ty) {
         Some((ok, err)) => Some(busty_meta::MetaTy::Result {
