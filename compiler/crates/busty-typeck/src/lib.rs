@@ -16997,6 +16997,10 @@ self.is_place(base)
         };
         let mut out = Vec::with_capacity(members.len());
         for member in members {
+            let member = match self.representative(member) {
+                Ty::Box(row) => self.store.pointee_of(row)?,
+                other => other,
+            };
             if !matches!(self.representative(member), Ty::Adt(_) | Ty::App(_)) {
                 return None;
             }
