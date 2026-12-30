@@ -81,3 +81,25 @@ fn main() {
     assert_eq!(ours, theirs, "the bytes differ from rustc's");
     assert_eq!(ours, "6\n");
 }
+
+#[test]
+fn a_for_loop_over_a_mutably_borrowed_iterator_destructures_the_item() {
+    let source = "\
+fn count<I: Iterator<Item = (usize, char)>>(chars: &mut I) -> usize {
+    let mut n = 0usize;
+    for (_, ch) in chars {
+        let _ = ch;
+        n += 1;
+    }
+    n
+}
+fn main() {
+    let text = \"abc\";
+    let mut chars = text.char_indices();
+    println!(\"{}\", count(&mut chars));
+}
+";
+    let (ours, theirs) = run_both("destructured", source);
+    assert_eq!(ours, theirs, "the bytes differ from rustc's");
+    assert_eq!(ours, "3\n");
+}
