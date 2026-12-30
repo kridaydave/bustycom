@@ -16983,7 +16983,19 @@ self.is_place(base)
     /// it there refused a collect case that copies a wider element — and wrong for a
     /// copy this layer makes and releases.
     fn comparison_copy_owns(&self, ty: Ty) -> bool {
-        matches!(self.representative(ty), Ty::Vec { .. } | Ty::Box(_)) || self.copy_is_a_second_owner(ty, 0)
+        match self.representative(ty) {
+            Ty::Vec { .. } | Ty::Box(_) => true,
+            Ty::Option { elem } => self.comparison_copy_owns(elem.ty(self.store)),
+            Ty::Array { elem, .. } => self.comparison_copy_owns(elem.ty(self.store)),
+            Ty::Tuple(index) => self
+                .store
+                .tuple_of(index)
+                .is_some_and(|elements| elements.iter().any(|element| self.comparison_copy_owns(*element))),
+            Ty::Adt(def) => self.copy_is_a_second_owner(ty, 0) || self.res.layout(def).is_some_and(|layout| {
+                layout.variants.iter().any(|variant| variant.fields.iter().any(|field| self.comparison_copy_owns(*field)))
+            }),
+            _ => self.copy_is_a_second_owner(ty, 0),
+        }
     }
 
     /// The `PartialEq::eq` a `Option<T>` equality calls for an owning payload:
@@ -17020,10 +17032,11 @@ self.is_place(base)
                 Ty::Box(row) => self.store.pointee_of(row)?,
                 other => other,
             };
-            if !matches!(self.representative(member), Ty::Adt(_) | Ty::App(_)) {
-                return None;
-            }
-            let (callee, _) = self.option_payload_eq_method(member, span)?;
+            let callee = match self.representative(member) {
+                Ty::Adt(_) | Ty::App(_) => self.option_payload_eq_method(member, span)?.0,
+                Ty::Vec { elem } => self.element_eq_method(elem.ty(self.store), span)?.0,
+                _ => return None,
+            };
             out.push(callee);
         }
         Some(out)

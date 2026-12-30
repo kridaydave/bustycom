@@ -7703,11 +7703,6 @@ impl Builder<'_> {
                 Ty::Box(row) => self.store.pointee_of(row).ok_or(())?,
                 other => other,
             };
-            let borrowed = match field_ty {
-                Ty::Adt(def) => Ty::Ref { def, mutable: false },
-                Ty::App(app) => Ty::AppRef { app, mutable: false },
-                _ => return Err(()),
-            };
             let mut left_field = payload_left.clone();
             let mut right_field = payload_right.clone();
             if !boxed {
@@ -7718,6 +7713,53 @@ impl Builder<'_> {
                 left_field.projections.push(Projection::Deref);
                 right_field.projections.push(Projection::Deref);
             }
+            if let Ty::Vec { elem } = field_ty {
+                let usize_ty = Ty::Int(IntTy::Usize);
+                let left_len = self.temp(usize_ty);
+                self.assign(left_len, Rvalue::Len(left_field.clone()));
+                let right_len = self.temp(usize_ty);
+                self.assign(right_len, Rvalue::Len(right_field.clone()));
+                let same_len = self.temp(Ty::Bool);
+                self.assign(same_len, Rvalue::Binary(BinOp::Eq, Operand::Copy(left_len), Operand::Copy(right_len)));
+                let at = self.temp(usize_ty);
+                self.assign(at, Rvalue::Use(Operand::Int(0, usize_ty)));
+                let head = self.new_block();
+                let body = self.new_block();
+                let step = self.new_block();
+                let done = self.new_block();
+                self.terminate(Terminator::Switch { cond: Operand::Copy(same_len), then_bb: head, else_bb: fail_bb });
+                self.switch_to(head);
+                let more = self.temp(Ty::Bool);
+                self.assign(more, Rvalue::Binary(BinOp::Lt, Operand::Copy(at), Operand::Copy(left_len)));
+                self.terminate(Terminator::Switch { cond: Operand::Copy(more), then_bb: body, else_bb: done });
+                self.switch_to(body);
+                let slot_ty = match elem {
+                    ElemTy::Adt(def) => Ty::Ref { def, mutable: false },
+                    _ => return Err(()),
+                };
+                let left_slot = self.temp(slot_ty);
+                self.assign(left_slot, Rvalue::ElementGet { base: left_field, index: Operand::Copy(at), checked: false });
+                let right_slot = self.temp(slot_ty);
+                self.assign(right_slot, Rvalue::ElementGet { base: right_field, index: Operand::Copy(at), checked: false });
+                let equal = self.temp(Ty::Bool);
+                self.assign(
+                    equal,
+                    Rvalue::Call { callee: Callee::Func(*callee), args: vec![Operand::Copy(left_slot), Operand::Copy(right_slot)] },
+                );
+                self.terminate(Terminator::Switch { cond: Operand::Copy(equal), then_bb: step, else_bb: fail_bb });
+                self.switch_to(step);
+                let next_at = self.temp(usize_ty);
+                self.assign(next_at, Rvalue::Binary(BinOp::Add, Operand::Copy(at), Operand::Int(1, usize_ty)));
+                self.assign(at, Rvalue::Use(Operand::Copy(next_at)));
+                self.terminate(Terminator::Goto(head));
+                self.switch_to(done);
+                continue;
+            }
+            let borrowed = match field_ty {
+                Ty::Adt(def) => Ty::Ref { def, mutable: false },
+                Ty::App(app) => Ty::AppRef { app, mutable: false },
+                _ => return Err(()),
+            };
             let left_ref = self.temp(borrowed);
             self.assign(left_ref, Rvalue::Borrow(left_field));
             let right_ref = self.temp(borrowed);
