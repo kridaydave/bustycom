@@ -2413,6 +2413,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             }
         }
         wants.alloc_crate = wants.alloc_crate || image_modules.contains(&"alloc");
+        wants.hint = wants.hint || image_modules.contains(&"hint");
         let named = crate::prelude::demand_with(&s.sources, &crate_files_now, &core_prelude(wants), &image_modules);
         // `core::{mem, cmp, ops}` are decided by the same demand set the `std`
         // re-exports are, and only after it is computed: a fragment this crate keeps

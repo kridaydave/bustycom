@@ -389,7 +389,7 @@ fn flush(&mut self) -> Result<()>;
 /// taken a run at a time until it is empty, and a writer that accepts
 /// nothing is `WriteZero`. This build has no provided methods, so the
 /// checker lowers `write_all` on a `dyn Write` receiver to this call.
-pub fn write_all(w: &mut dyn Write, buf: &[u8]) -> Result<()> {
+pub fn write_all(mut w: &mut dyn Write, buf: &[u8]) -> Result<()> {
 let mut rest: &[u8] = buf;
 let mut out = Ok(());
 loop {
@@ -415,7 +415,7 @@ out
 /// The same walk for a concrete writer: `write_all` on a type with its own
 /// `impl Write`, where the call is the impl's own `write` and no table is
 /// built.
-pub fn write_all_of<W: Write>(w: &mut W, buf: &[u8]) -> Result<()> {
+pub fn write_all_of<W: Write>(mut w: &mut W, buf: &[u8]) -> Result<()> {
 let mut rest: &[u8] = buf;
 let mut out = Ok(());
 loop {

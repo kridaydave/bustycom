@@ -261,6 +261,38 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
                 }
             }
         }
+        if let Ty::Ref { def, mutable } = ty {
+            if let Some(row) = self.res.instance(def) {
+                if let Some(path) = (self.type_name)(row.template).or_else(|| (self.name)(row.template)) {
+                    if let Some(args) = row.args.iter().map(|arg| self.spell(*arg)).collect::<Option<Vec<_>>>() {
+                        if !args.is_empty() {
+                            let inner = busty_meta::MetaTy::App { path, args };
+                            return Some(busty_meta::MetaTy::Ref { path: inner.encode(), mutable });
+                        }
+                    }
+                }
+            }
+        }
+        if let Ty::AppRef { app, mutable } = ty {
+            let (def, args) = self.res.apps.get(app as usize).map(|(def, args)| (*def, args.clone()))?;
+            if let Some(path) = (self.type_name)(def).or_else(|| (self.name)(def)) {
+                if let Some(args) = args.iter().map(|arg| self.spell(*arg)).collect::<Option<Vec<_>>>() {
+                    if !args.is_empty() {
+                        let inner = busty_meta::MetaTy::App { path, args };
+                        return Some(busty_meta::MetaTy::Ref { path: inner.encode(), mutable });
+                    }
+                }
+            }
+        }
+        if let Ty::RefTo { pointee, mutable } = ty {
+            if let Some(inner) = self.store.pointee_of(pointee) {
+                if let Some(spelled) = self.spell(inner) {
+                    if !matches!(spelled, busty_meta::MetaTy::Adt(_)) {
+                        return Some(busty_meta::MetaTy::Ref { path: spelled.encode(), mutable });
+                    }
+                }
+            }
+        }
         // A **generic application** the image has no spelling for is not its
         // template's path: `Once<u64>` and `Map<Once<u64>, {closure}>` are stored as
         // the template plus an instance row, and a record writing `Once` alone would
@@ -492,6 +524,16 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 return Err(format!("a vector of `{}`, a type this image cannot spell", elem.ty(ctx.store).name()));
             };
             Ok(Some(busty_meta::BodyOp::VecNew { to: ctx.at(to.0)?, elem: spelled }))
+        }
+        Rvalue::VecWithCapacity { elem, cap } => {
+            let Some(spelled) = ctx.spell(elem.ty(ctx.store)) else {
+                return Err(format!("a vector of `{}`, a type this image cannot spell", elem.ty(ctx.store).name()));
+            };
+            Ok(Some(busty_meta::BodyOp::VecWithCapacity {
+                to: ctx.at(to.0)?,
+                elem: spelled,
+                cap: carried_operand(cap, ctx)?,
+            }))
         }
         Rvalue::Remove { base, index, .. } => {
             let (base_local, deref, field) = place_shape(base)?;
@@ -2109,6 +2151,25 @@ fn instantiate_body(
                 };
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::VecNew { elem: elem_ty }));
             }
+            busty_resolve::ImportedOp::VecWithCapacity { to, elem, cap } => {
+                let Some(ty) = subst_with_closures(res, store, *elem, args_types, closure_map) else {
+                    return Err(format!("a vector's element `{}` does not settle at this instantiation", elem.name()));
+                };
+                let Some(elem_ty) = busty_store::ElemTy::of(store, ty) else {
+                    return Err(format!("a vector of `{}` has no element shape", ty.name()));
+                };
+                let cap = match cap {
+                    busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                    busty_resolve::ImportedOperand::Int { value, ty } => {
+                        let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                            return Err(format!("an argument's type `{}` does not settle at this instantiation", ty.name()));
+                        };
+                        Operand::Int(*value, ty)
+                    }
+                    busty_resolve::ImportedOperand::Unit => Operand::Unit,
+                };
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::VecWithCapacity { elem: elem_ty, cap }));
+            }
             busty_resolve::ImportedOp::Push { base, value } => {
                 let value = match value {
                     busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
@@ -2760,6 +2821,12 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
                 }
             }
             busty_resolve::ImportedOp::VecNew { to, .. } => took(&mut held, *to),
+            busty_resolve::ImportedOp::VecWithCapacity { to, cap, .. } => {
+                took(&mut held, *to);
+                if let busty_resolve::ImportedOperand::Local(local) = cap {
+                    give(&mut held, *local);
+                }
+            }
             busty_resolve::ImportedOp::Push { value, .. } => {
                 if let busty_resolve::ImportedOperand::Local(local) = value {
                     give(&mut held, *local);

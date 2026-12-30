@@ -3273,7 +3273,9 @@ fn mentions_open(ty: Ty, store: &Store, depth: usize) -> bool {
         Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) | Ty::Assoc(_) | Ty::ArrayParam { .. } => true,
         Ty::Option { elem } | Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::BoxSlice { elem } => mentions_open(elem.ty(store), store, depth + 1),
         Ty::PrimRef { elem, .. } | Ty::OptRef { elem, .. } | Ty::RawPtr { elem, .. } => mentions_open(elem.ty(store), store, depth + 1),
-        Ty::Ptr(pointee) | Ty::Box(pointee) => store.pointees.get(pointee as usize).is_some_and(|target| mentions_open(*target, store, depth + 1)),
+        Ty::Ptr(pointee) | Ty::Box(pointee) | Ty::RefTo { pointee, .. } => {
+            store.pointees.get(pointee as usize).is_some_and(|target| mentions_open(*target, store, depth + 1))
+        }
         Ty::Tuple(index) => store.tuple_of(index).is_some_and(|elements| elements.iter().any(|element| mentions_open(*element, store, depth + 1))),
         _ => false,
     }
@@ -19779,6 +19781,7 @@ self.is_place(base)
                 return Err(());
             }
         }
+        self.infer_open_bounds_from_impls(def, &settled.2, span);
         // A `where I: IntoIterator<Item = Comparator>` on the callee asks what the
         // instantiation's associated type is, and the call is where that is settled:
         // an argument that is still a variable here is the type it stands for.
@@ -19799,6 +19802,50 @@ self.is_place(base)
             return Err(());
         }
         Ok(settled)
+    }
+
+    fn infer_open_bounds_from_impls(&mut self, def: DefId, inst: &[Ty], span: Span) {
+        let params = self.res.params(def).to_vec();
+        for (index, param) in params.iter().enumerate() {
+            let Some(slot) = inst.get(index).copied() else { continue };
+            let bounds: Vec<(DefId, Vec<Ty>)> = self.res.param_bounds(param).into_iter().map(|(bound, args)| (bound, args.to_vec())).collect();
+            for (bound, bound_args) in bounds {
+                if !bound_args.is_empty() {
+                    continue;
+                }
+                let arg = self.settled(slot);
+                if matches!(
+                    self.representative(arg),
+                    Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_) | Ty::Param(_)
+                ) || !mentions_open(arg, self.store, 0)
+                {
+                    continue;
+                }
+                let subst: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+                if self.res.bound_holds_in_with(self.store, arg, bound, &[], &subst) {
+                    continue;
+                }
+                let headers: Vec<busty_resolve::ImplHeader> = self
+                    .res
+                    .impls
+                    .iter()
+                    .filter(|header| header.trait_def == Some(bound) && header.trait_args().is_empty())
+                    .cloned()
+                    .collect();
+                for header in headers {
+                    let saved = self.generic.clone();
+                    let relaxed = header.params().iter().any(|param| param.markers.iter().any(|marker| marker == "?Sized"));
+                    let mut vars: Vec<Ty> = header.params().iter().map(|_| self.fresh_generic(span)).collect();
+                    if self.impl_shape_meets(header.self_ty, arg, &mut vars, relaxed) {
+                        let settled: Vec<Ty> = vars.iter().map(|ty| self.settled(*ty)).collect();
+                        if self.res.bounds_hold(self.store, header.params(), &settled) {
+                            break;
+                        }
+                    }
+                    self.generic = saved;
+                }
+            }
+        }
     }
 
     /// `f::<T>` used as a value rather than called: the instantiation the written
@@ -25948,6 +25995,53 @@ self.is_place(base)
             Ty::Option { elem: ElemTy::GenVar(index) } => {
                 let inner = self.settled(Ty::GenVar(index));
                 Self::option_of_payload(inner).unwrap_or(rep)
+            }
+            Ty::Option { elem } => {
+                let inner = elem.ty(self.store);
+                let settled = self.settled(inner);
+                if settled == inner {
+                    rep
+                } else {
+                    Self::option_of_payload(settled).unwrap_or(rep)
+                }
+            }
+            Ty::Vec { elem } => {
+                let inner = elem.ty(self.store);
+                let settled = self.settled(inner);
+                if settled == inner {
+                    rep
+                } else {
+                    match ElemTy::of(self.store, settled) {
+                        Some(elem) => Ty::Vec { elem },
+                        None => rep,
+                    }
+                }
+            }
+            Ty::RefTo { pointee, mutable } => {
+                let target = self.store.pointee_of(pointee);
+                match target {
+                    Some(target) => {
+                        let settled = self.settled(target);
+                        if settled == target {
+                            rep
+                        } else {
+                            Ty::RefTo { pointee: self.store.intern_pointee(settled), mutable }
+                        }
+                    }
+                    None => rep,
+                }
+            }
+            Ty::PrimRef { elem, mutable } => {
+                let inner = elem.ty(self.store);
+                let settled = self.settled(inner);
+                if settled == inner {
+                    rep
+                } else {
+                    match ElemTy::of(self.store, settled) {
+                        Some(elem) => Ty::PrimRef { elem, mutable },
+                        None => rep,
+                    }
+                }
             }
             Ty::Ptr(pointee) => match self.store.pointees.get(pointee as usize).copied() {
                 Some(target) => {
@@ -38617,10 +38711,19 @@ self.is_place(base)
             Ty::AppRef { mutable: true, .. } | Ty::PrimRef { mutable: true, .. } => {
                 ("write_all_of", receiver.clone())
             }
+            Ty::ParamRef { mutable: true, .. } if self.parameter_satisfies(receiver_ty, write_trait, &[]) => {
+                ("write_all_of", receiver.clone())
+            }
             // `&mut &mut W`: `W`'s bound promises the write, and the method call
             // auto-derefs to the inner writer; pass the reborrowed place so the
             // helper's `&mut W` parameter names `W` rather than the reference.
             Ty::RefTo { pointee, mutable: true } => match self.store.pointee_of(pointee) {
+                Some(Ty::Param(index)) if self.parameter_satisfies(Ty::Param(index), write_trait, &[]) => {
+                    ("write_all_of", receiver.clone())
+                }
+                Some(inner) if self.res.bound_holds_in_with(self.store, inner, write_trait, &[], &[]) => {
+                    ("write_all_of", receiver.clone())
+                }
                 Some(Ty::Ref { def, mutable: true })
                     if self.res.impl_method(Ty::Adt(def), write_trait, "write").is_some() =>
                 {
@@ -61916,7 +62019,10 @@ impl Finalize<'_> {
                 self.expr(split, false);
                 self.block(body);
             }
-            TExprKind::VecNew { capacity, .. } => {
+            TExprKind::VecNew { elem, capacity } => {
+                if let Ty::Vec { elem: settled } = expr.ty {
+                    *elem = settled;
+                }
                 if let Some(capacity) = capacity.as_mut() {
                     self.expr(capacity, false);
                 }
