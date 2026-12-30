@@ -5369,7 +5369,7 @@ fn metadata_image(
             };
             if !res.params(header.def).is_empty()
                 && (busty_resolve::generic_container_name(store, header.self_ty).is_some()
-                    || matches!(header.self_ty, Ty::Param(0) | Ty::Adt(_))
+                    || matches!(header.self_ty, Ty::Param(0) | Ty::Adt(_) | Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. })
                     || phantom_over_param)
                 && !shipped_def(store, preludes, header.def)
             {
@@ -5390,12 +5390,14 @@ fn metadata_image(
                             };
                             let self_name = self_meta.encode();
                             let trait_args =
-                                header.trait_args().iter().map(|ty| spell(*ty)).collect::<Option<Vec<_>>>()?;
+                                header.trait_args().iter().map(|ty| spell(*ty)).collect::<Option<Vec<_>>>();
                             let assoc = header
                                 .assoc()
                                 .iter()
                                 .map(|(name, ty)| Some((name.clone(), spell(*ty)?)))
-                                .collect::<Option<Vec<_>>>()?;
+                                .collect::<Option<Vec<_>>>();
+                            let trait_args = trait_args?;
+                            let assoc = assoc?;
                             let mut bounds_groups = Vec::new();
                             for param in res.params(header.def) {
                                 let mut list = Vec::new();
@@ -6566,6 +6568,28 @@ fn stored_ty_to_meta(
                 mutable,
                 pointee: Box::new(stored_ty_to_meta(res, store, elem.ty(store), adt_name)?),
             }),
+            Ty::Ref { def, mutable } => {
+                let inner = match adt_name(def) {
+                    Some(path) if res.params(def).is_empty() && res.instance(def).is_none() => busty_meta::MetaTy::Adt(path),
+                    _ => stored_ty_to_meta(res, store, Ty::Adt(def), adt_name)?,
+                };
+                Some(busty_meta::MetaTy::Ref { path: inner.encode(), mutable })
+            }
+            Ty::AppRef { app, mutable } => {
+                let (def, args) = res.apps.get(app as usize)?.clone();
+                let path = adt_name(def)?;
+                let args = args
+                    .iter()
+                    .map(|arg| stored_ty_to_meta(res, store, *arg, adt_name))
+                    .collect::<Option<Vec<_>>>()?;
+                let inner = busty_meta::MetaTy::App { path, args };
+                Some(busty_meta::MetaTy::Ref { path: inner.encode(), mutable })
+            }
+            Ty::RefTo { pointee, mutable } => {
+                let inner = store.pointee_of(pointee)?;
+                let inner = stored_ty_to_meta(res, store, inner, adt_name)?;
+                Some(busty_meta::MetaTy::Ref { path: inner.encode(), mutable })
+            }
             Ty::Adt(def) => {
                 let template_params = res.params(def).len();
                 if res.instance(def).is_none() && res.floor_instance(def).is_none() && template_params > 0 {
@@ -6908,6 +6932,13 @@ fn ty_to_meta(
             let inner = *store.pointees.get(row as usize)?;
             let inner_meta = ty_to_meta(inner, adt_name, store)?;
             Some(MetaTy::Ref { path: inner_meta.encode(), mutable })
+        }
+        // A reference to a scalar or tuple (`&u32` in a carried `Serialize`
+        // impl's `&self` parameter): the image spells the pointee and its mood
+        // like any other reference.
+        Ty::PrimRef { elem: element, mutable } => {
+            let inner = elem(element)?;
+            Some(MetaTy::Ref { path: inner.encode(), mutable })
         }
         // `&T` for a declaration's parameter: a carried generic body's borrow of
         // its parameter (`&self` on `impl<T> Trait for Option<T>`) is a local of
