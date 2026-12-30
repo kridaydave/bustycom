@@ -5716,6 +5716,20 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         }
     }
 
+    fn option_elem_settled(&mut self, store: &mut Store, inner: Ty) -> Option<ElemTy> {
+        let inner = match inner {
+            Ty::App(id) => match self.apps.get(id as usize).map(|(def, args)| (*def, args.to_vec())) {
+                Some((def, args)) => match self.instantiate(store, def, &args) {
+                    Some(clone) => Ty::Adt(clone),
+                    None => Ty::App(id),
+                },
+                None => Ty::App(id),
+            },
+            other => other,
+        };
+        option_elem(store, inner)
+    }
+
     pub fn subst_shape(&mut self, store: &mut Store, ty: Ty, args: &[Ty]) -> Ty {
         // A projection is resolved before the empty-argument return: its self type
         // may already be concrete, and then there is nothing left to substitute.
@@ -5757,7 +5771,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     // reason #353 exists), so an `Option<Wrap<T>>` return stayed
                     // `{type parameter}` and every read of its field refused.
                     // Falling through lets that arm finish the job.
-                    other => option_elem(store, other).map(|elem| Ty::Option { elem }),
+                    other => self.option_elem_settled(store, other).map(|elem| Ty::Option { elem }),
                 };
                 if let Some(resolved) = resolved {
                     return resolved;
@@ -5832,7 +5846,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // declared type — and a payload with no element shape (an option of an
             // option) is left as it stands rather than guessed at.
             Ty::Option { elem } => match self.subst_ty(store, elem.ty(store), args) {
-                Some(mapped) => option_elem(store, mapped).map(|elem| Ty::Option { elem }).unwrap_or(ty),
+                Some(mapped) => self.option_elem_settled(store, mapped).map(|elem| Ty::Option { elem }).unwrap_or(ty),
                 None => ty,
             },
             // A vector's, a slice's and an array's element substitutes like an
@@ -10147,7 +10161,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     Ty::PrimRef { elem, mutable } => Some(Ty::OptRef { elem, mutable, raw: false }),
                     Ty::RawPtr { elem, mutable } => Some(Ty::OptRef { elem, mutable, raw: true }),
                     Ty::Assoc(id) => Some(Ty::Option { elem: ElemTy::Assoc(id) }),
-                    other => option_elem(store, other).map(|elem| Ty::Option { elem }),
+                    other => self.option_elem_settled(store, other).map(|elem| Ty::Option { elem }),
                 }
             }
             // A container whose element is a parameter: `fn take<T>(v: Vec<T>)`,
