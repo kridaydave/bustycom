@@ -24180,10 +24180,10 @@ self.is_place(base)
                     .map(|(_, param)| param.bounds.clone()),
             };
             if let Some(bounds) = bounds {
-                if let busty_resolve::NearestDeclared::One(trait_def, _, _) = self.res.nearest_declared_method(&bounds, item) {
+                if let busty_resolve::NearestDeclared::One(trait_def, _, method) = self.res.nearest_declared_method(&bounds, item) {
                     match self.res.trait_member_receiver(self.store, trait_def, item) {
                         Some(Some(_)) => return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span, true, &[]),
-                        Some(None) if self.res.trait_name(self.store, trait_def) == "Deserialize" => {
+                        Some(None) if method.default.is_none() || self.res.trait_name(self.store, trait_def) == "Deserialize" => {
                             if let Some(call) = self.trait_decl_assoc_call(self_ty, trait_def, item, args, span, callee_span, hint)? {
                                 return Ok(call);
                             }
@@ -60370,8 +60370,10 @@ impl Finalize<'_> {
         }
         let span = expr.span;
         let Some(method) = self.res.trait_method(trait_def, slot).cloned() else { return };
-        if self.res.is_closed(self_ty) {
-            if let Some((mut callee, mut inst)) = self.res.impl_method_in_exact(self.store, self_ty, trait_def, &method.name) {
+        let settled = self.res.is_closed(self_ty)
+            || matches!(self_ty, Ty::Box(row) if self.store.pointee_of(row).is_some_and(|inner| self.res.is_closed(inner)));
+        if settled {
+            if let Some((mut callee, mut inst)) = self.res.impl_method_in(self.store, self_ty, trait_def, &method.name) {
                 inst.extend(own_args);
                 self.instantiate_callee(&mut callee, &mut inst, span);
                 expr.kind = TExprKind::Call { callee, inst, args };
