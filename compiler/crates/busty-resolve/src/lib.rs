@@ -1092,6 +1092,8 @@ pub enum ImportedOp {
     MakeStr { to: u32, from: u32, deref: bool, field: Option<u32> },
     /// `to = Vec::new()`: an empty vector at the element type.
     VecNew { to: u32, elem: Ty },
+    /// `to = Vec::with_capacity(cap)`.
+    VecWithCapacity { to: u32, elem: Ty, cap: ImportedOperand },
     /// `push <base>, <value>`: one item appended to a vector local.
     Push { base: u32, value: ImportedOperand },
     /// `insert <base>, <index>, <value>`: one item inserted into a vector local.
@@ -2773,6 +2775,18 @@ fn install_body(
                     let Some(elem) = resolve_meta_ty(store, res, elem, &paths, opaques) else { return None };
                     ops.push(ImportedOp::VecNew { to: *to, elem })
                 }
+                busty_meta::BodyOp::VecWithCapacity { to, elem, cap } => {
+                    let Some(elem) = resolve_meta_ty(store, res, elem, &paths, opaques) else { return None };
+                    let cap = match cap {
+                        busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                        busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                            ImportedOperand::Int { value: *value, ty }
+                        }
+                    };
+                    ops.push(ImportedOp::VecWithCapacity { to: *to, elem, cap })
+                }
                 busty_meta::BodyOp::Push { base, value } => {
                     let value = match value {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
@@ -3011,6 +3025,7 @@ fn install_body(
                 | busty_meta::BodyOp::IntrinsicCall { .. }
                 | busty_meta::BodyOp::MakeStr { .. }
                 | busty_meta::BodyOp::VecNew { .. }
+                | busty_meta::BodyOp::VecWithCapacity { .. }
                 | busty_meta::BodyOp::Push { .. }
                 | busty_meta::BodyOp::VecInsert { .. }
                 | busty_meta::BodyOp::VecRemove { .. }
@@ -14383,6 +14398,10 @@ fn walk_op_paths(op: &busty_meta::BodyOp, walk: &mut impl FnMut(&busty_meta::Met
             }
         }
         busty_meta::BodyOp::VecNew { elem, .. } => walk(elem),
+        busty_meta::BodyOp::VecWithCapacity { elem, cap, .. } => {
+            walk(elem);
+            operand(cap, walk);
+        }
         busty_meta::BodyOp::Push { value, .. } => operand(value, walk),
         busty_meta::BodyOp::BoundCall { self_ty, .. } => walk(self_ty),
         busty_meta::BodyOp::BoundCallTys { self_ty, type_args, .. } => {
@@ -14405,7 +14424,10 @@ fn walk_meta_paths(ty: &busty_meta::MetaTy, push: &mut impl FnMut(&str)) {
     use busty_meta::MetaTy;
     match ty {
         MetaTy::Adt(path) => push(path),
-        MetaTy::Ref { path, .. } if !path.starts_with("param:") => push(path),
+        MetaTy::Ref { path, .. } if !path.starts_with("param:") => match MetaTy::decode(path) {
+            Some(inner) => walk_meta_paths(&inner, push),
+            None => push(path),
+        },
         MetaTy::Ref { .. } => {}
         MetaTy::Array { elem, .. }
         | MetaTy::ArrayParam { elem, .. }
@@ -14871,8 +14893,28 @@ pub fn carried_body_paths(file: &busty_meta::BodyFile) -> Vec<String> {
     let mut out = Vec::new();
     for body in &file.bodies {
         out.extend(body_own_paths(body));
+        op_paths_into(body, &mut out);
     }
     out
+}
+
+fn op_paths_into(body: &busty_meta::CarriedBody, out: &mut Vec<String>) {
+    for block in &body.blocks {
+        for op in &block.ops {
+            match op {
+                busty_meta::BodyOp::Call { path, .. } => out.push(path.clone()),
+                busty_meta::BodyOp::BoundCall { trait_path, .. } | busty_meta::BodyOp::BoundCallTys { trait_path, .. } => {
+                    out.push(trait_path.clone());
+                }
+                busty_meta::BodyOp::TraitAssocCall { trait_path, .. } => out.push(trait_path.clone()),
+                busty_meta::BodyOp::AssocConst { trait_path, .. } => out.push(trait_path.clone()),
+                _ => {}
+            }
+        }
+    }
+    for closure in &body.closures {
+        op_paths_into(&closure.body, out);
+    }
 }
 
 /// The paths a [`busty_meta::MetaTy`] may need resolved through the floor: a type by

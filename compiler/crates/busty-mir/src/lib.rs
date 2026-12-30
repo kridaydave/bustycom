@@ -6926,7 +6926,15 @@ impl Builder<'_> {
             }
             TExprKind::MethodCall { callee, inst, receiver, autoref, args } => {
                 let callee = self.res.instantiation_in(*callee, inst).unwrap_or(*callee);
-                let (operands, borrowed_temp, borrowed_ty) = self.lower_call_operands(receiver, *autoref, args, Some(callee))?;
+                let autoref = match receiver.ty {
+                    Ty::ParamRef { .. } | Ty::Ref { .. } | Ty::AppRef { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. }
+                        if *autoref == Some(true) =>
+                    {
+                        None
+                    }
+                    _ => *autoref,
+                };
+                let (operands, borrowed_temp, borrowed_ty) = self.lower_call_operands(receiver, autoref, args, Some(callee))?;
                 if let Some(intrinsic) = self.store.intrinsic(callee) {
                     return self.lower_intrinsic(intrinsic, expr.ty, operands);
                 }
@@ -6963,6 +6971,13 @@ impl Builder<'_> {
                 // than `Self`.
                 let (autoref, self_ty) = match receiver.ty {
                     Ty::ParamRef { index, .. } if !matches!(kind, busty_syntax::ReceiverKind::Value) => (None, Ty::Param(index)),
+                    Ty::RefTo { pointee, mutable: true }
+                        if !matches!(kind, busty_syntax::ReceiverKind::Value)
+                            && matches!(self.store.pointee_of(pointee), Some(Ty::Param(_))) =>
+                    {
+                        let Some(Ty::Param(index)) = self.store.pointee_of(pointee) else { unreachable!() };
+                        (None, Ty::Param(index))
+                    }
                     other => (
                         match kind {
                             busty_syntax::ReceiverKind::Value => None,

@@ -2854,7 +2854,9 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// dependent builds at its instantiation.
 /// `BUSTYBODY20` adds `strlit` and `strview`: a string literal and a `String`
 /// viewed as text, so a provided trait body that formats a value crosses.
-pub const BODY_MAGIC: &str = "BUSTYBODY20";
+/// `BUSTYBODY21` adds `vecwithcap`: a vector built with a capacity, carrying
+/// the capacity operand beside the element type.
+pub const BODY_MAGIC: &str = "BUSTYBODY21";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -2882,8 +2884,9 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 18] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 19] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY20", BodyVersion::Reads),
     ("BUSTYBODY18", BodyVersion::Reads),
     ("BUSTYBODY17", BodyVersion::Reads),
     ("BUSTYBODY16", BodyVersion::Reads),
@@ -3114,6 +3117,8 @@ pub enum BodyOp {
     /// `to = Vec::new()` at the element type the vector holds: the empty buffer a
     /// body that builds a collection starts from.
     VecNew { to: u32, elem: MetaTy },
+    /// `to = Vec::with_capacity(cap)` at the element type and capacity operand.
+    VecWithCapacity { to: u32, elem: MetaTy, cap: MetaOperand },
     /// `push <base>, <value>`: one item appended to a vector local.
     Push { base: u32, value: MetaOperand },
     /// `insert <base>, <index>, <value>`: an item inserted into a vector local.
@@ -3687,6 +3692,15 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&elem.encode());
                     out.push('\n');
                 }
+                BodyOp::VecWithCapacity { to, elem, cap } => {
+                    out.push_str("vecwithcap\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&elem.encode());
+                    out.push('\t');
+                    out.push_str(&cap.encode());
+                    out.push('\n');
+                }
                 BodyOp::Push { base, value } => {
                     out.push_str("push\t");
                     out.push_str(&base.to_string());
@@ -3909,6 +3923,7 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::IntrinsicCall { .. }
                 | BodyOp::MakeStr { .. }
                 | BodyOp::VecNew { .. }
+                | BodyOp::VecWithCapacity { .. }
                 | BodyOp::Push { .. }
                 | BodyOp::VecInsert { .. }
                 | BodyOp::VecRemove { .. }
@@ -3974,6 +3989,7 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::IntrinsicCall { .. }
         | BodyOp::MakeStr { .. }
         | BodyOp::VecNew { .. }
+        | BodyOp::VecWithCapacity { .. }
         | BodyOp::Push { .. }
         | BodyOp::VecInsert { .. }
         | BodyOp::VecRemove { .. }
@@ -4044,6 +4060,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::IntrinsicCall { .. }
                 | BodyOp::MakeStr { .. }
                 | BodyOp::VecNew { .. }
+                | BodyOp::VecWithCapacity { .. }
                 | BodyOp::Push { .. }
                 | BodyOp::VecInsert { .. }
                 | BodyOp::VecRemove { .. }
@@ -4629,6 +4646,16 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::VecNew { to, elem });
             }
+            Some("vecwithcap") => {
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let elem = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let cap = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::VecWithCapacity { to, elem, cap });
+            }
             Some("push") => {
                 let base = parts
                     .next()
@@ -4902,7 +4929,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY20\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY21\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());
