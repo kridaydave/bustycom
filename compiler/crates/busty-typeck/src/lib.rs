@@ -3273,7 +3273,9 @@ fn mentions_open(ty: Ty, store: &Store, depth: usize) -> bool {
         Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) | Ty::Assoc(_) | Ty::ArrayParam { .. } => true,
         Ty::Option { elem } | Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } | Ty::BoxSlice { elem } => mentions_open(elem.ty(store), store, depth + 1),
         Ty::PrimRef { elem, .. } | Ty::OptRef { elem, .. } | Ty::RawPtr { elem, .. } => mentions_open(elem.ty(store), store, depth + 1),
-        Ty::Ptr(pointee) | Ty::Box(pointee) => store.pointees.get(pointee as usize).is_some_and(|target| mentions_open(*target, store, depth + 1)),
+        Ty::Ptr(pointee) | Ty::Box(pointee) | Ty::RefTo { pointee, .. } => {
+            store.pointees.get(pointee as usize).is_some_and(|target| mentions_open(*target, store, depth + 1))
+        }
         Ty::Tuple(index) => store.tuple_of(index).is_some_and(|elements| elements.iter().any(|element| mentions_open(*element, store, depth + 1))),
         _ => false,
     }
@@ -19812,6 +19814,13 @@ self.is_place(base)
                     continue;
                 }
                 let arg = self.settled(slot);
+                if matches!(
+                    self.representative(arg),
+                    Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_) | Ty::Param(_)
+                ) || !mentions_open(arg, self.store, 0)
+                {
+                    continue;
+                }
                 let subst: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
                 if self.res.bound_holds_in_with(self.store, arg, bound, &[], &subst) {
                     continue;
