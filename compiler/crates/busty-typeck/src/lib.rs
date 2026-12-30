@@ -24730,7 +24730,24 @@ self.is_place(base)
                         }
                     }
                 }
-                let deref = TExpr { ty, span: receiver.span, kind: TExprKind::Deref(Box::new(receiver)) };
+                // Read the parameter through the reference as a *place*, so the
+                // method's own `&mut self` borrows `*the_reference` and writes
+                // through it: copying the referent into a temporary first would
+                // hand the method a copy, and a loop stepping that copy never
+                // advances.
+                let deref = match &receiver.kind {
+                    TExprKind::Local(local) => TExpr {
+                        ty,
+                        span: receiver.span,
+                        kind: TExprKind::Read { place: TPlace { local: *local, projections: vec![TProjection::Deref] } },
+                    },
+                    TExprKind::Read { place } => {
+                        let mut place = place.clone();
+                        place.projections.push(TProjection::Deref);
+                        TExpr { ty, span: receiver.span, kind: TExprKind::Read { place } }
+                    }
+                    _ => TExpr { ty, span: receiver.span, kind: TExprKind::Deref(Box::new(receiver)) },
+                };
                 (deref, bounds)
             }
             Ty::GenVar(var) => {
@@ -40774,6 +40791,42 @@ self.is_place(base)
         }))
     }
 
+    /// The parameter index of a generic iterator reached through a mutable
+    /// borrow: `it: &mut I` (or `&mut it` over `it: I`) where the declaration's
+    /// type names the parameter, in the template or at an instantiation.
+    fn borrowed_iterator_index(&self, iter: &ExprTree) -> Option<u32> {
+        let declared = match &iter.kind {
+            ExprKind::Path(payload) if payload.segments.len() == 1 => {
+                let local = payload.segments.first().and_then(|name| self.lookup_local(name))?;
+                let declared = self.representative(self.declared_param_ty(local)?);
+                return match declared {
+                    Ty::ParamRef { index, mutable: true } => Some(index),
+                    Ty::RefTo { pointee, mutable: true } => match self.store.pointee_of(pointee).map(|inner| self.representative(inner)) {
+                        Some(Ty::Param(index)) => Some(index),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+            }
+            ExprKind::Ref { mutable: true, inner } => match &inner.kind {
+                ExprKind::Path(payload) if payload.segments.len() == 1 => {
+                    let local = payload.segments.first().and_then(|name| self.lookup_local(name))?;
+                    self.representative(self.declared_param_ty(local)?)
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        match declared {
+            Ty::Param(index) | Ty::ParamRef { index, .. } => Some(index),
+            Ty::RefTo { pointee, .. } => match self.store.pointee_of(pointee).map(|inner| self.representative(inner)) {
+                Some(Ty::Param(index)) => Some(index),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// `for v in iterable` where `iterable`'s type has its own `impl Iterator`:
     /// the loop is desugared into the user's `next`, exactly as rustc's is.
     ///
@@ -40843,17 +40896,33 @@ self.is_place(base)
         // the borrow, and `proc-macro2` walks a `&mut CharIndices` that way. The loop
         // below binds the reference and calls `next` on it, which resolves to the
         // pointee's `next(&mut self)` — so the items are the pointee's own. A `&V`
-        // is still no iterator: nothing steps a shared borrow.
+        // is still no iterator: nothing steps a shared borrow. A `&mut I` over an
+        // open parameter is the same walk: the pointee is the parameter, whose
+        // `Iterator` bound supplies `next` and the `Item` projection.
         let mut stepped = stepped;
-        let borrowed_iterator = match ty {
-            Ty::Ref { def, mutable: true } => Some(Ty::Adt(def)),
-            Ty::AppRef { app, mutable: true } => Some(Ty::App(app)),
-            _ => None,
+        // A `&mut I` over a parameter -- written on the parameter itself or
+        // borrowed from a value of type `I` -- steps the parameter's `Iterator`
+        // bound. An instantiated body's pointee has settled to the argument, so
+        // the declaration recovers the open parameter whose bound supplies the
+        // item.
+        let borrowed_iterator = match self.borrowed_iterator_index(iter).map(Ty::Param) {
+            Some(index) => Some(index),
+            None => match self.representative(ty) {
+                Ty::Ref { def, mutable: true } => Some(Ty::Adt(def)),
+                Ty::AppRef { app, mutable: true } => Some(Ty::App(app)),
+                Ty::ParamRef { index, mutable: true } => Some(Ty::Param(index)),
+                Ty::RefTo { pointee, mutable: true } => self.store.pointee_of(pointee),
+                _ => None,
+            },
         };
         if !backwards {
             match borrowed_iterator {
                 Some(pointee) => {
-                    if self.res.impl_method(pointee, iterator, "next").is_none() {
+                    let steps_through = match self.representative(pointee) {
+                        Ty::Param(_) => self.bound_reaches_trait(pointee, iterator),
+                        _ => self.res.impl_method(pointee, iterator, "next").is_some(),
+                    };
+                    if !steps_through {
                         return Ok(None);
                     }
                     stepped = pointee;
@@ -41156,6 +41225,13 @@ self.is_place(base)
         body: &BodyTree,
         span: Span,
     ) -> Result<Option<TExpr>, ()> {
+        // A `&mut I` over a generic iterator is stepped through its `Iterator`
+        // bound directly by `for_over_iterator`; desugaring its `into_iter` would
+        // route the same loop through the blanket `IntoIterator` impl and its
+        // bound call.
+        if self.borrowed_iterator_index(iter).is_some() {
+            return Ok(None);
+        }
         let call = ExprTree {
             span,
             kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
