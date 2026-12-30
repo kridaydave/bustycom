@@ -425,7 +425,7 @@ def instrument(args, tmp):
         env["RUSTUP_TOOLCHAIN"] = pin
     command = [sys.executable, os.path.join(ROOT, "scripts", "tree_distance.py"), "run",
                "--bustc", os.path.abspath(bustc), "--profile", args.profile, "--jobs", str(args.jobs),
-               "--attempt-reps", str(args.attempt_reps), "--text"]
+               "--attempt-reps", str(args.attempt_reps), "--timeout", str(args.timeout), "--text"]
     take_lock()
     try:
         result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True)
@@ -762,6 +762,8 @@ def main():
     parser.add_argument("--attempt-reps", type=int, default=2,
                         help="attempts of one sha; the count is published only when they agree")
     parser.add_argument("--tmp", default=None, help="where the attempts' TMPDIR lives, wiped first")
+    parser.add_argument("--timeout", type=int, default=3600,
+                        help="seconds one attempt of the tree may take; a full census exceeds 30 minutes on CI")
     parser.add_argument("--repin", action="store_true",
                         help="the writer's, with the floor: the fixture's lock changed on purpose")
     parser.add_argument("--master-ref", default="origin/master")

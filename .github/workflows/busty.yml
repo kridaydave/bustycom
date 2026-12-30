@@ -3783,10 +3783,21 @@ jobs:
     # held to a pull request's shape everywhere in this file and this lane must not join
     # it: a batch entry proves what the merge is gated on, and nothing is gated on a
     # census.
+    # The timeout is 150 minutes, not 60: one full census (22 crates, two attempts,
+    # one crate at a time) measured 57m48s when it succeeded (run 52686995714), and
+    # the next two runs were killed by the old 60-minute job cap at 60m15s with the
+    # count still in progress (52726326289, 52740236886). A job killed by its own
+    # timeout concludes `cancelled` and publishes no table. Each attempt is given
+    # an hour (`--timeout 3600`): the instrument's 30-minute default killed both
+    # attempts at 30m each and published a 3-of-22 table with 19 crates "blocked
+    # with no dependency named" (run 52790024319). No other trigger can cancel
+    # this run: a `push` to master owns `busty-trunk-verify` with
+    # `cancel-in-progress: false`, and the nightly and a dispatch each take a group
+    # keyed on their own run id.
     needs: [settle]
     if: always() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && needs.settle.outputs.verify != 'no'))
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/rust-env
@@ -3820,7 +3831,7 @@ jobs:
         # run -- a warm target directory reports `Fresh` for crates it never compiled.
         run: |
           set -o pipefail
-          ./scripts/crate_census.py run --text --jobs 1 --attempt-reps 2 \
+          ./scripts/crate_census.py run --text --jobs 1 --attempt-reps 2 --timeout 3600 \
             | tee distance-census.txt
           { echo '### the crate census'; echo '```'; cat distance-census.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
