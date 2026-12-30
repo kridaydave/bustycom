@@ -4406,7 +4406,7 @@ impl Builder<'_> {
                     let Ty::DynPointee { def, row } = receiver.ty else { return Err(()) };
                     let pair = Ty::Dyn {
                         def,
-                        row: busty_store::ObjectRow::of(row.args(), autoref.unwrap_or(false), false, row.markers()),
+                        row: row.of_like(row.args(), autoref.unwrap_or(false), false, row.markers()),
                     };
                     let temp = self.temp(pair);
                     self.assign(temp, Rvalue::Read(place));

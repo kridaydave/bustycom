@@ -4025,7 +4025,7 @@ pub fn is_place_read(expr: &TExpr) -> bool {
 /// — the caller still is, and its drop frees the block.
 fn borrowed_object(ty: Ty) -> Ty {
     match ty {
-        Ty::Dyn { def, row } if row.owned() => Ty::Dyn { def, row: ObjectRow::of(row.args(), row.mutable(), false, row.markers()) },
+        Ty::Dyn { def, row } if row.owned() => Ty::Dyn { def, row: row.of_like(row.args(), row.mutable(), false, row.markers()) },
         other => other,
     }
 }
@@ -20621,7 +20621,7 @@ self.is_place(base)
         if let Ty::Dyn { row, .. } = object.ty {
             if row.owned() {
                 if let Ty::Dyn { def, row: target_row } = target {
-                    object.ty = Ty::Dyn { def, row: ObjectRow::of(target_row.args(), false, false, target_row.markers()) };
+                    object.ty = Ty::Dyn { def, row: target_row.of_like(target_row.args(), false, false, target_row.markers()) };
                 }
             }
         }
@@ -35312,7 +35312,7 @@ self.is_place(base)
             Ty::Adt(def) => Ty::Ref { def, mutable },
             // A reference to a trait object's type is the two-word pair itself:
             // `&Self::Target` where the block bound `Target = dyn Trait`.
-            Ty::DynPointee { def, row } => Ty::Dyn { def, row: ObjectRow::of(row.args(), mutable, false, row.markers()) },
+            Ty::DynPointee { def, row } => Ty::Dyn { def, row: row.of_like(row.args(), mutable, false, row.markers()) },
             Ty::App(app) => Ty::AppRef { app, mutable },
             // Every other pointee is the reference `referenced` names, recursing
             // through the pointee's own type — a `&str` behind the borrow is a
@@ -38684,7 +38684,7 @@ self.is_place(base)
             Ty::Box(id) | Ty::BoxUnsized(id) => (self.store.pointee_of(id)?, false),
             Ty::BoxStr => (Ty::Str, false),
             Ty::BoxSlice { elem } => (Ty::Slice { elem, mutable: false, raw: false }, true),
-            Ty::Dyn { def, row } if row.owned() => (Ty::Dyn { def, row: ObjectRow::of(row.args(), false, false, row.markers()) }, false),
+            Ty::Dyn { def, row } if row.owned() => (Ty::Dyn { def, row: row.of_like(row.args(), false, false, row.markers()) }, false),
             _ => return None,
         };
         // The box's own impl names the target when the position does not:
@@ -38771,7 +38771,7 @@ self.is_place(base)
                 // a position that names no type (`o.as_ref()` is the tail of a match
                 // arm, as in `clap_builder`'s `any_value_parser`).
                 None => match recv_ty {
-                    Ty::Dyn { def, row } => Some(Ty::Dyn { def, row: ObjectRow::of(row.args(), false, false, row.markers()) }),
+                    Ty::Dyn { def, row } => Some(Ty::Dyn { def, row: row.of_like(row.args(), false, false, row.markers()) }),
                     // `name.as_ref()` where the position names no target: the
                     // common `String -> &str` conversion, which `get(&name.as_ref())`
                     // relies on before its key type settles.
@@ -57423,7 +57423,7 @@ self.function_item_of(segments)
                     // reference, so the borrow is the pair itself — the place the
                     // star names has no size to point at. Anyhow's
                     // `Indented(&mut *boxed)` is this shape.
-                    Ty::DynPointee { def, row } => Ty::Dyn { def, row: ObjectRow::of(row.args(), *mutable, false, row.markers()) },
+                    Ty::DynPointee { def, row } => Ty::Dyn { def, row: row.of_like(row.args(), *mutable, false, row.markers()) },
                     // A place whose own type is an open generic argument: a binding
                     // a `let` with no annotation holds before the use that settles
                     // it. The borrow is a reference *to that argument* — the same

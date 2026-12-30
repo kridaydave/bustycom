@@ -2118,6 +2118,13 @@ impl ObjectRow {
         ObjectRow(std::num::NonZeroU32::new(bits + 1).unwrap_or(std::num::NonZeroU32::MIN))
     }
 
+    /// The same object row's flags at another argument or ownership shape,
+    /// keeping whether it was flattened from a transparent wrapper.
+    #[inline]
+    pub fn of_like(self, args: u32, mutable: bool, owned: bool, markers: AutoTraits) -> ObjectRow {
+        Self::of_kind(args, mutable, owned, markers, self.wrapped())
+    }
+
     #[inline]
     pub fn wrapped(self) -> bool {
         self.bits() & Self::WRAPPED != 0
