@@ -29490,6 +29490,37 @@ self.is_place(base)
                 return Ok(receiver_expr);
             }
         }
+        if let ("take", 0) = (name, args.len()) {
+            if let Ty::OptRef { elem, mutable, raw } = base_ty {
+                let opt_ty = Ty::OptRef { elem, mutable, raw };
+                let reference = match option_ref_place(&receiver_expr) {
+                    Some(place) => {
+                        self.check_place_can_write(&place, span, false)?;
+                        TExpr {
+                            ty: self.reference_of(opt_ty, true),
+                            span: receiver_expr.span,
+                            kind: TExprKind::Borrow { place, mutable: true },
+                        }
+                    }
+                    None => TExpr {
+                        ty: self.reference_of(opt_ty, true),
+                        span: receiver_expr.span,
+                        kind: TExprKind::TempRef { value: Box::new(receiver_expr), mutable: true },
+                    },
+                };
+                let path = ["core".to_owned(), "mem".to_owned(), "replace".to_owned()];
+                let Ok(callee) = self.res.item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, Namespace::Value, span) else {
+                    refusal(self.diags, span, "`Option::take`, whose body is `core::mem::replace`, which this surface did not splice");
+                    return Err(());
+                };
+                let none = TExpr { ty: opt_ty, span, kind: TExprKind::None { elem } };
+                return Ok(TExpr {
+                    ty: opt_ty,
+                    span,
+                    kind: TExprKind::Call { callee, inst: vec![opt_ty], args: vec![reference, none] },
+                });
+            }
+        }
         // A vector's and an option's own methods are built in, beside `len()` on
         // an array and a slice: `Vec` is a built-in type here, so no impl declares
         // them and no trait provides them.
