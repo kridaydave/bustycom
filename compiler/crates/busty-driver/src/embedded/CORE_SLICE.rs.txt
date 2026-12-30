@@ -91,6 +91,9 @@ impl<'a, T> Clone for Iter<'a, T> {
             }
         }
         impl<'a, T> IterMut<'a, T> {
+            pub fn len(&self) -> usize {
+                self.end - self.at
+            }
             pub fn next_back(&mut self) -> Option<&'a mut T> {
                 if self.at >= self.end {
                     return None;
