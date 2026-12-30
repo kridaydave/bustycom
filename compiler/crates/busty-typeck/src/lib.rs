@@ -12520,6 +12520,10 @@ self.is_place(base)
                     Ok(init) => self.extend_statement_slot(init),
                     Err(()) => {
                         let refused = self.diags.take_since(mark);
+                        if refused.iter().any(|d| d.code == Some(Code::USE_WHILE_BORROWED) || d.code == Some(Code::ASSIGN_WHILE_BORROWED) || d.code == Some(Code::BORROW_CONFLICT)) {
+                            self.diags.replay(refused);
+                            return Err(());
+                        }
                         match self.check_extending_borrow(init, declared) {
                             Ok(Some(extended)) => extended,
                             _ => {
@@ -12643,6 +12647,10 @@ self.is_place(base)
                     Ok(init) => self.extend_statement_slot(init),
                     Err(()) => {
                         let refused = self.diags.take_since(mark);
+                        if refused.iter().any(|d| d.code == Some(Code::USE_WHILE_BORROWED) || d.code == Some(Code::ASSIGN_WHILE_BORROWED) || d.code == Some(Code::BORROW_CONFLICT)) {
+                            self.diags.replay(refused);
+                            return Err(());
+                        }
                         match self.check_extending_borrow(init, declared) {
                             Ok(Some(extended)) => extended,
                             _ => {
@@ -47607,7 +47615,6 @@ self.is_place(base)
         }
         let Some(at) = self.pending_writes.iter().position(|pending| pending.holder == local) else { return Ok(()) };
         let fired = self.pending_writes[at].clone();
-        self.pending_writes.retain(|pending| pending.holder != local);
         if fired.borrowed_read {
             let name = self.place_field_text(&fired.place);
             self.diags.error(
@@ -47617,6 +47624,7 @@ self.is_place(base)
             );
             return Ok(());
         }
+        self.pending_writes.retain(|pending| pending.holder != local);
         let name = self.place_field_text(&fired.place);
         let (code, message) = match fired.assignment {
             true => (Code::ASSIGN_WHILE_BORROWED, format!("cannot assign to `{name}` because it is borrowed")),
