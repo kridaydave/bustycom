@@ -2087,12 +2087,23 @@ impl ObjectRow {
     const MUTABLE: u32 = 1 << 26;
     const OWNED: u32 = 1 << 27;
     const MARKERS: u32 = 28;
+    const WRAPPED: u32 = 1 << 31;
 
     /// One object's arguments and flags. The word is stored plus one so that the
     /// zero value stays free: the enum's tag rides in the niche it leaves, which
     /// is what keeps [`Ty`] at 16 bytes.
     #[inline]
     pub fn of(args: u32, mutable: bool, owned: bool, markers: AutoTraits) -> ObjectRow {
+        Self::of_kind(args, mutable, owned, markers, false)
+    }
+
+    /// An owned object written through a transparent wrapper (`Box<NoDrop<dyn T>>`):
+    /// the same layout as a plain `Box<dyn T>` but the coercion peels the wrapper.
+    pub fn of_wrapped(args: u32, mutable: bool, owned: bool, markers: AutoTraits) -> ObjectRow {
+        Self::of_kind(args, mutable, owned, markers, true)
+    }
+
+    fn of_kind(args: u32, mutable: bool, owned: bool, markers: AutoTraits, wrapped: bool) -> ObjectRow {
         let mut bits = args & Self::ARGS;
         if mutable {
             bits |= Self::MUTABLE;
@@ -2100,8 +2111,16 @@ impl ObjectRow {
         if owned {
             bits |= Self::OWNED;
         }
+        if wrapped {
+            bits |= Self::WRAPPED;
+        }
         bits |= (markers.bits() as u32) << Self::MARKERS;
         ObjectRow(std::num::NonZeroU32::new(bits + 1).unwrap_or(std::num::NonZeroU32::MIN))
+    }
+
+    #[inline]
+    pub fn wrapped(self) -> bool {
+        self.bits() & Self::WRAPPED != 0
     }
 
     #[inline]

@@ -22621,7 +22621,7 @@ fn ty_of(
                 return None;
             };
             if let Some(Ty::DynPointee { def, row }) = transparent_dyn_inner(store, res, pointee) {
-                return Some(Ty::Dyn { def, row: ObjectRow::of(row.args(), false, true, row.markers()) });
+                return Some(Ty::Dyn { def, row: ObjectRow::of_wrapped(row.args(), false, true, row.markers()) });
             }
             // A `Box` of a type with no size is rustc's box of an unsized type:
             // the block's address beside the pointee's length, which is its own

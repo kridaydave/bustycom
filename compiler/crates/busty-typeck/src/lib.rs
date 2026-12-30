@@ -13441,7 +13441,7 @@ self.is_place(base)
                         let Some(Ty::DynPointee { def, row }) = busty_resolve::transparent_dyn_inner(self.store, self.res, pointee) else {
                             unreachable!()
                         };
-                        return Some(Ty::Dyn { def, row: ObjectRow::of(row.args(), false, true, row.markers()) });
+                        return Some(Ty::Dyn { def, row: ObjectRow::of_wrapped(row.args(), false, true, row.markers()) });
                     }
                     // `Box<Z>` for a zero-sized `Z` is a box of nothing that has an
                     // address: the value occupies no bytes, so no block is allocated
@@ -21950,7 +21950,12 @@ self.is_place(base)
                 .and_then(|(def, _)| self.res.adt(def))
                 .is_some_and(|adt| adt.transparent)
             && self.res.implements_args(self.store, concrete, trait_def, &want, &[], &[]);
-        let concrete = if keeps_own_table { concrete } else { transparent_inner(self.store, self.res, concrete) };
+        let wrapped_target = matches!(expected, Ty::Dyn { row, .. } if row.wrapped());
+        let concrete = if keeps_own_table || !wrapped_target {
+            concrete
+        } else {
+            transparent_inner(self.store, self.res, concrete)
+        };
         let mut concrete = self.settle_app(concrete, span);
         if let Some((def, args)) = self.res.decompose(concrete) {
             if self.res.adt_name(def) == Some("Empty") && args.len() == 1 {
@@ -61376,7 +61381,12 @@ impl Finalize<'_> {
                         .and_then(|(def, _)| self.res.adt(def))
                         .is_some_and(|adt| adt.transparent)
                     && self.res.implements_args(self.store, concrete, *trait_def, &want, &[], &[]);
-                let concrete = if keeps_own_table { concrete } else { transparent_inner(self.store, self.res, concrete) };
+                let wrapped_target = matches!(expr.ty, Ty::Dyn { row, .. } if row.wrapped());
+                let concrete = if keeps_own_table || !wrapped_target {
+                    concrete
+                } else {
+                    transparent_inner(self.store, self.res, concrete)
+                };
                 let open = matches!(
                     self.resolve(concrete),
                     Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenRef { .. }
