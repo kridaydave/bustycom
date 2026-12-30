@@ -2423,6 +2423,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         wants.alloc_rc = wants.alloc_rc || named.contains(&"rc") || image_modules.contains(&"rc");
         wants.iter_adaptors = wants.iter_adaptors || image_modules.contains(&"iter");
         wants.slice_iter = wants.slice_iter || image_modules.contains(&"slice");
+        // A dependency's image that names `core::hash::Hash` or a `collections`
+        // type splices that surface; the collections fragment re-exports
+        // `RandomState` and `DefaultHasher` from `core::hash`, so the concrete
+        // hashers have to be spliced with it even when the crate's own text
+        // names none.
+        wants.hash = wants.hash || image_modules.contains(&"hash") || image_modules.contains(&"collections");
         // A range value walked by a `for` reaches `impl IntoIterator for Range<T>`,
         // and the literal that builds it (`0..4`) is no word the scan can see.
         wants.ops = named.contains(&"ops") || crate_texts(s).is_some_and(|t| crate::prelude::names_range_syntax(t.into_iter()));
