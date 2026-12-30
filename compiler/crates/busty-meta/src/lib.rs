@@ -2856,7 +2856,8 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// viewed as text, so a provided trait body that formats a value crosses.
 /// `BUSTYBODY21` adds `vecwithcap`: a vector built with a capacity, carrying
 /// the capacity operand beside the element type.
-pub const BODY_MAGIC: &str = "BUSTYBODY21";
+/// `BUSTYBODY22` adds `storepath`: a store into a place with more than one field.
+pub const BODY_MAGIC: &str = "BUSTYBODY22";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -2884,8 +2885,9 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 19] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 20] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY21", BodyVersion::Reads),
     ("BUSTYBODY20", BodyVersion::Reads),
     ("BUSTYBODY18", BodyVersion::Reads),
     ("BUSTYBODY17", BodyVersion::Reads),
@@ -3180,6 +3182,8 @@ pub enum BodyOp {
     Index { to: u32, base: u32, deref: bool, field: Option<u32>, index: MetaOperand },
     /// `(*into).field = value`: one capture written into a closure's environment.
     Store { into: u32, deref: bool, field: Option<u32>, value: MetaOperand },
+    /// `store` into a place with more than one field, by its path spelling.
+    StorePath { into: u32, place: String, value: MetaOperand },
     /// `to = { shim, env }`: a closure value whose environment is a local.
     ClosureEnv { to: u32, id: u32, env: u32 },
     /// `to = <ty>::<variant>(fields…)`: a struct or enum variant value.
@@ -3810,6 +3814,15 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&value.encode());
                     out.push('\n');
                 }
+                BodyOp::StorePath { into, place, value } => {
+                    out.push_str("storepath\t");
+                    out.push_str(&into.to_string());
+                    out.push('\t');
+                    out.push_str(place);
+                    out.push('\t');
+                    out.push_str(&value.encode());
+                    out.push('\n');
+                }
                 BodyOp::ClosureEnv { to, id, env } => {
                     out.push_str("closureenvval\t");
                     out.push_str(&to.to_string());
@@ -3935,6 +3948,7 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::Len { .. }
                 | BodyOp::Index { .. }
                 | BodyOp::Store { .. }
+                | BodyOp::StorePath { .. }
                 | BodyOp::ClosureEnv { .. }
                 | BodyOp::Aggregate { .. }
                 | BodyOp::BorrowPath { .. }
@@ -4001,6 +4015,7 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::Len { .. }
         | BodyOp::Index { .. }
         | BodyOp::Store { .. }
+        | BodyOp::StorePath { .. }
         | BodyOp::ClosureEnv { .. }
         | BodyOp::Aggregate { .. }
         | BodyOp::BorrowPath { .. }
@@ -4072,6 +4087,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::Len { .. }
                 | BodyOp::Index { .. }
                 | BodyOp::Store { .. }
+                | BodyOp::StorePath { .. }
                 | BodyOp::ClosureEnv { .. }
                 | BodyOp::Aggregate { .. }
                 | BodyOp::BorrowPath { .. }
@@ -4409,6 +4425,13 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let value = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::Store { into, deref, field, value });
+            }
+            Some("storepath") => {
+                let into = parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let place = parts.next().unwrap_or("-").to_owned();
+                let value = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::StorePath { into, place, value });
             }
             Some("closureenvval") => {
                 let number = |parts: &mut std::str::Split<'_, char>| {
@@ -4929,7 +4952,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY21\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY22\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());
