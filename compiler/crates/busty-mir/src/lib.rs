@@ -7640,18 +7640,24 @@ impl Builder<'_> {
         }
         let fail_bb = self.new_block();
         for (index, (field_ty, callee)) in fields.iter().zip(members.iter()).enumerate() {
-            let borrowed = match *field_ty {
+            let field_ty = match *field_ty {
+                Ty::Box(row) => self.store.pointee_of(row).ok_or(())?,
+                other => other,
+            };
+            let borrowed = match field_ty {
                 Ty::Adt(def) => Ty::Ref { def, mutable: false },
                 Ty::App(app) => Ty::AppRef { app, mutable: false },
                 _ => return Err(()),
             };
             let mut left_field = payload_left.clone();
-            if !boxed {
-                left_field.projections.push(Projection::Field(index as u32));
-            }
             let mut right_field = payload_right.clone();
             if !boxed {
+                left_field.projections.push(Projection::Field(index as u32));
                 right_field.projections.push(Projection::Field(index as u32));
+            }
+            if matches!(fields[index], Ty::Box(_)) {
+                left_field.projections.push(Projection::Deref);
+                right_field.projections.push(Projection::Deref);
             }
             let left_ref = self.temp(borrowed);
             self.assign(left_ref, Rvalue::Borrow(left_field));
