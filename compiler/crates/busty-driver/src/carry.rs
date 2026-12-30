@@ -1480,6 +1480,68 @@ pub fn instantiate(
     Ok((main, emitted))
 }
 
+/// The element of the `core::slice::Iter<T>` a `&Vec<T>` value converts to, when
+/// that is the pair of types the body has to bridge. `None` for every other pair.
+fn slice_iter_bridge(
+    res: &busty_resolve::Resolution,
+    store: &Store,
+    actual: Ty,
+    want: Ty,
+) -> Option<busty_store::ElemTy> {
+    let def = res.builtins.slice_iter?;
+    let (template, args) = res.decompose(want)?;
+    if template != def || args.len() != 1 {
+        return None;
+    }
+    let Ty::RefTo { pointee, mutable: false } = actual else { return None };
+    let Ty::Vec { elem } = store.pointee_of(pointee)? else { return None };
+    Some(elem)
+}
+
+/// Build the slice cursor over the buffer `at` borrows, into `dest` (or a fresh
+/// local of `want`'s type when none is named), and answer the local it wrote.
+fn emit_slice_iter_bridge(
+    locals: &mut Vec<Ty>,
+    statements: &mut Vec<Statement>,
+    at: u32,
+    elem: busty_store::ElemTy,
+    want: Ty,
+    dest: Option<u32>,
+) -> u32 {
+    let place = |local| busty_mir::Place { local: Local(local), projections: Vec::new() };
+    let header = locals.len() as u32;
+    locals.push(Ty::Vec { elem });
+    statements.push(Statement::Assign(Local(header), Rvalue::Deref(Operand::Copy(Local(at)))));
+    let view = locals.len() as u32;
+    locals.push(Ty::Slice { elem, mutable: false, raw: false });
+    statements.push(Statement::Assign(
+        Local(view),
+        Rvalue::MakeSlice { place: place(header), elem, len: 0 },
+    ));
+    let at_local = locals.len() as u32;
+    locals.push(Ty::Int(busty_store::IntTy::Usize));
+    statements.push(Statement::Assign(
+        Local(at_local),
+        Rvalue::Use(Operand::Int(0, Ty::Int(busty_store::IntTy::Usize))),
+    ));
+    let end_local = locals.len() as u32;
+    locals.push(Ty::Int(busty_store::IntTy::Usize));
+    statements.push(Statement::Assign(Local(end_local), Rvalue::Len(place(header))));
+    let dest = dest.unwrap_or_else(|| {
+        let fresh = locals.len() as u32;
+        locals.push(want);
+        fresh
+    });
+    statements.push(Statement::Assign(
+        Local(dest),
+        Rvalue::Aggregate {
+            variant: None,
+            fields: vec![Operand::Copy(Local(view)), Operand::Copy(Local(at_local)), Operand::Copy(Local(end_local))],
+        },
+    ));
+    dest
+}
+
 /// A type substituted at this instantiation, with a closure entry moved from the
 /// side file's flat numbering to the row this instantiation minted for it.
 fn subst_with_closures(
@@ -1684,7 +1746,11 @@ fn instantiate_body(
                 }
             }
             busty_resolve::ImportedOp::Copy { to, from } => {
-                if array_into_iter_conversion(res, &locals, *to, *from) {
+                let actual = locals.get(*from as usize).copied().unwrap_or(Ty::Unit);
+                let want = locals.get(*to as usize).copied().unwrap_or(Ty::Unit);
+                if let Some(elem) = slice_iter_bridge(res, store, actual, want) {
+                    emit_slice_iter_bridge(&mut locals, &mut block.statements, *from, elem, want, Some(*to));
+                } else if array_into_iter_conversion(res, &locals, *to, *from) {
                     block.statements.push(Statement::Assign(
                         Local(*to),
                         Rvalue::Aggregate {
@@ -1703,7 +1769,12 @@ fn instantiate_body(
                 // destination. Any other owning value is copied and its source cut
                 // inert, which is the move `let b = a;` lowers to.
                 let buffered = matches!(locals.get(*to as usize), Some(Ty::Vec { .. } | Ty::String));
-                if array_into_iter_conversion(res, &locals, *to, *from) {
+                let actual = locals.get(*from as usize).copied().unwrap_or(Ty::Unit);
+                let want = locals.get(*to as usize).copied().unwrap_or(Ty::Unit);
+                if let Some(elem) = slice_iter_bridge(res, store, actual, want) {
+                    emit_slice_iter_bridge(&mut locals, &mut block.statements, *from, elem, want, Some(*to));
+                    block.statements.push(Statement::Inert(busty_mir::Place { local: Local(*from), projections: Vec::new() }));
+                } else if array_into_iter_conversion(res, &locals, *to, *from) {
                     block.statements.push(Statement::Assign(
                         Local(*to),
                         Rvalue::Aggregate {
@@ -1971,20 +2042,9 @@ fn instantiate_body(
                     };
                     if let (busty_resolve::ImportedOperand::Local(at), Some(want)) = (arg, expected.get(position).copied()) {
                         let actual = locals.get(*at as usize).copied().unwrap_or(Ty::Unit);
-                        if let (Ty::RefTo { pointee, mutable }, Ty::Vec { elem: want_elem }) = (actual, want) {
-                            if let Some(Ty::Vec { elem }) = store.pointee_of(pointee) {
-                                if let Some(reference) = busty_resolve::referenced(store, elem.ty(store), mutable) {
-                                    if busty_store::ElemTy::of(store, reference) == Some(want_elem) {
-                                        let converted = locals.len() as u32;
-                                        locals.push(want);
-                                        block.statements.push(Statement::Assign(
-                                            Local(converted),
-                                            Rvalue::BorrowedElems(Operand::Copy(Local(*at))),
-                                        ));
-                                        operand = Operand::Copy(Local(converted));
-                                    }
-                                }
-                            }
+                        if let Some(elem) = slice_iter_bridge(res, store, actual, want) {
+                            let converted = emit_slice_iter_bridge(&mut locals, &mut block.statements, *at, elem, want, None);
+                            operand = Operand::Copy(Local(converted));
                         }
                     }
                     operands.push(operand);

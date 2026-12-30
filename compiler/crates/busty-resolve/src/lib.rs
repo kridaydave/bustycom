@@ -7161,22 +7161,8 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                         return vec![built];
                     }
                 }
-                if let Ty::RefTo { pointee, mutable } = self_ty {
-                    let elem = match store.pointee_of(pointee) {
-                        Some(Ty::Vec { elem }) => Some(elem),
-                        Some(Ty::Slice { elem, mutable: false, raw: false }) => Some(elem),
-                        _ => None,
-                    };
-                    if let Some(elem) = elem {
-                        if let Some(reference) = referenced(store, elem.ty(store), mutable) {
-                            if let Some(element) = busty_store::ElemTy::of(store, reference) {
-                                return vec![Ty::Vec { elem: element }];
-                            }
-                        }
-                    }
                 if let Some(iter) = self.slice_ref_iter(store, self_ty) {
                     return vec![iter];
-                }
                 }
             }
             if is_into_iter && name == "Item" {
@@ -14308,6 +14294,15 @@ fn walk_meta_paths(ty: &busty_meta::MetaTy, push: &mut impl FnMut(&str)) {
                 walk_meta_paths(arg, push);
             }
         }
+        // A carried body that names `<I as IntoIterator>::IntoIter` can instantiate
+        // it at a borrowed vector, whose walk is `core::slice::Iter`; a dependent
+        // that splices nothing for it has no type to settle that instantiation to.
+        MetaTy::Assoc { trait_path, name, self_ty } => {
+            walk_meta_paths(self_ty, push);
+            if name == "IntoIter" && trait_path.ends_with("IntoIterator") {
+                push("core::slice::Iter");
+            }
+        }
         _ => {}
     }
 }
@@ -14787,6 +14782,16 @@ fn shipped_paths_in(ty: &busty_meta::MetaTy) -> Vec<String> {
             let mut paths = vec![path.clone()];
             for arg in args {
                 paths.extend(shipped_paths_in(arg));
+            }
+            paths
+        }
+        // A carried signature naming `<I as IntoIterator>::IntoIter` can be
+        // instantiated at a borrowed vector, whose walk the floor spells
+        // `core::slice::Iter`.
+        busty_meta::MetaTy::Assoc { trait_path, name, self_ty } => {
+            let mut paths = shipped_paths_in(self_ty);
+            if name == "IntoIter" && trait_path.ends_with("IntoIterator") {
+                paths.push("core::slice::Iter".to_owned());
             }
             paths
         }
