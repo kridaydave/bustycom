@@ -3,32 +3,32 @@
   "interface": "cargo build with RUSTC naming bustc, then run both binaries",
   "subject": {
     "corpus": "conformance/corpus",
-    "cases": 3020,
-    "sha256": "3da867b0f02019d65bb357298cb27b0583bd6a54e0dfae4fabfab1a22710933c"
+    "cases": 3022,
+    "sha256": "1fea1908cc70623b95b3c1da1c1e115231c9d840dd1ceec4dfa3c1c006e5029a"
   },
   "compilers": {
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
     "bustc": "rustc 1.99.0 (busty compiler 0.1.0)",
-    "bustc_sha256": "1e7f38e64f2cdb98"
+    "bustc_sha256": "6e0a93bfa515a01c"
   },
   "host": "runnervmdxvd2",
   "binary": {
     "path": "compiler/target/debug/bustc",
-    "md5": "1d259760427a0364d0371b237cf2ed80",
-    "written": "2026-12-30T05:34:50Z",
-    "newest_source": "2026-12-30T05:33:39Z",
+    "md5": "37d2c507e18530d9fbee69af74513e04",
+    "written": "2026-12-30T10:33:56Z",
+    "newest_source": "2026-12-30T10:33:20Z",
     "stale": false
   },
-  "measured_at": "2026-12-30T06:01:07Z",
-  "run_s": 1555.2,
+  "measured_at": "2026-12-30T11:02:03Z",
+  "run_s": 1670.2,
   "totals": {
-    "cases": 3020,
-    "passed": 2937,
+    "cases": 3022,
+    "passed": 2939,
     "refused": 83,
     "failed": 0,
-    "passed_behaviour": 2310,
-    "passed_diagnostic": 627,
+    "passed_behaviour": 2311,
+    "passed_diagnostic": 628,
     "passed_promoted": 0
   },
   "categories": [
@@ -76,8 +76,8 @@
     },
     {
       "category": "errors",
-      "cases": 359,
-      "passed": 345,
+      "cases": 360,
+      "passed": 346,
       "refused": 14,
       "failed": 0
     },
@@ -104,8 +104,8 @@
     },
     {
       "category": "items",
-      "cases": 759,
-      "passed": 735,
+      "cases": 760,
+      "passed": 736,
       "refused": 24,
       "failed": 0
     },
@@ -22203,6 +22203,32 @@
       }
     },
     {
+      "case": "conformance/corpus/errors/wrapped_dyn_requires_wrapper_trait.rs",
+      "category": "errors",
+      "kind": "error",
+      "verdict": "passed",
+      "rustc": {
+        "status": "refused",
+        "code": "E0277",
+        "codes": [
+          "E0277"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      },
+      "busty": {
+        "status": "refused",
+        "code": "E0277",
+        "codes": [
+          "E0277"
+        ],
+        "stdout": null,
+        "stdout_sha256": null,
+        "exit": null
+      }
+    },
+    {
       "case": "conformance/corpus/expr/a_double_borrow_at_expression_start.rs",
       "category": "expr",
       "kind": "pass",
@@ -42509,6 +42535,28 @@
         "stdout": null,
         "stdout_sha256": null,
         "exit": null
+      }
+    },
+    {
+      "case": "conformance/corpus/items/bound_trait_assoc_fn_call.rs",
+      "category": "items",
+      "kind": "pass",
+      "verdict": "passed",
+      "rustc": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "7\n",
+        "stdout_sha256": "10159baf262b43a92d95db59dae1f72c645127301661e0a3ce4e38b295a97c58",
+        "exit": 0
+      },
+      "busty": {
+        "status": "ran",
+        "code": null,
+        "codes": [],
+        "stdout": "7\n",
+        "stdout_sha256": "10159baf262b43a92d95db59dae1f72c645127301661e0a3ce4e38b295a97c58",
+        "exit": 0
       }
     },
     {
@@ -69631,8 +69679,8 @@
   ],
   "notes": "stdout is compared byte for byte and rendered here with backslash escapes; `exit` is the status the program's binary reports \u2014 an exit code, or the negative number a run reports for a signal, `-6` for `SIGABRT`. `refused` means busty stopped with `BUSTY002` (the surface is not implemented) and emitted nothing, so nothing was claimed about its behaviour; for a `pass` case a refusal under any other code is `failed`, while an `error` case's whole demand is that the program be refused. `failed` is a bug in one of the two compilers or a stale case \u2014 `reason` says which, and `corpus-invalid` is a defect in this corpus rather than in busty.",
   "gate": {
-    "min_cases": 3020,
-    "min_passed": 2937,
+    "min_cases": 3022,
+    "min_passed": 2939,
     "slack": {
       "cases": 0,
       "passed": 0
