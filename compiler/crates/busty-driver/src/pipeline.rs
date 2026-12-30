@@ -3804,6 +3804,7 @@ fn open_projection_in(res: &busty_resolve::Resolution, store: &busty_store::Stor
             &mut s.diags,
         );
         let bytes = busty_meta::write_meta(&index);
+        resolution.drop_metadata_tables();
         // `lib{stem}.rmeta`, for a binary as much as for a library — that is the
         // name rustc actually writes, and `--print=file-names` does not print it for
         // a bin, so deriving it from that list landed the metadata on the binary's
