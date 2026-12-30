@@ -24184,7 +24184,7 @@ self.is_place(base)
                     match self.res.trait_member_receiver(self.store, trait_def, item) {
                         Some(Some(_)) => return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span, true, &[]),
                         Some(None)
-                            if !matches!(item, "from" | "into")
+                            if !matches!(item, "from" | "into" | "default")
                                 && (method.default.is_none() || self.res.trait_name(self.store, trait_def) == "Deserialize") =>
                         {
                             if let Some(call) = self.trait_decl_assoc_call(self_ty, trait_def, item, args, span, callee_span, hint)? {
@@ -26289,7 +26289,13 @@ self.is_place(base)
         // lookup is a `GenVar` that already stands for a concrete type, and a shape
         // built from the variable rather than from the type is a different
         // instantiation from the one the callee's own body was checked at.
-        let inst: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+        let inst: Vec<Ty> = inst
+            .iter()
+            .map(|ty| match self.representative(*ty) {
+                Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_) => self.settled(*ty),
+                other => other,
+            })
+            .collect();
         let inst = inst.as_slice();
         let mut params = Vec::with_capacity(sig.params.len());
         for param in &sig.params {
