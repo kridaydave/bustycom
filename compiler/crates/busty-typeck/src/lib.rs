@@ -1375,6 +1375,9 @@ pub enum TExprKind {
     /// values: tags agree and, when set, each position is compared by reference
     /// through its own `PartialEq::eq`.
     OptionTuplePayloadEq { left: Box<TExpr>, right: Box<TExpr>, members: Vec<DefId>, negated: bool },
+    /// `a == b` / `a != b` on two `Option<String>`s: the tags agree and, when
+    /// set, the payloads compare as text through their borrowed byte views.
+    OptionTextPayloadEq { left: Box<TExpr>, right: Box<TExpr>, negated: bool },
     /// `a < b` on two `Option`s of one payload type — rustc's `PartialOrd`, which
     /// is the tag first (`None` is below every `Some`) and then the payloads' own
     /// order. Its own shape for the same reason equality is: an unset tag has no
@@ -3735,6 +3738,7 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::OptionEq { left, right, .. }
         | TExprKind::OptionPayloadEq { left, right, .. }
         | TExprKind::OptionTuplePayloadEq { left, right, .. }
+        | TExprKind::OptionTextPayloadEq { left, right, .. }
         | TExprKind::OptionOrd { left, right, .. }
         | TExprKind::ResultEq { left, right, .. } => {
             shift_expr(left);
@@ -14501,19 +14505,34 @@ self.is_place(base)
                                 )));
                             }
                         }
-                        if let Some(members) = self.option_tuple_payload_eq(elem.ty(self.store), span) {
+                        if matches!(op, BinOp::Eq | BinOp::Ne) && matches!(elem.ty(self.store), Ty::String) {
                             let option = Ty::Option { elem };
                             let left = left.value(option, span);
                             let right = right.value(option, span);
                             return Some(Ok((
                                 Ty::Bool,
-                                TExprKind::OptionTuplePayloadEq {
+                                TExprKind::OptionTextPayloadEq {
                                     left: Box::new(left),
                                     right: Box::new(right),
-                                    members,
                                     negated: op == BinOp::Ne,
                                 },
                             )));
+                        }
+                        if matches!(op, BinOp::Eq | BinOp::Ne) {
+                            if let Some(members) = self.option_tuple_payload_eq(elem.ty(self.store), span) {
+                                let option = Ty::Option { elem };
+                                let left = left.value(option, span);
+                                let right = right.value(option, span);
+                                return Some(Ok((
+                                    Ty::Bool,
+                                    TExprKind::OptionTuplePayloadEq {
+                                        left: Box::new(left),
+                                        right: Box::new(right),
+                                        members,
+                                        negated: op == BinOp::Ne,
+                                    },
+                                )));
+                            }
                         }
                         refusal(
                             self.diags,
@@ -61693,6 +61712,7 @@ impl Finalize<'_> {
             TExprKind::OptionEq { left, right, .. }
             | TExprKind::OptionPayloadEq { left, right, .. }
             | TExprKind::OptionTuplePayloadEq { left, right, .. }
+            | TExprKind::OptionTextPayloadEq { left, right, .. }
             | TExprKind::OptionOrd { left, right, .. }
             | TExprKind::ResultEq { left, right, .. } => {
                 self.expr(left, false);
