@@ -46195,6 +46195,7 @@ self.is_place(base)
                 }
                 _ => self.coerce(span, payload_ty, value)?,
             };
+            let _ = self.unify(payload_ty, value.ty);
             return Ok(TExpr { ty: Ty::OptRef { elem, mutable, raw }, span, kind: TExprKind::Some(Box::new(value)) });
         }
         let Some(Ty::Option { elem }) = expected.map(|ty| self.representative(ty)) else {
