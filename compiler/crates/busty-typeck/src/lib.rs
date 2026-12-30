@@ -52074,6 +52074,12 @@ self.is_place(base)
         };
         let pointee = pointee?;
         let inner_is_a_reference = self.clones_as_a_reference(pointee);
+        if !inner_is_a_reference {
+            let deref = TExpr { ty: pointee, span, kind: TExprKind::Deref(Box::new(receiver.clone())) };
+            if let Ok(Some(call)) = self.declared_bound_call(deref, "clone", span, args, span, None) {
+                return Some(call);
+            }
+        }
         let answer_ty = match inner_is_a_reference {
             true => self.representative(pointee),
             false => written,
