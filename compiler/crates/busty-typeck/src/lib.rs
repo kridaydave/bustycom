@@ -16986,12 +16986,15 @@ self.is_place(base)
         }
     }
 
-    /// Each tuple position's own `PartialEq::eq`, for an `Option` whose payload
-    /// is a tuple of owning values: `None` unless every position answers an
+    /// Each position's own `PartialEq::eq`, for an `Option` whose payload is a
+    /// tuple or box of owning values: `None` unless every position answers an
     /// equality method this build can call with two references.
     fn option_tuple_payload_eq(&mut self, elem_ty: Ty, span: Span) -> Option<Vec<DefId>> {
-        let Ty::Tuple(row) = self.representative(elem_ty) else { return None };
-        let members = self.store.tuple_of(row)?.to_vec();
+        let members = match self.representative(elem_ty) {
+            Ty::Tuple(row) => self.store.tuple_of(row)?.to_vec(),
+            Ty::Box(row) => vec![self.store.pointee_of(row)?],
+            _ => return None,
+        };
         let mut out = Vec::with_capacity(members.len());
         for member in members {
             if !matches!(self.representative(member), Ty::Adt(_) | Ty::App(_)) {

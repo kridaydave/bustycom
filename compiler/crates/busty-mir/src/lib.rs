@@ -7598,8 +7598,11 @@ impl Builder<'_> {
         negated: bool,
     ) -> Result<Operand, ()> {
         let Ty::Option { elem } = left.ty else { return Err(()) };
-        let Ty::Tuple(row) = elem.ty(self.store) else { return Err(()) };
-        let fields = self.store.tuple_of(row).map(<[Ty]>::to_vec).unwrap_or_default();
+        let (fields, boxed) = match elem.ty(self.store) {
+            Ty::Tuple(row) => (self.store.tuple_of(row).map(<[Ty]>::to_vec).unwrap_or_default(), false),
+            Ty::Box(row) => (vec![self.store.pointee_of(row).ok_or(())?], true),
+            _ => return Err(()),
+        };
         if fields.len() != members.len() {
             return Err(());
         }
@@ -7629,8 +7632,12 @@ impl Builder<'_> {
         self.assign(dest, Rvalue::Use(Operand::Bool(true)));
         self.terminate(Terminator::Goto(join));
         self.switch_to(payload_bb);
-        let payload_left = option_payload_place(&Place::of(left_local));
-        let payload_right = option_payload_place(&Place::of(right_local));
+        let mut payload_left = option_payload_place(&Place::of(left_local));
+        let mut payload_right = option_payload_place(&Place::of(right_local));
+        if boxed {
+            payload_left.projections.push(Projection::Deref);
+            payload_right.projections.push(Projection::Deref);
+        }
         let fail_bb = self.new_block();
         for (index, (field_ty, callee)) in fields.iter().zip(members.iter()).enumerate() {
             let borrowed = match *field_ty {
@@ -7639,9 +7646,13 @@ impl Builder<'_> {
                 _ => return Err(()),
             };
             let mut left_field = payload_left.clone();
-            left_field.projections.push(Projection::Field(index as u32));
+            if !boxed {
+                left_field.projections.push(Projection::Field(index as u32));
+            }
             let mut right_field = payload_right.clone();
-            right_field.projections.push(Projection::Field(index as u32));
+            if !boxed {
+                right_field.projections.push(Projection::Field(index as u32));
+            }
             let left_ref = self.temp(borrowed);
             self.assign(left_ref, Rvalue::Borrow(left_field));
             let right_ref = self.temp(borrowed);
