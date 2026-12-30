@@ -12122,13 +12122,18 @@ fn names_a_param(params: &[busty_meta::MetaTy], ret: &busty_meta::MetaTy) -> boo
 fn names_a_param_in(ty: &busty_meta::MetaTy) -> bool {
     match ty {
         busty_meta::MetaTy::Param(_) => true,
+        // `&param:<pos>`: a reference to a declaration's parameter, which is how
+        // `fn iterator_len_hint<I>(iter: &I)` spells `I` in its signature.
+        busty_meta::MetaTy::Ref { path, .. } => path.starts_with("param:"),
+        busty_meta::MetaTy::ArrayParam { .. } => true,
         busty_meta::MetaTy::Result { ok, err } => names_a_param_in(ok) || names_a_param_in(err),
         busty_meta::MetaTy::Tuple { elems } => elems.iter().any(names_a_param_in),
         busty_meta::MetaTy::Slice { elem, .. }
         | busty_meta::MetaTy::Array { elem, .. }
         | busty_meta::MetaTy::Vec { elem }
         | busty_meta::MetaTy::Option { elem } => names_a_param_in(elem),
-        busty_meta::MetaTy::Ptr { pointee, .. } => names_a_param_in(pointee),
+        busty_meta::MetaTy::Ptr { pointee, .. } | busty_meta::MetaTy::CaptureRef(pointee) => names_a_param_in(pointee),
+        busty_meta::MetaTy::Assoc { self_ty, .. } => names_a_param_in(self_ty),
         busty_meta::MetaTy::App { args, .. } => args.iter().any(names_a_param_in),
         _ => false,
     }
@@ -12884,7 +12889,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             // the parameter a type variable no argument can supply, and a call to
             // `dep::id(3u8)` answered `expected {type parameter}, found u8` about a
             // program rustc runs. Withheld, so it is refused by shape instead.
-            if names_a_param(&function.params, &function.ret) {
+            if names_a_param(&function.params, &function.ret) || !function.type_params.is_empty() {
                 // The **body** file's own record of this item, when the declaring
                 // crate carried one: a generic item's body lives in the side file
                 // beside the image, and a dependent that instantiates it compiles
