@@ -710,6 +710,18 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             let (from, deref, field) = place_shape(place)?;
             Ok(Some(busty_meta::BodyOp::MakeStr { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
         }
+        Rvalue::StringView(place) => {
+            let (from, deref, field) = place_shape(place)?;
+            Ok(Some(busty_meta::BodyOp::StringView { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
+        }
+        Rvalue::StrLit { index, .. } => {
+            let Some(literal) = literals.get(*index as usize) else {
+                return Err("a string literal the body does not carry".to_owned());
+            };
+            let text = String::from_utf8(literal.bytes.clone())
+                .map_err(|_| "a string literal whose bytes are not text".to_owned())?;
+            Ok(Some(busty_meta::BodyOp::StrLit { to: ctx.at(to.0)?, text }))
+        }
         Rvalue::MakeDyn { value, .. } => {
             let ty = ctx.local_tys.get(to.0 as usize).copied().and_then(|ty| ctx.spell(ty));
             let Some(ty) = ty else { return Err("a trait-object coercion whose type this image cannot spell".to_owned()) };
@@ -1027,6 +1039,7 @@ fn carried_operand<N: Fn(DefId) -> Option<String>>(
             };
             Ok(busty_meta::MetaOperand::Int { value: *value, ty: spelled })
         }
+        Operand::Bool(value) => Ok(busty_meta::MetaOperand::Int { value: i128::from(*value), ty: busty_meta::MetaTy::Bool }),
         other => Err(format!(
             "an operand of shape {} (only a local or an integer constant is carried)",
             operand_kind(other)
@@ -1286,6 +1299,11 @@ fn encode_body_at<'a>(
             if let Some(op) = encode_statement(statement, &ctx, site, &mir.literals)? {
                 if let busty_meta::BodyOp::Panic { .. } = op {
                     if let Statement::Assign(_, Rvalue::Call { callee: Callee::Panic(index), .. }) = statement {
+                        carried_literals.insert(*index);
+                    }
+                }
+                if let busty_meta::BodyOp::StrLit { .. } = op {
+                    if let Statement::Assign(_, Rvalue::StrLit { index, .. }) = statement {
                         carried_literals.insert(*index);
                     }
                 }
@@ -1567,7 +1585,7 @@ fn instantiate_body(
             || res
                 .method_by_def(template)
                 .is_some_and(|row| matches!(row.self_ty, Ty::Param(_) | Ty::ParamRef { .. }));
-        if may_own(*ty)
+        if may_own(store, res, *ty)
             && !(self_is_open
                 && matches!(imported.locals[at], Ty::Param(0) | Ty::ParamRef { index: 0, .. }))
         {
@@ -1604,6 +1622,15 @@ fn instantiate_body(
             }
             busty_resolve::ImportedOp::MakeStr { to, from, deref, field } => {
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::MakeStr(carried_place(*from, *deref, *field))));
+            }
+            busty_resolve::ImportedOp::StrLit { to, text } => {
+                let index = literals.len() as u32;
+                let len = text.len() as u64;
+                literals.push(busty_mir::Literal::text(text));
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::StrLit { index, len }));
+            }
+            busty_resolve::ImportedOp::StringView { to, from, deref, field } => {
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::StringView(carried_place(*from, *deref, *field))));
             }
             busty_resolve::ImportedOp::IntrinsicCall { to, intrinsic, args } => {
                 let mut carried = Vec::with_capacity(args.len());
@@ -2547,6 +2574,8 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
             | busty_resolve::ImportedOp::Cast { to, .. }
             | busty_resolve::ImportedOp::IntrinsicCall { to, .. }
             | busty_resolve::ImportedOp::MakeStr { to, .. }
+            | busty_resolve::ImportedOp::StrLit { to, .. }
+            | busty_resolve::ImportedOp::StringView { to, .. }
             | busty_resolve::ImportedOp::Unit { to }
             | busty_resolve::ImportedOp::Binary { to, .. }
             | busty_resolve::ImportedOp::Closure { to, .. }
@@ -2929,13 +2958,36 @@ fn array_into_iter_conversion(res: &busty_resolve::Resolution, locals: &[Ty], to
 /// release it leaks. Conservative on purpose: a struct is treated as owning
 /// (a `Drop` impl, or a field that owns, is not visible in a layout alone), so a
 /// body that leaves one behind is refused rather than carried.
-fn may_own(ty: Ty) -> bool {
-    match ty {
-        Ty::Vec { .. } | Ty::String | Ty::Box { .. } | Ty::Adt(_) => true,
-        Ty::Option { elem } => matches!(elem, busty_store::ElemTy::Vec(_) | busty_store::ElemTy::String | busty_store::ElemTy::Box(_)),
-        Ty::Ref { .. } | Ty::Slice { .. } | Ty::Array { .. } | Ty::Param(_) => false,
-        _ => false,
+fn may_own(store: &Store, res: &busty_resolve::Resolution, ty: Ty) -> bool {
+    fn walk(store: &Store, res: &busty_resolve::Resolution, ty: Ty, seen: &mut std::collections::HashSet<DefId>) -> bool {
+        match ty {
+            Ty::Vec { .. } | Ty::String | Ty::Box { .. } => true,
+            Ty::Option { elem } => match elem {
+                busty_store::ElemTy::Vec(_)
+                | busty_store::ElemTy::String
+                | busty_store::ElemTy::Box(_) => true,
+                other => walk(store, res, other.ty(store), seen),
+            },
+            Ty::Adt(def) => {
+                if res.builtin_is_released(def) || res.drop_method(ty).is_some() {
+                    return true;
+                }
+                if !seen.insert(def) {
+                    return false;
+                }
+                match res.adt(def) {
+                    Some(adt) => adt
+                        .variants
+                        .iter()
+                        .flat_map(|variant| variant.fields.iter())
+                        .any(|field| walk(store, res, field.ty, seen)),
+                    None => false,
+                }
+            }
+            _ => false,
+        }
     }
+    walk(store, res, ty, &mut std::collections::HashSet::new())
 }
 
 #[cfg(test)]

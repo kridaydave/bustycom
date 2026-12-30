@@ -305,7 +305,7 @@ fn the_side_body_file_carries_what_the_image_withholds() {
     let side = out.join("libdep.bmeta");
     assert!(side.exists(), "the side body file is written beside the image: {}", side.display());
     let text = std::fs::read_to_string(&side).expect("readable");
-    assert!(text.starts_with("BUSTYBODY19\n"), "the file names its own format and version: {text}");
+    assert!(text.starts_with("BUSTYBODY20\n"), "the file names its own format and version: {text}");
     assert!(text.contains("body\tident\t1\tparam:0"), "a carried body, with its parameter list: {text}");
     assert!(text.contains("body\ttake\t2\tparam:0"), "and one with two value parameters: {text}");
     assert!(text.contains("block\t0\n"), "every body is blocks, in index order: {text}");
@@ -813,6 +813,25 @@ fn a_traits_default_body_runs_in_the_dependent() {
     assert_eq!(stdout, "3\n");
 }
 
+/// A provided trait body that formats a value crosses too: a string literal and
+/// a `String` viewed as text are carried ops, so the dependent's local impl calls
+/// the declaration's body instead of refusing it as bodyless.
+#[test]
+fn a_traits_provided_body_using_format_runs_in_the_dependent() {
+    let dir = scratch("provided-format");
+    let out = dependency_of(
+        &dir,
+        "pub trait Greet {\n    fn who(&self) -> String;\n    fn greet(&self) -> String { format!(\"hi {}\", self.who()) }\n}\n",
+    );
+    let (code, stdout, stderr) = program(
+        &dir,
+        &out,
+        "use dep::Greet;\nstruct L;\nimpl Greet for L { fn who(&self) -> String { String::from(\"local\") } }\nfn main() { println!(\"{}\", L.greet()); }\n",
+    );
+    assert_eq!(code, Some(0), "the provided body crosses and runs:\n{stderr}");
+    assert_eq!(stdout, "hi local\n");
+}
+
 /// A body that **borrows a field** and hands it to a call crosses.
 ///
 /// `&mut self.counter` is a borrow of a *projected* place — through the `&mut self`
@@ -826,7 +845,7 @@ fn a_borrow_of_a_field_passed_to_a_call_crosses() {
     let dir = scratch("field-borrow");
     let out = dependency(&dir);
     let bodies = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side body file");
-    assert!(bodies.starts_with("BUSTYBODY19\n"), "the file names the format that spells a place: {bodies}");
+    assert!(bodies.starts_with("BUSTYBODY20\n"), "the file names the format that spells a place: {bodies}");
     assert!(bodies.contains("borrow\t"), "the borrow is a carried statement: {bodies}");
     assert!(bodies.contains("\td.f0\n"), "and its place is one dereference and one field: {bodies}");
     assert!(!bodies.contains("withheld\tMachine::keep_and_bump"), "the body is carried, not withheld: {bodies}");
