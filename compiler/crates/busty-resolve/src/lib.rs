@@ -1110,6 +1110,8 @@ pub enum ImportedOp {
     BorrowPath { to: u32, from: u32, place: String },
     ReadPath { to: u32, from: u32, place: String },
     PushPath { base: u32, deref: bool, field: Option<u32>, value: ImportedOperand },
+    StrLit { to: u32, text: String },
+    StringView { to: u32, from: u32, deref: bool, field: Option<u32> },
 }
 
 /// One operand of an imported operator, resolved against the image it came from.
@@ -2755,6 +2757,12 @@ fn install_body(
                     }
                     ops.push(ImportedOp::IntrinsicCall { to: *to, intrinsic, args: carried })
                 }
+                busty_meta::BodyOp::StrLit { to, text } => {
+                    ops.push(ImportedOp::StrLit { to: *to, text: text.clone() })
+                }
+                busty_meta::BodyOp::StringView { to, from, deref, field } => {
+                    ops.push(ImportedOp::StringView { to: *to, from: *from, deref: *deref, field: *field })
+                }
                 busty_meta::BodyOp::MakeStr { to, from, deref, field } => {
                     ops.push(ImportedOp::MakeStr { to: *to, from: *from, deref: *deref, field: *field })
                 }
@@ -3004,7 +3012,9 @@ fn install_body(
                 | busty_meta::BodyOp::Aggregate { .. }
                 | busty_meta::BodyOp::BorrowPath { .. }
                 | busty_meta::BodyOp::ReadPath { .. }
-                | busty_meta::BodyOp::PushPath { .. },
+                | busty_meta::BodyOp::PushPath { .. }
+                | busty_meta::BodyOp::StrLit { .. }
+                | busty_meta::BodyOp::StringView { .. },
             )) => return None,
             busty_meta::BodyTerm::Goto(bb) => ImportedTerm::Goto(*bb),
             busty_meta::BodyTerm::Switch { cond, then_bb, else_bb } => {
