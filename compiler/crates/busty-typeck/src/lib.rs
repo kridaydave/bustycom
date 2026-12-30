@@ -30784,6 +30784,15 @@ self.is_place(base)
                     // (`|e| e.len()` answers `usize` from a `&str`), and
                     // hinting `seen` refuses exactly that.
                     let fresh = self.fresh_generic(span);
+                    if name == "map" {
+                        if let Some(expected) = expected {
+                            if let Some((expected_def, expected_params)) = self.res.decompose(self.representative(expected)) {
+                                if expected_def == template && expected_params.len() == 2 {
+                                    let _ = self.unify(fresh, expected_params[0]);
+                                }
+                            }
+                        }
+                    }
                     let (f, sig) = self.one_argument_closure(&args[0], seen, fresh, span, true)?;
                     let _ = self.expect(span, sig.ret, None)?;
                     let body_answer = self.representative(sig.ret);
@@ -32364,6 +32373,9 @@ self.is_place(base)
                     self.consume_option_receiver(&mut receiver_expr, receiver, receiver_local, Ty::Option { elem }, span)?;
                     let elem_ty = elem.ty(self.store);
                     let fresh = self.fresh_generic(span);
+                    if let Some(Ty::Option { elem }) = expected.map(|ty| self.representative(ty)) {
+                        let _ = self.unify(fresh, elem.ty(self.store));
+                    }
                     let (f, sig) = match self.box_as_ref_argument(&args[0], elem_ty, span)? {
                         Some(item) => {
                             let sig = self.callable_sig_with_args(&item, span, 1)?;
