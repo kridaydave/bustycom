@@ -40964,14 +40964,15 @@ self.is_place(base)
         if !backwards {
             match borrowed_iterator {
                 Some(pointee) => {
-                    let steps_through = match self.representative(pointee) {
+                    let concrete = self.representative(pointee);
+                    let steps_through = match concrete {
                         Ty::Param(_) => self.bound_reaches_trait(pointee, iterator),
-                        _ => self.res.impl_method(pointee, iterator, "next").is_some(),
+                        _ => self.res.impl_method(concrete, iterator, "next").is_some(),
                     };
                     if !steps_through {
                         return Ok(None);
                     }
-                    stepped = pointee;
+                    stepped = concrete;
                 }
                 None => {
                     let declared = match ty {
@@ -42223,7 +42224,11 @@ self.is_place(base)
     ) -> Result<Option<TExprKind>, ()> {
         let probed = self.probe_rolled_back(|checker| checker.check_expr(iter, None));
         let Ok(probed) = probed else { return Ok(None) };
-        if self.map_walk_place(&probed).is_none() {
+        let Some((_, def)) = self.map_walk_place(&probed) else { return Ok(None) };
+        if !matches!(
+            self.res.builtin_kind(def),
+            Some((busty_store::BuiltinKind::BTreeMap | busty_store::BuiltinKind::HashMap, _))
+        ) {
             return Ok(None);
         }
         let iterable = self.check_expr(iter, None)?;
