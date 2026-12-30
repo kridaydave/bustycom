@@ -1112,6 +1112,8 @@ pub enum ImportedOp {
     PushPath { base: u32, deref: bool, field: Option<u32>, value: ImportedOperand },
     StrLit { to: u32, text: String },
     StringView { to: u32, from: u32, deref: bool, field: Option<u32> },
+    /// `to = <value>.to_owned()`: a `&str` copied into an owning `String`.
+    StrToString { to: u32, value: ImportedOperand },
 }
 
 /// One operand of an imported operator, resolved against the image it came from.
@@ -2788,6 +2790,17 @@ fn install_body(
                 busty_meta::BodyOp::VecRemove { to, base, deref, field, index } => {
                     ops.push(ImportedOp::Remove { to: *to, base: *base, deref: *deref, field: *field, index: *index })
                 }
+                busty_meta::BodyOp::StrToString { to, value } => {
+                    let value = match value {
+                        busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                        busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                            ImportedOperand::Int { value: *value, ty }
+                        }
+                    };
+                    ops.push(ImportedOp::StrToString { to: *to, value })
+                }
                 busty_meta::BodyOp::OptionSome { to, value } => {
                     let value = match value {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
@@ -3015,7 +3028,8 @@ fn install_body(
                 | busty_meta::BodyOp::ReadPath { .. }
                 | busty_meta::BodyOp::PushPath { .. }
                 | busty_meta::BodyOp::StrLit { .. }
-                | busty_meta::BodyOp::StringView { .. },
+                | busty_meta::BodyOp::StringView { .. }
+                | busty_meta::BodyOp::StrToString { .. },
             )) => return None,
             busty_meta::BodyTerm::Goto(bb) => ImportedTerm::Goto(*bb),
             busty_meta::BodyTerm::Switch { cond, then_bb, else_bb } => {
@@ -6550,9 +6564,19 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     continue;
                 }
             }
-            let Some(method) = self.methods.iter().find(|method| {
+            // A provided trait method is registered on every impl that left it
+            // out, before a dependency's own override row may be read. The body
+            // the impl writes is the one a call runs, so it wins over the
+            // declaration's default for the same header.
+            let matches_header = |method: &&Method| {
                 method.trait_def == Some(trait_def) && method.name == name && method.impl_def == header.def
-            }) else {
+            };
+            let Some(method) = self
+                .methods
+                .iter()
+                .find(|method| matches_header(method) && method.provided.is_none())
+                .or_else(|| self.methods.iter().find(matches_header))
+            else {
                 continue;
             };
             let inst: Vec<Ty> = binds.iter_mut().map(|bind| bind.take().unwrap_or(Ty::Unit)).collect();

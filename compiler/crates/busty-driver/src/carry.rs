@@ -942,6 +942,10 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 None => busty_meta::BodyOp::Closure { to: ctx.at(to.0)?, id: at },
             }))
         }
+        Rvalue::StrToString(operand) => Ok(Some(busty_meta::BodyOp::StrToString {
+            to: ctx.at(to.0)?,
+            value: carried_operand(operand, ctx)?,
+        })),
         Rvalue::OptionSome(operand) => Ok(Some(busty_meta::BodyOp::OptionSome {
             to: ctx.at(to.0)?,
             value: carried_operand(operand, ctx)?,
@@ -2375,6 +2379,19 @@ fn instantiate_body(
                     },
                 ));
             }
+            busty_resolve::ImportedOp::StrToString { to, value } => {
+                let value = match value {
+                    busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                    busty_resolve::ImportedOperand::Int { value, ty } => {
+                        let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                            return Err(format!("a string conversion's source type `{}` does not settle at this instantiation", ty.name()));
+                        };
+                        Operand::Int(*value, ty)
+                    }
+                    busty_resolve::ImportedOperand::Unit => Operand::Unit,
+                };
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::StrToString(value)));
+            }
             busty_resolve::ImportedOp::OptionSome { to, value } => {
                 let value = match value {
                     busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
@@ -2665,6 +2682,9 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
             // from no longer holds it. Without this the value is counted as left
             // behind at the return and the instantiation is refused as a leak
             // (proc-macro2's `Literal::subspan` returns `Some(Span::_new(…))`).
+            busty_resolve::ImportedOp::StrToString { to, .. } => {
+                took(&mut held, *to);
+            }
             busty_resolve::ImportedOp::OptionSome { to, value } => {
                 took(&mut held, *to);
                 if let busty_resolve::ImportedOperand::Local(local) = value {

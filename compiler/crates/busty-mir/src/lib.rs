@@ -4543,8 +4543,9 @@ impl Builder<'_> {
             TExprKind::Local(local) => {
                 // A whole-value use is a move: the checker has already refused a
                 // second use, and the value's new owner is the one that drops it.
-                // A type that owns nothing has no flag and nothing to clear.
-                if owns_something(self.store, expr.ty) {
+                // A type that owns nothing has no flag and nothing to clear; an
+                // open parameter is guarded by a drop flag because it may own.
+                if releases_on_drop(self.store, expr.ty) {
                     self.set_flag(Local(*local), false);
                 }
                 // A buffer leaves through `MoveVec`, which empties the binding it

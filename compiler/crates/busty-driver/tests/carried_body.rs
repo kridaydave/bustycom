@@ -366,6 +366,30 @@ pub fn go<I: IntoIterator<Item = u64>>(items: I) -> u64 {
     );
 }
 
+/// Moving an `Option<K>` payload into a tuple must clear the payload's drop flag.
+/// The template for an open `K` guards the payload with a drop flag; a move that
+/// does not clear it leaves the returned tuple owning a buffer the closing drop
+/// frees — a double free the runtime reports.
+#[test]
+fn a_carried_body_clears_the_drop_flag_of_a_moved_payload() {
+    let dep = "\
+pub fn pair<K: Clone>(x: Option<K>) -> Option<(K, K)> {
+    match x {
+        Some(key) => {
+            let value = key.clone();
+            Some((key, value))
+        }
+        None => None,
+    }
+}
+";
+    agrees_with_rustc(
+        dep,
+        "fn main() {\n    let p = dep::pair(Some(\"hello\".to_owned())).unwrap();\n    println!(\"{} {}\", p.0, p.1);\n}\n",
+        "moved-option-payload",
+    );
+}
+
 /// A body with a **branch** crosses and runs: `if` lowers to blocks, a switch and a
 /// join, and those three are what the side file spells now — so a body with control
 /// flow is carried instead of withheld.

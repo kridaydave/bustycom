@@ -3189,6 +3189,8 @@ pub enum BodyOp {
     StrLit { to: u32, text: String },
     /// `to = <from>.as_str()`: a `String`'s buffer and length as text.
     StringView { to: u32, from: u32, deref: bool, field: Option<u32> },
+    /// `to = <value>.to_owned()`: a `&str` copied into an owning `String`.
+    StrToString { to: u32, value: MetaOperand },
 }
 
 /// One operand of a carried operator: a local the body keeps, or an integer
@@ -3714,6 +3716,13 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&index.to_string());
                     out.push('\n');
                 }
+                BodyOp::StrToString { to, value } => {
+                    out.push_str("strtostring\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&value.encode());
+                    out.push('\n');
+                }
                 BodyOp::OptionSome { to, value } => {
                     out.push_str("optionsome\t");
                     out.push_str(&to.to_string());
@@ -3915,7 +3924,7 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::Aggregate { .. }
                 | BodyOp::BorrowPath { .. }
                 | BodyOp::ReadPath { .. }
-                | BodyOp::PushPath { .. } | BodyOp::StrLit { .. } | BodyOp::StringView { .. } => "",
+                | BodyOp::PushPath { .. } | BodyOp::StrLit { .. } | BodyOp::StringView { .. } | BodyOp::StrToString { .. } => "",
             });
             out.push('\t');
             out.push_str(&op_from(op).to_string());
@@ -3980,7 +3989,7 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::Aggregate { .. }
         | BodyOp::BorrowPath { .. }
         | BodyOp::ReadPath { .. }
-        | BodyOp::PushPath { .. } | BodyOp::StrLit { .. } | BodyOp::StringView { .. } => u32::MAX,
+        | BodyOp::PushPath { .. } | BodyOp::StrLit { .. } | BodyOp::StringView { .. } | BodyOp::StrToString { .. } => u32::MAX,
     }
 }
 
@@ -4050,7 +4059,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::Aggregate { .. }
                 | BodyOp::BorrowPath { .. }
                 | BodyOp::ReadPath { .. }
-                | BodyOp::PushPath { .. } | BodyOp::StrLit { .. } | BodyOp::StringView { .. } => false,
+                | BodyOp::PushPath { .. } | BodyOp::StrLit { .. } | BodyOp::StringView { .. } | BodyOp::StrToString { .. } => false,
             },
             BodyTerm::Goto(bb) => *bb < count,
             BodyTerm::Switch { cond, then_bb, else_bb } => *cond < locals && *then_bb < count && *else_bb < count,
@@ -4311,6 +4320,12 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 }
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::ClosureCall { to, callee, args });
+            }
+            Some("strtostring") => {
+                let to = parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let value = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::StrToString { to, value });
             }
             Some("optionsome") => {
                 let to = parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
