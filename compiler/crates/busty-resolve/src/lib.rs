@@ -3231,7 +3231,10 @@ fn spell_internal_roots(mut path: String) -> String {
     pub fn public_generic_methods(&self, store: &Store) -> Vec<(DefId, String, Ty)> {
         let mut out = Vec::new();
         for method in self.methods.iter() {
-            if self.params(method.def).is_empty() {
+            if store.defs.get(method.def as usize).is_none_or(|row| row.file == busty_span::FileId::DUMMY) {
+                continue;
+            }
+            if self.params(method.def).is_empty() && self.params(method.impl_def).is_empty() {
                 continue;
             }
             let head = self.head(method.self_ty);
@@ -3270,9 +3273,6 @@ fn spell_internal_roots(mut path: String) -> String {
             let Ty::Adt(self_def) = head else { continue };
             let private_type = self.body_path(store, self_def).is_some_and(|path| path.contains('{'));
             if !matches!(method.vis, busty_syntax::Vis::Public) && !private_type {
-                continue;
-            }
-            if !self.params(method.impl_def).is_empty() && !private_type && method.trait_def.is_none() {
                 continue;
             }
             // A type behind a private module is a candidate too, under the braced
@@ -10504,7 +10504,6 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                         }
                         let sig = FnSig { unsafety: false, params, ret };
                         self.sigs.push(def, sig.clone());
-                        self.extern_symbols.push((def, symbol.clone()));
                         self.push_method(Method {
                             self_ty,
                             impl_def,
@@ -17565,20 +17564,27 @@ impl Resolution {
 
     /// Free the tables only the item pass reads. After the pass, neither
     /// metadata nor the archive reads `clones` (the instantiation cache),
-    /// `instances`/`pending` (the work the pass drained) or `apps` (open
-    /// applications) — `metadata_image` reads modules,
-    /// signatures and ADT shapes only. At `tier:100k` the instantiation
-    /// tables are ~8 MB held through the archive peak for no reader.
+    /// `pending` (the work the pass drained) or `apps` (open applications) —
+    /// `metadata_image` reads modules, signatures and ADT shapes only. At
+    /// `tier:100k` the instantiation tables are ~8 MB held through the archive
+    /// peak for no reader. `instances` is kept until metadata has been written,
+    /// because a field type can be a generic instantiation whose template and
+    /// arguments are only recoverable through that row.
     pub fn drop_pass_tables(&mut self) {
         self.clones.clear();
         self.clones.shrink_to_fit();
-        self.instances.clear();
         self.pending.clear();
         self.pending.shrink_to_fit();
         self.apps.clear();
         self.apps.shrink_to_fit();
         self.app_by_def.clear();
         self.app_by_def.shrink_to_fit();
+    }
+
+    /// Free the instantiation rows after the metadata image has read them.
+    pub fn drop_metadata_tables(&mut self) {
+        self.instances.clear();
+        self.instances.shrink_to_fit();
     }
 }
 

@@ -3804,6 +3804,7 @@ fn open_projection_in(res: &busty_resolve::Resolution, store: &busty_store::Stor
             &mut s.diags,
         );
         let bytes = busty_meta::write_meta(&index);
+        resolution.drop_metadata_tables();
         // `lib{stem}.rmeta`, for a binary as much as for a library — that is the
         // name rustc actually writes, and `--print=file-names` does not print it for
         // a bin, so deriving it from that list landed the metadata on the binary's
@@ -6114,6 +6115,30 @@ fn publish_methods(
             .filter(|method| method.trait_def.is_none() && (private_type || matches!(method.vis, busty_syntax::Vis::Public)))
             .cloned()
             .collect();
+        // A method declared in a generic inherent `impl` (`impl<R> Deserializer<R>`)
+        // is keyed by the impl's open self type, not the template head, so the
+        // head lookup above misses it. Its impl parameters become the method's
+        // carried type parameters.
+        for method in res.methods.iter() {
+            if method.trait_def.is_none()
+                && (private_type || matches!(method.vis, busty_syntax::Vis::Public))
+                && !res.params(method.impl_def).is_empty()
+                && !rows.iter().any(|seen| seen.def == method.def)
+                && match method.self_ty {
+                    Ty::Adt(head) => res.template_of(head) == *def,
+                    Ty::Ref { def: head, .. } => res.template_of(head) == *def,
+                    Ty::App(id) => res.apps.get(id as usize).is_some_and(|(head, _)| res.template_of(*head) == *def),
+                    Ty::RefTo { pointee, .. } => store.pointee_of(pointee).is_some_and(|inner| match inner {
+                        Ty::Adt(head) => res.template_of(head) == *def,
+                        Ty::App(id) => res.apps.get(id as usize).is_some_and(|(head, _)| res.template_of(*head) == *def),
+                        _ => false,
+                    }),
+                    _ => false,
+                }
+            {
+                rows.push(method.clone());
+            }
+        }
         if private_type {
             let self_name = store.def_name(*def).map(str::to_owned);
             for method in res.methods.iter() {
@@ -6145,20 +6170,23 @@ fn publish_methods(
             // signature names both lists as `param:<pos>`, and one argument list
             // cannot fill two. A method that declares parameters *itself* is
             // published with them, the way a free function is.
-            if !res.params(method.impl_def).is_empty() && !private_type {
+            if !res.params(method.impl_def).is_empty() && !res.params(method.def).is_empty() && !private_type {
                 let item_path = format!("{type_path}::{}", method.name);
                 diags.push(busty_diag::Diagnostic::warning(
                     None,
                     Span::DUMMY,
                     format!(
-                        "the public method `{item_path}` is not in this crate's metadata image: its `impl` declares type parameters, and this image carries no generics for an `impl`, so a dependent cannot call it"
+                        "the public method `{item_path}` is not in this crate's metadata image: its `impl` and the method itself both declare type parameters, and this image spells one list, so a dependent cannot call it"
                     ),
                 ));
                 index.opaque.push(busty_meta::MetaOpaque { path: item_path, shape: busty_meta::MetaShape::GenericImpl });
                 continue;
             }
             let item_path = format!("{type_path}::{}", method.name);
-            let declared = res.params(method.def);
+            let declared = match res.params(method.def).is_empty() {
+                true => res.params(method.impl_def),
+                false => res.params(method.def),
+            };
             let own_params: Vec<Option<busty_meta::MetaTy>> = vec![None; declared.len()];
             let own_bounds: Vec<Vec<busty_meta::MetaBound>> = declared
                 .iter()
