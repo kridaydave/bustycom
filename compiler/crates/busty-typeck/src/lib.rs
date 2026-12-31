@@ -43,7 +43,7 @@ use busty_store::{
     def_sig, AdtDef, AdtKind, CallKind, Capture, DefId, ElemTy, FieldName, FloatTy, FnSig, IntTy, ObjectRow, Store, Ty,
 };
 use busty_syntax::{
-    AssignExpr, ArmTree, BinOp, BodyTree, CallExpr, CallValueExpr, CastExpr, ClosureExpr, DynBound, ExprKind, ExprTree, FieldExpr, FmtExpr,
+    AssignExpr, ArmTree, BinOp, BodyInner, BodyTree, CallExpr, CallValueExpr, CastExpr, ClosureExpr, DynBound, ExprKind, ExprTree, FieldExpr, FmtExpr,
     FmtAlign, FmtKind, FmtPiece, FmtSign, FmtSpec, FmtTarget, ForExpr, IfExpr, LetPatStmt, LetStmt, LoopExpr, MacroExpr,
     MatchExpr,
     MethodCallExpr, PatTree, PlaceTree,
@@ -8893,12 +8893,12 @@ impl<'a> Checker<'a> {
             kind: ExprKind::While(Box::new(WhileExpr {
                 label: None,
                 cond: Box::new(covered),
-                body: BodyTree { stmts: vec![store(so_far, keep), store(at, step)], tail: None },
+                body: BodyTree::new(BodyInner { stmts: vec![store(so_far, keep), store(at, step)], tail: None }),
             })),
         };
         let block = ExprTree {
             span,
-            kind: ExprKind::Block(Box::new(BodyTree {
+            kind: ExprKind::Block(Box::new(BodyTree::new(BodyInner {
                 stmts: vec![
                     bind(bytes, false, as_slice, receiver.clone()),
                     bind(at, true, None, uint(0)),
@@ -8906,7 +8906,7 @@ impl<'a> Checker<'a> {
                     StmtTree { span, form: StmtForm::Expr(walk) },
                 ],
                 tail: Some(Box::new(read(so_far))),
-            })),
+            }))),
         };
         self.check_expr(&block, None)
     }
@@ -13030,7 +13030,7 @@ self.is_place(base)
             // to be — the slice's length has nowhere to live.
             TySrc::Slice { bare: true, of, .. } => Some(format!("[{}]", of.spelling())),
             // `dyn Trait` with no `&` or `Box` in front of it.
-            TySrc::Dyn { .. } => Some(ty.spelling()),
+            TySrc::Dyn(_) => Some(ty.spelling()),
             TySrc::Tuple(items) => items.iter().find_map(|item| self.unsized_written_type(item, span)),
             TySrc::Array { elem, .. } => self.unsized_written_type(elem, span),
             // `Box<T>` declares its parameter `?Sized` in rustc for exactly the
@@ -13260,7 +13260,8 @@ self.is_place(base)
             }
             // `<T as Trait>::Item`: the trait is written, and the instantiation is
             // known here, so the binding is read rather than projected.
-            TySrc::Qualified { self_ty: inner, trait_path, trait_args, name } => {
+            TySrc::Qualified(q) => {
+                let busty_syntax::QualifiedTy { self_ty: inner, trait_path, trait_args, name } = &**q;
                 let base = self.ty_of(inner, span)?;
                 let written = trait_path.join("::");
                 // A prelude trait named by path is a row synthesised on first
@@ -13418,8 +13419,9 @@ self.is_place(base)
             }
             // `Box<T>` is a type of the language, not of a declared item: a `let`
             // annotation names it here, and a signature names it in registration.
-            TySrc::App { name, args } if name == "Box" && matches!(args.as_slice(), [TySrc::Dyn { .. }]) => {
-                let Some(TySrc::Dyn { path, args: trait_args, bounds, bindings }) = args.first() else { unreachable!("guarded above") };
+            TySrc::App { name, args } if name == "Box" && matches!(args.as_slice(), [TySrc::Dyn(_)]) => {
+                let Some(TySrc::Dyn(d)) = args.first() else { unreachable!("guarded above") };
+                let busty_syntax::DynTy { path, args: trait_args, bounds, bindings } = &**d;
                 // `Box<dyn Iterator<Item = T>>`: the sequence a chain over `T` is,
                 // the same reading `Map<I, F>` gets, and the one the `Box` arm of
                 // registration gives it — a declaration's field type and a body's
@@ -13593,8 +13595,9 @@ self.is_place(base)
             }
             // A trait object behind `&` or `&mut`: two words, and the same shape
             // however the things it points at differ.
-            TySrc::Ref { mutable, of } if matches!(of.as_ref(), TySrc::Dyn { .. }) => {
-                let TySrc::Dyn { path, args, bounds, bindings } = of.as_ref() else { unreachable!("guarded above") };
+            TySrc::Ref { mutable, of } if matches!(of.as_ref(), TySrc::Dyn(_)) => {
+                let TySrc::Dyn(d) = of.as_ref() else { unreachable!("guarded above") };
+                let busty_syntax::DynTy { path, args, bounds, bindings } = &**d;
                 let def = self.dyn_trait_of(path, span)?;
                 let args = self.dyn_object_bindings(bindings, args, def, path, bounds, span)?;
                 let markers = self.dyn_markers(path, bounds, span)?;
@@ -13604,7 +13607,8 @@ self.is_place(base)
             // but never a value. A reference or a `Box` built from it is the
             // two-word `Ty::Dyn`; a position that wants a size refuses the object
             // where the size is asked for, so the row itself is not an error.
-            TySrc::Dyn { path, args, bounds, bindings } => {
+            TySrc::Dyn(d) => {
+                let busty_syntax::DynTy { path, args, bounds, bindings } = &**d;
                 let def = self.dyn_trait_of(path, span)?;
                 let args = self.dyn_object_bindings(bindings, args, def, path, bounds, span)?;
                 let markers = self.dyn_markers(path, bounds, span)?;
@@ -22785,7 +22789,8 @@ self.is_place(base)
                     }
                 };
             }
-            ArrayLen::Assoc { self_ty, trait_path, name } => {
+            ArrayLen::Assoc(a) => {
+                let busty_syntax::ArrayAssoc { self_ty, trait_path, name } = &**a;
                 // A module-headed path is a module-level constant, read the way a
                 // constant expression is; the associated-constant reading is what a
                 // type-headed one gets.
@@ -30603,18 +30608,18 @@ self.is_place(base)
                             kind: ExprKind::While(Box::new(WhileExpr {
                                 label: None,
                                 cond: Box::new(covered),
-                                body: BodyTree {
+                                body: BodyTree::new(BodyInner {
                                     stmts: vec![StmtTree {
                                         span,
                                         form: StmtForm::Expr(called(receiver.clone(), "push", vec![called(at(filled), "clone", Vec::new())])),
                                     }],
                                     tail: None,
-                                },
+                                }),
                             })),
                         };
                         let block = ExprTree {
                             span,
-                            kind: ExprKind::Block(Box::new(BodyTree {
+                            kind: ExprKind::Block(Box::new(BodyTree::new(BodyInner {
                                 stmts: vec![
                                     bind(length, args[0].clone()),
                                     bind(filled, args[1].clone()),
@@ -30622,7 +30627,7 @@ self.is_place(base)
                                     StmtTree { span, form: StmtForm::Expr(grow) },
                                 ],
                                 tail: None,
-                            })),
+                            }))),
                         };
                         // The value's own `Clone` is asked before the body runs, so an
                         // element with no reachable `Clone` is refused by name at this
@@ -30630,13 +30635,13 @@ self.is_place(base)
                         // where the reader wrote anything.
                         let cloned = ExprTree {
                             span,
-                            kind: ExprKind::Block(Box::new(BodyTree {
+                            kind: ExprKind::Block(Box::new(BodyTree::new(BodyInner {
                                 stmts: vec![
                                     bind(filled, args[1].clone()),
                                     StmtTree { span, form: StmtForm::Expr(called(at(filled), "clone", Vec::new())) },
                                 ],
                                 tail: None,
-                            })),
+                            }))),
                         };
                         if !self.probe_rolled_back(|checked| checked.check_expr(&cloned, None).is_ok()) {
                             refusal(
@@ -31442,17 +31447,17 @@ self.is_place(base)
                 };
                 let tree = ExprTree {
                     span,
-                    kind: ExprKind::Block(Box::new(BodyTree {
+                    kind: ExprKind::Block(Box::new(BodyTree::new(BodyInner {
                         stmts: vec![bind(flag, receiver.clone()), bind(value, args[0].clone())],
                         tail: Some(Box::new(ExprTree {
                             span,
                             kind: ExprKind::If(Box::new(IfExpr {
                                 cond: Box::new(read(flag)),
-                                then: BodyTree { stmts: Vec::new(), tail: Some(Box::new(some)) },
+                                then: BodyTree::new(BodyInner { stmts: Vec::new(), tail: Some(Box::new(some)) }),
                                 otherwise: Some(Box::new(read("None"))),
                             })),
                         })),
-                    })),
+                    }))),
                 };
                 return self.check_expr(&tree, None);
             }
@@ -41342,11 +41347,11 @@ self.is_place(base)
         };
         let walk = ExprTree {
             span,
-            kind: ExprKind::Loop(Box::new(LoopExpr { label, body: BodyTree { stmts: Vec::new(), tail: Some(Box::new(turn)) } })),
+            kind: ExprKind::Loop(Box::new(LoopExpr { label, body: BodyTree::new(BodyInner { stmts: Vec::new(), tail: Some(Box::new(turn)) }) })),
         };
         let desugared = ExprTree {
             span,
-            kind: ExprKind::Block(Box::new(BodyTree {
+            kind: ExprKind::Block(Box::new(BodyTree::new(BodyInner {
                 stmts: vec![StmtTree {
                     span,
                     form: StmtForm::Let(Box::new(LetStmt {
@@ -41361,7 +41366,7 @@ self.is_place(base)
                     })),
                 }],
                 tail: Some(Box::new(walk)),
-            })),
+            }))),
         };
         Ok(Some(self.check_expr(&desugared, Some(Ty::Unit))?))
     }
@@ -41493,10 +41498,10 @@ self.is_place(base)
         });
         let arm_body = ExprTree {
             span,
-            kind: ExprKind::Block(Box::new(BodyTree {
+            kind: ExprKind::Block(Box::new(BodyTree::new(BodyInner {
                 stmts,
                 tail: Some(Box::new(ExprTree { span, kind: ExprKind::Block(Box::new(body.clone())) })),
-            })),
+            }))),
         };
         let arms = vec![
             ArmTree {
@@ -41519,7 +41524,7 @@ self.is_place(base)
         };
         let desugared = ExprTree {
             span,
-            kind: ExprKind::Block(Box::new(BodyTree {
+            kind: ExprKind::Block(Box::new(BodyTree::new(BodyInner {
                 stmts: vec![
                     bind(iter_name, span, true, (*call.receiver).clone()),
                     bind(count_name, span, true, ExprTree { span, kind: ExprKind::Int { value: 0i128.into(), suffix: Some(IntTy::Usize) } }),
@@ -41528,10 +41533,10 @@ self.is_place(base)
                     span,
                     kind: ExprKind::Loop(Box::new(LoopExpr {
                         label: None,
-                        body: BodyTree { stmts: Vec::new(), tail: Some(Box::new(turn)) },
+                        body: BodyTree::new(BodyInner { stmts: Vec::new(), tail: Some(Box::new(turn)) }),
                     })),
                 })),
-            })),
+            }))),
         };
         Ok(Some(self.check_expr(&desugared, Some(Ty::Unit))?))
     }
@@ -41665,10 +41670,10 @@ self.is_place(base)
                 label: None,
                 head: PatTree::Binding { name: item.to_owned(), mutable: false, by_ref: None, span },
                 iter: Box::new(walked),
-                body: BodyTree {
+                body: BodyTree::new(BodyInner {
                     stmts: vec![StmtTree { span, form: StmtForm::Expr(pushed) }],
                     tail: None,
-                },
+                }),
             })),
         };
         // `Vec::new()` rather than `vec![]`: an empty literal is refused until a
@@ -41685,7 +41690,7 @@ self.is_place(base)
         };
         let block = ExprTree {
             span,
-            kind: ExprKind::Block(Box::new(BodyTree {
+            kind: ExprKind::Block(Box::new(BodyTree::new(BodyInner {
                 stmts: vec![
                     StmtTree {
                         span,
@@ -41701,7 +41706,7 @@ self.is_place(base)
                     StmtTree { span, form: StmtForm::Expr(walk) },
                 ],
                 tail: Some(Box::new(at(out))),
-            })),
+            }))),
         };
         self.check_expr(&block, None)
     }
@@ -41846,10 +41851,10 @@ self.is_place(base)
                 label: None,
                 head: PatTree::Binding { name: item.to_owned(), mutable: false, by_ref: None, span },
                 iter: Box::new(walk.clone()),
-                body: BodyTree {
+                body: BodyTree::new(BodyInner {
                     stmts: vec![StmtTree { span, form: StmtForm::Expr(pushed) }],
                     tail: None,
-                },
+                }),
             })),
         };
         self.check_expr(&desugared, Some(Ty::Unit))
@@ -42932,7 +42937,7 @@ self.is_place(base)
                 label,
                 head: PatTree::Binding { name: item.to_owned(), mutable: false, by_ref: None, span },
                 iter: Box::new(iter.clone()),
-                body: BodyTree { stmts: Vec::new(), tail: Some(Box::new(destructured)) },
+                body: BodyTree::new(BodyInner { stmts: Vec::new(), tail: Some(Box::new(destructured)) }),
             })),
         };
         self.check_expr(&desugared, Some(Ty::Unit))
@@ -44599,7 +44604,7 @@ self.is_place(base)
             });
         }
         self.created_closures.push(id);
-        let body_tree = BodyTree { stmts: prelude_stmts, tail: Some(Box::new(body.clone())) };
+        let body_tree = BodyTree::new(BodyInner { stmts: prelude_stmts, tail: Some(Box::new(body.clone())) });
         let checked_block = match sub.check_block(&body_tree, ret_hint, span) {
             Ok(block) => block,
             Err(()) => return Err(()),
@@ -52845,7 +52850,7 @@ self.is_place(base)
                             ],
                         },
                         iter: Box::new(walked),
-                        body: BodyTree { stmts: vec![StmtTree { span, form: StmtForm::Expr(insert) }], tail: None },
+                        body: BodyTree::new(BodyInner { stmts: vec![StmtTree { span, form: StmtForm::Expr(insert) }], tail: None }),
                     })),
                 };
                 let empty = ExprTree {
@@ -52854,7 +52859,7 @@ self.is_place(base)
                 };
                 let block = ExprTree {
                     span,
-                    kind: ExprKind::Block(Box::new(BodyTree {
+                    kind: ExprKind::Block(Box::new(BodyTree::new(BodyInner {
                         stmts: vec![
                             StmtTree {
                                 span,
@@ -52863,7 +52868,7 @@ self.is_place(base)
                             StmtTree { span, form: StmtForm::Expr(walk) },
                         ],
                         tail: Some(Box::new(at(out))),
-                    })),
+                    }))),
                 };
                 Some(self.check_expr(&block, Some(Ty::Adt(def))))
             }
@@ -52948,7 +52953,7 @@ self.is_place(base)
                     span,
                     kind: ExprKind::If(Box::new(IfExpr {
                         cond: Box::new(at(out)),
-                        then: BodyTree { stmts: vec![StmtTree { span, form: StmtForm::Expr(assign) }], tail: None },
+                        then: BodyTree::new(BodyInner { stmts: vec![StmtTree { span, form: StmtForm::Expr(assign) }], tail: None }),
                         otherwise: None,
                     })),
                 };
@@ -52964,20 +52969,20 @@ self.is_place(base)
                             ],
                         },
                         iter: Box::new(walked),
-                        body: BodyTree { stmts: vec![StmtTree { span, form: StmtForm::Expr(guarded) }], tail: None },
+                        body: BodyTree::new(BodyInner { stmts: vec![StmtTree { span, form: StmtForm::Expr(guarded) }], tail: None }),
                     })),
                 };
                 let compared = ExprTree {
                     span,
                     kind: ExprKind::If(Box::new(IfExpr {
                         cond: Box::new(at(out)),
-                        then: BodyTree { stmts: vec![StmtTree { span, form: StmtForm::Expr(walk) }], tail: None },
+                        then: BodyTree::new(BodyInner { stmts: vec![StmtTree { span, form: StmtForm::Expr(walk) }], tail: None }),
                         otherwise: None,
                     })),
                 };
                 let block = ExprTree {
                     span,
-                    kind: ExprKind::Block(Box::new(BodyTree {
+                    kind: ExprKind::Block(Box::new(BodyTree::new(BodyInner {
                         stmts: vec![
                             StmtTree {
                                 span,
@@ -52993,7 +52998,7 @@ self.is_place(base)
                             StmtTree { span, form: StmtForm::Expr(compared) },
                         ],
                         tail: Some(Box::new(at(out))),
-                    })),
+                    }))),
                 };
                 Some(self.check_expr(&block, Some(Ty::Bool)))
             }
@@ -53033,19 +53038,19 @@ self.is_place(base)
                             ],
                         },
                         iter: Box::new(args[0].clone()),
-                        body: BodyTree { stmts: vec![StmtTree { span, form: StmtForm::Expr(insert) }], tail: None },
+                        body: BodyTree::new(BodyInner { stmts: vec![StmtTree { span, form: StmtForm::Expr(insert) }], tail: None }),
                     })),
                 };
                 let clear = called(receiver.clone(), "clear", Vec::new());
                 let block = ExprTree {
                     span,
-                    kind: ExprKind::Block(Box::new(BodyTree {
+                    kind: ExprKind::Block(Box::new(BodyTree::new(BodyInner {
                         stmts: vec![
                             StmtTree { span, form: StmtForm::Expr(clear) },
                             StmtTree { span, form: StmtForm::Expr(walk) },
                         ],
                         tail: None,
-                    })),
+                    }))),
                 };
                 Some(self.check_expr(&block, Some(Ty::Unit)))
             }
@@ -54522,7 +54527,7 @@ self.is_place(base)
                 }
                 ExprTree {
                     span,
-                    kind: ExprKind::Block(Box::new(BodyTree {
+                    kind: ExprKind::Block(Box::new(BodyTree::new(BodyInner {
                         stmts: vec![StmtTree {
                             span,
                             form: StmtForm::Let(Box::new(LetStmt {
@@ -54544,7 +54549,7 @@ self.is_place(base)
                                 args: Vec::new(),
                             })),
                         })),
-                    })),
+                    }))),
                 }
             };
             let mut chosen: Option<ExprTree> = None;
@@ -58291,7 +58296,7 @@ self.function_item_of(segments)
                 if let Some((hoisted, rewritten)) = self.hoist_head_temporary(iter, span) {
                     let block = ExprTree {
                         span,
-                        kind: ExprKind::Block(Box::new(BodyTree {
+                        kind: ExprKind::Block(Box::new(BodyTree::new(BodyInner {
                             stmts: vec![hoisted],
                             tail: Some(Box::new(ExprTree {
                                 span,
@@ -58302,7 +58307,7 @@ self.function_item_of(segments)
                                     body: body.clone(),
                                 })),
                             })),
-                        })),
+                        }))),
                     };
                     return self.check_expr(&block, Some(Ty::Unit));
                 }

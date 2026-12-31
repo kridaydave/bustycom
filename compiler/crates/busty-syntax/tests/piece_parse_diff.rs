@@ -89,7 +89,7 @@ fn reading(frontend: &SynFrontend, path: &Path, text: &str, whole: bool) -> (Str
     let mut parsed = parsed;
     let tree = match parsed.as_mut() {
         Some(file) => {
-            let tokens: Vec<String> = file.items.iter().map(|item| item.tokens.to_string()).collect();
+            let tokens: Vec<String> = file.items.iter().map(|item| item.tokens.as_deref().map(|tokens| tokens.to_string()).unwrap_or_default()).collect();
             busty_syntax::drop_tokens(&mut file.items);
             // Every shipped source is a case for the one contract `drop_tokens`
             // and `token_bytes` share: a field of the *item* tree that holds a

@@ -48,7 +48,7 @@ pub mod macro_rules;
 pub struct ItemTree {
     pub span: Span,
     pub kind: ItemKind,
-    pub tokens: TokenStream,
+    pub tokens: Option<Box<TokenStream>>,
     pub data: ItemData,
     /// The attributes written on the item, whichever kind it is. The shaped items
     /// carry their own copy (a `FnTree`'s attributes are on the function); this one
@@ -58,7 +58,7 @@ pub struct ItemTree {
     /// Where an item came from when a macro produced it, in the words a refusal
     /// quotes: "`#[derive(Greeting)]` from crate `hello_derive`". `None` for
     /// items written in the file, so a refusal can say which it is refusing.
-    pub origin: Option<String>,
+    pub origin: Option<Box<String>>,
     /// The scope the item is in: its module and its place among the items of its
     /// file. A `macro_rules!` definition is in scope for what follows it in the same
     /// module, so a call is answered from these two and never guessed from a span:
@@ -159,7 +159,7 @@ pub enum ItemData {
     Struct(StructTree),
     Enum(EnumTree),
     Trait(TraitTree),
-    Impl(ImplTree),
+    Impl(Box<ImplTree>),
     /// A `mod` item: its name, its items when it is written inline, and nothing
     /// when it is `mod name;` — that form's items are the file the driver loads,
     /// which it splices into this tree before resolution sees it, so one walk
@@ -205,7 +205,7 @@ pub enum Vis {
     Super,
     SelfOnly,
     /// `pub(in path)`: carried with its path so the refusal quotes it.
-    In(String),
+    In(Box<String>),
 }
 
 impl Vis {
@@ -422,12 +422,51 @@ fn text_is_known(text: &str, params: &[String]) -> bool {
 }
 
 /// The attributes on one item, in source order.
+#[derive(Clone, Debug, Default)]
+pub struct Attrs(Option<Box<AttrsInner>>);
+
+impl PartialEq for Attrs {
+    fn eq(&self, other: &Self) -> bool {
+        self.list == other.list
+    }
+}
+
+impl Eq for Attrs {}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Attrs {
+pub struct AttrsInner {
     pub list: Vec<Attr>,
 }
 
+struct SharedCell<T>(T);
+// SAFETY: the cell is written once, before any reference leaves it, and only
+// immutable references to the empty value are shared afterwards.
+unsafe impl<T> Sync for SharedCell<T> {}
+
+static EMPTY_ATTRS: SharedCell<std::sync::OnceLock<AttrsInner>> = SharedCell(std::sync::OnceLock::new());
+
+impl std::ops::Deref for Attrs {
+    type Target = AttrsInner;
+    fn deref(&self) -> &AttrsInner {
+        self.0.as_deref().unwrap_or_else(|| EMPTY_ATTRS.0.get_or_init(AttrsInner::default))
+    }
+}
+
+impl std::ops::DerefMut for Attrs {
+    fn deref_mut(&mut self) -> &mut AttrsInner {
+        self.0.get_or_insert_with(|| Box::new(AttrsInner::default()))
+    }
+}
+
 impl Attrs {
+    pub fn new(list: Vec<Attr>) -> Attrs {
+        if list.is_empty() { Attrs(None) } else { Attrs(Some(Box::new(AttrsInner { list }))) }
+    }
+
+    pub fn into_list(self) -> Vec<Attr> {
+        self.0.map(|inner| inner.list).unwrap_or_default()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
     }
@@ -824,7 +863,10 @@ pub struct WherePredTree {
 /// A generic parameter list: its parameters, and a parameter kind this build
 /// does not implement (a lifetime, a const generic), named rather than dropped.
 #[derive(Clone, Debug, Default)]
-pub struct GenericsTree {
+pub struct GenericsTree(Option<Box<GenericsInner>>);
+
+#[derive(Clone, Debug, Default)]
+pub struct GenericsInner {
     pub params: Vec<GenericParamTree>,
     pub unsupported: Option<String>,
     pub where_clause: bool,
@@ -841,7 +883,26 @@ pub struct GenericsTree {
     pub has_lifetime: bool,
 }
 
+static EMPTY_GENERICS: SharedCell<std::sync::OnceLock<GenericsInner>> = SharedCell(std::sync::OnceLock::new());
+
+impl std::ops::Deref for GenericsTree {
+    type Target = GenericsInner;
+    fn deref(&self) -> &GenericsInner {
+        self.0.as_deref().unwrap_or_else(|| EMPTY_GENERICS.0.get_or_init(GenericsInner::default))
+    }
+}
+
+impl std::ops::DerefMut for GenericsTree {
+    fn deref_mut(&mut self) -> &mut GenericsInner {
+        self.0.get_or_insert_with(|| Box::new(GenericsInner::default()))
+    }
+}
+
 impl GenericsTree {
+    pub fn new(inner: GenericsInner) -> GenericsTree {
+        GenericsTree(Some(Box::new(inner)))
+    }
+
     pub fn len(&self) -> usize {
         self.params.len()
     }
@@ -1194,7 +1255,7 @@ pub enum TySrc {
     /// declares it, which is how a crate disambiguates one and how `itoa` writes
     /// the buffer it reads through. The type is resolved like `T::Item`, with the
     /// trait fixed by the path rather than searched for among the bounds.
-    Qualified { self_ty: Box<TySrc>, trait_path: Vec<String>, trait_args: Vec<TySrc>, name: String },
+    Qualified(Box<QualifiedTy>),
     /// `dyn Trait`: a trait object. Unsized on its own, so the only type this build
     /// has for it is the pointee of a `&`, a `&mut` or a `Box` — or a declaration
     /// that names it without a value behind it (`type Target = dyn Trait;`, an
@@ -1205,7 +1266,7 @@ pub enum TySrc {
     /// `bindings` are the associated types its own argument list fixed
     /// (`dyn Iterator<Item = u8>`), which is what tells an iterator object what it
     /// hands.
-    Dyn { path: Vec<String>, args: Vec<TySrc>, bounds: Vec<DynBound>, bindings: Vec<(String, TySrc)> },
+    Dyn(Box<DynTy>),
     /// `impl Trait`: an opaque type — in return position, the concrete type
     /// of the body's tail, settled when that body is checked; in parameter
     /// position it never reaches here (it becomes an anonymous generic
@@ -1216,6 +1277,24 @@ pub enum TySrc {
     /// tuple; `(A,)` is a one-element tuple, as rustc reads the trailing comma.
     Tuple(Vec<TySrc>),
     Unsupported(String),
+}
+
+/// The payload of [`TySrc::Dyn`], boxed so the common type shapes stay small.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DynTy {
+    pub path: Vec<String>,
+    pub args: Vec<TySrc>,
+    pub bounds: Vec<DynBound>,
+    pub bindings: Vec<(String, TySrc)>,
+}
+
+/// The payload of [`TySrc::Qualified`], boxed so the common type shapes stay small.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct QualifiedTy {
+    pub self_ty: Box<TySrc>,
+    pub trait_path: Vec<String>,
+    pub trait_args: Vec<TySrc>,
+    pub name: String,
 }
 
 /// One `+ …` bound beside a `dyn Trait`, in the order it was written.
@@ -1310,7 +1389,8 @@ impl TySrc {
                 format!("the type `{}fn({}) -> {}`", if *unsafety { "unsafe " } else { "" }, params.join(", "), ret.spelling())
             }
             TySrc::Ref { mutable: true, of } => format!("the type `&mut {}`", of.spelling()),
-            TySrc::Qualified { self_ty, trait_path, trait_args, name } => {
+            TySrc::Qualified(q) => {
+                let QualifiedTy { self_ty, trait_path, trait_args, name } = &**q;
                 format!("the type `<{} as {}{}>::{name}`", self_ty.spelling(), trait_path.join("::"), args_of(trait_args))
             }
             TySrc::Array { elem, len } => format!("the type `[{}; {}]`", elem.spelling(), len.describe()),
@@ -1319,7 +1399,10 @@ impl TySrc {
             TySrc::Slice { bare: false, mutable: true, of } => format!("the type `&mut [{}]`", of.spelling()),
             TySrc::Ptr { mutable: false, of } => format!("the type `*const {}`", of.spelling()),
             TySrc::Ptr { mutable: true, of } => format!("the type `*mut {}`", of.spelling()),
-            TySrc::Dyn { path, args, bounds, .. } => format!("the type `{}`", dyn_spelling(path, args, bounds)),
+            TySrc::Dyn(d) => {
+                let DynTy { path, args, bounds, .. } = &**d;
+                format!("the type `{}`", dyn_spelling(path, args, bounds))
+            }
             TySrc::ImplTrait { .. } => "the type `impl Trait`".to_owned(),
             TySrc::Tuple(elements) => {
                 let listed: Vec<String> = elements.iter().map(|element| element.spelling()).collect();
@@ -1351,7 +1434,7 @@ pub enum ArrayLen {
     /// `[T; Self::N]`, `[T; Prim::N]`, `[T; P::N]` and `[T; <T as Trait>::N]`. The
     /// optional trait path is the qualified spelling's; the rest search the
     /// bounds in scope, exactly as the same path in an expression does.
-    Assoc { self_ty: Box<TySrc>, trait_path: Option<Vec<String>>, name: String },
+    Assoc(Box<ArrayAssoc>),
     /// Any other constant expression: `[T; N]` for a module-level `const`,
     /// `[u8; 2 + 1]`, `[u8; BITS / 8]`, `[u8; size_of::<u64>()]`. The expression
     /// is carried as source shapes and folded where a `const` item's value lives —
@@ -1361,13 +1444,22 @@ pub enum ArrayLen {
     Expr(Box<ExprTree>),
 }
 
+/// The payload of [`ArrayLen::Assoc`], boxed to keep every type node small.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ArrayAssoc {
+    pub self_ty: Box<TySrc>,
+    pub trait_path: Option<Vec<String>>,
+    pub name: String,
+}
+
 impl ArrayLen {
     /// How a refusal names this length: the source's own spelling.
     pub fn describe(&self) -> String {
         match self {
             ArrayLen::Lit(len) => len.to_string(),
             ArrayLen::Param(name) => name.clone(),
-            ArrayLen::Assoc { self_ty, trait_path, name } => {
+            ArrayLen::Assoc(a) => {
+                let ArrayAssoc { self_ty, trait_path, name } = &**a;
                 let base = self_ty.spelling();
                 match trait_path {
                     Some(path) => format!("<{base} as {}>::{name}", path.join("::")),
@@ -1386,7 +1478,7 @@ impl PartialEq for ArrayLen {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (ArrayLen::Lit(left), ArrayLen::Lit(right)) => left == right,
-            (ArrayLen::Assoc { .. }, ArrayLen::Assoc { .. }) | (ArrayLen::Expr(_), ArrayLen::Expr(_)) => {
+            (ArrayLen::Assoc(_), ArrayLen::Assoc(_)) | (ArrayLen::Expr(_), ArrayLen::Expr(_)) => {
                 self.describe() == other.describe()
             }
             _ => false,
@@ -1503,10 +1595,14 @@ impl TySrc {
                     _ => format!("({})", written.join(", ")),
                 }
             }
-            TySrc::Qualified { self_ty, trait_path, trait_args, name } => {
+            TySrc::Qualified(q) => {
+                let QualifiedTy { self_ty, trait_path, trait_args, name } = &**q;
                 format!("<{} as {}{}>::{name}", self_ty.spelling(), trait_path.join("::"), args_of(trait_args))
             }
-            TySrc::Dyn { path, args, bounds, .. } => dyn_spelling(path, args, bounds),
+            TySrc::Dyn(d) => {
+                let DynTy { path, args, bounds, .. } = &**d;
+                dyn_spelling(path, args, bounds)
+            }
             TySrc::Unsupported(text) => text.clone(),
         }
     }
@@ -1527,7 +1623,7 @@ pub fn names_a_hole(src: &TySrc) -> bool {
         TySrc::Ref { of, .. } | TySrc::Slice { of, .. } | TySrc::Ptr { of, .. } => names_a_hole(of),
         TySrc::Array { elem, .. } => names_a_hole(elem),
         TySrc::Fn { params, ret, .. } => params.iter().any(names_a_hole) || names_a_hole(ret),
-        TySrc::Qualified { self_ty, trait_args, .. } => names_a_hole(self_ty) || trait_args.iter().any(names_a_hole),
+        TySrc::Qualified(q) => names_a_hole(&q.self_ty) || q.trait_args.iter().any(names_a_hole),
         _ => false,
     }
 }
@@ -1551,7 +1647,7 @@ pub enum Abi {
     #[default]
     Rust,
     C,
-    Named(String),
+    Named(Box<String>),
 }
 
 #[derive(Clone, Debug)]
@@ -1587,7 +1683,7 @@ pub struct FnTree {
     /// writes **exactly one** such position, counting a `&self`/`&mut self` receiver as one, and
     /// refuses `E0106` otherwise — two `&` parameters are two positions however few lifetime
     /// names they share. Carried per parameter so a refusal can name the parameters it counted.
-    pub param_lifetimes: Vec<usize>,
+    pub param_lifetimes: Option<Box<[usize]>>,
     /// Generic parameters, lifetimes included.
     pub generics: GenericsTree,
     /// A `where` clause. It is not a parameter, and it constrains the item just as
@@ -1626,7 +1722,7 @@ pub struct FnTree {
     /// macro or a derive wrote has no source bytes, and a `const fn` is parsed
     /// eagerly because its evaluator runs before the item pass. Twelve bytes,
     /// and the scratch copy of the source is gone for the rest of the compile.
-    pub body_span: Option<BodySpan>,
+    pub body_span: Option<Box<BodySpan>>,
 }
 
 /// A block: its statements, and the tail expression that is its value.
@@ -1646,13 +1742,46 @@ pub struct ClosureParamTree {
     pub span: Span,
 }
 
+#[derive(Clone, Default)]
+pub struct BodyTree(Option<Box<BodyInner>>);
+
+impl std::fmt::Debug for BodyTree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(inner) if !inner.stmts.is_empty() || inner.tail.is_some() => {
+                f.debug_tuple("BodyTree").field(inner).finish()
+            }
+            _ => f.debug_tuple("BodyTree").field(&Option::<BodyInner>::None).finish(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
-pub struct BodyTree {
+pub struct BodyInner {
     pub stmts: Vec<StmtTree>,
     pub tail: Option<Box<ExprTree>>,
 }
 
+static EMPTY_BODY: SharedCell<std::sync::OnceLock<BodyInner>> = SharedCell(std::sync::OnceLock::new());
+
+impl std::ops::Deref for BodyTree {
+    type Target = BodyInner;
+    fn deref(&self) -> &BodyInner {
+        self.0.as_deref().unwrap_or_else(|| EMPTY_BODY.0.get_or_init(BodyInner::default))
+    }
+}
+
+impl std::ops::DerefMut for BodyTree {
+    fn deref_mut(&mut self) -> &mut BodyInner {
+        self.0.get_or_insert_with(|| Box::new(BodyInner::default()))
+    }
+}
+
 impl BodyTree {
+    pub fn new(inner: BodyInner) -> BodyTree {
+        if inner.stmts.capacity() == 0 && inner.tail.is_none() { BodyTree(None) } else { BodyTree(Some(Box::new(inner))) }
+    }
+
     /// What this tree's own storage costs, in the capacity basis the budget uses —
     /// a **lower bound**, and labelled as one.
     ///
@@ -1733,7 +1862,7 @@ pub fn release_parsed_spans() {
 
 pub fn drop_tokens(items: &mut [ItemTree]) {
     for item in items.iter_mut() {
-        item.tokens = proc_macro2::TokenStream::new();
+        item.tokens = None;
         match &mut item.data {
             ItemData::Mod(tree) => {
                 if let Some(inner) = &mut tree.items {
@@ -1766,7 +1895,7 @@ pub fn drop_tokens(items: &mut [ItemTree]) {
 pub fn token_bytes(items: &[ItemTree]) -> u64 {
     let mut total = 0;
     for item in items {
-        total += stream_bytes(&item.tokens);
+        if let Some(tokens) = &item.tokens { total += stream_bytes(tokens); }
         match &item.data {
             ItemData::Mod(tree) => {
                 if let Some(inner) = &tree.items {
@@ -5466,7 +5595,7 @@ fn fn_tree_of_sig(
     let stripped_body = block.and_then(|block| lines.stripped_body_span(block, file));
     use syn::spanned::Spanned;
     let mut receiver = None;
-    let mut params = Vec::new();
+    let mut params = Vec::with_capacity(sig.inputs.len());
     // `impl Trait` in parameter position is an anonymous type parameter with the
     // written bounds (`fn f(g: impl FnOnce() -> i64)` is
     // `fn f<T: FnOnce() -> i64>(g: T)`), so each one becomes a generic parameter
@@ -5530,12 +5659,12 @@ fn fn_tree_of_sig(
                 params: params.into_iter().map(|param| rewrite_type(param, anonymous, span, cfg)).collect(),
                 ret: Box::new(rewrite_type(*ret, anonymous, span, cfg)),
             },
-            TySrc::Qualified { self_ty, trait_path, trait_args, name } => TySrc::Qualified {
-                self_ty: Box::new(rewrite_type(*self_ty, anonymous, span, cfg)),
-                trait_path,
-                trait_args: trait_args.into_iter().map(|arg| rewrite_type(arg, anonymous, span, cfg)).collect(),
-                name,
-            },
+            TySrc::Qualified(q) => TySrc::Qualified(Box::new(QualifiedTy {
+                self_ty: Box::new(rewrite_type(*q.self_ty, anonymous, span, cfg)),
+                trait_path: q.trait_path,
+                trait_args: q.trait_args.into_iter().map(|arg| rewrite_type(arg, anonymous, span, cfg)).collect(),
+                name: q.name,
+            })),
             other => other,
         }
     }
@@ -5608,7 +5737,7 @@ fn fn_tree_of_sig(
             syn::ReturnType::Default => false,
         },
         ret_elided,
-        param_lifetimes,
+        param_lifetimes: if param_lifetimes.is_empty() { None } else { Some(param_lifetimes.into_boxed_slice()) },
         generics,
         where_clause: sig.generics.where_clause.is_some(),
         attrs,
@@ -5623,7 +5752,7 @@ fn fn_tree_of_sig(
             (Some(written), None) => block_tree(written, lines, file),
             _ => BodyTree::default(),
         },
-        body_span: stripped_body,
+        body_span: stripped_body.map(Box::new),
     }
 }
 
@@ -5636,7 +5765,7 @@ fn abi_of(abi: Option<&syn::Abi>) -> Abi {
         Some(abi) => match abi.name.as_ref().map(|name| name.value()) {
             None => Abi::C,
             Some(name) if name == "C" => Abi::C,
-            Some(name) => Abi::Named(name),
+            Some(name) => Abi::Named(Box::new(name)),
         },
     }
 }
@@ -5678,7 +5807,7 @@ fn fields_tree(
 ) -> (FieldsStyle, Vec<FieldTree>) {
     use syn::spanned::Spanned;
     let mut kept = |index: usize, field: &syn::Field, name: Option<String>| -> Option<FieldTree> {
-        extra.list.extend(attrs_of(&field.attrs, cfg)?.list);
+        extra.list.extend(attrs_of(&field.attrs, cfg)?.into_list());
         Some(FieldTree {
             name,
             index: index as u32,
@@ -5946,9 +6075,9 @@ fn expr_attrs(expr: &syn::Expr) -> Vec<syn::Attribute> {
 
 #[cfg(feature = "syn-frontend")]
 fn attrs_of(attrs: &[syn::Attribute], cfg: &CfgSet) -> Option<Attrs> {
-    let mut list = Vec::new();
+    let mut list = Vec::with_capacity(attrs.len());
     push_attrs(attrs, cfg, &mut list)?;
-    Some(Attrs { list })
+    Some(Attrs::new(list))
 }
 
 /// The attributes one item carries once its `#[cfg]` is decided.
@@ -6327,12 +6456,12 @@ pub fn parse_item_spanned(text: &str, at: Span, cfg: &CfgSet) -> Result<ItemTree
     let tree = item_tree_spans(&item, &lines, at.file, cfg).ok_or_else(|| "the item's own `#[cfg]` does not hold".to_owned())?;
     // One statement in a wrapper body, rebased by the same walk a re-read body
     // takes, then unwrapped: the offset arithmetic lives in exactly one place.
-    let mut wrap = BodyTree {
+    let mut wrap = BodyTree::new(BodyInner {
         stmts: vec![StmtTree { span: tree.span, form: StmtForm::Item(Box::new(tree)) }],
         tail: None,
-    };
+    });
     rebase_body(&mut wrap, at.lo);
-    match wrap.stmts.into_iter().next() {
+    match std::mem::take(&mut wrap.stmts).into_iter().next() {
         Some(StmtTree { form: StmtForm::Item(tree), .. }) => Ok(*tree),
         _ => Err("the item did not survive its rebase".to_owned()),
     }
@@ -6565,8 +6694,11 @@ fn item_tree_spans(item: &syn::Item, spans: &dyn SpanSource, file: FileId, cfg: 
         // every item held a second copy of the crate, with an identifier or
         // literal string inside it for every name written, for no reader.
         tokens: match kind {
-            ItemKind::MacroDef | ItemKind::MacroCall => item.to_token_stream(),
-            _ => proc_macro2::TokenStream::new(),
+            ItemKind::MacroDef | ItemKind::MacroCall => {
+                let tokens = item.to_token_stream();
+                if tokens.is_empty() { None } else { Some(Box::new(tokens)) }
+            }
+            _ => None,
         },
         attrs: attrs.clone(),
         data: match item {
@@ -6577,7 +6709,7 @@ fn item_tree_spans(item: &syn::Item, spans: &dyn SpanSource, file: FileId, cfg: 
             syn::Item::Union(u) => ItemData::Union(union_tree(u, attrs, spans, file, cfg)),
             syn::Item::Enum(e) => ItemData::Enum(enum_tree(e, attrs, spans, file, cfg)),
             syn::Item::Trait(t) => ItemData::Trait(trait_tree(t, attrs, spans, file, cfg)),
-            syn::Item::Impl(i) => ItemData::Impl(impl_tree(i, attrs, spans, file, cfg)),
+            syn::Item::Impl(i) => ItemData::Impl(Box::new(impl_tree(i, attrs, spans, file, cfg))),
             syn::Item::Mod(m) => ItemData::Mod(mod_tree(m, attrs, spans, file, cfg)),
             syn::Item::Use(u) => ItemData::Use(use_tree(u, attrs, spans, file)),
             syn::Item::Const(c) => ItemData::Const(item_const(c, attrs.clone(), spans, file)),
@@ -6628,19 +6760,19 @@ fn foreign_trees(block: &syn::ItemForeignMod, lines: &dyn SpanSource, file: File
         let syn::ForeignItem::Fn(declaration) = item else {
             // A `static` or a type alias in an `extern` block is a C-ABI form this
             // build does not implement, and it is refused by name at its own span.
-            out.push(ItemTree { span, scope: None, dir: None, kind: ItemKind::Foreign, tokens: proc_macro2::TokenStream::new(), attrs: Attrs::default(), data: ItemData::Other, origin: None });
+            out.push(ItemTree { span, scope: None, dir: None, kind: ItemKind::Foreign, tokens: None, attrs: Attrs::default(), data: ItemData::Other, origin: None });
             continue;
         };
         let Some(own) = attrs_of(&declaration.attrs, cfg) else { continue };
         let mut attrs = block_attrs.clone();
-        attrs.list.extend(own.list);
+        attrs.list.extend(own.into_list());
         // The declaration's own visibility is carried so registration can refuse
         // it: rustc forbids a qualifier here (`E0449`), because a declaration names
         // another object's symbol and exports nothing.
         let mut tree = fn_tree_of_sig(&declaration.sig, attrs.clone(), vis_of(&declaration.vis), None, lines, file);
         // The ABI is written once on the block, not on each declaration inside it.
         tree.abi = abi_of(Some(&block.abi));
-        out.push(ItemTree { span, scope: None, dir: None, kind: ItemKind::Fn, tokens: proc_macro2::TokenStream::new(), attrs, data: ItemData::Fn(tree), origin: None });
+        out.push(ItemTree { span, scope: None, dir: None, kind: ItemKind::Fn, tokens: None, attrs, data: ItemData::Fn(tree), origin: None });
     }
     out
 }
@@ -6874,7 +7006,7 @@ fn const_param_type(constant: &syn::ConstParam) -> Option<()> {
 #[cfg(feature = "syn-frontend")]
 fn generics_tree(generics: &syn::Generics, lines: &dyn SpanSource, file: FileId) -> GenericsTree {
     let cfg = lines.cfg_set();
-    let mut params = Vec::new();
+    let mut params = Vec::with_capacity(generics.params.len());
     let mut unsupported = None;
     let mut has_lifetime = false;
     for param in &generics.params {
@@ -6920,7 +7052,7 @@ fn generics_tree(generics: &syn::Generics, lines: &dyn SpanSource, file: FileId)
         }
     }
     let where_preds = generics.where_clause.as_ref().map(|clause| where_preds_tree(clause, lines, file)).unwrap_or_default();
-    GenericsTree { params, unsupported, where_clause: generics.where_clause.is_some(), where_preds, has_lifetime }
+    GenericsTree::new(GenericsInner { params, unsupported, where_clause: generics.where_clause.is_some(), where_preds, has_lifetime })
 }
 
 #[cfg(feature = "syn-frontend")]
@@ -7084,7 +7216,7 @@ fn enum_tree(
 ) -> EnumTree {
     let derives = derives_of(&e.attrs, lines, file, cfg);
     let derives_default = derives.iter().any(|derive| derive.name == "Default");
-    let mut variants = Vec::new();
+    let mut variants = Vec::with_capacity(e.variants.len());
     for variant in &e.variants {
         // A `#[cfg]` on a variant decides whether the variant exists, the same
         // decision an item's own predicate makes.
@@ -7098,7 +7230,7 @@ fn enum_tree(
         if default && derives_default {
             variant_attrs.list.retain(|attr| attr.path != "default");
         }
-        attrs.list.extend(variant_attrs.list);
+        attrs.list.extend(variant_attrs.into_list());
         let (style, fields) = fields_tree(&variant.fields, lines, file, cfg, &mut attrs);
         variants.push(VariantTree {
             name: variant.ident.to_string(),
@@ -7186,7 +7318,7 @@ fn trait_tree(
     cfg: &CfgSet,
 ) -> TraitTree {
     use syn::spanned::Spanned;
-    let mut methods = Vec::new();
+    let mut methods = Vec::with_capacity(item.items.len());
     let mut consts = Vec::new();
     let mut assoc_types = Vec::new();
     let mut other_items = 0usize;
@@ -7281,7 +7413,7 @@ struct ImplItems {
 fn impl_items(items: &[syn::ImplItem], lines: &dyn SpanSource, file: FileId, cfg: &CfgSet) -> ImplItems {
     use syn::spanned::Spanned;
     let mut read = ImplItems {
-        methods: Vec::new(),
+        methods: Vec::with_capacity(items.len()),
         consts: Vec::new(),
         assoc_types: Vec::new(),
         macro_items: Vec::new(),
@@ -7458,11 +7590,11 @@ fn array_len_path(path: &syn::ExprPath, cfg: Option<&CfgSet>) -> Option<ArrayLen
             // `<T>::N`: no trait named. The type's own associated constant (a
             // primitive's `MAX`, an inherent impl's constant) — carried with no
             // trait path for resolution to read.
-            return Some(ArrayLen::Assoc {
+            return Some(ArrayLen::Assoc(Box::new(ArrayAssoc {
                 self_ty: Box::new(ty_src(&qself.ty, cfg)),
                 trait_path: None,
                 name: name.clone(),
-            });
+            })));
         }
         // `<T as Carrier<K>>::N` names the instantiation the binding belongs to.
         // A projection row is keyed on the trait, not on one of its instantiations,
@@ -7471,11 +7603,11 @@ fn array_len_path(path: &syn::ExprPath, cfg: Option<&CfgSet>) -> Option<ArrayLen
             return None;
         }
         let trait_path = segments.iter().take(position).map(|segment| segment.ident.to_string()).collect();
-        return Some(ArrayLen::Assoc {
+        return Some(ArrayLen::Assoc(Box::new(ArrayAssoc {
             self_ty: Box::new(ty_src(&qself.ty, cfg)),
             trait_path: Some(trait_path),
             name: name.clone(),
-        });
+        })));
     }
     if path.path.leading_colon.is_some() || segments.len() != 2 {
         return None;
@@ -7496,7 +7628,7 @@ fn array_len_path(path: &syn::ExprPath, cfg: Option<&CfgSet>) -> Option<ArrayLen
         "Self" => TySrc::Named("Self".to_owned()),
         _ => named_ty(&head),
     };
-    Some(ArrayLen::Assoc { self_ty: Box::new(self_ty), trait_path: None, name: name.ident.to_string() })
+    Some(ArrayLen::Assoc(Box::new(ArrayAssoc { self_ty: Box::new(self_ty), trait_path: None, name: name.ident.to_string() })))
 }
 
 /// `<T as Trait>::A::B` as the three parts a qualified path is built from: the
@@ -7700,7 +7832,7 @@ fn len_block(block: &syn::Block, cfg: Option<&CfgSet>) -> Option<BodyTree> {
             syn::Stmt::Macro(_) => stmts.push(named("a macro inside an array length's `if`")),
         }
     }
-    Some(BodyTree { stmts, tail })
+    Some(BodyTree::new(BodyInner { stmts, tail }))
 }
 
 #[cfg(feature = "syn-frontend")]
@@ -7777,12 +7909,12 @@ fn ty_src(ty: &syn::Type, cfg: Option<&CfgSet>) -> TySrc {
             }
             let items: Vec<String> = segments.iter().skip(position).map(|seg| seg.ident.to_string()).collect();
             match items.as_slice() {
-                [name] if position > 0 => TySrc::Qualified {
+                [name] if position > 0 => TySrc::Qualified(Box::new(QualifiedTy {
                     self_ty: Box::new(ty_src(&qself.ty, cfg)),
                     trait_path: segments.iter().take(position).map(|seg| seg.ident.to_string()).collect(),
                     trait_args,
                     name: name.clone(),
-                },
+                })),
                 _ => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
             }
         }
@@ -7998,7 +8130,7 @@ fn ty_src(ty: &syn::Type, cfg: Option<&CfgSet>) -> TySrc {
                     }
                 }
                 match read {
-                    true => TySrc::Dyn { path: path_segments(&bound.path), args, bounds, bindings },
+                    true => TySrc::Dyn(Box::new(DynTy { path: path_segments(&bound.path), args, bounds, bindings })),
                     false => TySrc::Unsupported(format!("the type `{}`", quote::quote!(#ty))),
                 }
             }
@@ -8023,7 +8155,7 @@ fn vis_of(vis: &syn::Visibility) -> Vis {
                 [one] if one == "crate" => Vis::Crate,
                 [one] if one == "super" => Vis::Super,
                 [one] if one == "self" => Vis::SelfOnly,
-                _ => Vis::In(segments.join("::")),
+                _ => Vis::In(Box::new(segments.join("::"))),
             }
         }
     }
@@ -8137,7 +8269,7 @@ fn block_tree_at(block: &syn::Block, lines: &dyn SpanSource, file: FileId, depth
         // block is what makes this build's front end slow, and a refusal is what
         // keeps a source program from hanging it.
         let why = format!("a block nested more than {MAX_BLOCK_DEPTH} levels deep");
-        return BodyTree { stmts: vec![StmtTree { span: Span::DUMMY, form: StmtForm::Unsupported(why) }], tail: None };
+        return BodyTree::new(BodyInner { stmts: vec![StmtTree { span: Span::DUMMY, form: StmtForm::Unsupported(why) }], tail: None });
     }
     // The arena arm, when a run asks for it: the same block built as a flat body so
     // the census can price it, and — in `replace` — built *instead of* the boxed
@@ -8180,7 +8312,7 @@ fn block_tree_at(block: &syn::Block, lines: &dyn SpanSource, file: FileId, depth
         stmts.pop();
         tail = Some(Box::new(tree));
     }
-    BodyTree { stmts, tail }
+    BodyTree::new(BodyInner { stmts, tail })
 }
 
 /// Whether a statement survives its `#[cfg]`: the attributes syn carries on
@@ -9167,10 +9299,10 @@ fn expr_tree_at(expr: &syn::Expr, lines: &dyn SpanSource, file: FileId) -> ExprT
                 let test = condition_tree(&whilst.cond, body, leave, span, lines, file);
                 ExprKind::Loop(Box::new(LoopExpr {
                     label,
-                    body: BodyTree {
+                    body: BodyTree::new(BodyInner {
                         stmts: vec![StmtTree { span, form: StmtForm::Expr(ExprTree { span, kind: test }) }],
                         tail: None,
-                    },
+                    }),
                 }))
             } else {
                 ExprKind::While(Box::new(WhileExpr {
@@ -9354,10 +9486,10 @@ fn condition_tree(
         }
         syn::Expr::Binary(binary) if matches!(binary.op, syn::BinOp::And(_)) => {
             let taken = condition_tree(&binary.right, then, otherwise.clone(), span, lines, file);
-            let then = BodyTree {
+            let then = BodyTree::new(BodyInner {
                 stmts: Vec::new(),
                 tail: Some(Box::new(ExprTree { span, kind: taken })),
-            };
+            });
             condition_tree(&binary.left, then, otherwise, span, lines, file)
         }
         // `t || let Some(x) = o`: rustc forbids `||` beside a `let` in a condition,
@@ -10562,7 +10694,7 @@ impl BuiltinExpansion {
                     if self.root_exports.iter().any(|def| def.name == *name) {
                         continue;
                     }
-                    let Ok(parsed) = syn::parse2::<syn::ItemMacro>(item.tokens.clone()) else { continue };
+                    let Ok(parsed) = syn::parse2::<syn::ItemMacro>(item.tokens.as_deref().cloned().unwrap_or_default()) else { continue };
                     self.root_exports
                         .push(macro_rules::Definition::read(name, item.span, parsed.mac.tokens));
                 }
@@ -10599,7 +10731,7 @@ impl BuiltinExpansion {
                     {
                         continue;
                     }
-                    let Ok(parsed) = syn::parse2::<syn::ItemMacro>(item.tokens.clone()) else { continue };
+                    let Ok(parsed) = syn::parse2::<syn::ItemMacro>(item.tokens.as_deref().cloned().unwrap_or_default()) else { continue };
                     self.module_macros.push((
                         path.to_vec(),
                         name.clone(),
@@ -10866,7 +10998,7 @@ impl BuiltinExpansion {
             );
             return;
         };
-        match syn::parse2::<syn::ItemMacro>(item.tokens.clone()) {
+        match syn::parse2::<syn::ItemMacro>(item.tokens.as_deref().cloned().unwrap_or_default()) {
             Ok(parsed) => {
                 // `#[macro_export]` puts the macro in the crate root's macro
                 // namespace. Two exported macros of one name claim the same root
@@ -10979,7 +11111,7 @@ impl BuiltinExpansion {
             }
             return made;
         };
-        let tokens = match syn::parse2::<syn::ItemMacro>(item.tokens.clone()) {
+        let tokens = match syn::parse2::<syn::ItemMacro>(item.tokens.as_deref().cloned().unwrap_or_default()) {
             Ok(parsed) => parsed.mac.tokens,
             Err(err) => {
                 diags.error(
@@ -11035,7 +11167,7 @@ impl BuiltinExpansion {
             })
             .collect();
         while let Some((mut item, item_dir, item_mod_dir)) = queue.pop_front() {
-            item.origin = Some(origin.clone());
+            item.origin = Some(Box::new(origin.clone()));
             // What a macro writes holds a place of its own in the walk, which is what
             // orders it against the file's definitions and the expansion's own.
             let seq = self.next_position();
@@ -11186,7 +11318,7 @@ impl BuiltinExpansion {
         if name != "include" || self.definition("include", item.span).is_some() {
             return None;
         }
-        syn::parse2::<syn::ItemMacro>(item.tokens.clone()).ok().map(|parsed| parsed.mac.tokens)
+        syn::parse2::<syn::ItemMacro>(item.tokens.as_deref().cloned().unwrap_or_default()).ok().map(|parsed| parsed.mac.tokens)
     }
 
     /// Splice one `include!`'s file in the place the invocation was written.
@@ -11287,7 +11419,7 @@ impl BuiltinExpansion {
         let dir = std::sync::Arc::new(included_dir(&resolved).to_path_buf());
         let mut made = Vec::new();
         for mut entry in items {
-            entry.origin = Some(origin.clone());
+            entry.origin = Some(Box::new(origin.clone()));
             // The spliced text keeps the invocation's span, so this is the only
             // record that its own relative paths name files beside the fragment.
             entry.dir = Some(std::sync::Arc::clone(&dir));
@@ -12246,7 +12378,7 @@ impl BuiltinExpansion {
                 if let Some(tail) = body.tail.take() {
                     body.stmts.push(StmtTree { span: at, form: StmtForm::Expr(*tail) });
                 }
-                Some(body.stmts)
+                Some(std::mem::take(&mut body.stmts))
             }
             Err(err) => {
                 diags.error(
@@ -12373,7 +12505,7 @@ impl BuiltinExpansion {
             }
             Some(tail) => Some(Box::new(self.expr(tail, diags, failed, depth))),
         };
-        BodyTree { stmts, tail }
+        BodyTree::new(BodyInner { stmts, tail })
     }
 
     /// A pattern's literal is an expression, so it is expanded like one. A macro
@@ -12882,9 +13014,9 @@ impl BuiltinExpansion {
                 }
                 self.expand_one_type(ret, span, diags, depth);
             }
-            TySrc::Qualified { self_ty, trait_args, .. } => {
-                self.expand_one_type(self_ty, span, diags, depth);
-                for arg in trait_args.iter_mut() {
+            TySrc::Qualified(q) => {
+                self.expand_one_type(&mut q.self_ty, span, diags, depth);
+                for arg in q.trait_args.iter_mut() {
                     self.expand_one_type(arg, span, diags, depth);
                 }
             }
@@ -14602,10 +14734,10 @@ fn builtin_prelude_macro(
             };
             let assert = ExprTree {
                 span,
-                kind: ExprKind::Block(Box::new(BodyTree {
+                kind: ExprKind::Block(Box::new(BodyTree::new(BodyInner {
                     stmts,
                     tail: Some(Box::new(assert_if(span, condition, failed))),
-                })),
+                }))),
             };
             // `debug_assert!` and its two siblings are compiled out under
             // `-C debug-assertions=off`, as rustc's are: the check stays written
@@ -14734,10 +14866,10 @@ fn assert_if(span: Span, condition: ExprTree, failed: ExprTree) -> ExprTree {
         span,
         kind: ExprKind::If(Box::new(IfExpr {
             cond: Box::new(condition),
-            then: BodyTree {
+            then: BodyTree::new(BodyInner {
                 stmts: vec![StmtTree { span, form: StmtForm::Expr(failed) }],
                 tail: None,
-            },
+            }),
             otherwise: None,
         })),
     }
@@ -14753,10 +14885,10 @@ fn debug_assert_off(span: Span, assert: ExprTree, name: &str, debug_assertions: 
     }
     ExprKind::If(Box::new(IfExpr {
         cond: Box::new(ExprTree { span, kind: ExprKind::Bool(false) }),
-        then: BodyTree {
+        then: BodyTree::new(BodyInner {
             stmts: vec![StmtTree { span, form: StmtForm::Expr(assert) }],
             tail: None,
-        },
+        }),
         otherwise: None,
     }))
 }
@@ -15033,7 +15165,7 @@ mod tests {
                     // A stripped body is re-read first, the way the item pass
                     // re-reads it: this helper mirrors the driver, so the trees
                     // it returns are the expanded ones tests read.
-                    let source_body = match f.body_span {
+                    let source_body = match f.body_span.as_deref().copied() {
                         Some(span) => {
                             let slice = &src_for_expand[span.lo as usize..span.hi as usize];
                             let mut body = parse_body(span.file, slice, span.lo, &mut diags).expect("the body re-reads");
@@ -15097,7 +15229,7 @@ mod tests {
         for item in items {
             if let ItemData::Fn(f) = &item.data {
                 if f.name == name {
-                    let span = f.body_span.expect("a stripped body");
+                    let span = *f.body_span.as_deref().expect("a stripped body");
                     let slice = &src[span.lo as usize..span.hi as usize];
                     let mut diags = Diags::new();
                     let mut body = parse_body(span.file, slice, span.lo, &mut diags).expect("the body re-reads");
@@ -15960,7 +16092,7 @@ mod tests {
                 match &mut item.data {
                     ItemData::Fn(f) => {
                         engine.set_scope(scope);
-                        let source_body = match f.body_span {
+                        let source_body = match f.body_span.as_deref().copied() {
                             Some(span) => {
                                 let slice = &src[span.lo as usize..span.hi as usize];
                                 let mut body = parse_body(span.file, slice, span.lo, diags).expect("the body re-reads");
@@ -16561,7 +16693,7 @@ mod tests {
             .collect();
         assert_eq!(names, ["seven", "main"], "the file's items are the crate's, in place");
         assert_eq!(
-            items[0].origin.as_deref(),
+            items[0].origin.as_ref().map(|s| s.as_str()),
             Some(format!("`include!(\"{}\")`", generated.display()).as_str()),
             "an item the file wrote names the include that wrote it"
         );
@@ -17117,13 +17249,13 @@ pub(crate) fn indexed_compound_assign(base: ExprTree, index: ExprTree, op: BinOp
     };
     ExprTree {
         span,
-        kind: ExprKind::Block(Box::new(BodyTree {
+        kind: ExprKind::Block(Box::new(BodyTree::new(BodyInner {
             stmts: vec![StmtTree {
                 span,
                 form: StmtForm::Let(Box::new(LetStmt { is_const: false, name, name_span: span, mutable: false, ty: None, init: Some(index) })),
             }],
             tail: Some(Box::new(assign)),
-        })),
+        }))),
     }
 }
 

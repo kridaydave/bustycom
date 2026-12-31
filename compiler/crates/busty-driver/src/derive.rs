@@ -749,7 +749,7 @@ fn binds_through_ref(ty: &TySrc) -> bool {
 /// one's is the value.
 fn payload_binds_by_reference(ty: &TySrc) -> bool {
     match ty {
-        TySrc::Unit | TySrc::Never | TySrc::Str | TySrc::Slice { .. } | TySrc::Dyn { .. } => false,
+        TySrc::Unit | TySrc::Never | TySrc::Str | TySrc::Slice { .. } | TySrc::Dyn(_) => false,
         TySrc::Ref { of, .. } => !matches!(**of, TySrc::Str),
         _ => true,
     }
@@ -1777,7 +1777,7 @@ fn debug_check(shape: &Shape, ty: &TySrc) -> Result<(), Refusal> {
             // `E0277: dyn Shape doesn't implement Debug` at the `{:?}`, not a refusal
             // of a program rustc compiles. clap_builder's `ErrorInner.source` is this
             // shape.
-            TySrc::Dyn { .. } => Ok(()),
+            TySrc::Dyn(_) => Ok(()),
             // `PhantomData<T>` prints its own type argument: the printer asks
             // `core::any::type_name` for it, so the argument's name is the
             // instantiation's and nothing here has to spell it.
@@ -1886,7 +1886,7 @@ fn debug_value(
             // object pair and `{:?}` already opens it, so a `(*place)` here would ask
             // the pair itself to be dereferenced (`E0614`). clap_builder's
             // `ErrorInner.source` holds this shape behind an `Option`.
-            TySrc::Dyn { .. } => lines.push(format!(
+            TySrc::Dyn(_) => lines.push(format!(
                 "{pad}if {pretty} {{ write!(f, \"{{:#?}}\", {place}); }} else {{ write!(f, \"{{:?}}\", {place}); }}"
             )),
             // A pointee the walk does not open — a named type (`Box<Payload>`) or an

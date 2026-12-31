@@ -11297,8 +11297,8 @@ fn object_type(
     span: Span,
     diags: &mut Diags,
 ) -> Result<Option<Ty>, ()> {
-    let busty_syntax::TySrc::Dyn { path, args, bounds, bindings } = src else { return Ok(None) };
-    match dyn_object(store, res, module, path, args, bounds, bindings, scope, what, span, diags) {
+    let busty_syntax::TySrc::Dyn(d) = src else { return Ok(None) };
+    match dyn_object(store, res, module, &d.path, &d.args, &d.bounds, &d.bindings, scope, what, span, diags) {
         Some((def, args, markers)) => Ok(Some(Ty::DynPointee { def, row: ObjectRow::of(args, false, false, markers) })),
         None => Err(()),
     }
@@ -12257,7 +12257,7 @@ fn register_items<'a>(
                 for method in 1..=tree.methods.len() as DefId {
                     res.places.push((def + method, module));
                 }
-                impls.push((def, tree, item.span, written_by_a_builtin_derive(item.origin.as_deref())));
+                impls.push((def, tree, item.span, written_by_a_builtin_derive(item.origin.as_ref().map(|s| s.as_str()))));
             }
             (ItemData::Mod(tree), _) => {
                 let child = register_module(store, res, module, def, tree, item.span, diags);
@@ -18054,6 +18054,7 @@ impl Resolution {
     }
 }
 
+
 pub fn register(
     store: &mut Store,
     root: ParsedFile,
@@ -18285,7 +18286,6 @@ pub fn register(
         };
         res.declared_generics.push(*def, declared_generics(generics));
     }
-
     // 2. Every generic item's parameters, so a field, a signature or an impl
     //    header written below can name one.
     for (def, item, module) in &pending {
@@ -18546,7 +18546,6 @@ pub fn register(
             declared.markers = markers;
         }
     }
-
     // 4. Resolve every field type now that the type namespace is complete, then
     //    compute every layout. A field naming a type that is not declared is
     //    rustc's E0412, not an "unsupported".
@@ -18673,7 +18672,6 @@ pub fn register(
         }
     }
     let deferred = still_deferred;
-
     // 5. Signatures, now that `Ty` can name a struct or an enum.
     //
     // A signature whose type is an array sized by a module-level `const` waits:
@@ -18743,7 +18741,6 @@ pub fn register(
             }
         }
     }
-
     // 6. Traits: the promises a bound and an impl are checked against. The
     //    *names* of a trait's associated types were registered in pass 1, so a
     //    field or an impl header may already name one; the bounds and the methods
@@ -18764,7 +18761,6 @@ pub fn register(
     // mis-sorted vector, which is what a provided body's place did while the
     // trait pass was the only writer of those rows.
     sort_places(&mut res);
-
     // 7. The impls: each one's self type, the defs lowering wrote for its methods,
     //    and the signature a call through the type is checked against.
     for (impl_def, tree, span, derived) in impls {
@@ -20282,7 +20278,7 @@ fn ty_src_names_param(src: &busty_syntax::TySrc, params: &[GenericParam]) -> boo
             S::Array { elem, .. } => walk(elem, params),
             S::Fn { params: args, ret, .. } => args.iter().any(|arg| walk(arg, params)) || walk(ret, params),
             S::Tuple(items) => items.iter().any(|item| walk(item, params)),
-            S::Qualified { self_ty, .. } => walk(self_ty, params),
+            S::Qualified(q) => walk(&q.self_ty, params),
             _ => false,
         }
     }
@@ -21213,7 +21209,7 @@ fn note_lifetime_params(res: &mut Resolution, def: DefId, generics: &busty_synta
 /// Whether a written type is or contains a reference, at any depth.
 fn ty_src_has_reference(ty: &TySrc) -> bool {
     match ty {
-        TySrc::Ref { .. } | TySrc::Slice { .. } | TySrc::Dyn { .. } => true,
+        TySrc::Ref { .. } | TySrc::Slice { .. } | TySrc::Dyn(_) => true,
         _ => false,
     }
 }
@@ -21582,7 +21578,8 @@ fn arg_of(
         // wherever a *value* would have to sit; a `?Sized` slot is the one place no
         // sized value sits, and the row it carries is `Ty::DynPointee`, the type
         // `type Target = dyn Trait;` already names.
-        TySrc::Dyn { path, args, bounds, bindings } => {
+        TySrc::Dyn(d) => {
+            let busty_syntax::DynTy { path, args, bounds, bindings } = &**d;
             if slot.markers.iter().any(|marker| marker == "?Sized") {
                 let (def, args, markers) = dyn_object(store, res, module, path, args, bounds, bindings, scope, what, span, diags)?;
                 Some(Ty::DynPointee { def, row: ObjectRow::of(args, false, false, markers) })
@@ -21734,7 +21731,8 @@ fn array_len(
                 }
             };
         }
-        ArrayLen::Assoc { self_ty, trait_path, name } => {
+        ArrayLen::Assoc(a) => {
+            let busty_syntax::ArrayAssoc { self_ty, trait_path, name } = &**a;
             // `limits::MAX` with `limits` a module names a module-level constant,
             // not an associated one: the head is looked up as a module first,
             // because a type of that name would have to be a type this build
@@ -22903,7 +22901,8 @@ fn ty_of(
             }
         }
         // `<T as Trait>::Item`: the trait is written, so it is not searched for.
-        TySrc::Qualified { self_ty: inner, trait_path, trait_args, name } => {
+        TySrc::Qualified(q) => {
+            let busty_syntax::QualifiedTy { self_ty: inner, trait_path, trait_args, name } = &**q;
             let Some(base) = ty_of(store, res, module, inner, scope, what, span, diags) else { return None };
             let written = trait_path.join("::");
             // A prelude trait named by path is a row this build synthesises on
@@ -23038,8 +23037,9 @@ fn ty_of(
         // words are the allocation's address and its vtable, so a box of one is
         // the same value shape a `&dyn Trait` is and differs only in who releases
         // it — the same distinction `Box<T>` and `&T` already have.
-        TySrc::App { name, args } if name == "Box" && matches!(args.as_slice(), [TySrc::Dyn { .. }]) => {
-            let [TySrc::Dyn { path, args: trait_args, bounds, bindings }] = args.as_slice() else { unreachable!("guarded above") };
+        TySrc::App { name, args } if name == "Box" && matches!(args.as_slice(), [TySrc::Dyn(_)]) => {
+            let [TySrc::Dyn(d)] = args.as_slice() else { unreachable!("guarded above") };
+            let busty_syntax::DynTy { path, args: trait_args, bounds, bindings } = &**d;
             // `Box<dyn Iterator<Item = T>>`: the sequence a chain of `T` is, exactly
             // as `Map<I, F>` and `Cloned<I>` are (`shipped::iter::adaptor_ty`). The
             // box is the object's own two words, and an object that hands a
@@ -23360,8 +23360,9 @@ fn ty_of(
         // `&dyn Trait` / `&mut dyn Trait`: a trait object borrowed, which is the
         // only way an unsized type can be named. The pointee's size is the
         // vtable's business, so nothing here has to know it.
-        TySrc::Ref { mutable, of } if matches!(of.as_ref(), TySrc::Dyn { .. }) => {
-            let TySrc::Dyn { path, args, bounds, bindings } = of.as_ref() else { unreachable!("guarded above") };
+        TySrc::Ref { mutable, of } if matches!(of.as_ref(), TySrc::Dyn(_)) => {
+            let TySrc::Dyn(d) = of.as_ref() else { unreachable!("guarded above") };
+            let busty_syntax::DynTy { path, args, bounds, bindings } = &**d;
             let (def, args, markers) = dyn_object(store, res, module, path, args, bounds, bindings, scope, what, span, diags)?;
             Some(Ty::Dyn { def, row: ObjectRow::of(args, *mutable, false, markers) })
         }
@@ -23431,8 +23432,9 @@ fn ty_of(
         // borrows, a raw pointer is read through `unsafe`. The element carries
         // the pair, so the width is the element's and the pointer's mood is
         // part of what a dereference through it is allowed to write.
-        TySrc::Ptr { mutable, of } if matches!(of.as_ref(), TySrc::Dyn { .. }) => {
-            let TySrc::Dyn { path, args, bounds, bindings } = of.as_ref() else { unreachable!("guarded above") };
+        TySrc::Ptr { mutable, of } if matches!(of.as_ref(), TySrc::Dyn(_)) => {
+            let TySrc::Dyn(d) = of.as_ref() else { unreachable!("guarded above") };
+            let busty_syntax::DynTy { path, args, bounds, bindings } = &**d;
             let (def, args, markers) = dyn_object(store, res, module, path, args, bounds, bindings, scope, what, span, diags)?;
             Some(Ty::RawPtr {
                 elem: ElemTy::Dyn { def, mutable: *mutable, owned: false, markers },
@@ -23566,7 +23568,8 @@ fn ty_of(
         // nameable behind `&`, `&mut` or `Box` and as a type alias's right-hand
         // side — the alias is read by `register` below, which is the one place an
         // object type with no value behind it is allowed.
-        TySrc::Dyn { path, args, bounds, .. } => {
+        TySrc::Dyn(d) => {
+            let busty_syntax::DynTy { path, args, bounds, .. } = &**d;
             diags.error(
                 Code::TRAIT_NOT_IMPLEMENTED,
                 span,
@@ -24850,7 +24853,7 @@ fn written_self_unsized(store: &Store, res: &Resolution, module: ModuleId, ty: &
     match ty {
         TySrc::Str => Some("str".to_owned()),
         TySrc::Slice { bare: true, of, .. } => Some(format!("[{}]", of.spelling())),
-        TySrc::Dyn { .. } => Some(ty.spelling()),
+        TySrc::Dyn(_) => Some(ty.spelling()),
         TySrc::Tuple(items) => items.iter().find_map(|item| written_self_unsized(store, res, module, item, span)),
         TySrc::Array { elem, .. } => written_self_unsized(store, res, module, elem, span),
         TySrc::Slice { .. } | TySrc::Ref { .. } | TySrc::Ptr { .. } => None,
@@ -25293,6 +25296,8 @@ fn signature_of(
     let offset = usize::from(receiver.is_some());
     let input_lifetimes: usize = f
         .param_lifetimes
+        .as_deref()
+        .unwrap_or(&[])
         .iter()
         .enumerate()
         .map(|(index, written)| {
@@ -25313,7 +25318,7 @@ fn signature_of(
         let carriers: Vec<String> = f
             .params
             .iter()
-            .zip(&f.param_lifetimes)
+            .zip(f.param_lifetimes.as_deref().unwrap_or(&[]))
             .filter(|(_, positions)| **positions > 0)
             .map(|(param, _)| format!("`{}`", param.name))
             .collect();
@@ -26044,7 +26049,7 @@ fn register_trait(
         // exactly as a generic function's are, so an impl that leaves the method
         // out still has a body to instantiate at its own type.
         let default = if method.has_default {
-            let Some(position) = body_defs.iter().position(|(name, _)| name == &method.f.name) else {
+            let Some(position) = body_defs.iter().position(|(name, _)| name.as_str() == method.f.name.as_str()) else {
                 diags.error(
                     Code::NOT_BUILT,
                     method.f.name_span,
@@ -26579,14 +26584,14 @@ fn register_impl(
         // impl for `&dyn Trait` is a different impl rustc would refuse for
         // overlapping with `impl<T> Trait for &T`; the receiver registration below
         // turns the block's `&self` into the two-word object.
-        (TySrc::Dyn { path: segments, args, bounds, bindings }, true) => dyn_object(
+        (TySrc::Dyn(d), true) => dyn_object(
             store,
             res,
             module,
-            segments,
-            args,
-            bounds,
-            bindings,
+            &d.path,
+            &d.args,
+            &d.bounds,
+            &d.bindings,
             &scope,
             "the type an `impl` block is for",
             tree.self_ty_span,

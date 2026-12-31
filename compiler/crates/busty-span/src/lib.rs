@@ -185,6 +185,15 @@ impl SourceMap {
         }
     }
 
+    /// Put a file's text back after [`SourceMap::drop_text`], with a fresh line table.
+    pub fn set_text(&mut self, file: FileId, src: String) {
+        if let Some(f) = self.files.get_mut(file.0 as usize) {
+            f.src = src;
+            f.lines.take();
+            f.dropped = false;
+        }
+    }
+
     /// Whether a file's text is still held. See [`SourceMap::drop_text`].
     pub fn has_text(&self, file: FileId) -> bool {
         self.files.get(file.0 as usize).is_some_and(|f| !f.src.is_empty())
