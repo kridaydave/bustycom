@@ -2737,8 +2737,17 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
             }
         }
     });
-    let mut resolution =
-        busty_resolve::register(&mut s.store, parsed, const_fns, &externs, &s.hoisted, &s.block_uses, &mut s.diags);
+    let proc_macro_build = inv.crate_types.iter().any(|kind| matches!(kind, crate::cli::CrateType::ProcMacro));
+    let mut resolution = busty_resolve::register(
+        &mut s.store,
+        parsed,
+        const_fns,
+        &externs,
+        &s.hoisted,
+        &s.block_uses,
+        proc_macro_build,
+        &mut s.diags,
+    );
     // The modules the splice left out, recorded against the resolver before any
     // phase asks about one: a demand-only module the crate does not need has a node
     // in the surface table and no text in the crate, and a path through it must not
@@ -2751,7 +2760,6 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // crate type, and so does this build — by name, at the declaration, because a
     // library that "compiled" and exported nothing a loader reads is the silent
     // failure this check exists to prevent.
-    let proc_macro_build = inv.crate_types.iter().any(|kind| matches!(kind, crate::cli::CrateType::ProcMacro));
     if !proc_macro_build && !resolution.proc_macro_derives.is_empty() {
         let first = &resolution.proc_macro_derives[0];
         s.diags.error(
@@ -10961,6 +10969,7 @@ mod tests {
             &busty_resolve::Externs::default(),
             &[],
             &[],
+            false,
             &mut diags,
         );
         let scheduled = std::collections::HashSet::new();
@@ -12708,6 +12717,7 @@ mod tests {
             &Default::default(),
             &[],
             &[],
+            false,
             &mut s.diags,
         );
         let omitted = crate::prelude::omitted(&demanded);

@@ -69,6 +69,18 @@ pub fn counter(input: TokenStream) -> TokenStream {
 }
 "#;
 
+#[test]
+fn the_proc_macro_crate_is_in_the_extern_prelude() {
+    let dir = scratch("prelude");
+    let (ok, stderr) = compile(
+        &dir,
+        "prelude_only",
+        "use proc_macro::TokenStream;\n#[proc_macro_derive(Noop)]\npub fn noop(input: TokenStream) -> TokenStream { input }\n",
+        &["--crate-type", "proc-macro"],
+    );
+    assert!(ok, "`use proc_macro::TokenStream` resolves without `extern crate proc_macro`:\n{stderr}");
+}
+
 /// A proc-macro crate compiles, links as a shared object, and carries the
 /// declarations a loader reads: both derives, with the helper attributes the
 /// second one registered.

@@ -3588,6 +3588,17 @@ fn spell_internal_roots(mut path: String) -> String {
         self.floor_roots.iter().find(|(root, _)| root == name).map(|(_, id)| *id)
     }
 
+    /// Put the spliced `proc_macro` crate into the extern prelude of a proc-macro
+    /// build. Rustc resolves `proc_macro::…` without an `extern crate` item only
+    /// in that crate type; any other crate keeps `E0433`.
+    pub fn expose_proc_macro_crate(&mut self, store: &Store) {
+        if let Some(child) = self.child(store, CRATE_ROOT, "__busty_proc_macro_crate") {
+            if !self.floor_roots.iter().any(|(name, _)| name == "proc_macro") {
+                self.floor_roots.push(("proc_macro".to_owned(), child.module));
+            }
+        }
+    }
+
     /// Whether an `extern crate self as name;` item at the crate root gave this
     /// name to the crate's own root, which is what makes `name::` start a path
     /// from the root the way a crate name does.
@@ -18046,6 +18057,7 @@ pub fn register(
     externs: &Externs,
     hoisted: &[HoistedItem],
     block_uses: &[(busty_syntax::UseLeaf, ItemKey, Option<(FileId, u32)>)],
+    proc_macro_build: bool,
     diags: &mut Diags,
 ) -> Resolution {
     // The items a body declared — their span, and the def of the item that
@@ -18214,6 +18226,9 @@ pub fn register(
     // than standing beside it. Before the imports, because a `use core::…` is what
     // reads it.
     register_floor(store, &mut res);
+    if proc_macro_build {
+        res.expose_proc_macro_crate(store);
+    }
     // 1b. The `--extern` crates: each one a module at the crate root with the
     //     public items its metadata image carries, registered as defs this crate
     //     can name. Before the imports, so `use dep::add;` resolves, and after
