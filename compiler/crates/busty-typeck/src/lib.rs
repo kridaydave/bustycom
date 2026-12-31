@@ -14175,12 +14175,90 @@ self.is_place(base)
     /// `impl PartialEq<Mask> for Flag` makes `flag == mask` one comparison even
     /// though the two sides name different types.
     fn operand_impl_exists(&self, left: Ty, right: Ty) -> bool {
+        if self.subject_bound_compares(left, right) {
+            return true;
+        }
         [("PartialEq", "eq"), ("PartialOrd", "lt")].iter().any(|(name, method)| {
             self.res
                 .builtin_trait_def(name)
                 .and_then(|trait_def| self.res.impl_method_for_operand(left, trait_def, method, right))
                 .is_some()
         })
+    }
+
+    /// A `where` clause on a concrete type naming an open parameter can make an
+    /// operator comparison legal before any impl row exists: `where Ident:
+    /// PartialEq<I>` is the `Path::is_ident` bound, and its open body compares
+    /// `&Ident` with `&I`.
+    fn subject_bound_compares(&self, left: Ty, right: Ty) -> bool {
+        self.subject_bound_comparison_trait(left, right).is_some()
+    }
+
+    fn subject_bound_comparison_trait(&self, left: Ty, right: Ty) -> Option<DefId> {
+        let is_cmp = |trait_def| matches!(self.store.def_name(trait_def), Some("PartialEq" | "PartialOrd"));
+        let left = match self.representative(left) {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            other => other,
+        };
+        let right = match self.representative(right) {
+            Ty::ParamRef { index, .. } => Ty::Param(index),
+            other => other,
+        };
+        let predicate = |bound: &busty_resolve::SubjectBound| {
+            self.representative(bound.ty) == left
+                && bound.bounds.iter().any(|trait_def| is_cmp(*trait_def))
+                && bound.applied.iter().any(|(trait_def, args)| {
+                    is_cmp(*trait_def) && args.len() == 1 && self.representative(args[0]) == right
+                })
+        };
+        let find = |bound: &busty_resolve::SubjectBound| {
+            if !predicate(bound) {
+                return None;
+            }
+            bound.bounds.iter().copied().find(|trait_def| is_cmp(*trait_def))
+        };
+        self.res
+            .params(self.param_owner)
+            .iter()
+            .flat_map(|param| param.subject.iter())
+            .find_map(find)
+            .or_else(|| self.res.closed_subjects.iter().find_map(find))
+    }
+
+    /// An equality/ordering whose left side is a concrete type named in a
+    /// subject bound (`where Ident: PartialEq<I>`): lower it as a bound call the
+    /// dependent resolves when the method body is instantiated.
+    fn subject_bound_comparison_call(
+        &mut self,
+        op: BinOp,
+        left: &TExpr,
+        right: &TExpr,
+        span: Span,
+    ) -> Result<Option<TExpr>, ()> {
+        let Some(trait_def) = self.subject_bound_comparison_trait(left.ty, right.ty) else { return Ok(None) };
+        let method_name = match op {
+            BinOp::Eq | BinOp::Ne => "eq",
+            BinOp::Lt => "lt",
+            BinOp::Le => "le",
+            BinOp::Gt => "gt",
+            BinOp::Ge => "ge",
+            _ => return Ok(None),
+        };
+        let busty_resolve::NearestDeclared::One(trait_def, slot, _) = self.res.nearest_declared_method(&[trait_def], method_name) else {
+            return Ok(None);
+        };
+        let left_ty = self.representative(left.ty);
+        let subject_ty = match left_ty {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            other => other,
+        };
+        let receiver = TExpr { ty: subject_ty, span: left.span, kind: TExprKind::Deref(Box::new(left.clone())) };
+        let sig = self.store.intern_fn_ptr(busty_store::FnSig { unsafety: false, params: vec![right.ty], ret: Ty::Bool });
+        Ok(Some(TExpr {
+            ty: Ty::Bool,
+            span,
+            kind: TExprKind::BoundCall { receiver: Box::new(receiver), trait_def, slot, sig, args: vec![right.clone()] },
+        }))
     }
 
     /// Whether a pair of operand types is compared by an impl this build calls,
@@ -17734,6 +17812,11 @@ self.is_place(base)
             self.param_reads = saved;
         }
         let right_ty = self.representative(right.ty);
+        if op.is_comparison() {
+            if let Some(call) = self.subject_bound_comparison_call(op, &left, &right, span)? {
+                return Ok((call.ty, call.kind));
+            }
+        }
         // A literal nothing has constrained yet falls back to `i32`, which is rustc's
         // rule and the reason `M { v: 1 } + 2` beside `Add<u8>` and `Add<i64>` is
         // `E0277: cannot add i32 to M` rather than a silent pick of whichever impl
