@@ -252,3 +252,22 @@ fn a_provided_method_row_matches_an_instantiated_reference_receiver() {
     );
     assert_eq!(String::from_utf8_lossy(&run.stdout), "7\n");
 }
+
+/// A carried generic body that walks an `IntoIterator` parameter reaches the
+/// borrowed `BTreeMap` walk: the dependent's `&BTreeMap<K, V>` is projected to
+/// `btree_map::Iter<K, V>`, the walk is built from the table place, and
+/// `Iterator::next` steps it.
+#[test]
+fn a_carried_body_iterates_a_borrowed_btree_map() {
+    let run = run_two_crate_workspace(
+        "btree-into-iter",
+        "pub fn count<'a, I: IntoIterator<Item = (&'a i32, &'a i32)>>(iter: I) -> usize {\n    let mut n = 0usize;\n    for _x in iter {\n        n += 1;\n    }\n    n\n}\n",
+        "use std::collections::BTreeMap;\nfn main() {\n    let mut m: BTreeMap<i32, i32> = BTreeMap::new();\n    m.insert(1, 1);\n    m.insert(2, 2);\n    println!(\"{}\", dep::count(&m));\n}\n",
+    );
+    assert!(
+        run.status.success(),
+        "the carried body walks the borrowed map:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "2\n");
+}

@@ -190,6 +190,12 @@
       "reason": "serde_json array/object campaign: bound-call instantiation selects the provided trait method row by its template head across an instantiated reference, metadata BUSTYMETA31 carries a trait declaration's associated-type bounds and bindings so a projection method call resolves across a crate boundary, and a reference to a builtin container is spelled in carried local types. Named for this branch alone; the allowance stays 4,096.",
       "ref": "fix/serde-json-collect-seq-serializer",
       "repay": "none claimed; the serde_json campaign absorbs the draw"
+    },
+    {
+      "bytes": 16384,
+      "reason": "serde_json BTreeMap serialization campaign: `collect_map` infer the map iterator's key/value pair, normalize `<&BTreeMap as IntoIterator>` projections, bridge a carried `into_iter` reference move into a btree walk, and give `btree_map::Iter` an `Iterator` impl row so the prelude `try_for_each` default dispatches its `next` through the checker's walk step. Named for this branch alone; the allowance stays 4,096.",
+      "ref": "fix/serde-json-collect-map",
+      "repay": "none claimed; the serde_json campaign absorbs the draw"
     }
   ]
 }
