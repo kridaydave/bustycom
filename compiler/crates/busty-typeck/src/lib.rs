@@ -17639,6 +17639,17 @@ self.is_place(base)
             _ => self.check_borrowed(left, hint),
         }?;
         let left_ty = self.representative(left.ty);
+        // An operator on a type parameter with the operator's trait in its bounds
+        // is that bound method's call: `x + x` on `T: Add<Output = T>` is
+        // `Add::add(&x, x)`, and the dependency's generic body carries as a
+        // bound call the instantiation resolves.
+        if matches!(left_ty, Ty::Param(_) | Ty::ParamRef { .. }) {
+            if let Some((_, method_name)) = Self::operator_trait_of(op) {
+                if let Some(call) = self.declared_bound_call(left.clone(), method_name, span, std::slice::from_ref(right), span, expected)? {
+                    return Ok((call.ty, call.kind));
+                }
+            }
+        }
         // An operator on a type whose impl the crate wrote is that impl's method,
         // and the right operand is its argument: it is checked against the
         // parameter the impl declared, so `a + 300i64` is E0308 and not a struct

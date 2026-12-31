@@ -2050,6 +2050,42 @@ fn instantiate_body(
                     block.statements.push(Statement::Assign(Local(*to), Rvalue::PopFront(place)));
                     continue;
                 }
+                if res.trait_of(*trait_def).is_some_and(|decl| decl.name == "Clone")
+                    && matches!(self_ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char)
+                {
+                    block.statements.push(Statement::Assign(
+                        Local(*to),
+                        Rvalue::Use(Operand::Copy(Local(self_local))),
+                    ));
+                    continue;
+                }
+                let operator = res.trait_of(*trait_def).and_then(|decl| match decl.name.as_str() {
+                    "Add" => Some(BinOp::Add),
+                    "Sub" => Some(BinOp::Sub),
+                    "Mul" => Some(BinOp::Mul),
+                    "Div" => Some(BinOp::Div),
+                    "Rem" => Some(BinOp::Rem),
+                    "BitAnd" => Some(BinOp::BitAnd),
+                    "BitOr" => Some(BinOp::BitOr),
+                    "BitXor" => Some(BinOp::BitXor),
+                    "Shl" => Some(BinOp::Shl),
+                    "Shr" => Some(BinOp::Shr),
+                    _ => None,
+                });
+                if let (Some(op), None, true) = (operator, *autoref, matches!(self_ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool)) {
+                    if written.len() == 1 {
+                        let rhs = match &written[0] {
+                            busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                            busty_resolve::ImportedOperand::Int { value, ty } => Operand::Int(*value, *ty),
+                            busty_resolve::ImportedOperand::Unit => Operand::Unit,
+                        };
+                        block.statements.push(Statement::Assign(
+                            Local(*to),
+                            Rvalue::Binary(op, Operand::Copy(Local(self_local)), rhs),
+                        ));
+                        continue;
+                    }
+                }
                 let (callee, inst) = match res.impl_method_in_exact(store, self_ty, *trait_def, method) {
                     Some(found) => found,
                     None => {

@@ -1211,3 +1211,25 @@ impl core::iter::Extend<&u8> for Held {
     assert!(text.contains("i1:u64"), "the `Extend<&u64>` impl's own statement: {text}");
     assert!(text.contains("i10:u64"), "and the `Extend<&u8>` impl's: {text}");
 }
+
+/// A dependency's generic free function whose body uses an operator on a type
+/// parameter must carry that operator through its bound call; at u32 it runs as
+/// the primitive add.
+#[test]
+fn a_dependency_generic_functions_bound_operator_runs() {
+    let dir = scratch("generic-bound-op");
+    let out = dependency_of(
+        &dir,
+        "\
+pub fn twice<T: core::ops::Add<Output = T> + Copy>(x: T) -> T { x + x }
+pub fn twice_clone<T: Clone>(x: T) -> (T, T) { (x.clone(), x) }
+",
+    );
+    let (code, stdout, stderr) = program(
+        &dir,
+        &out,
+        "fn main() {\n    let (a, b) = dep::twice_clone::<u32>(21);\n    println!(\"{} {}\", dep::twice::<u32>(21), a + b);\n}\n",
+    );
+    assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
+    assert_eq!(stdout, "42 42\n", "which is what rustc prints for it");
+}
