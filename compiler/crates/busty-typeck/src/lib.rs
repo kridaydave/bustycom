@@ -25584,9 +25584,25 @@ self.is_place(base)
         }
         // A blanket impl over a bare parameter is the fallback, not a peer of an
         // impl for the receiver's own type: `impl<I: Iterator> IntoIterator for I`
-        // must not make `Punctuated`'s concrete `IntoIterator` ambiguous.
+        // must not make `Punctuated`'s concrete `IntoIterator` ambiguous. Only
+        // when they are the same trait instantiation, though: `IntoResettable<usize>`
+        // and the blanket `IntoResettable<ValueRange>` are two instantiations the
+        // expected type picks between, not a concreteness tie.
         if applies.len() > 1 && applies.iter().any(|method| !matches!(method.self_ty, Ty::Param(_))) {
-            applies.retain(|method| !matches!(method.self_ty, Ty::Param(_)));
+            let concrete: Vec<Vec<Ty>> = applies
+                .iter()
+                .filter(|method| !matches!(method.self_ty, Ty::Param(_)))
+                .filter_map(|method| self.res.impl_trait_args(method.impl_def))
+                .collect();
+            applies.retain(|method| {
+                if !matches!(method.self_ty, Ty::Param(_)) {
+                    return true;
+                }
+                match self.res.impl_trait_args(method.impl_def) {
+                    Some(args) => !concrete.contains(&args),
+                    None => true,
+                }
+            });
         }
         // A raw pointer's own impl is chosen before the coercion: `impl<T> P for
         // *const T` and `impl<T> P for *mut T` both fit a `*mut` receiver, because a
