@@ -355,12 +355,11 @@ const UNIMPLEMENTED_SLICE_METHODS: [&str; 14] = [
 /// **Unicode** case mapping (a `CaseMap` table, multi-scalar expansions like
 /// `ß`→`SS` included); an ASCII-only answer would compile and print the wrong
 /// bytes, which is worse than a refusal.
-const UNIMPLEMENTED_STR_METHODS: [&str; 6] = [
+const UNIMPLEMENTED_STR_METHODS: [&str; 5] = [
     "to_uppercase",
     "split_once",
     "split_inclusive",
     "eq_ignore_ascii_case",
-    "trim_start_matches",
     "trim_end_matches",
 ];
 
@@ -31299,6 +31298,9 @@ self.is_place(base)
                     let mode = match name { "trim_start" => 1u8, "trim_end" => 2u8, _ => 0u8 };
                     return Ok(TExpr { ty: Ty::Str, span, kind: TExprKind::StrTrim { base: Box::new(receiver_expr), mode } });
                 }
+                if let ("trim_start_matches", 1) = (name, args.len()) {
+                    return self.trim_start_matches_call(receiver_expr, &args[0], span);
+                }
                 if let ("starts_with" | "ends_with" | "contains", 1) = (name, args.len()) {
                     let kind = match name { "starts_with" => 0u8, "ends_with" => 1u8, _ => 2u8 };
                     if let Some(pred) = self.pattern_pred(&args[0], span)? {
@@ -31973,6 +31975,9 @@ self.is_place(base)
                             span,
                             kind: TExprKind::StrTrim { base: Box::new(str_view(receiver_expr)), mode },
                         });
+                    }
+                    ("trim_start_matches", 1) => {
+                        return self.trim_start_matches_call(str_view(receiver_expr), &args[0], span);
                     }
                     ("repeat", 1) => {
                         let view = str_view(receiver_expr);
@@ -36824,6 +36829,64 @@ self.is_place(base)
             Ty::Vec { elem } => Some(elem),
             _ => None,
         }
+    }
+
+    /// `trim_start_matches(pat)`: strip the pattern while it prefixes the text,
+    /// keeping the result as the `&str` view the loop ends on.
+    fn trim_start_matches_call(&mut self, receiver: TExpr, arg: &ExprTree, span: Span) -> Result<TExpr, ()> {
+        let pat = self.pattern_arg(arg, span)?;
+        let cur_ty = receiver.ty;
+        let elem = ElemTy::Int(IntTy::U8);
+        let cur = self.mint(cur_ty, true, span);
+        let pat_local = self.mint(pat.ty, false, span);
+        let cur_read = TExpr { ty: cur_ty, span, kind: TExprKind::Local(cur) };
+        let pat_read = TExpr { ty: pat.ty, span, kind: TExprKind::Local(pat_local) };
+        let cond = TExpr {
+            ty: Ty::Bool,
+            span,
+            kind: TExprKind::StrTest { base: Box::new(cur_read.clone()), pat: Box::new(pat_read.clone()), kind: 0 },
+        };
+        let pat_len = TExpr { ty: Ty::Int(IntTy::Usize), span, kind: TExprKind::Len(Box::new(pat_read)) };
+        let stripped = TExpr {
+            ty: cur_ty,
+            span,
+            kind: TExprKind::SliceRange {
+                base: TPlace { local: cur, projections: Vec::new() },
+                start: Some(Box::new(pat_len)),
+                end: None,
+                inclusive: false,
+                elem,
+            },
+        };
+        let assign = TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::Assign { place: TPlace { local: cur, projections: Vec::new() }, value: Box::new(stripped) },
+        };
+        let loop_expr = TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::While {
+                label: None,
+                cond: Box::new(cond),
+                body: TBlock { stmts: vec![TStmt::Expr(assign)], tail: None, ty: Ty::Unit, diverges: false },
+            },
+        };
+        let result = TExpr { ty: cur_ty, span, kind: TExprKind::Local(cur) };
+        Ok(TExpr {
+            ty: cur_ty,
+            span,
+            kind: TExprKind::Block(TBlock {
+                stmts: vec![
+                    TStmt::Let { local: cur, init: Some(receiver) },
+                    TStmt::Let { local: pat_local, init: Some(pat) },
+                    TStmt::Expr(loop_expr),
+                ],
+                tail: Some(Box::new(result)),
+                ty: cur_ty,
+                diverges: false,
+            }),
+        })
     }
 
     /// `strip_prefix`/`strip_suffix` composed from the tests and subslices
