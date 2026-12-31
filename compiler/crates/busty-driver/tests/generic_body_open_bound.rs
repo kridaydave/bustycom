@@ -91,6 +91,36 @@ fn a_where_clause_answers() {
     accepted("where", "pub fn dup<T>(o: Option<&T>) -> Option<T> where T: Clone { o.cloned() }\n");
 }
 
+/// A `where` clause on a projection of a parameter promises the bound for that
+/// projection too: `where P::Token: Parse` answers the obligation `P::Token:
+/// Parse` an open body's call asks.
+#[test]
+fn a_where_clause_projection_answers() {
+    accepted(
+        "projection",
+        r#"pub trait Parse: Sized {}
+pub trait Peek { type Token; }
+pub struct Punctuated<T, P>(T, P);
+impl<T, P> Punctuated<T, P> {
+    pub fn parse_terminated_with<'a>(input: u16, parser: fn(u16) -> Option<T>) -> Option<Self>
+    where P: Parse {
+        let _ = input;
+        let _ = parser;
+        None
+    }
+}
+pub struct Buffer;
+impl Buffer {
+    pub fn parse_terminated<T, P>(&self, parser: fn(u16) -> Option<T>, sep: P) -> Option<Punctuated<T, P::Token>>
+    where P: Peek, P::Token: Parse {
+        let _ = sep;
+        Punctuated::parse_terminated_with(1, parser)
+    }
+}
+"#,
+    );
+}
+
 /// A supertrait of a declared bound answers: `T: Show` where `Show: Clone` is a
 /// promise of `Clone`, and a check that read only the written rows would refuse it.
 #[test]
