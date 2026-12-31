@@ -1761,6 +1761,7 @@ pub enum DeferredRecord {
         ret: busty_meta::MetaTy,
         type_params: Vec<Option<busty_meta::MetaTy>>,
         bounds: Vec<Vec<busty_meta::MetaBound>>,
+        calls: Vec<Option<busty_meta::MetaCall>>,
         adts: HashMap<String, DefId>,
     },
     TraitMethod {
@@ -1817,17 +1818,32 @@ fn extern_method_params_with_bounds(
     opaques: &mut Opaques,
     type_params: &[Option<busty_meta::MetaTy>],
     bounds: &[Vec<busty_meta::MetaBound>],
+    calls: &[Option<busty_meta::MetaCall>],
     root: ModuleId,
 ) -> Vec<GenericParam> {
     type_params
         .iter()
         .enumerate()
         .map(|(at, default)| {
+            let call = calls.get(at).and_then(|call| call.as_ref()).and_then(|call| {
+                let kind = match call.kind.as_str() {
+                    "Fn" => CallKind::Fn,
+                    "FnMut" => CallKind::FnMut,
+                    _ => CallKind::FnOnce,
+                };
+                let params = call
+                    .params
+                    .iter()
+                    .map(|ty| resolve_meta_ty(store, res, ty, adts, opaques))
+                    .collect::<Option<Vec<_>>>()?;
+                let ret = resolve_meta_ty(store, res, &call.ret, adts, opaques)?;
+                Some(CallBound { kind, sig: FnSig { unsafety: false, params, ret } })
+            });
             let mut param = GenericParam {
                 name: format!("P{at}"),
                 bounds: Vec::new(),
                 markers: Vec::new(),
-                call: None,
+                call,
                 assoc: Vec::new(),
                 applied: Vec::new(),
                 higher_ranked: Vec::new(),
@@ -10878,11 +10894,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                         self.extern_symbols.push((def, symbol.clone()));
                     })
                 }
-                DeferredRecord::Method { params, ret, adts, self_ty, receiver, type_params, bounds, .. } => {
+                DeferredRecord::Method { params, ret, adts, self_ty, receiver, type_params, bounds, calls, .. } => {
                     let self_ty = *self_ty;
                     let receiver = *receiver;
                     let own = extern_method_params_with_bounds(
-                        store, &mut *self, adts, &mut opaques, type_params, bounds, CRATE_ROOT,
+                        store, &mut *self, adts, &mut opaques, type_params, bounds, calls, CRATE_ROOT,
                     );
                     self.push_params(def, own.clone());
                     if own.is_empty() {
@@ -10932,7 +10948,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     let trait_def = *trait_def;
                     let name = name.clone();
                     let impl_def = *impl_def;
-                    let own = extern_method_params_with_bounds(store, &mut *self, adts, &mut opaques, type_params, &[], CRATE_ROOT);
+                    let own = extern_method_params_with_bounds(store, &mut *self, adts, &mut opaques, type_params, &[], &[], CRATE_ROOT);
                     self.push_params(def, own.clone());
                     if own.is_empty() {
                         self.extern_symbols.push((def, symbol.clone()));
@@ -13514,6 +13530,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     ret: method.ret.clone(),
                     type_params: method.type_params.clone(),
                     bounds: method.bounds.clone(),
+                    calls: method.calls.clone(),
                     adts: adts.clone(),
                 });
                 continue;
@@ -13545,7 +13562,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             // dependency's object, so the dependent instantiates the side file's
             // body under its own: the same rule the trait-method walk above takes,
             // and the reason the path is `<ty>::<name>` there and here.
-            let own = extern_method_params_with_bounds(store, res, &adts, &mut opaques, &method.type_params, &method.bounds, root);
+            let own = extern_method_params_with_bounds(store, res, &adts, &mut opaques, &method.type_params, &method.bounds, &method.calls, root);
             if own.is_empty() {
                 res.extern_symbols.push((def, method.symbol.clone()));
             } else {
@@ -14234,7 +14251,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             let sig = FnSig { unsafety: false, params, ret };
             res.sigs.push(def, sig.clone());
             let impl_params = res.params(impl_def).to_vec();
-            let own = extern_method_params_with_bounds(store, res, &adts, &mut opaques, &method.type_params, &[], CRATE_ROOT);
+            let own = extern_method_params_with_bounds(store, res, &adts, &mut opaques, &method.type_params, &[], &[], CRATE_ROOT);
             let display = format!("{}::{}", method.self_ty, method.name);
             // Its body is the dependency's own generic code: it is not in the
             // dependency's object, so the instantiation emits a clone from the
@@ -14284,7 +14301,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     && let Some((_, trait_def)) = extern_trait_def(store, res, root, &method.trait_path)
                 {
                     let own = extern_method_params_with_bounds(
-                        store, res, &adts, &mut opaques, &method.type_params, &[], CRATE_ROOT,
+                        store, res, &adts, &mut opaques, &method.type_params, &[], &[], CRATE_ROOT,
                     );
                     let provided = krate
                         .traits
@@ -14425,7 +14442,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             // body under its own symbol, exactly as it does for a named function,
             // and linking one by the dependency's name would be an undefined
             // reference.
-            let own = extern_method_params_with_bounds(store, res, &adts, &mut opaques, &method.type_params, &[], CRATE_ROOT);
+            let own = extern_method_params_with_bounds(store, res, &adts, &mut opaques, &method.type_params, &[], &[], CRATE_ROOT);
             if own.is_empty() {
                 res.extern_symbols.push((def, method.symbol.clone()));
             } else {
