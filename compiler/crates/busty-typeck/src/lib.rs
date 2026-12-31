@@ -45259,6 +45259,29 @@ self.is_place(base)
             let inherent = candidates.swap_remove(inherent);
             candidates = vec![inherent];
         }
+        if candidates.len() > 1 {
+            if let Some(hint) = self.fn_item_hint.clone() {
+                candidates = candidates
+                    .into_iter()
+                    .filter(|method| {
+                        if !method.impl_params().is_empty() || !method.own_params().is_empty() {
+                            return false;
+                        }
+                        let shape = self.shape_of_sig(&method.sig, &[]);
+                        if shape.params.len() != hint.params.len() {
+                            return false;
+                        }
+                        let params = shape.params.clone();
+                        let ret = shape.ret;
+                        let hint = hint.clone();
+                        self.probe_rolled_back(|c| {
+                            params.iter().zip(hint.params.iter()).all(|(a, b)| c.unify(*a, *b).is_some())
+                                && c.unify(ret, hint.ret).is_some()
+                        })
+                    })
+                    .collect();
+            }
+        }
         let [method] = candidates.as_slice() else { return Ok(None) };
         // A method takes a receiver and an associated function does not; the
         // refusal says which of the two the program wrote.
