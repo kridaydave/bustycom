@@ -4869,12 +4869,9 @@ fn metadata_image(
     // the answer. It is carried under the braced path `publishable_path` gives,
     // exactly like a type a carried body dispatches on.
     let mut carried_private = carried_private.to_vec();
-    for method in res.methods.iter() {
-        if method.trait_def.is_none() {
-            continue;
-        }
+    let mut note_signature = |sig: &busty_store::FnSig| {
         let mut named = Vec::new();
-        for ty in method.sig.params.iter().copied().chain(std::iter::once(method.sig.ret)) {
+        for ty in sig.params.iter().copied().chain(std::iter::once(sig.ret)) {
             collect_signature_adts(res, store, ty, &mut named);
         }
         for def in named {
@@ -4887,6 +4884,35 @@ fn metadata_image(
             if let Some(path) = res.publishable_path(store, def).filter(|path| path.contains('{')) {
                 carried_private.push((def, path));
             }
+        }
+    };
+    for method in res.methods.iter() {
+        note_signature(&method.sig);
+    }
+    let mut public_fn_defs: Vec<DefId> = Vec::new();
+    for (module_id, module) in modules.iter().enumerate() {
+        if !public_module[module_id] {
+            continue;
+        }
+        for entry in &module.values {
+            if matches!(entry.vis, busty_syntax::Vis::Public)
+                && !entry.imported
+                && store.defs.get(entry.def as usize).map(|row| row.kind) == Some(busty_store::def_kind::FN)
+            {
+                public_fn_defs.push(entry.def);
+            }
+        }
+        for reexport in res.public_reexports(store, module_id as busty_resolve::ModuleId) {
+            for def in &reexport.defs {
+                if store.defs.get(*def as usize).map(|row| row.kind) == Some(busty_store::def_kind::FN) {
+                    public_fn_defs.push(*def);
+                }
+            }
+        }
+    }
+    for def in public_fn_defs {
+        if let Some(sig) = res.sig(def) {
+            note_signature(sig);
         }
     }
     let private_path = |def: DefId| carried_private.iter().find(|(seen, _)| *seen == def).map(|(_, path)| path.clone());
@@ -5010,7 +5036,7 @@ fn metadata_image(
                 continue;
             };
             let Some(sig) = res.sig(def).cloned() else { continue };
-            let Some(params) = sig.params.iter().map(|ty| signature_ty(res, store, *ty, &published_name)).collect::<Option<Vec<_>>>() else {
+        let Some(params) = sig.params.iter().map(|ty| signature_ty(res, store, *ty, &published_name)).collect::<Option<Vec<_>>>() else {
                 index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Generic });
                 continue;
             };
@@ -6021,14 +6047,14 @@ fn publish_reexports(
                             }),
                         }
                     }
-                    busty_store::def_kind::FN => match res.sig(*def) {
+                    busty_store::def_kind::FN => match res.sig(*def).cloned() {
                         Some(sig) => {
                             let params = sig
                                 .params
                                 .iter()
-                                .map(|ty| ty_to_meta(*ty, &published_name, store))
+                                .map(|ty| signature_ty(res, store, *ty, &published_name))
                                 .collect::<Option<Vec<_>>>();
-                            let ret = ty_to_meta(sig.ret, &published_name, store);
+                            let ret = signature_ty(res, store, sig.ret, &published_name);
                             match (params, ret) {
                                 (Some(params), Some(ret)) => {
                                     new_fns.push(busty_meta::MetaFn {
@@ -6892,6 +6918,9 @@ fn spell_signature_ty(
                 Ty::Adt(def) => match adt_name(def) {
                     Some(path) => Some(busty_meta::MetaTy::Adt(path)),
                     None => {
+                        if let Some(path) = res.publishable_path(store, def).filter(|path| path.contains('{')) {
+                            return Some(busty_meta::MetaTy::Adt(path));
+                        }
                         let (template, args) = match res.instance(def) {
                             Some(row) => (row.template, row.args.to_vec()),
                             None => res.floor_instance(def)?,
