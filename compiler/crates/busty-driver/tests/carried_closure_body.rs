@@ -210,3 +210,35 @@ pub fn capturing<T>(value: T) -> u64 {
     assert_eq!(code, Some(0), "a program calling it compiles and runs:\n{stderr}");
     assert_eq!(stdout, "6\n", "the captured value reached the closure body");
 }
+
+/// A generic body that receives a closure returned by another generic function:
+/// the callee's closure shim has to cross with the caller's body even though it
+/// was lowered while the callee was checked.
+#[test]
+fn a_generic_body_carries_a_closure_returned_by_another() {
+    let dir = scratch("shared-closure");
+    let out = dependency_of(
+        &dir,
+        "\
+pub trait Parser { fn parse(self) -> u32; }
+impl<F: FnOnce() -> u32> Parser for F {
+    fn parse(self) -> u32 { self() }
+}
+pub fn parser<F: FnOnce() -> u32>(_logic: F) -> impl Parser {
+    || 7
+}
+pub fn parse_it<P: Parser>(p: P) -> u32 {
+    p.parse()
+}
+pub struct A;
+impl A {
+    pub fn apply(logic: impl FnOnce() -> u32) -> u32 {
+        parse_it(parser(logic))
+    }
+}
+",
+    );
+    let text = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
+    assert!(text.contains("body\tA::apply#"), "the caller's body is carried: {text}");
+    assert!(text.contains("closure\tFn"), "the callee's closure shim crossed with it: {text}");
+}

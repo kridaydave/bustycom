@@ -7390,6 +7390,10 @@ fn carry_generic_bodies(
         "the crate's own body count must be read before the carry walk, not after it"
     );
     let mut file = busty_meta::BodyFile::default();
+    // Closure shims this walk has lowered, kept across bodies: a generic body may
+    // hold a closure returned by another generic function in this crate, and its
+    // MIR was built while that callee's body was checked.
+    let mut closure_mirs: std::collections::HashMap<u32, busty_mir::MirBody> = std::collections::HashMap::new();
     // The private types a carried body names — a struct behind a private module,
     // which a body has to dispatch on and no source can write. Published with the
     // body that named it, under a path whose private segments are `{name}`, so the
@@ -7548,7 +7552,6 @@ fn carry_generic_bodies(
         // A run-time check's place is `<file>:<line>:<col>`, which only this phase
         // can spell: the library's own line map is here and gone everywhere else.
         s.resolve_panic_sites(&mut mir);
-        let mut closure_mirs: std::collections::HashMap<u32, busty_mir::MirBody> = std::collections::HashMap::new();
         if !build_closure_mirs(s, resolution, &checked, &mut closure_mirs, &mut mir_diags) {
             let why = match mir_diags.items().iter().find(|item| matches!(item.level, busty_diag::Level::Error)) {
                 Some(first) => {
