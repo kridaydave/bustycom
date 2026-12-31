@@ -14118,11 +14118,27 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                             }
                         }
                     }
+                    let call = match item.calls.get(at).and_then(|call| call.as_ref()) {
+                        None => None,
+                        Some(call) => {
+                            let kind = match call.kind.as_str() {
+                                "Fn" => CallKind::Fn,
+                                "FnMut" => CallKind::FnMut,
+                                _ => CallKind::FnOnce,
+                            };
+                            let mut call_params = Vec::with_capacity(call.params.len());
+                            for param in &call.params {
+                                call_params.push(resolve_meta_ty(store, res, param, &adts, &mut opaques)?);
+                            }
+                            let ret = resolve_meta_ty(store, res, &call.ret, &adts, &mut opaques)?;
+                            Some(CallBound { kind, sig: FnSig { unsafety: false, params: call_params, ret } })
+                        }
+                    };
                     params.push(GenericParam {
                         name: format!("T{at}"),
                         bounds,
                         markers: Vec::new(),
-                        call: None,
+                        call,
                         assoc: Vec::new(),
                         applied,
                         higher_ranked: Vec::new(),
