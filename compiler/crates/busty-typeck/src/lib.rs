@@ -46533,7 +46533,7 @@ self.is_place(base)
             (None, Ty::FloatVar(_)) => Ty::Float(busty_store::FloatTy::F64),
             (None, other) => other,
         };
-        if matches!(pointee, Ty::Unit | Ty::Never | Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) | Ty::Param(_) | Ty::App(_) | Ty::AppRef { .. }) {
+        if matches!(pointee, Ty::Unit | Ty::Never | Ty::IntVar(_) | Ty::FloatVar(_) | Ty::GenVar(_) | Ty::App(_) | Ty::AppRef { .. }) {
             self.diags.error(
                 Code::TYPE_ANNOTATION_NEEDED,
                 span,

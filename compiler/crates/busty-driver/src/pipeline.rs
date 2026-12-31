@@ -2334,7 +2334,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                     display_rows: crate::prelude::names_display(texts.clone()),
                     radix: crate::prelude::names_radix(texts.clone()),
                     box_rows: crate::prelude::names_boxed(texts.clone()),
-                    vec_into_iter: crate::prelude::names_vec_into_iter(texts.clone()),
+                    vec_into_iter: crate::prelude::names_vec_into_iter(texts.clone())
+                        || externs_body_mention(&externs, "alloc::vec::IntoIter"),
                     proc_macro: crate::prelude::names_proc_macro(texts.clone()),
                     alloc: crate::prelude::alloc_modules(texts),
                 }
@@ -4073,6 +4074,14 @@ fn link_name(artifact: &Path) -> Option<String> {
 }
 
 /// Whether a dependency image names a type whose surface must be spliced.
+fn externs_body_mention(externs: &busty_resolve::Externs, needle: &str) -> bool {
+    externs.body_files.values().any(|file| {
+        let Ok(bytes) = std::fs::read(file) else { return false };
+        let Ok(bodies) = busty_meta::read_bodies(&bytes) else { return false };
+        busty_resolve::carried_body_paths(&bodies).iter().any(|path| path == needle)
+    })
+}
+
 fn externs_mention(externs: &busty_resolve::Externs, needle: &str) -> bool {
     externs.crates.iter().chain(externs.dependencies.iter()).any(|(_, index)| {
         index.structs.iter().any(|item| item.path == needle)

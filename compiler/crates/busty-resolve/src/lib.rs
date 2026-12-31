@@ -1075,6 +1075,8 @@ pub enum ImportedOp {
     /// `to = panic!(<message>)`, with the place the declaring crate's driver
     /// resolved for the statement: `<file>:<line>:<col>`, which the frame prints.
     Panic { to: u32, at: String, message: String },
+    PanicFrame { to: u32 },
+    PanicNote { to: u32 },
     /// `to = { shim, env }`: a closure value the body builds, by its flat entry in
     /// the imported body's `closures`.
     Closure { to: u32, id: u32 },
@@ -3122,6 +3124,8 @@ fn install_body(
                 busty_meta::BodyOp::Panic { to, at, message } => {
                     ops.push(ImportedOp::Panic { to: *to, at: at.clone(), message: message.clone() })
                 }
+                busty_meta::BodyOp::PanicFrame { to } => ops.push(ImportedOp::PanicFrame { to: *to }),
+                busty_meta::BodyOp::PanicNote { to } => ops.push(ImportedOp::PanicNote { to: *to }),
                 busty_meta::BodyOp::BoundCall { to, self_local, trait_path, method, self_ty, autoref, args } => {
                     // The trait is named the way the image names one in its own
                     // `trait-impl` and `trait-method` rows, so it resolves from the
@@ -3201,6 +3205,8 @@ fn install_body(
                 | busty_meta::BodyOp::MethodCall { .. }
                 | busty_meta::BodyOp::Drop { .. }
                 | busty_meta::BodyOp::Panic { .. }
+                | busty_meta::BodyOp::PanicFrame { .. }
+                | busty_meta::BodyOp::PanicNote { .. }
                 | busty_meta::BodyOp::Closure { .. }
                 | busty_meta::BodyOp::ClosureCall { .. }
                 | busty_meta::BodyOp::FnPtrCall { .. }
