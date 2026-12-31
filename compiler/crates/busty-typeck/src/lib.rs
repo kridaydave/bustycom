@@ -36636,6 +36636,8 @@ self.is_place(base)
                     Some(pointee) => pointee,
                     None => break,
                 },
+                Ty::PrimRef { elem, .. } => elem.ty(self.store),
+                Ty::AppRef { app, .. } => Ty::App(app),
                 Ty::Ref { def, .. } => Ty::Adt(def),
                 _ => break,
             };
