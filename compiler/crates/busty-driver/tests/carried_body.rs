@@ -305,7 +305,7 @@ fn the_side_body_file_carries_what_the_image_withholds() {
     let side = out.join("libdep.bmeta");
     assert!(side.exists(), "the side body file is written beside the image: {}", side.display());
     let text = std::fs::read_to_string(&side).expect("readable");
-    assert!(text.starts_with("BUSTYBODY30\n"), "the file names its own format and version: {text}");
+    assert!(text.starts_with("BUSTYBODY31\n"), "the file names its own format and version: {text}");
     assert!(text.contains("body\tident\t1\tparam:0"), "a carried body, with its parameter list: {text}");
     assert!(text.contains("body\ttake\t2\tparam:0"), "and one with two value parameters: {text}");
     assert!(text.contains("block\t0\n"), "every body is blocks, in index order: {text}");
@@ -894,7 +894,7 @@ fn a_borrow_of_a_field_passed_to_a_call_crosses() {
     let dir = scratch("field-borrow");
     let out = dependency(&dir);
     let bodies = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side body file");
-    assert!(bodies.starts_with("BUSTYBODY30\n"), "the file names the format that spells a place: {bodies}");
+    assert!(bodies.starts_with("BUSTYBODY31\n"), "the file names the format that spells a place: {bodies}");
     assert!(bodies.contains("borrow\t"), "the borrow is a carried statement: {bodies}");
     assert!(bodies.contains("\td.f0\n"), "and its place is one dereference and one field: {bodies}");
     assert!(!bodies.contains("withheld\tMachine::keep_and_bump"), "the body is carried, not withheld: {bodies}");
@@ -1253,4 +1253,34 @@ impl<T: Clone> Boxed<T> { pub fn dup(&self) -> T { self.v.clone() } }
     );
     assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
     assert_eq!(stdout, "5\n", "which is what rustc prints for it");
+}
+
+/// A generic method whose body borrows an `Option<Box<T>>`: both the boxed
+/// local spelling and the `Option::as_ref` rvalue cross in the side body file,
+/// so the instantiation reads the same predicate the dependency wrote.
+#[test]
+fn a_carried_body_reads_an_option_of_a_boxed_parameter() {
+    let dir = scratch("option-boxed-param");
+    let out = dependency_of(
+        &dir,
+        "\
+pub struct Holder<T> {
+    pub last: Option<Box<T>>,
+}
+
+impl<T> Holder<T> {
+    pub fn has_last(&self) -> bool {
+        let held = self.last.as_ref();
+        held.is_some()
+    }
+}
+",
+    );
+    let (code, stdout, stderr) = program(
+        &dir,
+        &out,
+        "fn main() {\n    let empty: dep::Holder<u32> = dep::Holder { last: None };\n    let some: dep::Holder<u32> = dep::Holder { last: Some(Box::new(7u32)) };\n    println!(\"{} {}\", empty.has_last(), some.has_last());\n}\n",
+    );
+    assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
+    assert_eq!(stdout, "false true\n", "which is what rustc prints for it");
 }

@@ -176,6 +176,10 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
         }
         // An option payload spells itself: a projection, a tuple of projections
         // or a parameter all cross as the element the container carries.
+        if let Ty::Box(row) = ty {
+            let inner = *self.store.pointees.get(row as usize)?;
+            return Some(busty_meta::MetaTy::App { path: "Box".to_owned(), args: vec![self.spell(inner)?] });
+        }
         if let Ty::Option { elem } = ty {
             return Some(busty_meta::MetaTy::Option { elem: Box::new(self.spell(elem.ty(self.store))?) });
         }
@@ -218,7 +222,7 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
         }
         if let Ty::Dyn { def, row } = ty {
             let markers = row.markers();
-            if row.owned() || row.args() != 0 || markers.send() || markers.sync() || markers.unpin() {
+            if markers.send() || markers.sync() || markers.unpin() {
                 return None;
             }
             let path = self
@@ -227,7 +231,13 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
                 .get(&def)
                 .cloned()
                 .or_else(|| self.res.publishable_path(self.store, def))?;
-            return Some(busty_meta::MetaTy::Ref { path: format!("dyn:{path}"), mutable: row.mutable() });
+            let flags = format!("{}{}", if row.owned() { "o" } else { "" }, if row.wrapped() { "w" } else { "" });
+            let mut spelled = format!("dyn:{path}|{flags}");
+            for arg in self.store.dyn_args_of(row.args()) {
+                spelled.push('|');
+                spelled.push_str(&self.spell(*arg)?.encode());
+            }
+            return Some(busty_meta::MetaTy::Ref { path: spelled, mutable: row.mutable() });
         }
         // A shipped generic application: the template's path plus the arguments
         // it was instantiated at. `Once<TokenTree>` is the shape quote's
@@ -1080,6 +1090,10 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             to: ctx.at(to.0)?,
             value: carried_operand(operand, ctx)?,
         })),
+        Rvalue::Heap(operand) => Ok(Some(busty_meta::BodyOp::Heap {
+            to: ctx.at(to.0)?,
+            value: carried_operand(operand, ctx)?,
+        })),
         Rvalue::OptionNone { elem } => {
             let Some(spelled) = ctx.spell(elem.ty(ctx.store)) else {
                 return Err("an option whose element type the image cannot spell".to_owned());
@@ -1093,6 +1107,10 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
         Rvalue::OptionPayload(place) => {
             let (from, deref, field) = place_shape(place)?;
             Ok(Some(busty_meta::BodyOp::OptionPayload { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
+        }
+        Rvalue::OptionAsRef(place) => {
+            let (from, deref, field) = place_shape(place)?;
+            Ok(Some(busty_meta::BodyOp::OptionAsRef { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
         }
         Rvalue::Len(place) => {
             let (from, deref, field) = place_shape(place)?;
@@ -2830,6 +2848,19 @@ fn instantiate_body(
                 };
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::OptionSome(value)));
             }
+            busty_resolve::ImportedOp::Heap { to, value } => {
+                let value = match value {
+                    busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                    busty_resolve::ImportedOperand::Int { value, ty } => {
+                        let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                            return Err(format!("a boxed value type `{}` does not settle at this instantiation", ty.name()));
+                        };
+                        Operand::Int(*value, ty)
+                    }
+                    busty_resolve::ImportedOperand::Unit => Operand::Unit,
+                };
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::Heap(value)));
+            }
             busty_resolve::ImportedOp::OptionNone { to, elem } => {
                 let Some(elem) = subst_with_closures(res, store, *elem, args_types, closure_map) else {
                     return Err(format!("an option's element type `{}` does not settle at this instantiation", elem.name()));
@@ -2849,6 +2880,12 @@ fn instantiate_body(
                 block.statements.push(Statement::Assign(
                     Local(*to),
                     Rvalue::OptionPayload(carried_place(*from, *deref, *field)),
+                ));
+            }
+            busty_resolve::ImportedOp::OptionAsRef { to, from, deref, field } => {
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::OptionAsRef(carried_place(*from, *deref, *field)),
                 ));
             }
             busty_resolve::ImportedOp::Inert { from, deref, field } => {
@@ -3108,6 +3145,7 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
             | busty_resolve::ImportedOp::Closure { to, .. }
             | busty_resolve::ImportedOp::OptionNone { to, .. }
             | busty_resolve::ImportedOp::OptionTag { to, .. }
+            | busty_resolve::ImportedOp::OptionAsRef { to, .. }
             | busty_resolve::ImportedOp::Panic { to, .. } => took(&mut held, *to),
             // Reading the payload out of an `Option` moves its one owning value
             // into the destination, leaving nothing for the option local to hold.
@@ -3129,6 +3167,12 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
                 took(&mut held, *to);
             }
             busty_resolve::ImportedOp::OptionSome { to, value } => {
+                took(&mut held, *to);
+                if let busty_resolve::ImportedOperand::Local(local) = value {
+                    give(&mut held, *local);
+                }
+            }
+            busty_resolve::ImportedOp::Heap { to, value } => {
                 took(&mut held, *to);
                 if let busty_resolve::ImportedOperand::Local(local) = value {
                     give(&mut held, *local);
