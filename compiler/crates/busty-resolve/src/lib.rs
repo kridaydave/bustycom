@@ -13055,6 +13055,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 busty_meta::MetaKind::Union => AdtKind::Union,
             };
             let repr = structure.repr;
+            let variant_names = variants.iter().map(|variant| variant.name.clone()).collect();
             let adt = AdtDef {
                 name: store.get_str(store.defs[def as usize].name).unwrap_or_default().to_owned(),
                 kind,
@@ -13064,6 +13065,9 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 c_order: repr.c_order,
                 non_exhaustive: structure.non_exhaustive,
             };
+            if kind == AdtKind::Enum {
+                res.enum_variants.push((def, variant_names));
+            }
             if kind == AdtKind::Struct && adt.variants.first().is_some_and(|variant| variant.fields.is_empty()) {
                 res.unit_structs.push(def);
             }

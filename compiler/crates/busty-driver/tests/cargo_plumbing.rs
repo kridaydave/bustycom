@@ -2118,6 +2118,19 @@ fn a_reexport_of_another_crates_item_crosses_the_image() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A dependency's enum variant is nameable through its type path: `use
+/// dep::Kind::Alpha;` is how `clap_derive` names `syn::PathArguments`'s variants.
+#[test]
+fn a_dependencys_enum_variant_is_importable() {
+    let dir = scratch("variant-import");
+    compile_dependency(&dir, "pub enum Kind { Alpha, Beta }\n");
+    let (code, stderr) = compile_dependent(&dir, "use dep::Kind::Alpha;\nfn main() { let _ = Alpha; println!(\"ok\"); }\n");
+    assert_eq!(code, Some(0), "a dependency enum variant is importable:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A `pub use` of a type the **compiler ships** is one every crate this build
 /// compiles already has: the image carries the absolute path rather than the
 /// declaration, and the dependent walks it in its own tree. serde_core's
