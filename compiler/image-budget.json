@@ -202,6 +202,12 @@
       "reason": "cross-crate by-value slice::Iter marshalling: external signatures and struct fields naming a shipped generic application (`core::slice::Iter<i64>`) are deferred until the prelude templates have their parameter rows, instead of keeping an open `App` that the backend passes as a 32-bit scalar. Named for this branch alone; the allowance stays 4,096.",
       "ref": "fix/slice-iter-by-value",
       "repay": "none claimed; the serde_json campaign absorbs the draw"
+    },
+    {
+      "bytes": 8192,
+      "reason": "capability landing naming its draw: generic inherent methods whose body compares a concrete type against a generic parameter through a subject bound (`where Ident: PartialEq<I>`, `syn::Path::is_ident`) now carry as bound calls. Measured +9,008 B against the base built on this PR; named for this branch alone, so it is spent when the landing is squashed and the allowance stays 4,096.",
+      "ref": "fix/subject-bound-comparison-carry",
+      "repay": "none claimed; the clap_derive/serde campaign absorbs the draw"
     }
   ]
 }
