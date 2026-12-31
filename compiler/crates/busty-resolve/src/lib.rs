@@ -6350,6 +6350,13 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         }
     }
 
+    /// Whether two types name the same head after an instantiation fold: the
+    /// template an instantiated generic type was built from matches the row an
+    /// impl registered over that template.
+    pub fn same_head(&self, left: Ty, right: Ty) -> bool {
+        self.head(left) == self.head(right)
+    }
+
     /// The template a def's head is: a clone's template, or the def itself.
     fn head(&self, ty: Ty) -> Ty {
         match ty {
@@ -13430,6 +13437,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // The bounds each declaration wrote after its colon, resolved after the
         // loop: a bound may name a trait whose own record comes later in the image.
         let mut pending_bounds: Vec<(DefId, &[busty_meta::MetaBound])> = Vec::new();
+        let mut pending_assoc_bounds: Vec<(DefId, &[Vec<busty_meta::MetaBound>])> = Vec::new();
         for trait_item in &krate.traits {
             let Some((module_path, name)) = split_item_path(&trait_item.path) else {
                 diags.error(
@@ -13555,6 +13563,63 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             }
             if !trait_item.supertraits.is_empty() {
                 pending_bounds.push((def, &trait_item.supertraits));
+            }
+            if !trait_item.assoc_bounds.is_empty() {
+                pending_assoc_bounds.push((def, &trait_item.assoc_bounds));
+            }
+        }
+        // The bounds each associated type declares, resolved once every trait the
+        // image carries has a def: `type SerializeSeq: SerializeSeq<...>` names a
+        // trait that may come later in the same image.
+        for (def, groups) in pending_assoc_bounds {
+            let mut resolved_groups: Vec<Vec<SuperTrait>> = groups
+                .iter()
+                .map(|group| {
+                    let mut resolved: Vec<SuperTrait> = Vec::with_capacity(group.len());
+                    for bound in group {
+                        let Some((_, bound_def)) = extern_trait_def(store, res, root, &bound.path) else {
+                            diags.push(busty_diag::Diagnostic::warning(
+                                Some(Code::UNSUPPORTED),
+                                Span::DUMMY,
+                                format!(
+                                    "`{}` declares a bound `{}` on an associated type, which this build cannot resolve from that image: the bound is not carried",
+                                    krate.name, bound.path
+                                ),
+                            ));
+                            continue;
+                        };
+                        let args = match &bound.args {
+                            None => None,
+                            Some(args) => args
+                                .iter()
+                                .map(|ty| resolve_meta_ty(store, res, ty, &adts, &mut opaques))
+                                .collect::<Option<Vec<_>>>(),
+                        };
+                        let bindings = bound
+                            .bindings
+                            .iter()
+                            .map(|(name, ty)| resolve_meta_ty(store, res, ty, &adts, &mut opaques).map(|ty| (name.clone(), ty)))
+                            .collect::<Option<Vec<_>>>();
+                        let (args, bindings) = match bindings {
+                            Some(bindings) if args.is_some() => (args, bindings),
+                            _ => (None, Vec::new()),
+                        };
+                        resolved.push(SuperTrait {
+                            def: bound_def,
+                            written: args.as_ref().map_or(0, Vec::len),
+                            args,
+                            bindings,
+                        });
+                    }
+                    resolved
+                })
+                .collect();
+            if let Some(row) = res.traits.iter_mut().find(|row| row.def == def) {
+                for (index, bounds) in resolved_groups.drain(..).enumerate() {
+                    if let Some(assoc) = row.assoc_types.get_mut(index) {
+                        assoc.bounds = bounds;
+                    }
+                }
             }
         }
         // The supertraits, now that every trait this image carries has a def. This

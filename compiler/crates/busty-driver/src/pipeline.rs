@@ -4394,6 +4394,7 @@ fn meta_trait(
             methods: Vec::new(),
             provided: Vec::new(),
             assoc_types: Vec::new(),
+            assoc_bounds: Vec::new(),
             supertraits: Vec::new(),
             markers: Vec::new(),
             whole: false,
@@ -4425,6 +4426,34 @@ fn meta_trait(
             .map(|method| method.name.clone())
             .collect(),
         assoc_types: declaration.assoc_types.iter().map(|assoc| assoc.name.clone()).collect(),
+        assoc_bounds: declaration
+            .assoc_types
+            .iter()
+            .map(|assoc| {
+                assoc
+                    .bounds
+                    .iter()
+                    .filter_map(|bound| {
+                        let path = bound_path(bound.def)?;
+                        let args = match &bound.args {
+                            Some(args) => {
+                                args.iter().map(|ty| declaration_ty(res, store, *ty, adt_name, 0)).collect::<Option<Vec<_>>>()
+                            }
+                            None => None,
+                        };
+                        let bindings = bound
+                            .bindings
+                            .iter()
+                            .map(|(name, ty)| declaration_ty(res, store, *ty, adt_name, 0).map(|ty| (name.clone(), ty)))
+                            .collect::<Option<Vec<_>>>();
+                        Some(match (args, bindings) {
+                            (Some(args), Some(bindings)) => busty_meta::MetaBound { path, args: Some(args), bindings },
+                            _ => busty_meta::MetaBound { path, args: None, bindings: Vec::new() },
+                        })
+                    })
+                    .collect()
+            })
+            .collect(),
         // The bounds after the colon: what a dependent's `impl` of this trait is
         // now held to, and what a bound `T: ThisTrait` implies. An argument the
         // image cannot spell makes the whole bound an unknown one — the supertrait
@@ -4473,13 +4502,13 @@ fn meta_trait(
             .filter_map(|bound| {
                 let path = bound_path(bound.def)?;
                 let args = match &bound.args {
-                    Some(args) => args.iter().map(|ty| ty_to_meta(*ty, adt_name, store)).collect::<Option<Vec<_>>>(),
+                    Some(args) => args.iter().map(|ty| declaration_ty(res, store, *ty, adt_name, 0)).collect::<Option<Vec<_>>>(),
                     None => None,
                 };
                 let bindings = bound
                     .bindings
                     .iter()
-                    .map(|(name, ty)| ty_to_meta(*ty, adt_name, store).map(|ty| (name.clone(), ty)))
+                    .map(|(name, ty)| declaration_ty(res, store, *ty, adt_name, 0).map(|ty| (name.clone(), ty)))
                     .collect::<Option<Vec<_>>>();
                 Some(match (args, bindings) {
                     (Some(args), Some(bindings)) => busty_meta::MetaBound { path, args: Some(args), bindings },
@@ -6934,11 +6963,16 @@ fn ty_to_meta(
             let inner_meta = ty_to_meta(inner, adt_name, store)?;
             Some(MetaTy::Ref { path: inner_meta.encode(), mutable })
         }
-        // A reference to a scalar or tuple (`&u32` in a carried `Serialize`
-        // impl's `&self` parameter): the image spells the pointee and its mood
-        // like any other reference.
+        // A reference to a scalar, tuple or container (`&u32`, `&Vec<T>` in a
+        // carried `Serialize` impl's body): the image spells the pointee and its
+        // mood like any other reference.
         Ty::PrimRef { elem: element, mutable } => {
-            let inner = elem(element)?;
+            let inner = match element {
+                ElemTy::Vec(id) | ElemTy::Option(id) | ElemTy::Array(id) | ElemTy::Slice(id) => {
+                    ty_to_meta(*store.pointees.get(id as usize)?, adt_name, store)?
+                }
+                other => elem(other)?,
+            };
             Some(MetaTy::Ref { path: inner.encode(), mutable })
         }
         // `&T` for a declaration's parameter: a carried generic body's borrow of

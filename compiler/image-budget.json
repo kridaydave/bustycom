@@ -184,6 +184,12 @@
       "reason": "serde_json string campaign: BUSTYBODY30 carries static data and the remaining format_escaped_str_contents operations (slicerange, elementref, unary, byteslit, constlit, arraylit, makeslice). Measured +30,048 B against the base built on the memory lane (+25,248 text, +1,776 rodata), over the 4,096 B allowance; the cap leaves room for base drift. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "fix/serde-json-escape-static",
       "repay": "none claimed; the serde_json campaign absorbs the draw"
+    },
+    {
+      "bytes": 16384,
+      "reason": "serde_json array/object campaign: bound-call instantiation selects the provided trait method row by its template head across an instantiated reference, metadata BUSTYMETA31 carries a trait declaration's associated-type bounds and bindings so a projection method call resolves across a crate boundary, and a reference to a builtin container is spelled in carried local types. Named for this branch alone; the allowance stays 4,096.",
+      "ref": "fix/serde-json-collect-seq-serializer",
+      "repay": "none claimed; the serde_json campaign absorbs the draw"
     }
   ]
 }
