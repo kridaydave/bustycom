@@ -2631,17 +2631,6 @@ fn install_body(
                 }
 
                 busty_meta::BodyOp::Call { to, path, type_args, args } => {
-                    // The callee is resolved from the *declaring* crate's root, the
-                    // same walk a local type takes: a path the dependency publishes
-                    // is a name this crate does not share.
-                    // A shipped function (`core::iter::once`) resolves through this
-                    // crate's floor; the declaring crate's root carries only scaffold
-                    // modules for shipped paths.
-                    let caller_root = match path.split("::").next() {
-                        Some("core" | "std" | "alloc") => CRATE_ROOT,
-                        _ => base.unwrap_or(CRATE_ROOT),
-                    };
-                    let Some(def) = extern_fn_def(store, res, caller_root, path) else { return None };
                     let mut carried = Vec::with_capacity(args.len());
                     for arg in args {
                         let arg = match arg {
@@ -2661,28 +2650,26 @@ fn install_body(
                         let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                         typed.push(ty);
                     }
+                    if let Some(rest) = path.strip_prefix("vtable:") {
+                        let mut fields = rest.split(':');
+                        let slot = fields.next().and_then(|text| text.parse::<u32>().ok())?;
+                        let unsafety = fields.next()? == "1";
+                        let ret = typed.pop()?;
+                        ops.push(ImportedOp::VtableCall { to: *to, slot, unsafety, params: typed, ret, args: carried });
+                        continue;
+                    }
+                    // The callee is resolved from the *declaring* crate's root, the
+                    // same walk a local type takes: a path the dependency publishes
+                    // is a name this crate does not share.
+                    // A shipped function (`core::iter::once`) resolves through this
+                    // crate's floor; the declaring crate's root carries only scaffold
+                    // modules for shipped paths.
+                    let caller_root = match path.split("::").next() {
+                        Some("core" | "std" | "alloc") => CRATE_ROOT,
+                        _ => base.unwrap_or(CRATE_ROOT),
+                    };
+                    let Some(def) = extern_fn_def(store, res, caller_root, path) else { return None };
                     ops.push(ImportedOp::Call { to: *to, def, type_args: typed, args: carried })
-                }
-                busty_meta::BodyOp::VtableCall { to, slot, unsafety, params, ret, args } => {
-                    let mut typed = Vec::with_capacity(params.len());
-                    for ty in params {
-                        let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
-                        typed.push(ty);
-                    }
-                    let Some(ret) = resolve_meta_ty(store, res, ret, &paths, opaques) else { return None };
-                    let mut carried = Vec::with_capacity(args.len());
-                    for arg in args {
-                        let arg = match arg {
-                            busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
-                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
-                            busty_meta::MetaOperand::Int { value, ty } => {
-                                let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
-                                ImportedOperand::Int { value: *value, ty }
-                            }
-                        };
-                        carried.push(arg);
-                    }
-                    ops.push(ImportedOp::VtableCall { to: *to, slot: *slot, unsafety: *unsafety, params: typed, ret, args: carried })
                 }
                 busty_meta::BodyOp::MethodCall { to, self_local, self_ty, method, type_args, autoref, args } => {
                     let Some(self_ty) = resolve_meta_ty(store, res, self_ty, &paths, opaques) else { return None };
@@ -3143,7 +3130,6 @@ fn install_body(
                 | busty_meta::BodyOp::Binary { .. }
                 | busty_meta::BodyOp::Unit { .. }
                 | busty_meta::BodyOp::Call { .. }
-                | busty_meta::BodyOp::VtableCall { .. }
                 | busty_meta::BodyOp::MethodCall { .. }
                 | busty_meta::BodyOp::Drop { .. }
                 | busty_meta::BodyOp::Panic { .. }

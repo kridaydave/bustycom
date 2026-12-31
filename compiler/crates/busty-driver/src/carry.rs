@@ -591,12 +591,12 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             for arg in args {
                 carried.push(carried_operand(arg, ctx)?);
             }
-            Ok(Some(busty_meta::BodyOp::VtableCall {
+            let mut type_args = params;
+            type_args.push(ret);
+            Ok(Some(busty_meta::BodyOp::Call {
                 to: ctx.at(to.0)?,
-                slot: *slot,
-                unsafety: signature.unsafety,
-                params,
-                ret,
+                path: format!("vtable:{slot}:{}", if signature.unsafety { "1" } else { "0" }),
+                type_args,
                 args: carried,
             }))
         }

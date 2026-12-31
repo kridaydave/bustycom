@@ -2908,8 +2908,7 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// `BUSTYBODY30` adds `makeslice`: a slice view over a carried array place.
 /// `BUSTYBODY31` adds `heap` and `optionasref`, and carries a trait object's
 /// arguments and ownership flags on the `dyn:` token.
-/// `BUSTYBODY32` adds `vtablecall`, a call dispatched through a trait object.
-pub const BODY_MAGIC: &str = "BUSTYBODY32";
+pub const BODY_MAGIC: &str = "BUSTYBODY31";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -3241,10 +3240,6 @@ pub enum BodyOp {
     /// crate before it was carried, so a type argument that settles nothing was
     /// already rustc's `E0282` there. An empty list is a monomorphic callee.
     Call { to: u32, path: String, type_args: Vec<MetaTy>, args: Vec<MetaOperand> },
-    /// `to = <args…>[0].vtable(<args…>[1..])`: a call dispatched through a trait
-    /// object. The slot and its signature cross so the dependent can rebuild the
-    /// same indirect call.
-    VtableCall { to: u32, slot: u32, unsafety: bool, params: Vec<MetaTy>, ret: MetaTy, args: Vec<MetaOperand> },
     /// `to = <self_local>:<self_ty>::<method>(<args…>)`: a call to a **method of a
     /// type** — an inherent method, or one a trait provides where the declaring
     /// crate's checker already picked the impl over any inherent method of that
@@ -3693,31 +3688,6 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&value.to_string());
                     out.push('\t');
                     out.push_str(&ty.encode());
-                    out.push('\n');
-                }
-                BodyOp::VtableCall { to, slot, unsafety, params, ret, args } => {
-                    out.push_str("vtablecall\t");
-                    out.push_str(&to.to_string());
-                    out.push('\t');
-                    out.push_str(&slot.to_string());
-                    out.push('\t');
-                    out.push_str(match unsafety {
-                        true => "1",
-                        false => "0",
-                    });
-                    out.push('\t');
-                    match params.is_empty() {
-                        true => out.push('-'),
-                        false => {
-                            let typed: Vec<String> = params.iter().map(MetaTy::encode).collect();
-                            out.push_str(&typed.join(","));
-                        }
-                    }
-                    out.push('\t');
-                    out.push_str(&ret.encode());
-                    out.push('\t');
-                    let listed: Vec<String> = args.iter().map(MetaOperand::encode).collect();
-                    out.push_str(&listed.join(","));
                     out.push('\n');
                 }
                 BodyOp::MethodCall { to, self_local, self_ty, method, type_args, autoref, args } => {
@@ -4218,7 +4188,6 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::Binary { .. }
                 | BodyOp::Unit { .. }
                 | BodyOp::Call { .. }
-        | BodyOp::VtableCall { .. }
                 | BodyOp::MethodCall { .. }
                 | BodyOp::Const { .. }
                 | BodyOp::Drop { .. }
@@ -4295,7 +4264,6 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::Binary { .. }
         | BodyOp::Unit { .. }
         | BodyOp::Call { .. }
-        | BodyOp::VtableCall { .. }
         | BodyOp::MethodCall { .. }
         | BodyOp::Const { .. }
         | BodyOp::Drop { .. }
@@ -4379,7 +4347,6 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::Binary { .. }
                 | BodyOp::Unit { .. }
                 | BodyOp::Call { .. }
-        | BodyOp::VtableCall { .. }
                 | BodyOp::MethodCall { .. }
                 | BodyOp::Drop { .. }
                 | BodyOp::Panic { .. }
@@ -4949,34 +4916,6 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::Call { to, path, type_args, args });
             }
-            Some("vtablecall") => {
-                let number = |parts: &mut std::str::Split<'_, char>| {
-                    parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
-                };
-                let to = number(&mut parts)?;
-                let slot = number(&mut parts)?;
-                let unsafety = match parts.next().unwrap_or("0") {
-                    "1" => true,
-                    "0" => false,
-                    _ => return Err(MetaError::Record(format!("line {line_no}: {line}"))),
-                };
-                let params = match parts.next() {
-                    Some("-") => Vec::new(),
-                    Some(field) => decode_ty_list(field).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?,
-                    None => return Err(MetaError::Record(format!("line {line_no}: {line}"))),
-                };
-                let ret = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
-                let listed = parts.next().unwrap_or("");
-                let mut args = Vec::new();
-                for text in listed.split(',') {
-                    if text.is_empty() {
-                        continue;
-                    }
-                    args.push(MetaOperand::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
-                }
-                let (ops, _) = current(&mut open, one_block, line)?;
-                ops.push(BodyOp::VtableCall { to, slot, unsafety, params, ret, args });
-            }
             Some("methodcall") => {
                 let number = |parts: &mut std::str::Split<'_, char>| {
                     parts.next().and_then(|text| text.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
@@ -5406,7 +5345,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY32\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY31\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());
