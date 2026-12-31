@@ -12474,7 +12474,13 @@ fn names_an_app(params: &[busty_meta::MetaTy], ret: &busty_meta::MetaTy) -> bool
 
 fn names_an_app_in(ty: &busty_meta::MetaTy) -> bool {
     match ty {
-        busty_meta::MetaTy::App { .. } => true,
+        busty_meta::MetaTy::App { path, args } => {
+            let floor = path.starts_with("core::")
+                || path.starts_with("std::")
+                || path.starts_with("alloc::")
+                || path.starts_with("proc_macro::");
+            floor || args.iter().any(names_an_app_in)
+        }
         busty_meta::MetaTy::Tuple { elems } => elems.iter().any(names_an_app_in),
         busty_meta::MetaTy::Slice { elem, .. }
         | busty_meta::MetaTy::Array { elem, .. }
@@ -29431,6 +29437,20 @@ mod tests {
             foreign_members: None,
             private_supertraits: Vec::new(),
         }
+    }
+
+    #[test]
+    fn only_floor_generic_applications_wait_for_the_prelude() {
+        let floor = busty_meta::MetaTy::App {
+            path: "core::slice::Iter".to_owned(),
+            args: vec![busty_meta::MetaTy::Primitive("i64".to_owned())],
+        };
+        let dep = busty_meta::MetaTy::App {
+            path: "{rcvec}::RcVecMut".to_owned(),
+            args: vec![busty_meta::MetaTy::Param(0)],
+        };
+        assert!(names_an_app_in(&floor));
+        assert!(!names_an_app_in(&dep));
     }
 
     /// A bound a **parameter declares** answers the question about that parameter.
