@@ -61,8 +61,8 @@ fn local_at(body: &CarriedBody, at: u32) -> Option<u32> {
 }
 
 /// The type as the image spells it, from the store's own type table.
-fn spell(ty: Ty, name: &dyn Fn(DefId) -> Option<String>, store: &Store) -> Option<busty_meta::MetaTy> {
-    crate::pipeline::ty_to_meta_public(ty, name, store)
+fn spell(ty: Ty, name: &dyn Fn(DefId) -> Option<String>, store: &Store, res: &busty_resolve::Resolution) -> Option<busty_meta::MetaTy> {
+    crate::pipeline::ty_to_meta_with_res(ty, res, name, store)
 }
 
 /// The last answer, for a local whose pointee has **no name at all** to give it: a
@@ -312,8 +312,8 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
         if self.bare_generic(ty) {
             return spell_reference(ty, self.store, self.res);
         }
-        spell(ty, self.type_name, self.store)
-            .or_else(|| spell(ty, self.name, self.store))
+        spell(ty, self.type_name, self.store, self.res)
+            .or_else(|| spell(ty, self.name, self.store, self.res))
             .or_else(|| spell_reference(ty, self.store, self.res))
     }
 
@@ -861,6 +861,18 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 ty: spelled_ty,
             }))
         }
+        Rvalue::AssocFn { trait_def, name, self_ty, ty } => {
+            let Some(trait_path) = ctx.res.published_traits.get(trait_def).cloned().or_else(|| ctx.res.publishable_path(ctx.store, *trait_def)) else {
+                return Err("an associated function through a trait this image has no path for".to_owned());
+            };
+            let Some(self_ty) = ctx.spell(*self_ty) else {
+                return Err(format!("an associated function of a type this image cannot spell (`{}`)", self_ty.name()));
+            };
+            let Some(ty) = ctx.spell(*ty) else {
+                return Err(format!("an associated function whose type `{}` this image cannot spell", ty.name()));
+            };
+            Ok(Some(busty_meta::BodyOp::AssocFn { to: ctx.at(to.0)?, trait_path, name: name.clone(), self_ty, ty }))
+        }
         // `dest = ()`: the arm an `if` without an `else` falls through with, which
         // is what a bare `return` inside an arm leaves behind. The value owns
         // nothing, so it crosses as itself rather than as a dropped statement.
@@ -1012,6 +1024,14 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 carried.push(carried_operand(arg, ctx)?);
             }
             Ok(Some(busty_meta::BodyOp::ClosureCall { to: ctx.at(to.0)?, callee: ctx.at(local.0)?, args: carried }))
+        }
+        Rvalue::Call { callee: Callee::Ptr(operand), args } => {
+            let callee = carried_operand(operand, ctx)?;
+            let mut carried = Vec::with_capacity(args.len());
+            for arg in args {
+                carried.push(carried_operand(arg, ctx)?);
+            }
+            Ok(Some(busty_meta::BodyOp::FnPtrCall { to: ctx.at(to.0)?, callee, args: carried }))
         }
         // A closure value: the body's entry in its own `closures`. A capturing
         // closure is refused by name — its environment is a struct this format does
@@ -1869,6 +1889,45 @@ fn instantiate_body(
                     _ => return Err(format!("an associated constant `{name}` whose value this build does not carry")),
                 };
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(operand)));
+            }
+            busty_resolve::ImportedOp::AssocFn { to, trait_def, name, self_ty, ty } => {
+                let Some(self_ty) = subst_with_closures(res, store, *self_ty, args_types, closure_map) else {
+                    return Err(format!("an associated function's type `{}` does not settle at this instantiation", self_ty.name()));
+                };
+                let Some(_ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                    return Err(format!("an associated function's type `{}` does not settle at this instantiation", ty.name()));
+                };
+                let Some((callee, inst)) = res.impl_method_in_exact(store, self_ty, *trait_def, name) else {
+                    return Err(format!("an associated function `{name}` has no impl for `{}` at this instantiation", self_ty.name()));
+                };
+                let callee = if inst.is_empty() { callee } else { res.instantiate(store, callee, &inst).unwrap_or(callee) };
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::FnAddr(callee))));
+            }
+            busty_resolve::ImportedOp::FnPtrCall { to, callee, args } => {
+                let mut operands = Vec::with_capacity(args.len());
+                let callee = match callee {
+                    busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                    busty_resolve::ImportedOperand::Int { value, ty } => {
+                        let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                            return Err(format!("a function pointer's type `{}` does not settle", ty.name()));
+                        };
+                        Operand::Int(*value, ty)
+                    }
+                    busty_resolve::ImportedOperand::Unit => Operand::Unit,
+                };
+                for arg in args {
+                    operands.push(match arg {
+                        busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                        busty_resolve::ImportedOperand::Int { value, ty } => {
+                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                                return Err(format!("a function pointer argument's type `{}` does not settle", ty.name()));
+                            };
+                            Operand::Int(*value, ty)
+                        }
+                        busty_resolve::ImportedOperand::Unit => Operand::Unit,
+                    });
+                }
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::Call { callee: busty_mir::Callee::Ptr(callee), args: operands }));
             }
             busty_resolve::ImportedOp::MakeStr { to, from, deref, field } => {
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::MakeStr(carried_place(*from, *deref, *field))));
@@ -3204,6 +3263,18 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
             busty_resolve::ImportedOp::ClosureCall { to, callee, args } => {
                 took(&mut held, *to);
                 give(&mut held, *callee);
+                for arg in args {
+                    if let busty_resolve::ImportedOperand::Local(local) = arg {
+                        give(&mut held, *local);
+                    }
+                }
+            }
+            busty_resolve::ImportedOp::AssocFn { to, .. } => took(&mut held, *to),
+            busty_resolve::ImportedOp::FnPtrCall { to, callee, args } => {
+                took(&mut held, *to);
+                if let busty_resolve::ImportedOperand::Local(local) = callee {
+                    give(&mut held, *local);
+                }
                 for arg in args {
                     if let busty_resolve::ImportedOperand::Local(local) = arg {
                         give(&mut held, *local);

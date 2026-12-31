@@ -48,6 +48,9 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA33` adds a function-pointer token (`fn(..) -> ..`) so a generic
+/// body with a callback parameter can carry the local type it calls through.
+///
 /// `BUSTYMETA32` lets a `reexport` target beginning with `::` name another
 /// crate's path, so a crate re-exporting a foreign item publishes that item
 /// through its own surface; a `BUSTYMETA31` reader resolves such a target only
@@ -314,7 +317,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA32";
+pub const MAGIC: &str = "BUSTYMETA33";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -454,6 +457,8 @@ pub enum MetaTy {
     /// names the template, whose layout is nothing like the instantiation's, so the
     /// arguments travel beside it and a dependent instantiates at them.
     App { path: String, args: Vec<MetaTy> },
+    /// A function pointer, by the parameters it takes and the value it answers.
+    FnPtr { params: Vec<MetaTy>, ret: Box<MetaTy>, unsafety: bool },
 }
 
 impl MetaTy {
@@ -501,6 +506,10 @@ impl MetaTy {
                 let args: Vec<String> = args.iter().map(MetaTy::encode).collect();
                 format!("{path}<{}>", args.join(","))
             }
+            MetaTy::FnPtr { params, ret, unsafety } => {
+                let args: Vec<String> = params.iter().map(MetaTy::encode).collect();
+                format!("{}fn({})->{}", if *unsafety { "unsafe " } else { "" }, args.join(","), ret.encode())
+            }
         }
     }
 
@@ -540,7 +549,8 @@ fn split_top_level(text: &str, separator: char) -> Option<Vec<&str>> {
     for (at, ch) in text.char_indices() {
         match ch {
             '<' | '[' | '(' => depth += 1,
-            '>' | ']' | ')' => depth -= 1,
+            '>' if !text[..at].ends_with('-') => depth -= 1,
+            ']' | ')' => depth -= 1,
             _ if ch == separator && depth == 0 => {
                 out.push(&text[start..at]);
                 start = at + ch.len_utf8();
@@ -556,6 +566,23 @@ fn split_top_level(text: &str, separator: char) -> Option<Vec<&str>> {
     }
     out.push(&text[start..]);
     Some(out)
+}
+
+fn matching_paren(text: &str) -> Option<usize> {
+    let mut depth = 1i32;
+    for (at, ch) in text.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn decode_ty(text: &str) -> Option<MetaTy> {
@@ -637,6 +664,16 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
             }
             if text == "Cow<str>" {
                 return Some(MetaTy::CowStr);
+            }
+            if let Some((unsafety, fn_rest)) = text
+                .strip_prefix("unsafe fn(")
+                .map(|rest| (true, rest))
+                .or_else(|| text.strip_prefix("fn(").map(|rest| (false, rest)))
+            {
+                let close = matching_paren(fn_rest)?;
+                let params = if fn_rest[..close].is_empty() { Vec::new() } else { decode_ty_list(&fn_rest[..close])? };
+                let ret = decode_ty(fn_rest[close + 1..].strip_prefix("->")?)?;
+                return Some(MetaTy::FnPtr { params, ret: Box::new(ret), unsafety });
             }
             if let Some(at) = text.find('<').filter(|_| text.ends_with('>')) {
                 let path = &text[..at];
@@ -2908,7 +2945,7 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// `BUSTYBODY30` adds `makeslice`: a slice view over a carried array place.
 /// `BUSTYBODY31` adds `heap` and `optionasref`, and carries a trait object's
 /// arguments and ownership flags on the `dyn:` token.
-pub const BODY_MAGIC: &str = "BUSTYBODY31";
+pub const BODY_MAGIC: &str = "BUSTYBODY32";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -3331,6 +3368,11 @@ pub enum BodyOp {
     /// `to = <callee>(args…)`: a call through a closure value the body holds in a
     /// local, whose type is that of the closure entry `id`.
     ClosureCall { to: u32, callee: u32, args: Vec<MetaOperand> },
+    /// `to = (*callee)(args)`: a call through a function pointer local.
+    FnPtrCall { to: u32, callee: MetaOperand, args: Vec<MetaOperand> },
+    /// `to = <Self as Trait>::name` as a function pointer: the address of a
+    /// trait's associated function at the instantiation that settles `Self`.
+    AssocFn { to: u32, trait_path: String, name: String, self_ty: MetaTy, ty: MetaTy },
     /// `to = Some(value)`: an option built around a value, which is what a `for`
     /// loop's `next` match binds.
     OptionSome { to: u32, value: MetaOperand },
@@ -3783,6 +3825,29 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&listed.join(","));
                     out.push('\n');
                 }
+                BodyOp::FnPtrCall { to, callee, args } => {
+                    out.push_str("fnptrcall\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&callee.encode());
+                    out.push('\t');
+                    let listed: Vec<String> = args.iter().map(MetaOperand::encode).collect();
+                    out.push_str(&listed.join(","));
+                    out.push('\n');
+                }
+                BodyOp::AssocFn { to, trait_path, name, self_ty, ty } => {
+                    out.push_str("assocfn\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(trait_path);
+                    out.push('\t');
+                    out.push_str(name);
+                    out.push('\t');
+                    out.push_str(&self_ty.encode());
+                    out.push('\t');
+                    out.push_str(&ty.encode());
+                    out.push('\n');
+                }
                 BodyOp::TraitAssocCall { to, trait_path, method, self_ty, type_args, args } => {
                     out.push_str("traitassoc\t");
                     out.push_str(&to.to_string());
@@ -4197,6 +4262,10 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::AssocCall { .. }
                 | BodyOp::TraitAssocCall { .. }
                 | BodyOp::AssocConst { .. }
+        | BodyOp::FnPtrCall { .. }
+        | BodyOp::AssocFn { .. }
+                | BodyOp::FnPtrCall { .. }
+                | BodyOp::AssocFn { .. }
                 | BodyOp::Cast { .. }
                 | BodyOp::IntrinsicCall { .. }
                 | BodyOp::MakeStr { .. }
@@ -4273,6 +4342,8 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::AssocCall { .. }
         | BodyOp::TraitAssocCall { .. }
         | BodyOp::AssocConst { .. }
+        | BodyOp::FnPtrCall { .. }
+        | BodyOp::AssocFn { .. }
         | BodyOp::Cast { .. }
         | BodyOp::IntrinsicCall { .. }
         | BodyOp::MakeStr { .. }
@@ -4355,6 +4426,10 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::AssocCall { .. }
                 | BodyOp::TraitAssocCall { .. }
                 | BodyOp::AssocConst { .. }
+        | BodyOp::FnPtrCall { .. }
+        | BodyOp::AssocFn { .. }
+                | BodyOp::FnPtrCall { .. }
+                | BodyOp::AssocFn { .. }
                 | BodyOp::Cast { .. }
                 | BodyOp::IntrinsicCall { .. }
                 | BodyOp::MakeStr { .. }
@@ -4965,6 +5040,31 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 }
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::TraitAssocCall { to, trait_path, method, self_ty, type_args, args });
+            }
+            Some("fnptrcall") => {
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|text| text.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let to = number(&mut parts)?;
+                let callee = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let mut args = Vec::new();
+                for text in parts.next().unwrap_or("").split(',') {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    args.push(MetaOperand::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
+                }
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::FnPtrCall { to, callee, args });
+            }
+            Some("assocfn") => {
+                let to = parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let trait_path = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
+                let name = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
+                let self_ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let ty = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::AssocFn { to, trait_path, name, self_ty, ty });
             }
             Some("assocconst") => {
                 let to = parts

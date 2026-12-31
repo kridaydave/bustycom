@@ -1546,19 +1546,42 @@ fn an_extern_crate_rename_reaches_a_macros_arms_at_impl_item_position() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A public function whose signature the image cannot spell is a name the
-/// dependency *does* export: a dependent that calls it is told the shape, not that
-/// the function does not exist.
+/// A function pointer in a signature crosses the image as itself: a dependent
+/// calls the returned address rather than the dependency's private body.
 #[test]
-fn an_item_the_image_withholds_is_refused_by_its_shape() {
-    let dir = scratch("withheld");
+fn a_function_pointer_return_crosses_the_image() {
+    let dir = scratch("function-pointer");
     compile_dependency(&dir, "fn one() -> i64 { 1 }\npub fn pair() -> fn() -> i64 { one }\n");
     let (code, stderr) = compile_dependent(&dir, "fn main() { let f = dep::pair(); println!(\"{}\", f()); }\n");
-    assert_ne!(code, Some(0), "a function-pointer return is not a shape the image spells:\n{stderr}");
-    assert!(
-        stderr.contains("`dep` exports `pair`, which is of a shape this build's metadata image has no spelling for"),
-        "the refusal names the function, the crate and the shape:\n{stderr}"
+    assert_eq!(code, Some(0), "a function-pointer return is a shape the image spells:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `Wrap::<i64>::get` writes the qualifier's arguments before the last path
+/// segment. The parser keeps that list on the qualifier, and the associated item
+/// is read from the instantiated type.
+#[test]
+fn qualifier_type_arguments_reach_an_associated_method() {
+    let dir = scratch("qualifier-args");
+    compile_dependency(
+        &dir,
+        "pub struct Wrap<T>(pub T);\n\
+         impl<T> Wrap<T> {\n\
+             pub fn get(&self) -> T { self.0 }\n\
+         }\n",
     );
+    let (code, stderr) = compile_dependent(
+        &dir,
+        "fn main() {\n\
+             let w = dep::Wrap(7i64);\n\
+             println!(\"{}\", dep::Wrap::<i64>::get(&w));\n\
+         }\n",
+    );
+    assert_eq!(code, Some(0), "a qualified generic associated method compiles:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "7\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

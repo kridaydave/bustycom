@@ -1079,6 +1079,8 @@ pub enum ImportedOp {
     Closure { to: u32, id: u32 },
     /// `to = <callee>(args…)`: a call through a closure value held in a local.
     ClosureCall { to: u32, callee: u32, args: Vec<ImportedOperand> },
+    FnPtrCall { to: u32, callee: ImportedOperand, args: Vec<ImportedOperand> },
+    AssocFn { to: u32, trait_def: DefId, name: String, self_ty: Ty, ty: Ty },
     OptionSome { to: u32, value: ImportedOperand },
     Heap { to: u32, value: ImportedOperand },
     /// `to = <trait_def>::<method>(args…)`: a call to a trait's associated function,
@@ -3021,6 +3023,36 @@ fn install_body(
                     }
                     ops.push(ImportedOp::ClosureCall { to: *to, callee: *callee, args: carried })
                 }
+                busty_meta::BodyOp::FnPtrCall { to, callee, args } => {
+                    let callee = match callee {
+                        busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                        busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                            ImportedOperand::Int { value: *value, ty }
+                        }
+                    };
+                    let mut carried = Vec::with_capacity(args.len());
+                    for arg in args {
+                        carried.push(match arg {
+                            busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
+                            busty_meta::MetaOperand::Int { value, ty } => {
+                                let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                                ImportedOperand::Int { value: *value, ty }
+                            }
+                        });
+                    }
+                    ops.push(ImportedOp::FnPtrCall { to: *to, callee, args: carried })
+                }
+                busty_meta::BodyOp::AssocFn { to, trait_path, name, self_ty, ty } => {
+                    let Some((_, trait_def)) = extern_trait_def(store, res, base.unwrap_or(CRATE_ROOT), trait_path) else {
+                        return None;
+                    };
+                    let Some(self_ty) = resolve_meta_ty(store, res, self_ty, &paths, opaques) else { return None };
+                    let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                    ops.push(ImportedOp::AssocFn { to: *to, trait_def, name: name.clone(), self_ty, ty })
+                }
                 busty_meta::BodyOp::Const { to, value, ty } => {
                     let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                     ops.push(ImportedOp::Const { to: *to, value: *value, ty })
@@ -3126,6 +3158,8 @@ fn install_body(
                 | busty_meta::BodyOp::Panic { .. }
                 | busty_meta::BodyOp::Closure { .. }
                 | busty_meta::BodyOp::ClosureCall { .. }
+                | busty_meta::BodyOp::FnPtrCall { .. }
+                | busty_meta::BodyOp::AssocFn { .. }
                 | busty_meta::BodyOp::AssocCall { .. }
                 | busty_meta::BodyOp::TraitAssocCall { .. }
                 | busty_meta::BodyOp::AssocConst { .. }
@@ -14691,6 +14725,12 @@ fn walk_op_paths(op: &busty_meta::BodyOp, walk: &mut impl FnMut(&busty_meta::Met
     };
     match op {
         busty_meta::BodyOp::Const { ty, .. } => walk(ty),
+        busty_meta::BodyOp::FnPtrCall { callee, args, .. } => {
+            operand(callee, walk);
+            for arg in args {
+                operand(arg, walk);
+            }
+        }
         busty_meta::BodyOp::Call { type_args, args, .. } => {
             for ty in type_args {
                 walk(ty);
@@ -15242,7 +15282,7 @@ fn op_paths_into(body: &busty_meta::CarriedBody, out: &mut Vec<String>) {
                     out.push(trait_path.clone());
                 }
                 busty_meta::BodyOp::TraitAssocCall { trait_path, .. } => out.push(trait_path.clone()),
-                busty_meta::BodyOp::AssocConst { trait_path, .. } => out.push(trait_path.clone()),
+                busty_meta::BodyOp::AssocConst { trait_path, .. } | busty_meta::BodyOp::AssocFn { trait_path, .. } => out.push(trait_path.clone()),
                 _ => {}
             }
         }
@@ -15548,6 +15588,14 @@ fn resolve_meta_ty(
                 return Some(res.app(cow, vec![str]));
             }
             res.instantiate(store, cow, &[str]).map(Ty::Adt)
+        }
+        MetaTy::FnPtr { params, ret, unsafety } => {
+            let params = params
+                .iter()
+                .map(|param| resolve_meta_ty(store, res, param, adts, opaques))
+                .collect::<Option<Vec<_>>>()?;
+            let ret = resolve_meta_ty(store, res, ret, adts, opaques)?;
+            Some(Ty::FnPtr(store.intern_fn_ptr(busty_store::FnSig { unsafety: *unsafety, params, ret })))
         }
         // A raw pointer is one type in this build's store (there is no const/mut
         // distinction in `Ty::Ptr`), so the mood is carried for the reader that

@@ -296,6 +296,10 @@ pub enum Rvalue {
     /// `T::NAME` on an open type parameter in a carried body: the instantiation
     /// resolves the concrete impl's constant into a literal.
     AssocConst { trait_def: DefId, name: String, self_ty: Ty, ty: Ty },
+    /// `T::name` used as a function pointer on an open parameter: the
+    /// instantiation resolves the bound trait's associated function to the
+    /// concrete impl's address.
+    AssocFn { trait_def: DefId, name: String, self_ty: Ty, ty: Ty },
     /// A place read: one projection or more.
     Read(Place),
     /// `&place` / `&mut place`: the address of a place, which is what a reference
@@ -740,7 +744,7 @@ pub enum Terminator {
 /// this is the set `callees` reads rather than the two shapes it used to name.
 pub fn operands_of(rvalue: &Rvalue) -> Vec<&Operand> {
     match rvalue {
-        Rvalue::AssocConst { .. } => Vec::new(),
+        Rvalue::AssocConst { .. } | Rvalue::AssocFn { .. } => Vec::new(),
         Rvalue::Use(operand) => vec![operand],
         Rvalue::Unary(_, operand) => vec![operand],
         Rvalue::Binary(_, left, right) => vec![left, right],
@@ -4525,6 +4529,11 @@ impl Builder<'_> {
                     temp,
                     Rvalue::AssocConst { trait_def: *trait_def, name: name.clone(), self_ty: *self_ty, ty: expr.ty },
                 );
+                Ok(Operand::Copy(temp))
+            }
+            TExprKind::AssocFn { self_ty, trait_def, name } => {
+                let temp = self.temp(expr.ty);
+                self.assign(temp, Rvalue::AssocFn { trait_def: *trait_def, name: name.clone(), self_ty: *self_ty, ty: expr.ty });
                 Ok(Operand::Copy(temp))
             }
             TExprKind::ConstData(data) => {
@@ -11100,7 +11109,7 @@ pub fn borrow_check(mir: &mut MirBody, diags: &mut Diags) -> bool {
                 Statement::Assign(dest, rvalue) => {
                     read.push(*dest);
                     match rvalue {
-                        Rvalue::AssocConst { .. } => {}
+                        Rvalue::AssocConst { .. } | Rvalue::AssocFn { .. } => {}
                         Rvalue::Use(operand) | Rvalue::Unary(_, operand) => {
                             read.extend(operand_local(operand))
                         }

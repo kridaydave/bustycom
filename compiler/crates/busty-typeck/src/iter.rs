@@ -81,7 +81,7 @@ fn conversion_closure(span: Span) -> ExprTree {
     let name = "converted";
     let param = ExprTree {
         span,
-        kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+        kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new(), qualifier_type_args: Vec::new() })),
     };
     ExprTree {
         span,
@@ -2146,7 +2146,7 @@ match name.as_str() {
                 let item_name = "<the flattened item>";
                 let at = |name: &str| ExprTree {
                     span,
-                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new(), qualifier_type_args: Vec::new() })),
                 };
                 let iter_call = ExprTree {
                     span,
@@ -2236,7 +2236,7 @@ match name.as_str() {
                 let item_name = "<the item this cloned clones>";
                 let name_tree = |name: &str| ExprTree {
                     span,
-                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new(), qualifier_type_args: Vec::new() })),
                 };
                 let cloned = ExprTree {
                     span,
