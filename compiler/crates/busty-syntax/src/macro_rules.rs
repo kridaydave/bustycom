@@ -658,7 +658,24 @@ fn nested_macro_definition(tokens: &[TokenTree], at: usize) -> Result<Option<(Ve
     else {
         return Ok(None);
     };
-    let mut emitted: Vec<Transcriber> = tokens[at..arms_at].iter().cloned().map(Transcriber::Token).collect();
+    let mut emitted: Vec<Transcriber> = Vec::new();
+    let mut cursor = at;
+    while cursor < arms_at {
+        // A name that is this macro's own metavariable (`macro_rules! $name`)
+        // substitutes the caller's ident; only the arms belong to the inner
+        // definition.
+        if cursor >= at + 2
+            && let TokenTree::Punct(dollar) = &tokens[cursor]
+            && dollar.as_char() == '$'
+            && let Some(TokenTree::Ident(name)) = tokens.get(cursor + 1)
+        {
+            emitted.push(Transcriber::Var(name.to_string()));
+            cursor += 2;
+            continue;
+        }
+        emitted.push(Transcriber::Token(tokens[cursor].clone()));
+        cursor += 1;
+    }
     let TokenTree::Group(arms) = &tokens[arms_at] else { unreachable!("position found a brace group") };
     emitted.push(Transcriber::Group { delim: Delimiter::Brace, items: transcriber_seq(arms.stream(), true)? });
     Ok(Some((emitted, arms_at + 1)))
