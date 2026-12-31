@@ -8451,12 +8451,18 @@ fn stmt_tree_inner(s: &syn::Stmt, lines: &dyn SpanSource, file: FileId) -> StmtT
             }
         }
         // A `use` is the one nested item a body may write: its names belong to the
-        // block's scope and nowhere else. Every other item declared in a block is
-        // still refused by name.
-        syn::Stmt::Item(syn::Item::Use(u)) if u.attrs.is_empty() => StmtTree {
-            span,
-            form: StmtForm::Use(use_tree(u, Attrs::default(), lines, file).leaves),
-        },
+        // block's scope and nowhere else. Lint-level attributes are inert and
+        // allowed on it (`format_err!` expands to `#[allow(unused_imports)] use …`).
+        syn::Stmt::Item(syn::Item::Use(u))
+            if u.attrs.iter().all(|attr| {
+                attr.path().get_ident().map(|ident| ident.to_string()).is_some_and(|name| lint_level_attr(&name))
+            }) =>
+        {
+            StmtTree {
+                span,
+                form: StmtForm::Use(use_tree(u, Attrs::default(), lines, file).leaves),
+            }
+        }
         // A `const` declared in a block is a name with one typed value, which is a
         // `let` with an annotation: rustc folds it at compile time and this build
         // reads it where it is written. The two differ only in when the value is
