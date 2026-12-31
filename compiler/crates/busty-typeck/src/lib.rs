@@ -24792,7 +24792,7 @@ self.is_place(base)
         Ok(TExpr { ty, span, kind: TExprKind::Call { callee: method.def, inst, args: checked } })
     }
 
-    fn apply_bound_assoc(&self, ty: Ty, trait_def: DefId, bindings: &[(String, Ty)]) -> Ty {
+    fn apply_bound_assoc(&mut self, ty: Ty, trait_def: DefId, bindings: &[(String, Ty)]) -> Ty {
         if let Ty::Assoc(id) = ty {
             if let Some(row) = self.res.projection_row(id) {
                 if row.trait_def == trait_def {
@@ -24802,8 +24802,31 @@ self.is_place(base)
                     }
                 }
             }
+            return ty;
         }
-        ty
+        // A bound's associated-type binding applies inside the shapes a method
+        // signature writes around a projection — `Result<(), Self::Error>` is the
+        // commonest — not only when the projection is the whole type.
+        let Some((template, args)) = self.res.decompose(ty) else { return ty };
+        if args.is_empty() {
+            return ty;
+        }
+        let mut changed = false;
+        let mut mapped = Vec::with_capacity(args.len());
+        for arg in args.iter().copied() {
+            let value = self.apply_bound_assoc(arg, trait_def, bindings);
+            if value != arg {
+                changed = true;
+            }
+            mapped.push(value);
+        }
+        if !changed {
+            return ty;
+        }
+        self.res
+            .instantiate(&mut *self.store, template, &mapped)
+            .map(Ty::Adt)
+            .unwrap_or_else(|| self.res.app(template, mapped))
     }
 
     /// The call a **declared bound** of a type parameter answers, when exactly one
@@ -25068,9 +25091,15 @@ self.is_place(base)
                     params: sig
                         .params
                         .into_iter()
-                        .map(|param| self.projection(self.apply_bound_assoc(param, trait_def, &assoc_bindings)))
+                        .map(|param| {
+                            let mapped = self.apply_bound_assoc(param, trait_def, &assoc_bindings);
+                            self.projection(mapped)
+                        })
                         .collect(),
-                    ret: self.projection(self.apply_bound_assoc(sig.ret, trait_def, &assoc_bindings)),
+                    ret: {
+                        let mapped = self.apply_bound_assoc(sig.ret, trait_def, &assoc_bindings);
+                        self.projection(mapped)
+                    },
                 })
             })
             .collect();
@@ -25080,7 +25109,8 @@ self.is_place(base)
         }
         let settled: Vec<Ty> = trait_inst.iter().map(|ty| self.settled(*ty)).collect();
         let new_ret = self.res.subst_shape(&mut *self.store, method.ret, &settled);
-        let new_ret = self.projection(self.apply_bound_assoc(new_ret, trait_def, &assoc_bindings));
+        let new_ret = self.apply_bound_assoc(new_ret, trait_def, &assoc_bindings);
+        let new_ret = self.projection(new_ret);
         let ret = if self.res.is_closed(ret) && !self.res.is_closed(new_ret) { ret } else { new_ret };
         let sig = self.store.intern_fn_ptr(declared);
         Ok(Some(TExpr {

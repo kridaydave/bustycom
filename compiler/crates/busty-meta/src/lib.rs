@@ -48,6 +48,11 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA31` adds the bounds each trait declaration wrote on its associated
+/// types (`type SerializeSeq: SerializeSeq<Ok = Self::Ok, Error = Self::Error>`),
+/// so a dependent calling a method on a projection reads method rows on that
+/// associated type's bound instead of falling back to "no method".
+///
 /// `BUSTYMETA30` spells a generic impl parameter with no bounds as `-` in its
 /// `bounds` field, so a parameter list whose entries are all empty keeps its
 /// length instead of decoding as none. `clap_builder`'s two `Resettable` `From`
@@ -304,7 +309,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA30";
+pub const MAGIC: &str = "BUSTYMETA31";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -1272,6 +1277,11 @@ pub struct MetaTrait {
     pub provided: Vec<String>,
     /// The associated types the declaration names, in the order written.
     pub assoc_types: Vec<String>,
+    /// The bounds written after each associated type's name, aligned with
+    /// `assoc_types`: `type SerializeSeq: SerializeSeq<Ok = Self::Ok>` carries
+    /// one. A dependent needs these to answer a call on a projection
+    /// (`S::SerializeSeq::serialize_element`) with the bound trait's methods.
+    pub assoc_bounds: Vec<Vec<MetaBound>>,
     /// The bounds written after the declaration's colon, in the order written:
     /// `trait Reader: Base + Into<u8>` carries two.
     ///
@@ -2108,10 +2118,22 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&trait_item.assoc_consts.iter().map(MetaTraitConst::encode).collect::<Vec<_>>().join("|"));
         out.push('\t');
         out.push_str(&trait_item.private_supertraits.join("|"));
-        // The safety, last and never empty: the fact an `impl` of this trait is
-        // held to, and the one an `unsafe impl` of it is exempt for.
+        // The safety, never empty: the fact an `impl` of this trait is held to,
+        // and the one an `unsafe impl` of it is exempt for.
         out.push('\t');
         out.push_str(if trait_item.unsafety { "unsafe" } else { "safe" });
+        // The bounds on each associated type, aligned with `assoc_types`: groups
+        // separated by `;`, bounds within a group by `|`. A bound's own encoding
+        // holds neither separator.
+        out.push('\t');
+        out.push_str(
+            &trait_item
+                .assoc_bounds
+                .iter()
+                .map(|bounds| bounds.iter().map(MetaBound::encode).collect::<Vec<_>>().join("|"))
+                .collect::<Vec<_>>()
+                .join(";"),
+        );
         out.push('\n');
     }
     for item in &index.opaque {
@@ -2503,12 +2525,26 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                 };
                 let private_supertraits = list(parts.next());
                 let unsafety = read_safety(parts.next(), line)?;
+                let assoc_bounds = match parts.next().unwrap_or("") {
+                    "" => Vec::new(),
+                    text => text
+                        .split(';')
+                        .map(|group| match group {
+                            "" => Ok(Vec::new()),
+                            group => group
+                                .split('|')
+                                .map(|bound| MetaBound::decode(bound).ok_or_else(|| MetaError::Record(line.to_owned())))
+                                .collect::<Result<Vec<_>, _>>(),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                };
                 index.traits.push(MetaTrait {
                     path: path.to_owned(),
                     params,
                     methods,
                     provided,
                     assoc_types,
+                    assoc_bounds,
                     supertraits,
                     markers,
                     whole,
@@ -6261,6 +6297,11 @@ return	copy	1
             methods: vec!["name".to_owned(), "title".to_owned()],
             provided: vec!["title".to_owned()],
             assoc_types: vec!["Item".to_owned()],
+            assoc_bounds: vec![vec![MetaBound {
+                path: "core::iter::Iterator".to_owned(),
+                args: Some(Vec::new()),
+                bindings: Vec::new(),
+            }]],
             // A bound with no arguments, one whose arguments name the declaring
             // trait's own `Self` and bind an associated type, and one whose
             // arguments the image could not spell: the three spellings a bound has
@@ -6305,6 +6346,7 @@ return	copy	1
             methods: Vec::new(),
             provided: Vec::new(),
             assoc_types: Vec::new(),
+            assoc_bounds: Vec::new(),
             supertraits: Vec::new(),
             markers: Vec::new(),
             whole: false,
@@ -6601,6 +6643,7 @@ return	copy	1
             methods: vec!["bytes".to_owned()],
             provided: Vec::new(),
             assoc_types: Vec::new(),
+            assoc_bounds: Vec::new(),
             supertraits: Vec::new(),
             markers: Vec::new(),
             whole: true,

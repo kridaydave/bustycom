@@ -2107,10 +2107,7 @@ fn instantiate_body(
                         res.methods.iter().find(|row| {
                             row.def == callee
                                 && row.trait_def == Some(*trait_def)
-                                && match (res.decompose(row.self_ty), res.decompose(self_ty)) {
-                                    (Some((left, _)), Some((right, _))) => left == right,
-                                    _ => false,
-                                }
+                                && res.same_head(row.self_ty, self_ty)
                         })
                     });
                 let provided = receiver_row.and_then(|row| row.provided.clone()).or_else(|| res.method_by_def(callee).and_then(|row| row.provided.clone()));

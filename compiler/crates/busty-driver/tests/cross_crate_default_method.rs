@@ -179,3 +179,76 @@ fn a_reexported_trait_provided_method_runs_on_a_local_impl() {
     );
     assert_eq!(String::from_utf8_lossy(&run.stdout), "3 4\n");
 }
+
+/// Build and run a two-crate workspace whose `dep` library and `app` binary are
+/// the two sources given, returning the program's standard output.
+fn run_two_crate_workspace(tag: &str, dep_src: &str, app_src: &str) -> std::process::Output {
+    let dir = std::env::temp_dir().join(format!("bustc-cross-default-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (at, body) in [
+        ("Cargo.toml", "[workspace]\nmembers = [\"dep\", \"app\"]\nresolver = \"2\"\n"),
+        ("dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("dep/src/lib.rs", dep_src),
+        (
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        ),
+        ("app/src/main.rs", app_src),
+    ] {
+        let target = dir.join(at);
+        std::fs::create_dir_all(target.parent().expect("a parent")).expect("a directory");
+        std::fs::write(&target, body).expect("a source file");
+    }
+    std::fs::create_dir_all(dir.join("tmp")).expect("a temporary directory");
+    let run = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
+        .args(["run", "--quiet"])
+        .current_dir(&dir)
+        .env("RUSTC", bustc())
+        .env("TMPDIR", dir.join("tmp"))
+        .env("CARGO_TARGET_DIR", dir.join("target"))
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("RUSTC_BOOTSTRAP")
+        .output()
+        .expect("cargo runs");
+    let _ = std::fs::remove_dir_all(&dir);
+    run
+}
+
+/// A trait's associated-type bound and its bindings cross the crate boundary:
+/// `type Seq: Seq<Ok = Self::Ok, Error = Self::Error>` is what lets a dependent
+/// calling `seq.finish()` on the projection resolve it against `Seq`'s methods
+/// and match its error type against the bound declaration's projection.
+#[test]
+fn an_associated_type_bound_crosses_the_crate_boundary() {
+    let run = run_two_crate_workspace(
+        "assoc-bound",
+        "pub trait Seq { fn finish(self) -> i32; }\npub trait Map {\n    type Seq: Seq;\n    fn seq(&self) -> Self::Seq;\n}\npub fn run<M: Map>(m: M) -> i32 { m.seq().finish() }\n",
+        "use dep::{Map, Seq};\nstruct S;\nstruct M;\nimpl Seq for S { fn finish(self) -> i32 { 7 } }\nimpl Map for M {\n    type Seq = S;\n    fn seq(&self) -> S { S }\n}\nfn main() { println!(\"{}\", dep::run(M)); }\n",
+    );
+    assert!(
+        run.status.success(),
+        "the associated type bound crosses:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "7\n");
+}
+
+/// A provided method's row is chosen by the implementing type even when that type
+/// is an instantiation of a generic template behind a reference: the row filed
+/// under `&mut A<param:0>` answers `&mut A<u8>`, not whichever impl was declared
+/// first.
+#[test]
+fn a_provided_method_row_matches_an_instantiated_reference_receiver() {
+    let run = run_two_crate_workspace(
+        "provided-ref-row",
+        "pub struct A<T>(pub T);\npub struct Z;\npub trait Tr {\n    fn tag(&self) -> i32;\n    fn m(&self) -> i32 { self.tag() }\n}\nimpl Tr for Z {\n    fn tag(&self) -> i32 { 9 }\n}\nimpl<T> Tr for &mut A<T> {\n    fn tag(&self) -> i32 { 7 }\n}\npub fn call<T: Tr>(t: T) -> i32 { t.m() }\n",
+        "fn main() {\n    let mut a = dep::A(1u8);\n    println!(\"{}\", dep::call(&mut a));\n}\n",
+    );
+    assert!(
+        run.status.success(),
+        "the provided row matches the instantiated receiver:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "7\n");
+}
