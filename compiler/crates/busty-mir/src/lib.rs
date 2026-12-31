@@ -5013,18 +5013,19 @@ impl Builder<'_> {
                 // Reading a tag is a borrow of the value, not a move out of it: a
                 // binding whose option is asked `is_some` still owns its payload,
                 // and the end of its scope is still what releases it.
-                let at = match value.kind {
-                    TExprKind::Local(local) if is_place => Local(local),
+                let at = match &value.kind {
+                    TExprKind::Local(local) if is_place => Place::of(Local(*local)),
+                    TExprKind::Read { place } if is_place => self.place(place),
                     _ => {
                         let read = self.lower_expr(value)?;
-                        self.materialise(read, ty)
+                        Place::of(self.materialise(read, ty))
                     }
                 };
                 let temp = self.temp(Ty::Bool);
-                self.assign(temp, Rvalue::OptionTag { value: Place::of(at), negated: *negated });
+                self.assign(temp, Rvalue::OptionTag { value: at.clone(), negated: *negated });
                 if owned {
                     let held = self.temp(ty);
-                    self.assign(held, Rvalue::Use(Operand::Copy(at)));
+                    self.assign(held, Rvalue::Use(Operand::Copy(at.local)));
                     self.defer_temp_drop(held);
                 }
                 Ok(Operand::Copy(temp))
