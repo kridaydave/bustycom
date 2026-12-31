@@ -23041,7 +23041,13 @@ fn ty_of(
                 for arg in args {
                     concrete.push(ty_of(store, res, module, arg, scope, what, span, diags)?);
                 }
-                return Some(Ty::Adt(res.instantiate(store, def, &concrete)?));
+                // A `where` bound is resolved before the ADT pass, when the
+                // template's row does not exist yet; keep the application open so
+                // the callable signature survives until the type can be laid out.
+                if res.adt(def).is_some() || !res.building.is_empty() {
+                    return Some(Ty::Adt(res.instantiate(store, def, &concrete)?));
+                }
+                return Some(res.app(def, concrete));
             }
             // `Option<T>` is built in: the tag-and-payload shape `Vec::pop`
             // already returns, now nameable and constructible. A name the crate
@@ -23210,6 +23216,9 @@ fn ty_of(
                     ),
                 );
                 return None;
+            }
+            if res.adt(def).is_none() && res.building.is_empty() {
+                return Some(res.app(def, concrete));
             }
             res.finish_application(store, def, &concrete, span, diags)
         }
