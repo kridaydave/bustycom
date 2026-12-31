@@ -7314,6 +7314,38 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         }
     }
 
+    /// The key and value of a shared reference to the shipped sorted map —
+    /// `&BTreeMap<K, V>` — when its `IntoIterator` is asked for an item or an
+    /// iterator.
+    fn map_ref_pair(&self, self_ty: Ty) -> Option<(Ty, Ty)> {
+        let Ty::Ref { def, mutable: false } = self_ty else { return None };
+        let (template, args) = self.decompose(Ty::Adt(def))?;
+        if !matches!(
+            self.builtin_kind(template),
+            Some((busty_store::BuiltinKind::BTreeMap, _))
+        ) {
+            return None;
+        }
+        Some((*args.first()?, *args.get(1)?))
+    }
+
+    fn map_ref_iter(&mut self, store: &mut Store, self_ty: Ty) -> Option<Ty> {
+        let (key, value) = self.map_ref_pair(self_ty)?;
+        let path = ["std".to_owned(), "collections".to_owned(), "btree_map".to_owned(), "Iter".to_owned()];
+        let iter = self.item_path(store, CRATE_ROOT, &path, false, Namespace::Type, Span::DUMMY).ok()?;
+        match self.params(iter).len() {
+            2 => self.instantiate(store, iter, &[key, value]).map(Ty::Adt),
+            _ => None,
+        }
+    }
+
+    fn map_ref_item(&mut self, store: &mut Store, self_ty: Ty) -> Option<Ty> {
+        let (key, value) = self.map_ref_pair(self_ty)?;
+        let key = referenced(store, key, false)?;
+        let value = referenced(store, value, false)?;
+        Some(Ty::Tuple(store.intern_tuple(&[key, value])))
+    }
+
     /// `<&[T] as IntoIterator>::Item`: the element borrowed, `&T`, the shape a
     /// `for` loop over a shared slice or vector binds.
     fn slice_ref_item(&mut self, store: &mut Store, self_ty: Ty) -> Option<Ty> {
@@ -7410,9 +7442,15 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 if let Some(iter) = self.slice_ref_iter(store, self_ty) {
                     return vec![iter];
                 }
+                if let Some(iter) = self.map_ref_iter(store, self_ty) {
+                    return vec![iter];
+                }
             }
             if is_into_iter && name == "Item" {
                 if let Some(item) = self.slice_ref_item(store, self_ty) {
+                    return vec![item];
+                }
+                if let Some(item) = self.map_ref_item(store, self_ty) {
                     return vec![item];
                 }
             }

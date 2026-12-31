@@ -1945,6 +1945,16 @@ fn instantiate_body(
                             fields: vec![Operand::Copy(Local(*from)), Operand::Int(0, Ty::Int(busty_store::IntTy::Usize))],
                         },
                     ));
+                } else if btree_ref_into_iter_walk(res, store, actual, want) {
+                    block.statements.push(Statement::Assign(
+                        Local(*to),
+                        Rvalue::BTreeWalkNew {
+                            map: busty_mir::Place {
+                                local: Local(*from),
+                                projections: vec![busty_mir::Projection::Deref],
+                            },
+                        },
+                    ));
                 } else {
                     block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::Copy(Local(*from)))));
                 }
@@ -1960,6 +1970,17 @@ fn instantiate_body(
                 let want = locals.get(*to as usize).copied().unwrap_or(Ty::Unit);
                 if let Some(elem) = slice_iter_bridge(res, store, actual, want) {
                     emit_slice_iter_bridge(&mut locals, &mut block.statements, *from, elem, want, Some(*to));
+                    block.statements.push(Statement::Inert(busty_mir::Place { local: Local(*from), projections: Vec::new() }));
+                } else if btree_ref_into_iter_walk(res, store, actual, want) {
+                    block.statements.push(Statement::Assign(
+                        Local(*to),
+                        Rvalue::BTreeWalkNew {
+                            map: busty_mir::Place {
+                                local: Local(*from),
+                                projections: vec![busty_mir::Projection::Deref],
+                            },
+                        },
+                    ));
                     block.statements.push(Statement::Inert(busty_mir::Place { local: Local(*from), projections: Vec::new() }));
                 } else if array_into_iter_conversion(res, &locals, *to, *from) {
                     block.statements.push(Statement::Assign(
@@ -3266,7 +3287,7 @@ fn absent_call_reason(
 /// local types when the record had no explicit `boundtys` list.
 fn infer_method_type_args(
     res: &busty_resolve::Resolution,
-    store: &Store,
+    store: &mut Store,
     trait_def: DefId,
     method_name: &str,
     locals: &[Ty],
@@ -3314,6 +3335,32 @@ fn infer_method_type_args(
     if inferred.iter().any(|slot| slot.is_none()) {
         if let Some(result) = result {
             infer_method_shape(res, method.ret, result, own_offset, &mut inferred);
+        }
+    }
+    if method_name == "collect_map" && inferred.iter().any(|slot| slot.is_none()) {
+        for arg in written {
+            let actual = match arg {
+                busty_resolve::ImportedOperand::Local(local) => *locals.get(*local as usize)?,
+                busty_resolve::ImportedOperand::Int { ty, .. } => *ty,
+                busty_resolve::ImportedOperand::Unit => Ty::Unit,
+            };
+            let Ty::Ref { def, mutable: false } = actual else { continue };
+            let Some((template, args)) = res.decompose(Ty::Adt(def)) else { continue };
+            if !matches!(
+                res.builtin_kind(template),
+                Some((busty_store::BuiltinKind::BTreeMap, _))
+            ) {
+                continue;
+            }
+            let (Some(key), Some(value)) = (args.first().copied(), args.get(1).copied()) else { continue };
+            let pair = (busty_resolve::referenced(store, key, false), busty_resolve::referenced(store, value, false));
+            let (Some(key_ref), Some(value_ref)) = pair else { continue };
+            let missing: Vec<usize> =
+                inferred.iter().enumerate().filter_map(|(at, slot)| slot.is_none().then_some(at)).collect();
+            if missing.len() >= 2 {
+                inferred[missing[0]] = Some(key_ref);
+                inferred[missing[1]] = Some(value_ref);
+            }
         }
     }
     inferred.into_iter().collect()
@@ -3421,6 +3468,22 @@ fn array_into_iter_conversion(res: &busty_resolve::Resolution, locals: &[Ty], to
     let source = locals.get(from as usize).copied();
     target.is_some_and(|ty| res.decompose(ty).is_some_and(|(template, _)| template == def))
         && matches!(source, Some(Ty::Array { .. } | Ty::ArrayParam { .. }))
+}
+
+/// Whether a carried `into_iter` on a shared reference to one of the shipped
+/// sorted maps asks for its borrowed walk: the body moves the reference into a
+/// local of `btree_map::Iter` type, and the walk has to be built from the table
+/// place rather than copied from the reference's bit pattern.
+fn btree_ref_into_iter_walk(res: &busty_resolve::Resolution, store: &Store, actual: Ty, want: Ty) -> bool {
+    let Ty::Ref { def, mutable: false } = actual else { return false };
+    let Some((table, _)) = res.decompose(Ty::Adt(def)) else { return false };
+    if !matches!(res.builtin_kind(table), Some((busty_store::BuiltinKind::BTreeMap, _))) {
+        return false;
+    }
+    let Ty::Adt(want_def) = want else { return false };
+    let Some((template, _)) = res.decompose(Ty::Adt(want_def)) else { return false };
+    store.def_name(template) == Some("Iter")
+        && res.module_name(res.module_of(template)) == "std::collections::btree_map"
 }
 
 /// Whether a type may hold storage of its own, so that a frame which does not

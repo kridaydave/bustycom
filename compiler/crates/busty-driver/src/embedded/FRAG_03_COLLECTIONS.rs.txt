@@ -136,6 +136,12 @@ pub enum Entry<'a, K, V> {
 Vacant(VacantEntry<'a, K, V>),
 Occupied(OccupiedEntry<'a, K, V>),
 }
+impl<'a, K, V> core::iter::Iterator for Iter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+    fn next(&mut self) -> Option<Self::Item> {
+        (*self).next()
+    }
+}
 }
 /// `btree_set::Iter`: rustc's borrowed walk of the sorted set, which `quote`
 /// names as an associated type's value (`type Iter = btree_set::Iter<'q, T>`).
