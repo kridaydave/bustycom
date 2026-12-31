@@ -196,6 +196,12 @@
       "reason": "serde_json BTreeMap serialization campaign: `collect_map` infer the map iterator's key/value pair, normalize `<&BTreeMap as IntoIterator>` projections, bridge a carried `into_iter` reference move into a btree walk, and give `btree_map::Iter` an `Iterator` impl row so the prelude `try_for_each` default dispatches its `next` through the checker's walk step. Named for this branch alone; the allowance stays 4,096.",
       "ref": "fix/serde-json-collect-map",
       "repay": "none claimed; the serde_json campaign absorbs the draw"
+    },
+    {
+      "bytes": 16384,
+      "reason": "cross-crate by-value slice::Iter marshalling: external signatures and struct fields naming a shipped generic application (`core::slice::Iter<i64>`) are deferred until the prelude templates have their parameter rows, instead of keeping an open `App` that the backend passes as a 32-bit scalar. Named for this branch alone; the allowance stays 4,096.",
+      "ref": "fix/slice-iter-by-value",
+      "repay": "none claimed; the serde_json campaign absorbs the draw"
     }
   ]
 }

@@ -1781,6 +1781,17 @@ pub enum DeferredRecord {
         rhs: busty_meta::MetaTy,
         adts: HashMap<String, DefId>,
     },
+    /// A public struct or enum whose field type names a shipped generic
+    /// application (`core::slice::Iter<i64>`): the prelude's templates have no
+    /// parameter rows when external images are read, so the layout waits for the
+    /// prelude and is built by [`Resolution::settle_extern_results`].
+    Struct {
+        krate: String,
+        record: String,
+        def: DefId,
+        structure: busty_meta::MetaStruct,
+        adts: HashMap<String, DefId>,
+    },
 }
 
 /// A carried method's own type parameters, as the def's `GenericParam` list: the
@@ -10762,7 +10773,8 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 | DeferredRecord::TraitMethod { krate, record, def, symbol, .. } => {
                     (krate.clone(), record.clone(), *def, symbol.clone())
                 }
-                DeferredRecord::Alias { krate, record, def, .. } => {
+                DeferredRecord::Alias { krate, record, def, .. }
+                | DeferredRecord::Struct { krate, record, def, .. } => {
                     (krate.clone(), record.clone(), *def, String::new())
                 }
             };
@@ -10861,6 +10873,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                         }
                         None => Err(rhs.encode()),
                     }
+                }
+                DeferredRecord::Struct { structure, adts, .. } => {
+                    fill_extern_struct(store, &mut *self, structure, def, adts, &mut opaques)
                 }
             };
             if let Err(spelling) = settled {
@@ -12430,6 +12445,29 @@ fn names_a_result_in(ty: &busty_meta::MetaTy) -> bool {
     }
 }
 
+/// Whether a signature names a shipped generic application whose template has no
+/// parameter rows yet: external images are imported before the prelude is
+/// classified, so `core::slice::Iter<i64>` and kin must wait for
+/// [`Resolution::settle_extern_results`] or the signature keeps an open `App`
+/// and the backend passes it as a 32-bit scalar.
+fn names_an_app(params: &[busty_meta::MetaTy], ret: &busty_meta::MetaTy) -> bool {
+    params.iter().any(names_an_app_in) || names_an_app_in(ret)
+}
+
+fn names_an_app_in(ty: &busty_meta::MetaTy) -> bool {
+    match ty {
+        busty_meta::MetaTy::App { .. } => true,
+        busty_meta::MetaTy::Tuple { elems } => elems.iter().any(names_an_app_in),
+        busty_meta::MetaTy::Slice { elem, .. }
+        | busty_meta::MetaTy::Array { elem, .. }
+        | busty_meta::MetaTy::Vec { elem }
+        | busty_meta::MetaTy::Option { elem } => names_an_app_in(elem),
+        busty_meta::MetaTy::Ptr { pointee, .. } | busty_meta::MetaTy::CaptureRef(pointee) => names_an_app_in(pointee),
+        busty_meta::MetaTy::Result { ok, err } => names_an_app_in(ok) || names_an_app_in(err),
+        _ => false,
+    }
+}
+
 /// Whether a record's written types name one of the declaration's own parameters,
 /// which is how a generic item's signature is spelled: a function that declares
 /// `T` writes `param:0`, and no dependent can supply it.
@@ -12757,6 +12795,110 @@ fn withhold_unspellable(
 ///
 /// The images are read in the order [`image_order`] answers, so a row may name a
 /// type another image declares and find it declared.
+/// Fill an imported struct or enum's fields, layout and parameter row from its
+/// image record. Shared by the initial import (for a record whose fields need no
+/// late prelude type) and [`Resolution::settle_extern_results`] (for one whose
+/// field names a shipped generic application).
+fn fill_extern_struct(
+    store: &mut Store,
+    res: &mut Resolution,
+    structure: &busty_meta::MetaStruct,
+    def: DefId,
+    adts: &HashMap<String, DefId>,
+    opaques: &mut Opaques,
+) -> Result<(), String> {
+    let mut variants: Vec<VariantDef> = Vec::new();
+    for variant in &structure.variants {
+        let mut fields: Vec<FieldDef> = Vec::new();
+        for field in &variant.fields {
+            let ty = resolve_meta_ty(store, res, &field.ty, adts, opaques)
+                .ok_or_else(|| field.name.clone())?;
+            fields.push(FieldDef {
+                name: match structure.kind {
+                    busty_meta::MetaKind::Struct | busty_meta::MetaKind::Union if !variant.tuple => {
+                        Some(field.name.clone())
+                    }
+                    busty_meta::MetaKind::Struct | busty_meta::MetaKind::Union => None,
+                    busty_meta::MetaKind::Enum => match variant.tuple {
+                        true => None,
+                        false => Some(field.name.clone()),
+                    },
+                },
+                ty,
+                span: Span::DUMMY,
+                vis: match field.public {
+                    true => FieldVis::Public,
+                    false => FieldVis::Private,
+                },
+            });
+        }
+        variants.push(VariantDef {
+            name: variant.name.clone(),
+            fields,
+            tuple: variant.tuple,
+            named: variant.named,
+            value: variant.discriminant,
+        });
+    }
+    let kind = match structure.kind {
+        busty_meta::MetaKind::Struct => AdtKind::Struct,
+        busty_meta::MetaKind::Enum => AdtKind::Enum,
+        busty_meta::MetaKind::Union => AdtKind::Union,
+    };
+    let repr = structure.repr;
+    let variant_names = variants.iter().map(|variant| variant.name.clone()).collect();
+    let adt = AdtDef {
+        name: store.get_str(store.defs[def as usize].name).unwrap_or_default().to_owned(),
+        kind,
+        variants,
+        transparent: repr.transparent,
+        align: repr.align,
+        c_order: repr.c_order,
+        non_exhaustive: structure.non_exhaustive,
+    };
+    if kind == AdtKind::Enum {
+        res.enum_variants.push((def, variant_names));
+    }
+    if kind == AdtKind::Struct && adt.variants.first().is_some_and(|variant| variant.fields.is_empty()) {
+        res.unit_structs.push(def);
+    }
+    res.set_adt(def, adt);
+    let mut structure_params = structure.params.clone();
+    if structure_params.is_empty() && (structure.kind == busty_meta::MetaKind::Enum || !structure.path.contains('{')) {
+        let ceiling = structure
+            .variants
+            .iter()
+            .flat_map(|variant| variant.fields.iter())
+            .filter_map(|field| meta_ty_param_ceiling(&field.ty))
+            .max();
+        if let Some(last) = ceiling {
+            structure_params = (0..=last).map(|_| busty_meta::MetaParam { default: None, is_const: false }).collect();
+        }
+    }
+    if !structure_params.is_empty() {
+        let mut params = Vec::with_capacity(structure_params.len());
+        for (at, param) in structure_params.iter().enumerate() {
+            let default = param.default.as_ref().and_then(|ty| resolve_meta_ty(store, res, ty, adts, opaques));
+            params.push(GenericParam {
+                name: format!("P{at}"),
+                bounds: Vec::new(),
+                markers: Vec::new(),
+                call: None,
+                assoc: Vec::new(),
+                applied: Vec::new(),
+                higher_ranked: Vec::new(),
+                subject: Vec::new(),
+                is_const: param.is_const,
+                const_ty: None,
+                default,
+                span: Span::DUMMY,
+            });
+        }
+        res.push_params(def, params);
+    }
+    Ok(())
+}
+
 fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, diags: &mut Diags) {
     // Where each dependency's side body file is. Nothing is opened here: see
     // [`Resolution::carried_sources`].
@@ -12996,130 +13138,25 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         let mut unspellable: Vec<(String, busty_meta::MetaShape)> = Vec::new();
         for structure in &krate.structs {
             let Some(def) = adts.get(&structure.path).copied() else { continue };
-            let mut variants: Vec<VariantDef> = Vec::new();
-            for variant in &structure.variants {
-                let mut fields: Vec<FieldDef> = Vec::new();
-                let mut failed = None;
-                for field in &variant.fields {
-                    match resolve_meta_ty(store, res, &field.ty, &adts, &mut opaques) {
-                        Some(ty) => fields.push(FieldDef {
-                            name: match structure.kind {
-                                busty_meta::MetaKind::Struct | busty_meta::MetaKind::Union if !variant.tuple => {
-                                    Some(field.name.clone())
-                                }
-                                busty_meta::MetaKind::Struct | busty_meta::MetaKind::Union => None,
-                                busty_meta::MetaKind::Enum => match variant.tuple {
-                                    true => None,
-                                    false => Some(field.name.clone()),
-                                },
-                            },
-                            ty,
-                            span: Span::DUMMY,
-                            vis: match field.public {
-                                true => FieldVis::Public,
-                                false => FieldVis::Private,
-                            },
-                        }),
-                        None => {
-                            failed = Some(field.name.clone());
-                            break;
-                        }
-                    }
-                }
-                if let Some(field) = failed {
-                    diags.error(
-                        Code::UNSUPPORTED,
-                        Span::DUMMY,
-                        format!(
-                            "the metadata of `{}` gives `{}` a field `{field}` whose type this build cannot represent",
-                            krate.name, structure.path
-                        ),
-                    );
-                    continue;
-                }
-                variants.push(VariantDef {
-                    name: variant.name.clone(),
-                    fields,
-                    tuple: variant.tuple,
-                    named: variant.named,
-                    // The tag the declaring crate gave this variant. Counting from
-                    // this dependent's own order was right only until one variant
-                    // was written `= 7`, and `E::B as i64` read the wrong number
-                    // from there on.
-                    value: variant.discriminant,
+            if structure.variants.iter().any(|variant| variant.fields.iter().any(|field| names_an_app_in(&field.ty))) {
+                res.deferred.push(DeferredRecord::Struct {
+                    krate: krate.name.clone(),
+                    record: structure.path.clone(),
+                    def,
+                    structure: structure.clone(),
+                    adts: adts.clone(),
                 });
+                continue;
             }
-            let kind = match structure.kind {
-                busty_meta::MetaKind::Struct => AdtKind::Struct,
-                busty_meta::MetaKind::Enum => AdtKind::Enum,
-                busty_meta::MetaKind::Union => AdtKind::Union,
-            };
-            let repr = structure.repr;
-            let variant_names = variants.iter().map(|variant| variant.name.clone()).collect();
-            let adt = AdtDef {
-                name: store.get_str(store.defs[def as usize].name).unwrap_or_default().to_owned(),
-                kind,
-                variants,
-                transparent: repr.transparent,
-                align: repr.align,
-                c_order: repr.c_order,
-                non_exhaustive: structure.non_exhaustive,
-            };
-            if kind == AdtKind::Enum {
-                res.enum_variants.push((def, variant_names));
-            }
-            if kind == AdtKind::Struct && adt.variants.first().is_some_and(|variant| variant.fields.is_empty()) {
-                res.unit_structs.push(def);
-            }
-            res.set_adt(def, adt);
-            // The parameters the declaration writes, so a dependent is held to
-            // rustc's arity: `dep::Impossible<u8, Error>` is two arguments because
-            // the library declared two. Each is a position and, where the image
-            // spelled one, the default a use may leave out. What the parameter
-            // *is* inside the library is not in the image — a foreign generic's
-            // members arrive as their layout — so the name here is the position's
-            // own and never a type a dependent could write.
-            let mut structure_params = structure.params.clone();
-            // A carried-body clone may arrive without a parameter row while its
-            // fields still name `param:0`; the arity is then recoverable from them.
-            // Hidden dispatch-only structs keep the zero arity they carried: giving
-            // them a parameter changes how a carried body matches their generic
-            // impls (`RcVecIntoIter`'s `Iterator::Item` stopped substituting).
-            if structure_params.is_empty() && (structure.kind == busty_meta::MetaKind::Enum || !structure.path.contains('{')) {
-                let ceiling = structure
-                    .variants
-                    .iter()
-                    .flat_map(|variant| variant.fields.iter())
-                    .filter_map(|field| meta_ty_param_ceiling(&field.ty))
-                    .max();
-                if let Some(last) = ceiling {
-                    structure_params = (0..=last).map(|_| busty_meta::MetaParam { default: None, is_const: false }).collect();
-                }
-            }
-            if !structure_params.is_empty() {
-                let mut params = Vec::with_capacity(structure_params.len());
-                for (at, param) in structure_params.iter().enumerate() {
-                    let default = param.default.as_ref().and_then(|ty| resolve_meta_ty(store, res, ty, &adts, &mut opaques));
-                    params.push(GenericParam {
-                        name: format!("P{at}"),
-                        bounds: Vec::new(),
-                        markers: Vec::new(),
-                        call: None,
-                        assoc: Vec::new(),
-                        applied: Vec::new(),
-                        higher_ranked: Vec::new(),
-                        subject: Vec::new(),
-                        // `const N: usize`: the position stands for a value, which is
-                        // what an application writing `Arr<4>` there supplies. A
-                        // dependent that read every position as a type refused it
-                        // with `E0747`.
-                        is_const: param.is_const,
-                        const_ty: None,
-                        default,
-                        span: Span::DUMMY,
-                    });
-                }
-                res.push_params(def, params);
+            if let Err(field) = fill_extern_struct(store, res, structure, def, &adts, &mut opaques) {
+                diags.error(
+                    Code::UNSUPPORTED,
+                    Span::DUMMY,
+                    format!(
+                        "the metadata of `{}` gives `{}` a field `{field}` whose type this build cannot represent",
+                        krate.name, structure.path
+                    ),
+                );
             }
         }
         // The `type` aliases: a name in the type namespace that stands for
@@ -13205,7 +13242,9 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             // not demand, and one such row stopped a crate that never calls it. A
             // dependent that *names* the item is refused by name through the
             // withheld table instead.
-            let deferred = names_a_result(&function.params, &function.ret) || names_a_cow_str(&function.params, &function.ret);
+            let deferred = names_a_result(&function.params, &function.ret)
+                || names_a_cow_str(&function.params, &function.ret)
+                || names_an_app(&function.params, &function.ret);
             // A signature that names the record's own type parameter is a function
             // declaring one. This build emits no body for an instantiation it never
             // made, so a call has no symbol to reach; binding the record anyway gave
@@ -13354,7 +13393,10 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 busty_meta::MetaReceiver::None => None,
             };
             let def = push_extern_def(store, &method.name, def_kind::FN);
-            if names_a_result(&method.params, &method.ret) || names_a_cow_str(&method.params, &method.ret) {
+            if names_a_result(&method.params, &method.ret)
+                || names_a_cow_str(&method.params, &method.ret)
+                || names_an_app(&method.params, &method.ret)
+            {
                 res.deferred.push(DeferredRecord::Method {
                     krate: krate.name.clone(),
                     record: format!("{}::{}", method.ty, method.name),
@@ -14195,7 +14237,10 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             };
             let def = push_extern_def(store, &method.name, def_kind::FN);
             let impl_def = method.impl_ix.and_then(|ix| impl_defs.get(ix).copied().flatten()).unwrap_or(def);
-            if names_a_result(&method.params, &method.ret) || names_a_cow_str(&method.params, &method.ret) {
+            if names_a_result(&method.params, &method.ret)
+                || names_a_cow_str(&method.params, &method.ret)
+                || names_an_app(&method.params, &method.ret)
+            {
                 res.deferred.push(DeferredRecord::TraitMethod {
                     krate: krate.name.clone(),
                     record: format!("{}::{}", method.self_ty, method.name),
