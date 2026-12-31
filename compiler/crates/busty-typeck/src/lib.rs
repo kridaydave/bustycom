@@ -26056,6 +26056,32 @@ self.is_place(base)
 
     /// Whether a candidate applies to `ty`: its self type unifies with the receiver
     /// and its own parameters' bounds hold for the types they took.
+    /// Read the impl parameters a call bound's own signature names from a closed
+    /// callable: `impl<F, T> Parser for F where F: FnOnce(ParseStream) -> Result<T>`
+    /// over a function item leaves `T` to the item's output signature. Without
+    /// reading it the call bound compares `Result<{variable}>` with the item's
+    /// output and refuses the row at every call the blanket impl exists for.
+    fn bind_call_bound_vars(&mut self, method: &busty_resolve::Method, vars: &mut [Ty]) {
+        for (index, param) in method.impl_params().iter().enumerate() {
+            let Some(call) = param.call.as_ref() else { continue };
+            let Some(arg) = vars.get(index).copied() else { continue };
+            let sig = match self.settled(arg) {
+                Ty::FnItem(def) => self.res.sig(def).cloned(),
+                Ty::FnPtr(row) => self.store.fn_ptrs.get(row as usize).cloned(),
+                Ty::Closure(id) => self.store.closures.get(id as usize).map(|row| row.sig.clone()),
+                _ => None,
+            };
+            let Some(sig) = sig else { continue };
+            if sig.params.len() != call.sig.params.len() {
+                continue;
+            }
+            for (written, have) in call.sig.params.iter().zip(sig.params.iter()).chain(std::iter::once((&call.sig.ret, &sig.ret))) {
+                let Some(want) = self.res.subst_ty(&mut *self.store, *written, vars) else { continue };
+                let _ = self.unify(want, *have);
+            }
+        }
+    }
+
     fn candidate_fits(&mut self, method: &busty_resolve::Method, ty: Ty, span: Span) -> bool {
         // An impl written `for str` answers every way of holding a `str`: rustc's
         // `impl` on the pointee is found by a `&str` receiver and by a `&mut str`
@@ -26091,6 +26117,7 @@ self.is_place(base)
         if !self.impl_shape_meets(method.self_ty, ty, &mut vars, relaxed) {
             return false;
         }
+        self.bind_call_bound_vars(method, &mut vars);
         let resolved: Vec<Ty> = vars.iter().map(|var| self.settled(*var)).collect();
         // A `where` clause whose subject is a type built from one of the impl's
         // parameters constrains the impl as much as a bound on the parameter does:
@@ -26358,6 +26385,7 @@ self.is_place(base)
             if !self.is_bare_template(self_ty) {
                 let relaxed = method.impl_params().iter().any(|param| param.markers.iter().any(|marker| marker == "?Sized"));
                 let _ = self.impl_shape_meets(method.self_ty, self_ty, &mut vars, relaxed);
+                self.bind_call_bound_vars(method, &mut vars);
             }
                 let settled: Vec<Ty> = vars.iter().map(|var| self.settled(*var)).collect();
             let mut inst: Vec<Ty> = provided
@@ -26386,6 +26414,7 @@ self.is_place(base)
             // asked of a type the impl was never written for.
             let relaxed = method.impl_params().iter().any(|param| param.markers.iter().any(|marker| marker == "?Sized"));
             let _ = self.impl_shape_meets(method.self_ty, self_ty, &mut vars, relaxed);
+            self.bind_call_bound_vars(method, &mut vars);
         }
         vars.extend((0..own).map(|_| self.fresh_generic(span)));
         if method.receiver.is_some() && !method.sig.params.is_empty() {
