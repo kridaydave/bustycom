@@ -28709,6 +28709,15 @@ fn check_coherence(store: &Store, res: &Resolution, diags: &mut Diags) {
         }
         for other_index in partners {
             let other = &headers[other_index];
+            // Two impls the dependency itself wrote were judged when it built;
+            // re-judging them here from an image whose method rows omit call
+            // bounds reports overlaps the crate was compiled without.
+            let foreign = |header: &ImplHeader| {
+                store.defs.get(header.def as usize).is_some_and(|row| row.file == busty_span::FileId::DUMMY)
+            };
+            if foreign(one) && foreign(other) {
+                continue;
+            }
             // An `impl` whose written trait argument this build could not name is
             // not an impl that wrote none: what it wrote is the only record of the
             // type it means, and it is all coherence has. Two such impls conflict

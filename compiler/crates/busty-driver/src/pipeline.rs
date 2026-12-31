@@ -5289,6 +5289,14 @@ fn metadata_image(
         }
         index.macros.push(busty_meta::MetaMacro { name: name.clone(), body: body.unwrap_or_default() });
     }
+    // A macro an item-level macro generated is known to the expander but not a
+    // `macro_rules!` item the resolver walked, so the metadata image still gets
+    // its exported arms from the expander's own table.
+    for (name, body) in &bodies {
+        if !res.macros.iter().any(|(recorded, _, exported)| recorded == name && *exported) {
+            index.macros.push(busty_meta::MetaMacro { name: name.clone(), body: body.clone() });
+        }
+    }
     // The public re-exports: an item the crate re-exported answers to the path the
     // `pub use` gave it as well as the module it was written in, and the image lists
     // it under the latter. A re-export out of a **private** module is the case the
