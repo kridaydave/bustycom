@@ -57128,7 +57128,9 @@ self.function_item_of(segments)
                     let owns = !place.projections.is_empty() && self.owns_a_read_value(ty);
                     let through_env = self.place_through_env(&place);
                     if owns && through_env {
-                        if !self.match_scrutinee {
+                        if self.match_scrutinee {
+                            self.read_through_scrutinee = true;
+                        } else if !self.in_format_arg {
                             refusal(
                                 self.diags,
                                 span,
@@ -57139,7 +57141,6 @@ self.function_item_of(segments)
                             );
                             return Err(());
                         }
-                        self.read_through_scrutinee = true;
                     }
                     if owns && !self.in_format_arg && self.receiver_borrow == 0 && self.place_behind_ref(&place).is_some() {
                         if !self.match_scrutinee {
