@@ -2943,7 +2943,7 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// `BUSTYBODY28` adds `constlit`: a constant value carried with its type and data.
 /// `BUSTYBODY29` adds `arraylit`: a fixed array literal carried with its operands.
 /// `BUSTYBODY30` adds `makeslice`: a slice view over a carried array place.
-/// `BUSTYBODY31` adds `heap` and `optionasref`, and carries a trait object's
+/// `BUSTYBODY32` adds `heap` and `optionasref`, and carries a trait object's
 /// arguments and ownership flags on the `dyn:` token.
 pub const BODY_MAGIC: &str = "BUSTYBODY32";
 
@@ -5445,7 +5445,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY31\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY32\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());
