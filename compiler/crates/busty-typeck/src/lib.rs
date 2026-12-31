@@ -44456,10 +44456,16 @@ self.is_place(base)
             // A parameter bounded by `F: Fn(…) -> …` is callable at its bound's
             // signature, before the instantiation names the closure it is.
             Ty::Param(index) => match self.res.params(self.param_owner).get(index as usize).and_then(|param| param.call.clone()) {
-                Some(bound) => FnSig { unsafety: bound.sig.unsafety,
-                    params: bound.sig.params.clone(),
-                    ret: bound.sig.ret,
-                },
+                Some(bound) => {
+                    let params = bound
+                        .sig
+                        .params
+                        .iter()
+                        .map(|ty| materialise_bound_ty(self.store, self.res, *ty))
+                        .collect();
+                    let ret = materialise_bound_ty(self.store, self.res, bound.sig.ret);
+                    FnSig { unsafety: bound.sig.unsafety, params, ret }
+                }
                 None => {
                     self.diags.error(
                         Code::NOT_CALLABLE,

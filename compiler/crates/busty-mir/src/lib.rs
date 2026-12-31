@@ -6967,6 +6967,7 @@ impl Builder<'_> {
                     (Ty::FnItem(def), _) => Callee::Func(def),
                     (Ty::FnPtr(_), _) => Callee::Ptr(value),
                     (Ty::Closure(_), _) => Callee::Closure(value),
+                    (Ty::Param(_), _) => Callee::Closure(value),
                     _ => return Err(()),
                 };
                 let temp = self.temp(expr.ty);

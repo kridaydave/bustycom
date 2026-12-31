@@ -1144,6 +1144,7 @@ pub enum ImportedOperand {
     Local(u32),
     Int { value: i128, ty: Ty },
     Unit,
+    FnAddr(DefId),
 }
 
 /// What a bound set promises for one method name.
@@ -2573,6 +2574,7 @@ fn install_body(
     opaques: &mut Opaques,
     closures: &mut Vec<ImportedClosure>,
 ) -> Option<ImportedBody> {
+        let fn_root = base.unwrap_or(CRATE_ROOT);
         let saved_envs = std::mem::take(&mut opaques.closure_envs);
         let mut envs: Vec<DefId> = Vec::with_capacity(body.closures.len());
         for closure in &body.closures {
@@ -2678,6 +2680,10 @@ fn install_body(
                     for arg in args {
                         let arg = match arg {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
                             busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                             busty_meta::MetaOperand::Int { value, ty } => {
                                 let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else {
@@ -2725,6 +2731,10 @@ fn install_body(
                     for arg in args {
                         carried.push(match arg {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
                             busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                             busty_meta::MetaOperand::Int { value, ty } => {
                                 let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
@@ -2753,6 +2763,10 @@ fn install_body(
                     for arg in args {
                         carried.push(match arg {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
                             busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                             busty_meta::MetaOperand::Int { value, ty } => {
                                 let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
@@ -2793,6 +2807,10 @@ fn install_body(
                     for arg in args {
                         carried.push(match arg {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
                             busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                             busty_meta::MetaOperand::Int { value, ty } => {
                                 let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
@@ -2820,6 +2838,10 @@ fn install_body(
                 busty_meta::BodyOp::Cast { to, value, ty } => {
                     let value = match value {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
                             busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                         busty_meta::MetaOperand::Int { value, ty } => {
                             let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
@@ -2835,6 +2857,10 @@ fn install_body(
                     for arg in args {
                         carried.push(match arg {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
                             busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                             busty_meta::MetaOperand::Int { value, ty } => {
                                 let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
@@ -2861,7 +2887,11 @@ fn install_body(
                     let Some(elem) = resolve_meta_ty(store, res, elem, &paths, opaques) else { return None };
                     let cap = match cap {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
-                        busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
+                        busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                         busty_meta::MetaOperand::Int { value, ty } => {
                             let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                             ImportedOperand::Int { value: *value, ty }
@@ -2872,6 +2902,10 @@ fn install_body(
                 busty_meta::BodyOp::Push { base, value } => {
                     let value = match value {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
                             busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                         busty_meta::MetaOperand::Int { value, ty } => {
                             let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
@@ -2889,7 +2923,11 @@ fn install_body(
                 busty_meta::BodyOp::StrToString { to, value } => {
                     let value = match value {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
-                        busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
+                        busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                         busty_meta::MetaOperand::Int { value, ty } => {
                             let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                             ImportedOperand::Int { value: *value, ty }
@@ -2901,6 +2939,7 @@ fn install_body(
                     let mut convert = |operand: &busty_meta::MetaOperand| match operand {
                         busty_meta::MetaOperand::Local(at) => Some(ImportedOperand::Local(*at)),
                         busty_meta::MetaOperand::Unit => Some(ImportedOperand::Unit),
+                        busty_meta::MetaOperand::FnAddr(path) => extern_fn_def(store, res, fn_root, path).map(ImportedOperand::FnAddr),
                         busty_meta::MetaOperand::Int { value, ty } => {
                             let ty = resolve_meta_ty(store, res, ty, &paths, opaques)?;
                             Some(ImportedOperand::Int { value: *value, ty })
@@ -2913,7 +2952,11 @@ fn install_body(
                 busty_meta::BodyOp::ElementRef { to, base, place, index } => {
                     let index = match index {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
-                        busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
+                        busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                         busty_meta::MetaOperand::Int { value, ty } => {
                             let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                             ImportedOperand::Int { value: *value, ty }
@@ -2924,7 +2967,11 @@ fn install_body(
                 busty_meta::BodyOp::Unary { to, op, value } => {
                     let value = match value {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
-                        busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
+                        busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                         busty_meta::MetaOperand::Int { value, ty } => {
                             let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                             ImportedOperand::Int { value: *value, ty }
@@ -2943,6 +2990,10 @@ fn install_body(
                     for item in items {
                         carried.push(match item {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
                             busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                             busty_meta::MetaOperand::Int { value, ty } => {
                                 let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
@@ -2959,6 +3010,10 @@ fn install_body(
                 busty_meta::BodyOp::OptionSome { to, value } => {
                     let value = match value {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
                             busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                         busty_meta::MetaOperand::Int { value, ty } => {
                             let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
@@ -2970,7 +3025,11 @@ fn install_body(
                 busty_meta::BodyOp::Heap { to, value } => {
                     let value = match value {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
-                        busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
+                        busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                         busty_meta::MetaOperand::Int { value, ty } => {
                             let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                             ImportedOperand::Int { value: *value, ty }
@@ -3006,6 +3065,10 @@ fn install_body(
                 busty_meta::BodyOp::Index { to, base, deref, field, index } => {
                     let index = match index {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
                             busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                         busty_meta::MetaOperand::Int { value, ty } => {
                             let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
@@ -3017,6 +3080,10 @@ fn install_body(
                 busty_meta::BodyOp::Store { into, deref, field, value } => {
                     let value = match value {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
                             busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                         busty_meta::MetaOperand::Int { value, ty } => {
                             let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
@@ -3028,7 +3095,11 @@ fn install_body(
                 busty_meta::BodyOp::StorePath { into, place, value } => {
                     let value = match value {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
-                        busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
+                        busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                         busty_meta::MetaOperand::Int { value, ty } => {
                             let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                             ImportedOperand::Int { value: *value, ty }
@@ -3045,6 +3116,10 @@ fn install_body(
                     for field in fields {
                         carried.push(match field {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
                             busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                             busty_meta::MetaOperand::Int { value, ty } => {
                                 let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
@@ -3063,6 +3138,10 @@ fn install_body(
                 busty_meta::BodyOp::PushPath { base, deref, field, value } => {
                     let value = match value {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
                             busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                         busty_meta::MetaOperand::Int { value, ty } => {
                             let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
@@ -3076,6 +3155,10 @@ fn install_body(
                     for arg in args {
                         carried.push(match arg {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
                             busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                             busty_meta::MetaOperand::Int { value, ty } => {
                                 let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
@@ -3088,7 +3171,11 @@ fn install_body(
                 busty_meta::BodyOp::FnPtrCall { to, callee, args } => {
                     let callee = match callee {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
-                        busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
+                        busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                         busty_meta::MetaOperand::Int { value, ty } => {
                             let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                             ImportedOperand::Int { value: *value, ty }
@@ -3098,6 +3185,10 @@ fn install_body(
                     for arg in args {
                         carried.push(match arg {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
                             busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                             busty_meta::MetaOperand::Int { value, ty } => {
                                 let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
@@ -3125,6 +3216,7 @@ fn install_body(
                         match operand {
                             busty_meta::MetaOperand::Local(at) => Some(ImportedOperand::Local(*at)),
                             busty_meta::MetaOperand::Unit => Some(ImportedOperand::Unit),
+                            busty_meta::MetaOperand::FnAddr(path) => extern_fn_def(store, res, fn_root, path).map(ImportedOperand::FnAddr),
                             busty_meta::MetaOperand::Int { value, ty } => {
                                 let ty = resolve_meta_ty(store, res, ty, &paths, opaques)?;
                                 Some(ImportedOperand::Int { value: *value, ty })
@@ -3176,6 +3268,10 @@ fn install_body(
                     for arg in args {
                         carried.push(match arg {
                             busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::FnAddr(path) => {
+                                let Some(def) = extern_fn_def(store, res, fn_root, path) else { return None; };
+                                ImportedOperand::FnAddr(def)
+                            }
                             busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
                             busty_meta::MetaOperand::Int { value, ty } => {
                                 let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
