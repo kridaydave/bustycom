@@ -1317,3 +1317,32 @@ impl<'a, T> Iterator for Iter<'a, T> {
     assert!(text.contains("body\tIter<param:0>::next#"), "the generic iterator body is carried: {text}");
     assert!(text.contains("\tvtable:0:0\t"), "its trait-object call is a vtable slot: {text}");
 }
+
+/// A method from a dependency takes an `impl FnMut(..) -> Result<..>` argument:
+/// the protocol carries the callable bound so a closure written at the call site
+/// is checked against the parameter's own type and its fields resolve.
+#[test]
+fn a_dependency_method_types_its_closure_argument() {
+    let dir = scratch("method-closure-param");
+    let out = dependency_of(
+        &dir,
+        "\
+pub struct A { pub x: u32 }
+pub struct Meta { pub path: u32 }
+pub struct E;
+impl A {
+    pub fn parse_nested_meta(&self, logic: impl FnMut(Meta) -> Result<(), E>) -> u32 {
+        let _ = logic;
+        1
+    }
+}
+",
+    );
+    let (code, stdout, stderr) = program(
+        &dir,
+        &out,
+        "fn main() {\n    let a = dep::A { x: 0 };\n    let r = a.parse_nested_meta(|m| {\n        println!(\"path={}\", m.path);\n        Ok(())\n    });\n    println!(\"r={}\", r);\n}\n",
+    );
+    assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
+    assert_eq!(stdout, "r=1\n", "which is what rustc prints for it");
+}

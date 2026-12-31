@@ -6351,6 +6351,26 @@ fn publish_methods(
                         .collect()
                 })
                 .collect();
+            let own_calls: Vec<Option<busty_meta::MetaCall>> = declared
+                .iter()
+                .map(|param| {
+                    param.call.as_ref().and_then(|call| {
+                        let params = call
+                            .sig
+                            .params
+                            .iter()
+                            .map(|ty| stored_ty_to_meta(res, store, *ty, &published_name))
+                            .collect::<Option<Vec<_>>>()?;
+                        let ret = stored_ty_to_meta(res, store, call.sig.ret, &published_name)?;
+                        let kind = match call.kind {
+                            busty_store::CallKind::Fn => "Fn",
+                            busty_store::CallKind::FnMut => "FnMut",
+                            busty_store::CallKind::FnOnce => "FnOnce",
+                        };
+                        Some(busty_meta::MetaCall { kind: kind.to_owned(), params, ret })
+                    })
+                })
+                .collect();
             // A generic method is published only when its body crossed: a row
             // without a body would let a dependent write the call and fail at the
             // instantiation, which is a refusal about the wrong layer. Withheld by
@@ -6395,6 +6415,7 @@ fn publish_methods(
                 symbol: busty_codegen::item_symbol(prefix, method.def),
                 type_params: own_params,
                 bounds: own_bounds,
+                calls: own_calls,
                 receiver: match method.receiver {
                     Some(busty_syntax::ReceiverKind::Value) => busty_meta::MetaReceiver::Value,
                     Some(busty_syntax::ReceiverKind::Ref) => busty_meta::MetaReceiver::Ref,

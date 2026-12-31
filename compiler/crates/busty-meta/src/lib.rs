@@ -52,6 +52,10 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// (`impl<F: FnOnce(ParseStream) -> Result<T>, T> Parser for F`), so a projection
 /// over a function item can settle its `T` from the item's signature.
 ///
+/// `BUSTYMETA35` carries callable signatures on a method's own type parameters
+/// (`fn parse_nested_meta(&self, logic: impl FnMut(...) -> ...)`), so a closure
+/// argument is checked against the declared callable bound.
+///
 /// `BUSTYMETA33` adds a function-pointer token (`fn(..) -> ..`) so a generic
 /// body with a callback parameter can carry the local type it calls through.
 ///
@@ -321,7 +325,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA34";
+pub const MAGIC: &str = "BUSTYMETA35";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -808,6 +812,9 @@ pub struct MetaMethod {
     /// `type_params`: a method parameter that appears only in another one's bound
     /// (`impl IntoIterator<Item = impl Into<OsString>>`) is inferred from it.
     pub bounds: Vec<Vec<MetaBound>>,
+    /// The callable bound on each own parameter, in the same order: a closure
+    /// argument to `fn f<T>(x: impl FnMut(..))` takes its signature from here.
+    pub calls: Vec<Option<MetaCall>>,
     pub receiver: MetaReceiver,
     /// The parameters as written, receiver first when `receiver` is not `None`.
     pub params: Vec<MetaTy>,
@@ -1900,6 +1907,20 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
             .map(|list| list.iter().map(MetaBound::encode).collect::<Vec<_>>().join("|"))
             .collect();
         out.push_str(&groups.join(";"));
+        out.push('\t');
+        let calls: Vec<String> = method
+            .calls
+            .iter()
+            .map(|call| match call {
+                None => "-".to_owned(),
+                Some(call) => format!(
+                    "{}:{}",
+                    call.kind,
+                    MetaTy::FnPtr { params: call.params.clone(), ret: Box::new(call.ret.clone()), unsafety: false }.encode()
+                ),
+            })
+            .collect();
+        out.push_str(&calls.join(";"));
         out.push('\n');
     }
     for item in &index.trait_impls {
@@ -2350,12 +2371,31 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                         })
                         .collect::<Result<Vec<_>, _>>()?,
                 };
+                let calls = match parts.next().unwrap_or("") {
+                    "" => Vec::new(),
+                    text => text
+                        .split(';')
+                        .map(|entry| {
+                            if entry == "-" {
+                                return Ok(None);
+                            }
+                            let (kind, sig) = entry.split_once(':').ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                            match MetaTy::decode(sig) {
+                                Some(MetaTy::FnPtr { params, ret, .. }) => {
+                                    Ok(Some(MetaCall { kind: kind.to_owned(), params, ret: *ret }))
+                                }
+                                _ => Err(MetaError::Record(line.to_owned())),
+                            }
+                        })
+                        .collect::<Result<Vec<_>, MetaError>>()?,
+                };
                 index.methods.push(MetaMethod {
                     ty: ty.to_owned(),
                     name: name.to_owned(),
                     symbol: symbol.to_owned(),
                     type_params,
                     bounds,
+                    calls,
                     receiver: MetaReceiver::decode(receiver).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                     params,
                     ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
@@ -6106,6 +6146,7 @@ return	copy	1
             symbol: "busty_dep_1".to_owned(),
             type_params: Vec::new(),
             bounds: Vec::new(),
+            calls: Vec::new(),
                     receiver: MetaReceiver::Ref,
             params: vec![MetaTy::Ref { path: "Tag".to_owned(), mutable: false }],
             ret: MetaTy::Unit,
@@ -6318,6 +6359,7 @@ return	copy	1
             symbol: "busty_dep_1".to_owned(),
             type_params: Vec::new(),
             bounds: Vec::new(),
+            calls: Vec::new(),
                     receiver: MetaReceiver::None,
             params: vec![MetaTy::Primitive("i64".to_owned()), MetaTy::Primitive("i64".to_owned())],
             ret: point.clone(),
@@ -6329,6 +6371,7 @@ return	copy	1
             symbol: "busty_dep_2".to_owned(),
             type_params: Vec::new(),
             bounds: Vec::new(),
+            calls: Vec::new(),
                     receiver: MetaReceiver::Ref,
             params: vec![point_ref.clone()],
             ret: MetaTy::Primitive("i64".to_owned()),
@@ -6340,6 +6383,7 @@ return	copy	1
             symbol: "busty_dep_3".to_owned(),
             type_params: Vec::new(),
             bounds: Vec::new(),
+            calls: Vec::new(),
                     receiver: MetaReceiver::MutRef,
             params: vec![MetaTy::Ref { path: "Point".to_owned(), mutable: true }, MetaTy::Primitive("i64".to_owned())],
             ret: point.clone(),
@@ -6354,6 +6398,7 @@ return	copy	1
             symbol: "busty_dep_4".to_owned(),
             type_params: Vec::new(),
             bounds: Vec::new(),
+            calls: Vec::new(),
                     receiver: MetaReceiver::None,
             params: vec![point.clone()],
             ret: point.clone(),
@@ -6844,6 +6889,7 @@ return	copy	1
             symbol: "busty_dep_2".to_owned(),
             type_params: Vec::new(),
             bounds: Vec::new(),
+            calls: Vec::new(),
                     receiver: MetaReceiver::Ref,
             params: vec![MetaTy::Ref { path: "Point".to_owned(), mutable: false }],
             ret: MetaTy::Unit,
