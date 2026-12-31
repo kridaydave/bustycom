@@ -2906,7 +2906,9 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// `BUSTYBODY28` adds `constlit`: a constant value carried with its type and data.
 /// `BUSTYBODY29` adds `arraylit`: a fixed array literal carried with its operands.
 /// `BUSTYBODY30` adds `makeslice`: a slice view over a carried array place.
-pub const BODY_MAGIC: &str = "BUSTYBODY30";
+/// `BUSTYBODY31` adds `heap` and `optionasref`, and carries a trait object's
+/// arguments and ownership flags on the `dyn:` token.
+pub const BODY_MAGIC: &str = "BUSTYBODY31";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -3332,12 +3334,16 @@ pub enum BodyOp {
     /// `to = Some(value)`: an option built around a value, which is what a `for`
     /// loop's `next` match binds.
     OptionSome { to: u32, value: MetaOperand },
+    /// `to = Box::new(value)`: a heap allocation holding the value.
+    Heap { to: u32, value: MetaOperand },
     /// `to = None`: the empty option of an element type.
     OptionNone { to: u32, elem: MetaTy },
     /// `to = <place> is Some`: the option's tag as a `bool` (negated for `None`).
     OptionTag { to: u32, from: u32, deref: bool, field: Option<u32>, negated: bool },
     /// `to = <place>'s payload`: the value a `Some` carries.
     OptionPayload { to: u32, from: u32, deref: bool, field: Option<u32> },
+    /// `to = (&*place)` where the place is an `Option<T>`: a borrow of its payload.
+    OptionAsRef { to: u32, from: u32, deref: bool, field: Option<u32> },
     /// `inert <place>`: the source of a move cut where it sits, so the frame
     /// releases only the value that took the words.
     Inert { from: u32, deref: bool, field: Option<u32> },
@@ -3991,6 +3997,13 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&value.encode());
                     out.push('\n');
                 }
+                BodyOp::Heap { to, value } => {
+                    out.push_str("heap\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&value.encode());
+                    out.push('\n');
+                }
                 BodyOp::OptionNone { to, elem } => {
                     out.push_str("optionnone\t");
                     out.push_str(&to.to_string());
@@ -4014,6 +4027,15 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                 }
                 BodyOp::OptionPayload { to, from, deref, field } => {
                     out.push_str("optionpayload\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&from.to_string());
+                    out.push('\t');
+                    out.push_str(&place_text(*deref, *field));
+                    out.push('\n');
+                }
+                BodyOp::OptionAsRef { to, from, deref, field } => {
+                    out.push_str("optionasref\t");
                     out.push_str(&to.to_string());
                     out.push('\t');
                     out.push_str(&from.to_string());
@@ -4191,9 +4213,11 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::ArrayLit { .. }
                 | BodyOp::MakeSlice { .. }
                 | BodyOp::OptionSome { .. }
+        | BodyOp::Heap { .. }
                 | BodyOp::OptionNone { .. }
                 | BodyOp::OptionTag { .. }
                 | BodyOp::OptionPayload { .. }
+        | BodyOp::OptionAsRef { .. }
                 | BodyOp::Inert { .. }
                 | BodyOp::Len { .. }
                 | BodyOp::Index { .. }
@@ -4265,9 +4289,11 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::ArrayLit { .. }
         | BodyOp::MakeSlice { .. }
         | BodyOp::OptionSome { .. }
+        | BodyOp::Heap { .. }
         | BodyOp::OptionNone { .. }
         | BodyOp::OptionTag { .. }
         | BodyOp::OptionPayload { .. }
+        | BodyOp::OptionAsRef { .. }
         | BodyOp::Inert { .. }
         | BodyOp::Len { .. }
         | BodyOp::Index { .. }
@@ -4345,9 +4371,11 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::ArrayLit { .. }
                 | BodyOp::MakeSlice { .. }
                 | BodyOp::OptionSome { .. }
+        | BodyOp::Heap { .. }
                 | BodyOp::OptionNone { .. }
                 | BodyOp::OptionTag { .. }
                 | BodyOp::OptionPayload { .. }
+        | BodyOp::OptionAsRef { .. }
                 | BodyOp::Inert { .. }
                 | BodyOp::Len { .. }
                 | BodyOp::Index { .. }
@@ -4713,11 +4741,27 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::OptionSome { to, value });
             }
+            Some("heap") => {
+                let to = parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let value = MetaOperand::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::Heap { to, value });
+            }
             Some("optionnone") => {
                 let to = parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let elem = MetaTy::decode(parts.next().unwrap_or("")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::OptionNone { to, elem });
+            }
+            Some("optionasref") => {
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let to = number(&mut parts)?;
+                let from = number(&mut parts)?;
+                let (deref, field) = read_place(parts.next().unwrap_or("-")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::OptionAsRef { to, from, deref, field });
             }
             Some("optiontag") | Some("optionpayload") => {
                 let tag = line.starts_with("optiontag");
@@ -5301,7 +5345,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY30\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY31\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());

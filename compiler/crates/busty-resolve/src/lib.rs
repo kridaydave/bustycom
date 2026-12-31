@@ -1080,6 +1080,7 @@ pub enum ImportedOp {
     /// `to = <callee>(args…)`: a call through a closure value held in a local.
     ClosureCall { to: u32, callee: u32, args: Vec<ImportedOperand> },
     OptionSome { to: u32, value: ImportedOperand },
+    Heap { to: u32, value: ImportedOperand },
     /// `to = <trait_def>::<method>(args…)`: a call to a trait's associated function,
     /// resolved at the instantiation to the impl `<self_ty> as <trait_def>` provides.
     TraitAssocCall { to: u32, trait_def: DefId, method: String, self_ty: Ty, type_args: Vec<Ty>, args: Vec<ImportedOperand> },
@@ -1113,6 +1114,7 @@ pub enum ImportedOp {
     OptionNone { to: u32, elem: Ty },
     OptionTag { to: u32, from: u32, deref: bool, field: Option<u32>, negated: bool },
     OptionPayload { to: u32, from: u32, deref: bool, field: Option<u32> },
+    OptionAsRef { to: u32, from: u32, deref: bool, field: Option<u32> },
     Inert { from: u32, deref: bool, field: Option<u32> },
     Len { to: u32, from: u32, deref: bool, field: Option<u32> },
     Index { to: u32, base: u32, deref: bool, field: Option<u32>, index: ImportedOperand },
@@ -2907,6 +2909,17 @@ fn install_body(
                     };
                     ops.push(ImportedOp::OptionSome { to: *to, value })
                 }
+                busty_meta::BodyOp::Heap { to, value } => {
+                    let value = match value {
+                        busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                        busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                            ImportedOperand::Int { value: *value, ty }
+                        }
+                    };
+                    ops.push(ImportedOp::Heap { to: *to, value })
+                }
                 busty_meta::BodyOp::OptionNone { to, elem } => {
                     let Some(elem) = resolve_meta_ty(store, res, elem, &paths, opaques) else { return None };
                     ops.push(ImportedOp::OptionNone { to: *to, elem })
@@ -2916,6 +2929,9 @@ fn install_body(
                 }
                 busty_meta::BodyOp::OptionPayload { to, from, deref, field } => {
                     ops.push(ImportedOp::OptionPayload { to: *to, from: *from, deref: *deref, field: *field })
+                }
+                busty_meta::BodyOp::OptionAsRef { to, from, deref, field } => {
+                    ops.push(ImportedOp::OptionAsRef { to: *to, from: *from, deref: *deref, field: *field })
                 }
                 busty_meta::BodyOp::Inert { from, deref, field } => {
                     ops.push(ImportedOp::Inert { from: *from, deref: *deref, field: *field })
@@ -3129,9 +3145,11 @@ fn install_body(
                 | busty_meta::BodyOp::ArrayLit { .. }
                 | busty_meta::BodyOp::MakeSlice { .. }
                 | busty_meta::BodyOp::OptionSome { .. }
+                | busty_meta::BodyOp::Heap { .. }
                 | busty_meta::BodyOp::OptionNone { .. }
                 | busty_meta::BodyOp::OptionTag { .. }
                 | busty_meta::BodyOp::OptionPayload { .. }
+                | busty_meta::BodyOp::OptionAsRef { .. }
                 | busty_meta::BodyOp::Inert { .. }
                 | busty_meta::BodyOp::Len { .. }
                 | busty_meta::BodyOp::Index { .. }
@@ -15413,14 +15431,26 @@ fn resolve_meta_ty(
         // `&param:<pos>`: the borrow of a declaration's parameter a carried body
         // holds (`impl<T> Trait for Option<T>`'s `&self` pattern binding).
         MetaTy::Ref { path, mutable } => {
-            if let Some(trait_path) = path.strip_prefix("dyn:") {
+            if let Some(rest) = path.strip_prefix("dyn:") {
+                let mut parts = rest.split('|');
+                let trait_path = parts.next()?;
+                let flags = parts.next().unwrap_or("");
+                let owned = flags.contains('o');
+                let wrapped = flags.contains('w');
+                let mut object_args = Vec::new();
+                for encoded in parts {
+                    let arg = busty_meta::MetaTy::decode(encoded)?;
+                    object_args.push(resolve_meta_ty(store, res, &arg, adts, opaques)?);
+                }
                 let base = opaques.base;
                 let found = base.and_then(|root| extern_trait_def(store, res, root, trait_path).map(|(_, def)| def));
                 let trait_def = found.or_else(|| res.prelude_trait_def(store, trait_path.rsplit("::").next()?))?;
-                return Some(Ty::Dyn {
-                    def: trait_def,
-                    row: busty_store::ObjectRow::of(0, *mutable, false, busty_store::AutoTraits::default()),
-                });
+                let args = store.intern_dyn_args(&object_args);
+                let row = match wrapped {
+                    true => busty_store::ObjectRow::of_wrapped(args, *mutable, owned, busty_store::AutoTraits::default()),
+                    false => busty_store::ObjectRow::of(args, *mutable, owned, busty_store::AutoTraits::default()),
+                };
+                return Some(Ty::Dyn { def: trait_def, row });
             }
             if let Some(index) = path.strip_prefix("param:").and_then(|text| text.parse::<u32>().ok()) {
                 return Some(Ty::ParamRef { index, mutable: *mutable });
