@@ -57068,16 +57068,20 @@ self.function_item_of(segments)
                     // destructor that reads those fields, is refused by name; so is
                     // a place reached through a reference.
                     let owns = !place.projections.is_empty() && self.owns_a_read_value(ty);
-                    if owns && self.place_through_env(&place) {
-                        refusal(
-                            self.diags,
-                            span,
-                            &format!(
-                                "moving a field out of a value a closure captured (`{}`)",
-                                field_text(base, field)
-                            ),
-                        );
-                        return Err(());
+                    let through_env = self.place_through_env(&place);
+                    if owns && through_env {
+                        if !self.match_scrutinee {
+                            refusal(
+                                self.diags,
+                                span,
+                                &format!(
+                                    "moving a field out of a value a closure captured (`{}`)",
+                                    field_text(base, field)
+                                ),
+                            );
+                            return Err(());
+                        }
+                        self.read_through_scrutinee = true;
                     }
                     if owns && !self.in_format_arg && self.receiver_borrow == 0 && self.place_behind_ref(&place).is_some() {
                         if !self.match_scrutinee {
@@ -57108,7 +57112,7 @@ self.function_item_of(segments)
                     // whole argument subtree is `in_format_arg`, so that flag cannot
                     // tell the two apart — `borrow_place` is set for a place-shaped
                     // argument alone.
-                    let cut = owns && self.place_behind_ref(&place).is_none() && !self.borrow_place;
+                    let cut = owns && !through_env && self.place_behind_ref(&place).is_none() && !self.borrow_place;
                     if cut {
                         let written = field_text(base, field);
                         if let Some(parent) = self.parent_with_drop(&place) {
