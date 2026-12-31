@@ -2141,6 +2141,11 @@ pub struct Resolution {
     /// [`Resolution::bound_holds_args`] into the impl walk, where a parameter has no
     /// impl row and a bound its declaration wrote read as one nothing satisfies.
     pub scope_param_bounds: Vec<(u32, DefId, Vec<Ty>)>,
+    /// The subject bounds the item whose body is being checked wrote in its
+    /// `where` clause (`where P::Token: Parse`): `(subject, trait, arguments)`.
+    /// A projection over a parameter is a subject like any other, and its
+    /// declared bound answers for it while the body is open.
+    scope_subject_bounds: Vec<(Ty, DefId, Vec<Ty>)>,
     scope_traits: Vec<DefId>,
     /// The impls a dependency's image carries with none of their methods, for the
     /// same reason: the only row that could name one is in the other crate.
@@ -9038,14 +9043,22 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// about to be checked. Empty for a def with no parameters.
     pub fn set_scope_param_bounds(&mut self, owner: DefId) {
         self.scope_param_bounds.clear();
+        self.scope_subject_bounds.clear();
         self.scope_traits.clear();
         let mut rows: Vec<(u32, DefId, Vec<Ty>)> = Vec::new();
+        let mut subjects: Vec<(Ty, DefId, Vec<Ty>)> = Vec::new();
         for (index, param) in self.params(owner).iter().enumerate() {
             let bounds = Self::bounds_written(&param.bounds, &param.applied);
             for (bound, args) in bounds {
                 rows.push((index as u32, bound, args.to_vec()));
             }
+            for predicate in &param.subject {
+                for (bound, args) in Self::bounds_written(&predicate.bounds, &predicate.applied) {
+                    subjects.push((predicate.ty, bound, args.to_vec()));
+                }
+            }
         }
+        self.scope_subject_bounds = subjects;
         self.scope_traits = rows.iter().map(|(_, bound, _)| *bound).collect();
         self.scope_traits.sort_unstable();
         self.scope_traits.dedup();
@@ -9078,6 +9091,18 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // answer that for a `Ty::Param`, because a parameter has no impl row.
         if let Ty::Param(index) = arg {
             if self.declared_param_bound(index, bound, bound_args) {
+                return true;
+            }
+        }
+        // A `where` clause on a projection subject is the same promise about a
+        // type the body cannot settle: `where P::Token: Parse` answers the
+        // obligation `P::Token: Parse` the open body's call asks.
+        if matches!(arg, Ty::Assoc(_) | Ty::AssocRef { .. }) {
+            if self.scope_subject_bounds.iter().any(|(subject, declared, args)| {
+                *declared == bound
+                    && (bound_args.is_empty() || args.len() == bound_args.len())
+                    && self.representative_arg(*subject) == self.representative_arg(arg)
+            }) {
                 return true;
             }
         }
@@ -18468,6 +18493,7 @@ pub fn register(
         foreign_methods: Vec::new(),
         generic_fns: Vec::new(),
         scope_param_bounds: Vec::new(),
+        scope_subject_bounds: Vec::new(),
         scope_traits: Vec::new(),
         foreign_impl_heads: Vec::new(),
         text_eq_types: Vec::new(),
