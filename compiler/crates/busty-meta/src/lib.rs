@@ -2945,7 +2945,9 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// `BUSTYBODY30` adds `makeslice`: a slice view over a carried array place.
 /// `BUSTYBODY32` adds `heap` and `optionasref`, and carries a trait object's
 /// arguments and ownership flags on the `dyn:` token.
-pub const BODY_MAGIC: &str = "BUSTYBODY32";
+/// `BUSTYBODY33` adds `inertpath`, a move out of a place beyond the two-part
+/// spelling.
+pub const BODY_MAGIC: &str = "BUSTYBODY33";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -3389,6 +3391,9 @@ pub enum BodyOp {
     /// `inert <place>`: the source of a move cut where it sits, so the frame
     /// releases only the value that took the words.
     Inert { from: u32, deref: bool, field: Option<u32> },
+    /// `inert <place>` for a place whose projections do not fit the two-part
+    /// spelling: a move out of a nested projection leaves the slot empty.
+    InertPath { from: u32, place: String },
     /// `to = len((*from).field)`.
     Len { to: u32, from: u32, deref: bool, field: Option<u32> },
     /// `to = base[index]` over a sequence local.
@@ -4115,6 +4120,13 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&place_text(*deref, *field));
                     out.push('\n');
                 }
+                BodyOp::InertPath { from, place } => {
+                    out.push_str("inertpath\t");
+                    out.push_str(&from.to_string());
+                    out.push('\t');
+                    out.push_str(place);
+                    out.push('\n');
+                }
                 BodyOp::Len { to, from, deref, field } => {
                     out.push_str("len\t");
                     out.push_str(&to.to_string());
@@ -4288,6 +4300,7 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::OptionPayload { .. }
         | BodyOp::OptionAsRef { .. }
                 | BodyOp::Inert { .. }
+                | BodyOp::InertPath { .. }
                 | BodyOp::Len { .. }
                 | BodyOp::Index { .. }
                 | BodyOp::Store { .. }
@@ -4366,6 +4379,7 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::OptionPayload { .. }
         | BodyOp::OptionAsRef { .. }
         | BodyOp::Inert { .. }
+                | BodyOp::InertPath { .. }
         | BodyOp::Len { .. }
         | BodyOp::Index { .. }
         | BodyOp::Store { .. }
@@ -4452,6 +4466,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::OptionPayload { .. }
         | BodyOp::OptionAsRef { .. }
                 | BodyOp::Inert { .. }
+                | BodyOp::InertPath { .. }
                 | BodyOp::Len { .. }
                 | BodyOp::Index { .. }
                 | BodyOp::Store { .. }
@@ -4863,6 +4878,12 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let (deref, field) = read_place(parts.next().unwrap_or("-")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::Inert { from, deref, field });
+            }
+            Some("inertpath") => {
+                let from = parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let place = parts.next().unwrap_or("-").to_owned();
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::InertPath { from, place });
             }
             Some("len") => {
                 let number = |parts: &mut std::str::Split<'_, char>| {
@@ -5445,7 +5466,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY32\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY33\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());

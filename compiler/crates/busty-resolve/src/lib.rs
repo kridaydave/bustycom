@@ -1119,6 +1119,7 @@ pub enum ImportedOp {
     OptionPayload { to: u32, from: u32, deref: bool, field: Option<u32> },
     OptionAsRef { to: u32, from: u32, deref: bool, field: Option<u32> },
     Inert { from: u32, deref: bool, field: Option<u32> },
+    InertPath { from: u32, place: String },
     Len { to: u32, from: u32, deref: bool, field: Option<u32> },
     Index { to: u32, base: u32, deref: bool, field: Option<u32>, index: ImportedOperand },
     Store { into: u32, deref: bool, field: Option<u32>, value: ImportedOperand },
@@ -2949,6 +2950,9 @@ fn install_body(
                 busty_meta::BodyOp::Inert { from, deref, field } => {
                     ops.push(ImportedOp::Inert { from: *from, deref: *deref, field: *field })
                 }
+                busty_meta::BodyOp::InertPath { from, place } => {
+                    ops.push(ImportedOp::InertPath { from: *from, place: place.clone() })
+                }
                 busty_meta::BodyOp::Len { to, from, deref, field } => {
                     ops.push(ImportedOp::Len { to: *to, from: *from, deref: *deref, field: *field })
                 }
@@ -3196,6 +3200,7 @@ fn install_body(
                 | busty_meta::BodyOp::OptionPayload { .. }
                 | busty_meta::BodyOp::OptionAsRef { .. }
                 | busty_meta::BodyOp::Inert { .. }
+                | busty_meta::BodyOp::InertPath { .. }
                 | busty_meta::BodyOp::Len { .. }
                 | busty_meta::BodyOp::Index { .. }
                 | busty_meta::BodyOp::Store { .. }
