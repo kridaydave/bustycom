@@ -1801,6 +1801,44 @@ pub fn collect_words<'a>(text: &'a str, out: &mut std::collections::HashSet<&'a 
     }
 }
 
+/// Split the prelude's own names into types/items and callable members, used by
+/// the demand scan so a crate that only uses its own method names is not made
+/// to parse the floor.
+pub fn declared_name_sets(
+    text: &str,
+    types: &mut std::collections::HashSet<String>,
+    members: &mut std::collections::HashSet<String>,
+) {
+    for line in text.lines() {
+        let mut previous: Option<String> = None;
+        walk_code(line, |word, _before, _after| {
+            let keyword = matches!(
+                word,
+                "fn" | "struct" | "enum" | "trait" | "type" | "const" | "static" | "mod" | "let" | "pub"
+                    | "mut" | "unsafe" | "extern" | "where" | "impl" | "for" | "in" | "if" | "match"
+                    | "while" | "loop" | "return" | "break" | "continue" | "use" | "as" | "self"
+                    | "Self" | "super" | "crate" | "dyn" | "ref" | "move" | "async" | "await" | "box"
+            );
+            if !keyword {
+                match previous.as_deref() {
+                    Some("fn") => {
+                        members.insert(word.to_owned());
+                    }
+                    Some("struct" | "enum" | "trait" | "type" | "const" | "static" | "mod") => {
+                        types.insert(word.to_owned());
+                    }
+                    _ if word.chars().next().is_some_and(|c| c.is_ascii_uppercase()) => {
+                        types.insert(word.to_owned());
+                    }
+                    _ => {}
+                }
+            }
+            previous = Some(word.to_owned());
+            false
+        });
+    }
+}
+
 /// Walk one line's code, handing each identifier and whether it is written between
 /// `::` on either side to `visit`; `visit` answers whether to stop.
 ///
@@ -1835,6 +1873,36 @@ fn walk_code<'a>(line: &'a str, mut visit: impl FnMut(&'a str, bool, bool) -> bo
         index += 1;
     }
     false
+}
+
+/// The names the prelude source *declares*: item and trait-method names after
+/// `fn`/`struct`/`enum`/`trait`/`type`/`const`/`static`/`mod`, plus capitalised
+/// type and variant identifiers. A demand scan that asks whether a crate can
+/// reach a prelude item reads this rather than every word in comments and
+/// bodies.
+pub fn declared_words(text: &str, out: &mut std::collections::HashSet<String>) {
+    for line in text.lines() {
+        let mut previous: Option<String> = None;
+        walk_code(line, |word, _before, _after| {
+            let keyword = matches!(
+                word,
+                "fn" | "struct" | "enum" | "trait" | "type" | "const" | "static" | "mod" | "let" | "pub"
+                    | "mut" | "unsafe" | "extern" | "where" | "impl" | "for" | "in" | "if" | "match"
+                    | "while" | "loop" | "return" | "break" | "continue" | "use" | "as" | "self"
+                    | "Self" | "super" | "crate" | "dyn" | "ref" | "move" | "async" | "await" | "box"
+            );
+            let declares = matches!(
+                previous.as_deref(),
+                Some("fn" | "struct" | "enum" | "trait" | "type" | "const" | "static" | "mod")
+            );
+            let capitalised = word.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+            if !keyword && (declares || capitalised) {
+                out.insert(word.to_owned());
+            }
+            previous = Some(word.to_owned());
+            false
+        });
+    }
 }
 
 /// Whether the quote at `at` opens a lifetime (`&'a str`) rather than a char
