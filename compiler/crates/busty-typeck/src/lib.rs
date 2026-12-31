@@ -4522,6 +4522,12 @@ fn report_unsized(diags: &mut Diags, span: Span, name: &str) {
 fn materialise_bound_ty(store: &mut Store, res: &mut Resolution, ty: Ty) -> Ty {
     if matches!(ty, Ty::App(_)) {
         if let Some((template, args)) = res.decompose(ty) {
+            if res.aliases.get(template).is_some() {
+                let mut diags = Diags::new();
+                if let Some(expanded) = res.alias_ty(store, template, &args, "alias", Span::DUMMY, &mut diags) {
+                    return expanded;
+                }
+            }
             if let Some(def) = res.instantiate(store, template, &args) {
                 return Ty::Adt(def);
             }
@@ -12954,6 +12960,23 @@ self.is_place(base)
         self.res.alias_ty(self.store, def, args, name, span, &mut self.diags)
     }
 
+    /// Expand a top-level type alias instance: `syn::Result<T>` is
+    /// `core::result::Result<T, syn::Error>`, and a closure's expected return
+    /// type is what `?` reads to decide whether its body may use it.
+    fn expand_alias_top(&mut self, ty: Ty, span: Span) -> Ty {
+        let mut ty = ty;
+        for _ in 0..16 {
+            let Some((def, args)) = self.res.decompose(ty) else { break };
+            if self.res.aliases.get(def).is_none() {
+                break;
+            }
+            let name = self.store.def_name(def).unwrap_or("alias").to_owned();
+            let Some(next) = self.expand_alias(def, &args, &name, span) else { break };
+            ty = next;
+        }
+        ty
+    }
+
     /// The type an alias names with no arguments, following a chain of aliases to
     /// its end: `type A = S; type P = A;` reaches `S` from either name. `None`
     /// when `def` is not an alias at all.
@@ -20391,11 +20414,19 @@ self.is_place(base)
                     .and_then(|position| position.checked_sub(offset))
                     .and_then(|index| params.get(index))
                     .and_then(|param| match param.call.as_ref() {
-                        Some(bound) => Some(FnSig {
-                            unsafety: bound.sig.unsafety,
-                            params: bound.sig.params.iter().map(|ty| self.res.subst_shape(&mut *self.store, *ty, inst)).collect(),
-                            ret: self.res.subst_shape(&mut *self.store, bound.sig.ret, inst),
-                        }),
+                        Some(bound) => {
+                            let mut params = Vec::with_capacity(bound.sig.params.len());
+                            for ty in &bound.sig.params {
+                                let ty = self.res.subst_shape(&mut *self.store, *ty, inst);
+                                params.push(self.expand_alias_top(ty, Span::DUMMY));
+                            }
+                            let ret = self.res.subst_shape(&mut *self.store, bound.sig.ret, inst);
+                            Some(FnSig {
+                                unsafety: bound.sig.unsafety,
+                                params,
+                                ret: self.expand_alias_top(ret, Span::DUMMY),
+                            })
+                        }
                         // A parameter bounded by a trait whose blanket impl requires
                         // `F: FnOnce(..) -> ..` is a callable too: `peek(Token![#])`
                         // passes the generic fn `Pound` where `T: Peek` and the
@@ -44469,8 +44500,11 @@ self.is_place(base)
             None => None,
         };
         let ret_hint = match (declared_ret, expected) {
-            (Some(ty), _) => Some(ty),
-            (None, Some(sig)) => Some(sig.ret),
+            (Some(ty), _) => Some(self.expand_alias_top(ty, span)),
+            (None, Some(sig)) => {
+                let ret = sig.ret;
+                Some(self.expand_alias_top(ret, span))
+            }
             // Nothing declared it: the body's tail decides, and a `return` inside the
             // body has to unify with that decision rather than with `()`.
             (None, None) => Some(self.fresh_generic(span)),
