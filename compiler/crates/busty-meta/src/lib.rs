@@ -48,6 +48,11 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA32` lets a `reexport` target beginning with `::` name another
+/// crate's path, so a crate re-exporting a foreign item publishes that item
+/// through its own surface; a `BUSTYMETA31` reader resolves such a target only
+/// through the compiler's floor.
+///
 /// `BUSTYMETA31` adds the bounds each trait declaration wrote on its associated
 /// types (`type SerializeSeq: SerializeSeq<Ok = Self::Ok, Error = Self::Error>`),
 /// so a dependent calling a method on a projection reads method rows on that
@@ -309,7 +314,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA31";
+pub const MAGIC: &str = "BUSTYMETA32";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {

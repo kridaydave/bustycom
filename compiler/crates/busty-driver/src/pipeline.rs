@@ -5679,6 +5679,42 @@ fn shipped_macro(res: &busty_resolve::Resolution, target: &[String]) -> Option<S
     (res.floor_root(root).is_some() && busty_syntax::is_builtin_macro(last)).then(|| last.clone())
 }
 
+/// A foreign item's crate and public path, found through the image that declared
+/// it. A re-export of another crate's item needs both sides: the crate root the
+/// dependent binds the path through, and the path inside that crate's surface.
+fn extern_def_path(
+    store: &busty_store::Store,
+    res: &busty_resolve::Resolution,
+    def: busty_store::DefId,
+) -> Option<(String, String)> {
+    for image in &res.extern_images {
+        if image.krate.is_empty() {
+            continue;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![(image.root, Vec::<String>::new())];
+        while let Some((module, path)) = stack.pop() {
+            if !seen.insert(module) {
+                continue;
+            }
+            let row = &res.modules.modules[module as usize];
+            if let Some(name) = row.types.iter().chain(row.values.iter()).find(|entry| entry.def == def).and_then(|entry| store.get_str(entry.name)) {
+                let mut full = path;
+                full.push(name.to_owned());
+                return Some((image.krate.clone(), full.join("::")));
+            }
+            for child in &row.children {
+                if let Some(name) = store.get_str(child.name) {
+                    let mut next = path.clone();
+                    next.push(name.to_owned());
+                    stack.push((child.module, next));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Bind one crate's public re-exports into its own image.
 ///
 /// A re-export answers to two paths: the one the `pub use` wrote, and the module
@@ -5799,6 +5835,14 @@ fn publish_reexports(
                         | busty_store::def_kind::TRAIT
                 );
                 if is_type != kind_first {
+                    continue;
+                }
+                // A `pub use` of another crate's item: the declaration lives in that
+                // crate's image, so carry an absolute path through its crate root.
+                // The dependent resolves it through the image it already read for
+                // that crate (directly or as a transitive link).
+                if let Some((krate, target)) = extern_def_path(store, res, *def) {
+                    index.reexports.push(busty_meta::MetaReexport { path, target: format!("::{krate}::{target}") });
                     continue;
                 }
                 if shipped_def(store, preludes, *def) {

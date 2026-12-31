@@ -374,16 +374,18 @@ and `struct Envelope { point: Point }` above `Point`, are both carried, because
 neither a module boundary nor a line number is a reason a type's field cannot be
 spelled.
 
-Two shapes are refused where rustc resolves them, and both are truthful refusals
-rather than silent ones:
+One shape is refused where rustc resolves it, and it is a truthful refusal rather
+than a silent one:
 
 - **A module a `pub use` reached through a private module** (`mod internal { pub
   mod sub { … } } pub use internal::sub;`) — `withheld … module`. Publishing it
   would mean publishing the private module's tree; the image publishes modules
   where the declaration itself is public.
-- **An item another crate declares and this crate re-exports** (`pub use
-  leaf::make;`) — `withheld … foreign`. The declaration is not in this crate, so
-  this image has no record of it to carry.
+
+An item another crate declares and this crate re-exports (`pub use leaf::make;`)
+is carried as a `reexport` whose target starts with `::` and walks the owning
+crate's image (`::leaf::make`), so the dependent resolves it through that image
+(directly or transitively).
 
 So a path a dependent wrote into a dependency is answered from what the image
 *has*, in this order:

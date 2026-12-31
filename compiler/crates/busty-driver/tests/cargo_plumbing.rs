@@ -2069,17 +2069,20 @@ fn a_128_bit_integer_crosses_the_image() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A `pub use` of **another crate's** item is a public name this crate exports and
-/// no image of this crate can publish — the declaration lives in the other crate.
-/// It is withheld by name, because dropping it left a dependent with `E0432` for a
-/// name rustc resolves.
+/// A `pub use` of **another crate's** item publishes that item through this
+/// crate's surface: the metadata carries an absolute path into the owning image,
+/// and a dependent resolves it there.
 #[test]
-fn a_reexport_of_another_crates_item_is_refused_by_name() {
+fn a_reexport_of_another_crates_item_crosses_the_image() {
     let dir = scratch("reexport-foreign");
     compile_dependency(&dir, "pub struct Thing { pub v: i64 }\npub fn make(n: i64) -> Thing { Thing { v: n } }\n");
-    // A second crate that re-exports the first one's items, built against the same
-    // archive the dependent is handed.
-    std::fs::write(dir.join("mid.rs"), "pub use dep::{make, Thing};\n").expect("the middle crate");
+    // A second crate that re-exports the first one's items, directly and through
+    // a private module, built against the same archive the dependent is handed.
+    std::fs::write(
+        dir.join("mid.rs"),
+        "pub use dep::{make, Thing};\nmod hidden { pub use dep::Thing; }\npub use hidden::Thing as HiddenThing;\n",
+    )
+    .expect("the middle crate");
     let (code, _, stderr) = run(&[
         "--crate-name".as_ref(),
         "mid".as_ref(),
@@ -2094,28 +2097,24 @@ fn a_reexport_of_another_crates_item_is_refused_by_name() {
         dir.join("mid.rs").as_os_str(),
     ]);
     assert_eq!(code, Some(0), "the middle crate compiles:\n{stderr}");
-    for source in [
-        "use mid::make;\nfn main() { let _ = make(4); }\n",
-        "fn main() { let t: mid::Thing = mid::make(4); let _ = t.v; }\n",
-    ] {
-        std::fs::write(dir.join("app.rs"), source).expect("the dependent");
-        let (code, _, stderr) = run(&[
-            "--crate-name".as_ref(),
-            "app".as_ref(),
-            "--edition=2024".as_ref(),
-            "--out-dir".as_ref(),
-            dir.join("out").as_os_str(),
-            "--extern".as_ref(),
-            format!("mid={}", dir.join("out").join("libmid.rlib").display()).as_ref(),
-            dir.join("app.rs").as_os_str(),
-        ]);
-        assert_ne!(code, Some(0), "another crate's item is not carried under this one's name:\n{stderr}");
-        assert!(
-            stderr.contains("which is an item another crate declares and this one re-exports"),
-            "the refusal names the shape ({source:?}):\n{stderr}"
-        );
-        assert!(!stderr.contains("unresolved import"), "and not a name that does not exist:\n{stderr}");
-    }
+    std::fs::write(
+        dir.join("app.rs"),
+        "fn main() { let t: mid::Thing = mid::make(4); let h = mid::HiddenThing { v: 9 }; println!(\"{} {}\", t.v, h.v); }\n",
+    )
+    .expect("the dependent");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "app".as_ref(),
+        "--edition=2024".as_ref(),
+        "--out-dir".as_ref(),
+        dir.join("out").as_os_str(),
+        "--extern".as_ref(),
+        format!("mid={}", dir.join("out").join("libmid.rlib").display()).as_ref(),
+        dir.join("app.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "a re-exported foreign item resolves through its crate's image:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "4 9\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
