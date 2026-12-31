@@ -5875,7 +5875,7 @@ fn publish_reexports(
             // it expands as. anyhow's `bail!` is the shape — it expands to
             // `::anyhow::__private::format_args!`, a path through its own
             // `__private` module that this record is the only answer to.
-            if reexport.module.is_none() && reexport.defs.is_empty() {
+            if reexport.module.is_none() && reexport.defs.is_empty() && reexport.variants.is_empty() {
                 if !kind_first {
                     if let Some(name) = shipped_macro(res, &reexport.target_path) {
                         index.macro_reexports.push(busty_meta::MetaMacroReexport { path, name });
@@ -5918,6 +5918,10 @@ fn publish_reexports(
                     },
                 }
                 continue;
+            }
+            if !kind_first && !reexport.variants.is_empty() {
+                let target = format!("::{}", reexport.target_path.join("::"));
+                index.reexports.push(busty_meta::MetaReexport { path: path.clone(), target });
             }
             for def in &reexport.defs {
                 // One copy per item: a `use a::{B, C}` re-exports two names through

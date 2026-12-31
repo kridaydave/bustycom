@@ -1957,6 +1957,7 @@ pub struct Reexport {
     pub name: String,
     pub module: Option<ModuleId>,
     pub defs: Vec<DefId>,
+    pub variants: Vec<(DefId, u32)>,
     /// The path the `pub use` walked to, as written: `alloc::format` for
     /// `pub use alloc::format;`. Empty binds nothing (`defs` and `module` say
     /// what it named), and a path whose head is a shipped root and whose leaf is
@@ -2444,6 +2445,7 @@ pub struct Resolution {
     /// wherever the two name the same thing. Kept apart from the table above for
     /// that reason alone — one accessor answers both.
     variant_imports: Vec<(ModuleId, String, DefId, u32)>,
+    deferred_variant_reexports: Vec<(ModuleId, String, String)>,
 }
 
 impl Resolution {
@@ -3659,7 +3661,13 @@ fn spell_internal_roots(mut path: String) -> String {
             let Ok((target, _)) = resolve_leaf(self, store, module, &import.vis, &import.leaf) else {
                 continue;
             };
-            out.push(Reexport { name, module: target.module, defs: target.defs, target_path: import.leaf.segments.clone() });
+            out.push(Reexport {
+                name,
+                module: target.module,
+                defs: target.defs,
+                variants: target.variants,
+                target_path: import.leaf.segments.clone(),
+            });
         }
         // A public glob re-exports a *set*, not one name: `pub use inner::*` over a
         // private module is the whole public surface of a crate that flattens its
@@ -3702,6 +3710,7 @@ fn spell_internal_roots(mut path: String) -> String {
                         name: entry.name.clone(),
                         module: entry.module,
                         defs: entry.defs,
+                        variants: Vec::new(),
                         target_path: vec![entry.name],
                     });
                 }
@@ -10924,7 +10933,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// a dependent as the wrong number of bytes, which is a **segfault** and not
     /// the refusal this build owes a shape it cannot do.
     pub fn settle_extern_results(&mut self, store: &mut Store, diags: &mut Diags) -> bool {
-        if self.deferred.is_empty() {
+        if self.deferred.is_empty() && self.deferred_variant_reexports.is_empty() {
             return true;
         }
         let deferred = std::mem::take(&mut self.deferred);
@@ -11071,6 +11080,37 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     format!("the metadata of `{krate}` gives `{path}` {shape} this build cannot represent: `{spelling}`"),
                 );
                 ok = false;
+            }
+        }
+        for (target, name, path) in std::mem::take(&mut self.deferred_variant_reexports) {
+            let clean: Vec<&str> = path.split("::").filter(|segment| !segment.is_empty()).collect();
+            let Some((last, prefix)) = clean.split_last() else { continue };
+            let def = if prefix == ["core", "result", "Result"] {
+                self.builtins.std_result.or_else(|| store.prelude.map(|prelude| prelude.result))
+            } else {
+                let mut module = CRATE_ROOT;
+                let mut found = true;
+                for segment in &prefix[..prefix.len().saturating_sub(1)] {
+                    match self.child(store, module, segment) {
+                        Some(child) => module = child.module,
+                        None => {
+                            found = false;
+                            break;
+                        }
+                    }
+                }
+                if !found {
+                    None
+                } else {
+                    prefix.last().and_then(|type_name| self.lookup_type(store, module, type_name))
+                }
+            };
+            let Some(def) = def else { continue };
+            let Some(index) = self.adt(def).and_then(|adt| adt.variants.iter().position(|variant| variant.name == *last)) else {
+                continue;
+            };
+            if !self.variant_imported(target, &name) {
+                self.variant_imports.push((target, name, def, index as u32));
             }
         }
         for (def, adt) in opaques.pending {
@@ -14677,6 +14717,10 @@ fn bind_extern_reexports(store: &mut Store, res: &mut Resolution, root: ModuleId
                 let segments = app_name_segments(&item.target);
                 let type_def = res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY).ok();
                 let value_def = res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Value, Span::DUMMY).ok();
+                if type_def.is_none() && value_def.is_none() {
+                    res.deferred_variant_reexports.push((target, name.to_owned(), item.target.clone()));
+                    progress = true;
+                }
                 for def in type_def.into_iter().chain(value_def) {
                     let kind = store.defs[def as usize].kind;
                     let entry = Name {
@@ -18500,6 +18544,7 @@ pub fn register(
         ambiguous: Vec::new(),
         glob_variants: Vec::new(),
         variant_imports: Vec::new(),
+        deferred_variant_reexports: Vec::new(),
     };
     // Lowering creates one def per item, in item order, before this pass runs. The
     // two lists are walked together so a signature is always attached to the def

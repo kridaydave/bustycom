@@ -7010,10 +7010,12 @@ impl<'a> Checker<'a> {
     /// `m::V`, since a variant a module imported is a value under that module.
     fn variant_path_of(&self, path: &[String]) -> Option<(DefId, u32)> {
         let (name, modules) = path.split_last()?;
+        let leading = modules.first().is_some_and(|segment| segment == "::");
+        let modules: Vec<String> = modules.iter().filter(|segment| *segment != "::").cloned().collect();
         if modules.is_empty() {
             return self.variant_binding_of(name);
         }
-        let module = self.res.module_path(self.store, self.module, modules, false, Span::DUMMY).ok()?;
+        let module = self.res.module_path(self.store, self.module, &modules, leading, Span::DUMMY).ok()?;
         self.res.variant_binding(module, name)
     }
 
