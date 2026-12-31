@@ -58733,10 +58733,11 @@ self.function_item_of(segments)
                 // inference variable that became `String` at a `T: Copy` template is
                 // rustc's `E0277` here, and before this check the literal compiled
                 // with a bound nothing had asked about.
-                let settled: Vec<Ty> = inst.iter().map(|arg| self.representative(*arg)).collect();
+                let settled: Vec<Ty> = inst.iter().map(|arg| self.settled(*arg)).collect();
                 if settled != inst && !self.report_broken_bounds(def, &settled, span) {
                     return Err(());
                 }
+                inst = settled;
                 let variant_kind = match adt.kind {
                     AdtKind::Struct | AdtKind::Union => None,
                     AdtKind::Enum => Some(variant),

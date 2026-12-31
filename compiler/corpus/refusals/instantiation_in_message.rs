@@ -1,6 +1,6 @@
 // An instantiation is named by its template and its arguments where the type is
-// written down: a diagnostic reads `W<{generic}>`, not `{struct}`. The argument is
-// an unsettled variable at the literal, which is how this build spells one.
+// written down: a diagnostic reads `W<u8>`, not `{struct}`. The literal settles
+// its argument from the field.
 struct W<T> {
     v: T,
 }
