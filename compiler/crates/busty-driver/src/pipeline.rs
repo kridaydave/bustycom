@@ -5273,6 +5273,7 @@ fn metadata_image(
     // that stopped it instead of "cannot find", which would claim the crate does
     // not export a name it does.
     let bodies: Vec<(String, String)> = expansion.exported_macros();
+    let mut published: Vec<String> = Vec::new();
     for (name, _, exported) in &res.macros {
         if !exported {
             continue;
@@ -5287,15 +5288,18 @@ fn metadata_image(
                 ),
             ));
         }
+        published.push(name.clone());
         index.macros.push(busty_meta::MetaMacro { name: name.clone(), body: body.unwrap_or_default() });
     }
-    // A macro an item-level macro generated is known to the expander but not a
-    // `macro_rules!` item the resolver walked, so the metadata image still gets
-    // its exported arms from the expander's own table.
+    // A `#[macro_export] macro_rules!` an expansion wrote lives in the expander's
+    // exported set without an item of its own, so the item walk never named it.
+    // Publish every exported body the walk did not reach: `quote`'s `quote!` macro
+    // is written by its own `__quote!` invocation this way.
     for (name, body) in &bodies {
-        if !res.macros.iter().any(|(recorded, _, exported)| recorded == name && *exported) {
-            index.macros.push(busty_meta::MetaMacro { name: name.clone(), body: body.clone() });
+        if published.contains(name) {
+            continue;
         }
+        index.macros.push(busty_meta::MetaMacro { name: name.clone(), body: body.clone() });
     }
     // The public re-exports: an item the crate re-exported answers to the path the
     // `pub use` gave it as well as the module it was written in, and the image lists

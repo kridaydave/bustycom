@@ -59,6 +59,17 @@ fn build_user(compiler: &Path, dir: &Path, src: &str) -> std::process::Output {
         .expect("the compiler runs")
 }
 
+/// A `#[macro_export] macro_rules!` a macro expansion wrote is a crate-root
+/// export a dependent can import by path.
+#[test]
+fn a_macro_exported_from_an_expansion_reaches_a_dependent() {
+    agrees_with_rustc(
+        "macro_rules! define { () => {\n    #[macro_export]\n    macro_rules! q { () => { 7 } }\n} }\ndefine!();\n",
+        "use dep::q;\nfn main() { println!(\"{}\", q!()); }\n",
+        "exported_from_expansion",
+    );
+}
+
 /// The dependent's stdout and exit code under both compilers, which must agree.
 fn agrees_with_rustc(dep: &str, user: &str, name: &str) {
     let build = |compiler: &Path, dir: &Path| {
