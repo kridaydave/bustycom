@@ -207,3 +207,37 @@ fn a_generic_method_used_as_a_value_is_refused_by_name() {
         "the method exists, so the refusal may not claim it does not: {stderr}"
     );
 }
+
+/// The impl's own parameters settled on the qualifier are a written list too:
+/// `Wrap::<i64>::get` names one instantiation, and its address is that one's.
+/// rustc accepts the turbofish on the type segment and prints the method's
+/// value for both a receiver method and an associated function.
+const EXPLICIT_INSTANTIATION_AS_A_VALUE: &str = r#"
+struct Wrap<T>(T);
+
+impl<T: Copy> Wrap<T> {
+    fn get(&self) -> T {
+        self.0
+    }
+
+    fn make(v: T) -> T {
+        v
+    }
+}
+
+fn main() {
+    let w = Wrap(5i64);
+    let f = Wrap::<i64>::get;
+    println!("{}", f(&w));
+    let g = Wrap::<i64>::make;
+    println!("{}", g(7i64));
+}
+"#;
+
+#[test]
+fn a_generic_method_with_written_type_arguments_is_its_instantiation() {
+    let (status, stderr, stdout) = compile(EXPLICIT_INSTANTIATION_AS_A_VALUE, "explicit", None);
+    assert_eq!(status, Some(0), "the explicit instantiation compiles and runs: {stderr}");
+    assert_eq!(stdout, "5\n7\n", "both items call the instantiation the qualifier wrote: {stdout:?}");
+    assert!(!stderr.contains("has no type arguments to settle which"), "the old refusal is absent: {stderr}");
+}
