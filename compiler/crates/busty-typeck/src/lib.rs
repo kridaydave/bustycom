@@ -8545,7 +8545,16 @@ impl<'a> Checker<'a> {
                 let joined = self.unify(one, other)?;
                 Some(Ty::Box(self.store.intern_pointee(joined)))
             }
-            (Ty::Ref { def: a, mutable: m }, Ty::Ref { def: b, mutable: n }) if a == b && m == n => Some(Ty::Ref { def: a, mutable: m }),
+            (Ty::Ref { def: a, mutable: m }, Ty::Ref { def: b, mutable: n }) if m == n => {
+                if a == b {
+                    return Some(Ty::Ref { def: a, mutable: m });
+                }
+                let joined = self.unify(Ty::Adt(a), Ty::Adt(b))?;
+                match joined {
+                    Ty::Adt(def) => Some(Ty::Ref { def, mutable: m }),
+                    _ => None,
+                }
+            }
             // `&0` against `&u8`, or a `get`'s `Option<&u8>` against the same: the
             // element is what settles, and the reference the two agree on.
             (Ty::PrimRef { elem: a, mutable: m }, Ty::PrimRef { elem: b, mutable: n }) if m == n => {
