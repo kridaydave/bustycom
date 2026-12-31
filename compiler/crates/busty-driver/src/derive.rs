@@ -2075,6 +2075,17 @@ fn default_literal(ty: &TySrc) -> Result<String, Refusal> {
         TySrc::Float(_) => Ok("0.0".to_owned()),
         TySrc::Bool => Ok("false".to_owned()),
         TySrc::Char => Ok("'\\0'".to_owned()),
+        TySrc::Tuple(elems) => {
+            let mut parts = Vec::with_capacity(elems.len());
+            for elem in elems {
+                parts.push(default_literal(elem)?);
+            }
+            if parts.len() == 1 {
+                Ok(format!("({},)", parts[0]))
+            } else {
+                Ok(format!("({})", parts.join(", ")))
+            }
+        }
         TySrc::Named(_) | TySrc::Path(_) => Ok(format!("{}::default()", type_path(ty))),
         other => Err(Refusal::not_built(format!(
             "a `#[derive(Default)]` on a `Box` of {}: this build has no default value for it",

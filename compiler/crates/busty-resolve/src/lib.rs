@@ -3663,6 +3663,11 @@ fn spell_internal_roots(mut path: String) -> String {
         if let Some(root) = self.floor_root(name) {
             return Some(root);
         }
+        // `proc_macro` is in the extern prelude, so a 2018 crate names it without
+        // an `extern crate` item; the spliced surface lives under its hidden name.
+        if name == "proc_macro" {
+            return self.child(store, CRATE_ROOT, "__busty_proc_macro_crate").map(|child| child.module);
+        }
         // `extern crate self as name;` makes the crate's own root answer to that
         // name from every module and through a leading `::`, which is rustc's rule
         // for the item and the reason `syn` can write `syn::Token` in its own
