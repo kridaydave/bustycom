@@ -476,8 +476,21 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
         // reader that re-derived it would move a release across a statement that
         // reads the value.
         Statement::Inert(place) => {
-            let (from, deref, field) = place_shape(place)?;
-            return Ok(Some(busty_meta::BodyOp::Inert { from: ctx.at(from)?, deref, field }));
+            return Ok(Some(match place_shape(place) {
+                Ok((from, deref, field)) => busty_meta::BodyOp::Inert { from: ctx.at(from)?, deref, field },
+                Err(_) => busty_meta::BodyOp::InertPath {
+                    from: ctx.at(place.local.0)?,
+                    place: place
+                        .projections
+                        .iter()
+                        .map(|projection| match projection {
+                            busty_mir::Projection::Deref => "d".to_owned(),
+                            busty_mir::Projection::Field(index) => format!("f{index}"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("."),
+                },
+            }));
         }
         Statement::Store { place, value } => {
             let value = carried_operand(value, ctx)?;
@@ -3007,6 +3020,21 @@ fn instantiate_body(
             busty_resolve::ImportedOp::Inert { from, deref, field } => {
                 block.statements.push(Statement::Inert(carried_place(*from, *deref, *field)));
             }
+            busty_resolve::ImportedOp::InertPath { from, place } => {
+                let mut projections = Vec::new();
+                if !place.is_empty() && place != "-" {
+                    for part in place.split('.') {
+                        match part {
+                            "d" => projections.push(busty_mir::Projection::Deref),
+                            _ => match part.strip_prefix('f').and_then(|text| text.parse::<u32>().ok()) {
+                                Some(index) => projections.push(busty_mir::Projection::Field(index)),
+                                None => return Err(format!("a carried place names an unknown projection `{part}`")),
+                            },
+                        }
+                    }
+                }
+                block.statements.push(Statement::Inert(busty_mir::Place { local: Local(*from), projections }));
+            }
             busty_resolve::ImportedOp::Binary { to, op, left, right } => {
                 let Some(symbol) = bin_op(op) else {
                     return Err(format!("an operator this build does not spell (`{op}`)"));
@@ -3314,6 +3342,11 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
             }
             busty_resolve::ImportedOp::Inert { from, deref, field } => {
                 if !deref && field.is_none() {
+                    give(&mut held, *from);
+                }
+            }
+            busty_resolve::ImportedOp::InertPath { from, place } => {
+                if place.is_empty() || place == "-" {
                     give(&mut held, *from);
                 }
             }
