@@ -456,6 +456,7 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
     ctx: &Encoding<'_, N>,
     site: Option<&busty_mir::PanicSite>,
     literals: &[busty_mir::Literal],
+    consts: &[(Ty, busty_store::ConstData)],
 ) -> Result<Option<busty_meta::BodyOp>, String> {
     let (to, rvalue) = match statement {
         Statement::Assign(to, rvalue) => (to, rvalue),
@@ -780,6 +781,24 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 .map_err(|_| "a string literal whose bytes are not text".to_owned())?;
             Ok(Some(busty_meta::BodyOp::StrLit { to: ctx.at(to.0)?, text }))
         }
+        Rvalue::ConstLit { index } => {
+            let Some((ty, data)) = consts.get(*index as usize) else {
+                return Err("a promoted constant the body does not carry".to_owned());
+            };
+            let Some(ty) = ctx.spell(*ty) else {
+                return Err(format!("a constant of `{}`, a type this image cannot spell", ty.name()));
+            };
+            Ok(Some(busty_meta::BodyOp::ConstLit { to: ctx.at(to.0)?, ty, data: carried_data(data)? }))
+        }
+        Rvalue::BytesLit { index, .. } => {
+            let Some(literal) = literals.get(*index as usize) else {
+                return Err("a byte literal the body does not carry".to_owned());
+            };
+            Ok(Some(busty_meta::BodyOp::BytesLit {
+                to: ctx.at(to.0)?,
+                hex: literal.bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+            }))
+        }
         Rvalue::MakeDyn { value, .. } => {
             let ty = ctx.local_tys.get(to.0 as usize).copied().and_then(|ty| ctx.spell(ty));
             let Some(ty) = ty else { return Err("a trait-object coercion whose type this image cannot spell".to_owned()) };
@@ -1000,6 +1019,63 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             to: ctx.at(to.0)?,
             value: carried_operand(operand, ctx)?,
         })),
+        Rvalue::SliceRange { base, start, end, inclusive } => {
+            let mut parts = Vec::new();
+            for projection in &base.projections {
+                match projection {
+                    busty_mir::Projection::Deref => parts.push("d".to_owned()),
+                    busty_mir::Projection::Field(index) => parts.push(format!("f{index}")),
+                }
+            }
+            Ok(Some(busty_meta::BodyOp::SliceRange {
+                to: ctx.at(to.0)?,
+                base: ctx.at(base.local.0)?,
+                place: parts.join("."),
+                start: carried_operand(start, ctx)?,
+                end: carried_operand(end, ctx)?,
+                inclusive: *inclusive,
+            }))
+        }
+        Rvalue::MakeSlice { place, elem, len } => {
+            let mut parts = Vec::new();
+            for projection in &place.projections {
+                match projection {
+                    busty_mir::Projection::Deref => parts.push("d".to_owned()),
+                    busty_mir::Projection::Field(at) => parts.push(format!("f{at}")),
+                }
+            }
+            let Some(elem) = ctx.spell(elem.ty(ctx.store)) else {
+                return Err(format!("a slice element `{}`, a type this image cannot spell", elem.ty(ctx.store).name()));
+            };
+            Ok(Some(busty_meta::BodyOp::MakeSlice { to: ctx.at(to.0)?, base: ctx.at(place.local.0)?, place: parts.join("."), elem, len: *len }))
+        }
+        Rvalue::ArrayLiteral(items) => {
+            let mut operands = Vec::with_capacity(items.len());
+            for item in items {
+                operands.push(carried_operand(item, ctx)?);
+            }
+            Ok(Some(busty_meta::BodyOp::ArrayLit { to: ctx.at(to.0)?, items: operands }))
+        }
+        Rvalue::ElementRef { base, index } => {
+            let mut parts = Vec::new();
+            for projection in &base.projections {
+                match projection {
+                    busty_mir::Projection::Deref => parts.push("d".to_owned()),
+                    busty_mir::Projection::Field(at) => parts.push(format!("f{at}")),
+                }
+            }
+            Ok(Some(busty_meta::BodyOp::ElementRef {
+                to: ctx.at(to.0)?,
+                base: ctx.at(base.local.0)?,
+                place: parts.join("."),
+                index: carried_operand(index, ctx)?,
+            }))
+        }
+        Rvalue::Unary(op, value) => Ok(Some(busty_meta::BodyOp::Unary {
+            to: ctx.at(to.0)?,
+            op: op.symbol().to_owned(),
+            value: carried_operand(value, ctx)?,
+        })),
         Rvalue::OptionSome(operand) => Ok(Some(busty_meta::BodyOp::OptionSome {
             to: ctx.at(to.0)?,
             value: carried_operand(operand, ctx)?,
@@ -1210,6 +1286,28 @@ fn rvalue_kind(rvalue: &Rvalue) -> &'static str {
     }
 }
 
+fn carried_data(data: &busty_store::ConstData) -> Result<busty_meta::MetaData, String> {
+    use busty_meta::MetaData;
+    Ok(match data {
+        busty_store::ConstData::Int(value, ty) => MetaData::Int(ty.name().to_owned(), *value),
+        busty_store::ConstData::Bool(value) => MetaData::Bool(*value),
+        busty_store::ConstData::Char(value) => MetaData::Char(*value),
+        busty_store::ConstData::Unit => MetaData::Unit,
+        busty_store::ConstData::Float(value) => MetaData::Float(*value),
+        busty_store::ConstData::Bytes(bytes) => MetaData::Bytes(bytes.clone()),
+        busty_store::ConstData::Agg(items) => MetaData::Agg(items.iter().map(carried_data).collect::<Result<Vec<_>, _>>()?),
+        busty_store::ConstData::Variant(index, items) => {
+            MetaData::Variant(*index, items.iter().map(carried_data).collect::<Result<Vec<_>, _>>()?)
+        }
+        busty_store::ConstData::Repeat(value, len) => MetaData::Repeat(Box::new(carried_data(value)?), *len),
+        busty_store::ConstData::Option(Some(value)) => MetaData::Option(Some(Box::new(carried_data(value)?))),
+        busty_store::ConstData::Option(None) => MetaData::Option(None),
+        busty_store::ConstData::FnAddr(_) => {
+            return Err("a static holding a function address".to_owned());
+        }
+    })
+}
+
 /// One body as the side file spells it, or the reason it cannot.
 ///
 /// The whole body has to fit the vocabulary to be carried, and the check is made
@@ -1251,12 +1349,6 @@ fn encode_body_at<'a>(
 ) -> Result<CarriedBody, String> {
     if mir.params == 0 && !nested {
         return Err("a body with no parameters, which is a concrete function this build emits as an object".to_owned());
-    }
-    if !mir.globals.is_empty() {
-        return Err("a body that names a `static`".to_owned());
-    }
-    if !mir.consts.is_empty() {
-        return Err("a body with a literal or a promoted constant".to_owned());
     }
     let folded = folded_borrows(mir, res)?;
     let mut remap: Vec<Option<u32>> = Vec::with_capacity(mir.locals.len());
@@ -1320,6 +1412,16 @@ fn encode_body_at<'a>(
         let body = encode_body_at(mir, &format!("{path}#closure{at}"), name, type_name, store, res, closure_mir, next_closure, true, &[], Some(row.env), named_fns, named_methods)?;
         closures.push(busty_meta::CarriedClosure { kind: kind.to_owned(), captures, body });
     }
+    let mut globals = Vec::with_capacity(mir.globals.len());
+    for (local, row) in &mir.globals {
+        let Some(mapped) = remap.get(local.0 as usize).copied().flatten() else {
+            return Err("a static local the body does not keep".to_owned());
+        };
+        let Some(global) = store.globals.get(*row as usize) else {
+            return Err("a static whose storage row this store does not hold".to_owned());
+        };
+        globals.push(busty_meta::CarriedGlobal { local: mapped, data: carried_data(&global.value)? });
+    }
     let mut locals = Vec::with_capacity(kept as usize);
     for (at, ty) in mir.locals.iter().enumerate() {
         if remap[at].is_none() {
@@ -1358,7 +1460,7 @@ fn encode_body_at<'a>(
         let mut ops = Vec::new();
         for (at, statement) in block.statements.iter().enumerate() {
             let site = mir.panics.iter().find(|site| site.block == block_at as u32 && site.stmt == at as u32);
-            if let Some(op) = encode_statement(statement, &ctx, site, &mir.literals)? {
+            if let Some(op) = encode_statement(statement, &ctx, site, &mir.literals, &mir.consts)? {
                 if let busty_meta::BodyOp::Panic { .. } = op {
                     if let Statement::Assign(_, Rvalue::Call { callee: Callee::Panic(index), .. }) = statement {
                         carried_literals.insert(*index);
@@ -1366,6 +1468,11 @@ fn encode_body_at<'a>(
                 }
                 if let busty_meta::BodyOp::StrLit { .. } = op {
                     if let Statement::Assign(_, Rvalue::StrLit { index, .. }) = statement {
+                        carried_literals.insert(*index);
+                    }
+                }
+                if let busty_meta::BodyOp::BytesLit { .. } = op {
+                    if let Statement::Assign(_, Rvalue::BytesLit { index, .. }) = statement {
                         carried_literals.insert(*index);
                     }
                 }
@@ -1423,7 +1530,7 @@ fn encode_body_at<'a>(
             },
         });
     }
-    Ok(CarriedBody { path: path.to_owned(), params: mir.params, ret, locals, blocks, releases, closures })
+    Ok(CarriedBody { path: path.to_owned(), params: mir.params, ret, locals, blocks, releases, closures, globals })
 }
 
 /// The table a carried body's trait-object coercion names once the instantiation
@@ -1718,6 +1825,7 @@ fn instantiate_body(
     }
     let args_types = args;
     let mut literals: Vec<busty_mir::Literal> = Vec::new();
+    let mut consts: Vec<(Ty, busty_store::ConstData)> = Vec::new();
     let mut panics: Vec<busty_mir::PanicSite> = Vec::new();
     let mut blocks: Vec<busty_mir::BasicBlock> = Vec::with_capacity(imported.blocks.len());
     for (block_at, carried) in imported.blocks.iter().enumerate() {
@@ -1752,6 +1860,27 @@ fn instantiate_body(
                 let len = text.len() as u64;
                 literals.push(busty_mir::Literal::text(text));
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::StrLit { index, len }));
+            }
+            busty_resolve::ImportedOp::ConstLit { to, ty, data } => {
+                let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                    return Err(format!("a constant's type `{}` does not settle at this instantiation", ty.name()));
+                };
+                let index = consts.len() as u32;
+                consts.push((ty, data.clone()));
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::ConstLit { index }));
+            }
+            busty_resolve::ImportedOp::BytesLit { to, hex } => {
+                let mut bytes = Vec::with_capacity(hex.len() / 2);
+                let mut chars = hex.as_bytes().chunks_exact(2);
+                for pair in &mut chars {
+                    let text = std::str::from_utf8(pair).map_err(|_| "a byte literal with non-text hex".to_owned())?;
+                    let byte = u8::from_str_radix(text, 16).map_err(|_| "a byte literal with bad hex".to_owned())?;
+                    bytes.push(byte);
+                }
+                let index = literals.len() as u32;
+                let len = bytes.len() as u64;
+                literals.push(busty_mir::Literal::data(bytes));
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::BytesLit { index, len }));
             }
             busty_resolve::ImportedOp::StringView { to, from, deref, field } => {
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::StringView(carried_place(*from, *deref, *field))));
@@ -2182,6 +2311,125 @@ fn instantiate_body(
                 };
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::VecWithCapacity { elem: elem_ty, cap }));
             }
+            busty_resolve::ImportedOp::SliceRange { to, base, place, start, end, inclusive } => {
+                let mut projections = Vec::new();
+                if !place.is_empty() && place != "-" {
+                    for part in place.split('.') {
+                        if part == "d" {
+                            projections.push(busty_mir::Projection::Deref);
+                        } else if let Some(index) = part.strip_prefix('f').and_then(|text| text.parse::<u32>().ok()) {
+                            projections.push(busty_mir::Projection::Field(index));
+                        } else {
+                            return Err(format!("a carried place names an unknown projection `{part}`"));
+                        }
+                    }
+                }
+                let mut convert = |operand: &busty_resolve::ImportedOperand| -> Result<Operand, String> {
+                    Ok(match operand {
+                        busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                        busty_resolve::ImportedOperand::Int { value, ty } => {
+                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                                return Err(format!("a slice range bound's type `{}` does not settle at this instantiation", ty.name()));
+                            };
+                            Operand::Int(*value, ty)
+                        }
+                        busty_resolve::ImportedOperand::Unit => Operand::Unit,
+                    })
+                };
+                let start = convert(start)?;
+                let end = convert(end)?;
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::SliceRange { base: busty_mir::Place { local: Local(*base), projections }, start, end, inclusive: *inclusive },
+                ));
+            }
+            busty_resolve::ImportedOp::ElementRef { to, base, place, index } => {
+                let mut projections = Vec::new();
+                if !place.is_empty() && place != "-" {
+                    for part in place.split('.') {
+                        if part == "d" {
+                            projections.push(busty_mir::Projection::Deref);
+                        } else if let Some(at) = part.strip_prefix('f').and_then(|text| text.parse::<u32>().ok()) {
+                            projections.push(busty_mir::Projection::Field(at));
+                        } else {
+                            return Err(format!("a carried place names an unknown projection `{part}`"));
+                        }
+                    }
+                }
+                let index = match index {
+                    busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                    busty_resolve::ImportedOperand::Int { value, ty } => {
+                        let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                            return Err(format!("an element index's type `{}` does not settle at this instantiation", ty.name()));
+                        };
+                        Operand::Int(*value, ty)
+                    }
+                    busty_resolve::ImportedOperand::Unit => Operand::Unit,
+                };
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::ElementRef { base: busty_mir::Place { local: Local(*base), projections }, index },
+                ));
+            }
+            busty_resolve::ImportedOp::MakeSlice { to, base, place, elem, len } => {
+                let Some(elem) = subst_with_closures(res, store, *elem, args_types, closure_map) else {
+                    return Err(format!("a slice element `{}` does not settle at this instantiation", elem.name()));
+                };
+                let Some(elem_ty) = busty_store::ElemTy::of(store, elem) else {
+                    return Err(format!("a slice of `{}` has no element shape", elem.name()));
+                };
+                let mut projections = Vec::new();
+                if !place.is_empty() && place != "-" {
+                    for part in place.split('.') {
+                        if part == "d" {
+                            projections.push(busty_mir::Projection::Deref);
+                        } else if let Some(at) = part.strip_prefix('f').and_then(|text| text.parse::<u32>().ok()) {
+                            projections.push(busty_mir::Projection::Field(at));
+                        } else {
+                            return Err(format!("a carried place names an unknown projection `{part}`"));
+                        }
+                    }
+                }
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::MakeSlice { place: busty_mir::Place { local: Local(*base), projections }, elem: elem_ty, len: *len },
+                ));
+            }
+            busty_resolve::ImportedOp::ArrayLit { to, items } => {
+                let mut operands = Vec::with_capacity(items.len());
+                for item in items {
+                    operands.push(match item {
+                        busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                        busty_resolve::ImportedOperand::Int { value, ty } => {
+                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                                return Err(format!("an array element's type `{}` does not settle at this instantiation", ty.name()));
+                            };
+                            Operand::Int(*value, ty)
+                        }
+                        busty_resolve::ImportedOperand::Unit => Operand::Unit,
+                    });
+                }
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::ArrayLiteral(operands)));
+            }
+            busty_resolve::ImportedOp::Unary { to, op, value } => {
+                let op = match op.as_str() {
+                    "-" => busty_syntax::UnOp::Neg,
+                    "!" => busty_syntax::UnOp::Not,
+                    "*" => busty_syntax::UnOp::Deref,
+                    _ => return Err(format!("a unary operator `{op}` this format does not know")),
+                };
+                let value = match value {
+                    busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                    busty_resolve::ImportedOperand::Int { value, ty } => {
+                        let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                            return Err(format!("a unary operand's type `{}` does not settle at this instantiation", ty.name()));
+                        };
+                        Operand::Int(*value, ty)
+                    }
+                    busty_resolve::ImportedOperand::Unit => Operand::Unit,
+                };
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::Unary(op, value)));
+            }
             busty_resolve::ImportedOp::Push { base, value } => {
                 let value = match value {
                     busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
@@ -2371,7 +2619,7 @@ fn instantiate_body(
                     busty_resolve::ImportedOperand::Unit => Operand::Unit,
                 };
                 let mut projections = Vec::new();
-                if place != "-" {
+                if !place.is_empty() && place != "-" {
                     for part in place.split('.') {
                         if part == "d" {
                             projections.push(busty_mir::Projection::Deref);
@@ -2421,7 +2669,7 @@ fn instantiate_body(
             }
             busty_resolve::ImportedOp::ReadPath { to, from, place } => {
                 let mut projections = Vec::new();
-                if place != "-" {
+                if !place.is_empty() && place != "-" {
                     for part in place.split('.') {
                         if part == "d" {
                             projections.push(busty_mir::Projection::Deref);
@@ -2439,7 +2687,7 @@ fn instantiate_body(
             }
             busty_resolve::ImportedOp::BorrowPath { to, from, place } => {
                 let mut projections = Vec::new();
-                if place != "-" {
+                if !place.is_empty() && place != "-" {
                     for part in place.split('.') {
                         if part == "d" {
                             projections.push(busty_mir::Projection::Deref);
@@ -2596,15 +2844,29 @@ fn instantiate_body(
             from: release.from.map(Local),
         })
         .collect();
+    let mut globals = Vec::with_capacity(imported.globals.len());
+    for (local, data) in &imported.globals {
+        let Some(ty) = locals.get(*local as usize).copied() else {
+            return Err(format!("a static local {local} the carried body does not hold"));
+        };
+        let id = store.globals.len() as u32;
+        let row = store.add_global(busty_store::Global {
+            def: 0x8000_0000 | id,
+            ty,
+            value: std::rc::Rc::new(data.clone()),
+            promoted: 0,
+        });
+        globals.push((Local(*local), row));
+    }
     Ok(busty_mir::MirBody {
         owner,
         ret,
         locals,
-        globals: Vec::new(),
+        globals,
         params: imported.params,
         blocks,
         literals,
-        consts: Vec::new(),
+        consts,
         unwind,
         panics,
     })
@@ -2757,6 +3019,10 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
             | busty_resolve::ImportedOp::IntrinsicCall { to, .. }
             | busty_resolve::ImportedOp::MakeStr { to, .. }
             | busty_resolve::ImportedOp::StrLit { to, .. }
+            | busty_resolve::ImportedOp::BytesLit { to, .. }
+            | busty_resolve::ImportedOp::ConstLit { to, .. }
+            | busty_resolve::ImportedOp::ArrayLit { to, .. }
+            | busty_resolve::ImportedOp::MakeSlice { to, .. }
             | busty_resolve::ImportedOp::StringView { to, .. }
             | busty_resolve::ImportedOp::Unit { to }
             | busty_resolve::ImportedOp::Binary { to, .. }
@@ -2858,6 +3124,7 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
                 }
             }
             busty_resolve::ImportedOp::VecNew { to, .. } => took(&mut held, *to),
+            busty_resolve::ImportedOp::SliceRange { to, .. } | busty_resolve::ImportedOp::ElementRef { to, .. } | busty_resolve::ImportedOp::Unary { to, .. } => took(&mut held, *to),
             busty_resolve::ImportedOp::VecWithCapacity { to, cap, .. } => {
                 took(&mut held, *to);
                 if let busty_resolve::ImportedOperand::Local(local) = cap {
@@ -3199,6 +3466,7 @@ mod tests {
             }],
             releases: Vec::new(),
             closures: Vec::new(),
+            globals: Vec::new(),
         }
     }
 

@@ -178,6 +178,12 @@
       "reason": "serde_json serialization campaign: the `to_string(&42u32)` wall. Measured +9,136 B against the base built on the memory lane (over the 4,096 B allowance) for carried `Vec::with_capacity` (`BUSTYBODY21`), generic-reference metadata spelling, `Write` through `&mut Vec<u8>`/`&mut W`, and the inference that settles `Vec<_>` from an implementor's head. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "fix/serde-json-to-string",
       "repay": "none claimed; the serde_json campaign absorbs the draw"
+    },
+    {
+      "bytes": 28672,
+      "reason": "serde_json string campaign: BUSTYBODY30 carries static data and the remaining format_escaped_str_contents operations (slicerange, elementref, unary, byteslit, constlit, arraylit, makeslice). Measured +30,048 B against the base built on the memory lane (+25,248 text, +1,776 rodata), over the 4,096 B allowance; the cap leaves room for base drift. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "fix/serde-json-escape-static",
+      "repay": "none claimed; the serde_json campaign absorbs the draw"
     }
   ]
 }

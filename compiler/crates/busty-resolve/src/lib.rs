@@ -964,6 +964,8 @@ pub struct ImportedBody {
     /// Every closure this body builds, its own and its closures', flat and in the
     /// order the meta file numbers them. Each carries the shim's kind and its body.
     pub closures: Vec<ImportedClosure>,
+    /// Every static this body names, by carried local index and initial value.
+    pub globals: Vec<(u32, busty_store::ConstData)>,
 }
 
 /// One closure a carried body builds: the kind its creating crate inferred and the
@@ -1100,6 +1102,14 @@ pub enum ImportedOp {
     Insert { base: u32, deref: bool, field: Option<u32>, index: u32, value: u32 },
     /// `to = remove <base>, <index>`: the item removed from a vector local.
     Remove { to: u32, base: u32, deref: bool, field: Option<u32>, index: u32 },
+    /// `to = <base>[<start>..<end>]`, a slice range over a carried place.
+    SliceRange { to: u32, base: u32, place: String, start: ImportedOperand, end: ImportedOperand, inclusive: bool },
+    ElementRef { to: u32, base: u32, place: String, index: ImportedOperand },
+    Unary { to: u32, op: String, value: ImportedOperand },
+    BytesLit { to: u32, hex: String },
+    ConstLit { to: u32, ty: Ty, data: busty_store::ConstData },
+    ArrayLit { to: u32, items: Vec<ImportedOperand> },
+    MakeSlice { to: u32, base: u32, place: String, elem: Ty, len: u64 },
     OptionNone { to: u32, elem: Ty },
     OptionTag { to: u32, from: u32, deref: bool, field: Option<u32>, negated: bool },
     OptionPayload { to: u32, from: u32, deref: bool, field: Option<u32> },
@@ -2816,6 +2826,65 @@ fn install_body(
                     };
                     ops.push(ImportedOp::StrToString { to: *to, value })
                 }
+                busty_meta::BodyOp::SliceRange { to, base, place, start, end, inclusive } => {
+                    let mut convert = |operand: &busty_meta::MetaOperand| match operand {
+                        busty_meta::MetaOperand::Local(at) => Some(ImportedOperand::Local(*at)),
+                        busty_meta::MetaOperand::Unit => Some(ImportedOperand::Unit),
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let ty = resolve_meta_ty(store, res, ty, &paths, opaques)?;
+                            Some(ImportedOperand::Int { value: *value, ty })
+                        }
+                    };
+                    let Some(start) = convert(start) else { return None };
+                    let Some(end) = convert(end) else { return None };
+                    ops.push(ImportedOp::SliceRange { to: *to, base: *base, place: place.clone(), start, end, inclusive: *inclusive })
+                }
+                busty_meta::BodyOp::ElementRef { to, base, place, index } => {
+                    let index = match index {
+                        busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                        busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                            ImportedOperand::Int { value: *value, ty }
+                        }
+                    };
+                    ops.push(ImportedOp::ElementRef { to: *to, base: *base, place: place.clone(), index })
+                }
+                busty_meta::BodyOp::Unary { to, op, value } => {
+                    let value = match value {
+                        busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                        busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
+                        busty_meta::MetaOperand::Int { value, ty } => {
+                            let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                            ImportedOperand::Int { value: *value, ty }
+                        }
+                    };
+                    ops.push(ImportedOp::Unary { to: *to, op: op.clone(), value })
+                }
+                busty_meta::BodyOp::BytesLit { to, hex } => ops.push(ImportedOp::BytesLit { to: *to, hex: hex.clone() }),
+                busty_meta::BodyOp::ConstLit { to, ty, data } => {
+                    let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                    let Some(data) = meta_data(data) else { return None };
+                    ops.push(ImportedOp::ConstLit { to: *to, ty, data })
+                }
+                busty_meta::BodyOp::ArrayLit { to, items } => {
+                    let mut carried = Vec::with_capacity(items.len());
+                    for item in items {
+                        carried.push(match item {
+                            busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
+                            busty_meta::MetaOperand::Int { value, ty } => {
+                                let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                                ImportedOperand::Int { value: *value, ty }
+                            }
+                        });
+                    }
+                    ops.push(ImportedOp::ArrayLit { to: *to, items: carried })
+                }
+                busty_meta::BodyOp::MakeSlice { to, base, place, elem, len } => {
+                    let Some(elem) = resolve_meta_ty(store, res, elem, &paths, opaques) else { return None };
+                    ops.push(ImportedOp::MakeSlice { to: *to, base: *base, place: place.clone(), elem, len: *len })
+                }
                 busty_meta::BodyOp::OptionSome { to, value } => {
                     let value = match value {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
@@ -3041,6 +3110,13 @@ fn install_body(
                 | busty_meta::BodyOp::Push { .. }
                 | busty_meta::BodyOp::VecInsert { .. }
                 | busty_meta::BodyOp::VecRemove { .. }
+                | busty_meta::BodyOp::SliceRange { .. }
+                | busty_meta::BodyOp::ElementRef { .. }
+                | busty_meta::BodyOp::Unary { .. }
+                | busty_meta::BodyOp::BytesLit { .. }
+                | busty_meta::BodyOp::ConstLit { .. }
+                | busty_meta::BodyOp::ArrayLit { .. }
+                | busty_meta::BodyOp::MakeSlice { .. }
                 | busty_meta::BodyOp::OptionSome { .. }
                 | busty_meta::BodyOp::OptionNone { .. }
                 | busty_meta::BodyOp::OptionTag { .. }
@@ -3079,7 +3155,7 @@ fn install_body(
             closures.push(ImportedClosure {
                 kind: busty_store::CallKind::Fn,
                 env: None,
-                body: ImportedBody { params: 0, ret: Ty::Unit, locals: Vec::new(), blocks: Vec::new(), releases: Vec::new(), closures: Vec::new() },
+                body: ImportedBody { params: 0, ret: Ty::Unit, locals: Vec::new(), blocks: Vec::new(), releases: Vec::new(), closures: Vec::new(), globals: Vec::new() },
             });
         }
         for (at, closure) in body.closures.iter().enumerate() {
@@ -3103,7 +3179,11 @@ fn install_body(
             closures[first + at] = ImportedClosure { kind, env, body: nested };
         }
         opaques.closure_envs = saved_envs;
-        Some(ImportedBody { params: body.params, ret, locals, blocks, releases, closures: Vec::new() })
+        let mut globals = Vec::with_capacity(body.globals.len());
+        for global in &body.globals {
+            globals.push((global.local, meta_data(&global.data)?));
+        }
+        Some(ImportedBody { params: body.params, ret, locals, blocks, releases, closures: Vec::new(), globals })
     }
 
 
@@ -14448,6 +14528,12 @@ fn walk_op_paths(op: &busty_meta::BodyOp, walk: &mut impl FnMut(&busty_meta::Met
             operand(cap, walk);
         }
         busty_meta::BodyOp::Push { value, .. } => operand(value, walk),
+        busty_meta::BodyOp::SliceRange { start, end, .. } => {
+            operand(start, walk);
+            operand(end, walk);
+        }
+        busty_meta::BodyOp::ElementRef { index, .. } => operand(index, walk),
+        busty_meta::BodyOp::Unary { value, .. } => operand(value, walk),
         busty_meta::BodyOp::BoundCall { self_ty, .. } => walk(self_ty),
         busty_meta::BodyOp::BoundCallTys { self_ty, type_args, .. } => {
             walk(self_ty);
@@ -15085,6 +15171,25 @@ fn meta_ty_param_ceiling(ty: &busty_meta::MetaTy) -> Option<u32> {
 /// providing image's own (`X`) or another image's (`dep::X`) — the two spellings
 /// [`extern_adt`] answers — so a dependency's trait impl for a type its own
 /// dependency declares carries its parameters and return as well as its self type.
+fn meta_data(data: &busty_meta::MetaData) -> Option<busty_store::ConstData> {
+    use busty_store::ConstData;
+    Some(match data {
+        busty_meta::MetaData::Int(name, value) => ConstData::Int(*value, busty_store::IntTy::from_name(name)?),
+        busty_meta::MetaData::Bool(value) => ConstData::Bool(*value),
+        busty_meta::MetaData::Char(value) => ConstData::Char(*value),
+        busty_meta::MetaData::Unit => ConstData::Unit,
+        busty_meta::MetaData::Float(value) => ConstData::Float(*value),
+        busty_meta::MetaData::Bytes(bytes) => ConstData::Bytes(bytes.clone()),
+        busty_meta::MetaData::Agg(items) => ConstData::Agg(items.iter().map(meta_data).collect::<Option<Vec<_>>>()?),
+        busty_meta::MetaData::Variant(index, items) => {
+            ConstData::Variant(*index, items.iter().map(meta_data).collect::<Option<Vec<_>>>()?)
+        }
+        busty_meta::MetaData::Repeat(value, len) => ConstData::Repeat(Box::new(meta_data(value)?), *len),
+        busty_meta::MetaData::Option(Some(value)) => ConstData::Option(Some(Box::new(meta_data(value)?))),
+        busty_meta::MetaData::Option(None) => ConstData::Option(None),
+    })
+}
+
 fn resolve_meta_ty(
     store: &mut Store,
     res: &mut Resolution,
