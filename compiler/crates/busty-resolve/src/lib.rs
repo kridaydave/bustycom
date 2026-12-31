@@ -3674,6 +3674,15 @@ fn spell_internal_roots(mut path: String) -> String {
         self.extern_images.iter().any(|image| image.root == root).then_some(root)
     }
 
+    /// A leading `::name` may also name a crate root this build holds only for
+    /// transitive dependencies, under a hidden root. A bare `name` must not: a
+    /// local module of that name is a different path, and a re-export that was
+    /// not handed to this crate is not in the extern prelude.
+    fn global_crate_root_named(&self, store: &Store, name: &str) -> Option<ModuleId> {
+        self.crate_root_named(store, name)
+            .or_else(|| self.reexport_roots.iter().find(|(seen, _)| seen == name).map(|(_, root)| *root))
+    }
+
     /// The traits a dependency's image gives `ty` an `impl` of that declare
     /// `name` and carry no row for it, with the crate the impl belongs to.
     ///
@@ -4521,7 +4530,7 @@ fn spell_internal_roots(mut path: String) -> String {
         // called `dep` at the call site must not answer it.
         if segments[0] == "::" {
             let named = segments.get(1).cloned().unwrap_or_default();
-            return match self.crate_root_named(store, &named) {
+            return match self.global_crate_root_named(store, &named) {
                 Some(root) => Ok((root, 2)),
                 None => Err(PathError {
                     code: Code::RESOLVE_FAILED,
@@ -4539,7 +4548,7 @@ fn spell_internal_roots(mut path: String) -> String {
                     message: format!("global paths cannot start with `{}`", segments[0]),
                 });
             }
-            return match self.crate_root_named(store, &segments[0]) {
+            return match self.global_crate_root_named(store, &segments[0]) {
                 Some(root) => Ok((root, 1)),
                 None => Err(PathError {
                     code: Code::RESOLVE_FAILED,
@@ -12639,6 +12648,7 @@ fn named_images(krate: &busty_meta::MetaIndex, names: &[&str]) -> Vec<usize> {
     let (paths, tys) = row_spellings(krate);
     let mut out: Vec<usize> = Vec::new();
     let mut note = |path: &str| {
+        let path = path.strip_prefix("::").unwrap_or(path);
         let Some((first, _)) = path.split_once("::") else { return };
         let Some(index) = names.iter().position(|name| *name == first) else { return };
         if !out.contains(&index) {
