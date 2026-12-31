@@ -24277,6 +24277,12 @@ fn settle_ty(store: &mut Store, res: &mut Resolution, ty: Ty) -> Ty {
     match ty {
         Ty::Assoc(id) => {
             let Some(row) = res.projection_row(id) else { return ty };
+            // A projection over a parameter is not an impl's to answer: a blanket
+            // impl matches the parameter and leaves its own bound unbound, so the
+            // placeholder would settle `Self::Output` to a type no impl binds.
+            if !res.is_closed(row.self_ty) {
+                return ty;
+            }
             let name = store.get_str(row.name).unwrap_or_default().to_owned();
             if let Some(Ty::App(app)) = row.trait_app {
                 let args = res.apps.get(app as usize).map(|(_, args)| args.to_vec()).unwrap_or_default();
