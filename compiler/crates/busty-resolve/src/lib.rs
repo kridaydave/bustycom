@@ -14640,10 +14640,7 @@ fn bind_extern_reexports(store: &mut Store, res: &mut Resolution, root: ModuleId
         for item in reexports {
             let Some((module_path, name)) = split_item_path(&item.path) else { continue };
             let target = ensure_extern_modules(store, res, root, &module_path);
-            if res.child(store, target, name).is_some()
-                || res.modules.modules[target as usize].types.iter().any(|entry| store.get_str(entry.name) == Some(name))
-                || res.modules.modules[target as usize].values.iter().any(|entry| store.get_str(entry.name) == Some(name))
-            {
+            if res.child(store, target, name).is_some() {
                 continue;
             }
             // A path into the compiler's own surface, carried absolute because the
@@ -14664,11 +14661,12 @@ fn bind_extern_reexports(store: &mut Store, res: &mut Resolution, root: ModuleId
                         imported: true,
                         owner: None,
                     };
-                    if kind == def_kind::FN || kind == def_kind::CONST {
-                        res.modules.modules[target as usize].values.push(entry);
-                    } else {
-                        res.modules.modules[target as usize].types.push(entry);
+                    let is_value = kind == def_kind::FN || kind == def_kind::CONST;
+                    let list = if is_value { &mut res.modules.modules[target as usize].values } else { &mut res.modules.modules[target as usize].types };
+                    if list.iter().any(|seen| store.get_str(seen.name) == Some(name)) {
+                        continue;
                     }
+                    list.push(entry);
                     progress = true;
                 }
                 continue;
@@ -14705,13 +14703,12 @@ fn bind_extern_reexports(store: &mut Store, res: &mut Resolution, root: ModuleId
                             imported: true,
                             owner: None,
                         };
-                        if kind == def_kind::TRAIT {
-                            res.modules.modules[target as usize].types.push(entry);
-                        } else if kind == def_kind::FN || kind == def_kind::CONST {
-                            res.modules.modules[target as usize].values.push(entry);
-                        } else {
-                            res.modules.modules[target as usize].types.push(entry);
+                        let is_value = kind == def_kind::FN || kind == def_kind::CONST;
+                        let list = if is_value { &mut res.modules.modules[target as usize].values } else { &mut res.modules.modules[target as usize].types };
+                        if list.iter().any(|seen| store.get_str(seen.name) == Some(name)) {
+                            continue;
                         }
+                        list.push(entry);
                     }
                     progress = true;
                 }
