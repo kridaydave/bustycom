@@ -1058,6 +1058,7 @@ pub enum ImportedOp {
     /// `to = <path>(<args…>)`: a call to an ordinary function the declaring crate
     /// publishes, resolved here to the def its image registers.
     Call { to: u32, def: DefId, type_args: Vec<Ty>, args: Vec<ImportedOperand> },
+    VtableCall { to: u32, slot: u32, unsafety: bool, params: Vec<Ty>, ret: Ty, args: Vec<ImportedOperand> },
     /// `to = <self_local>:<self_ty>::<method>(…)`: a method of a type, resolved
     /// here to the row the image registers for it and minted at its own type
     /// arguments where it declares any.
@@ -2630,17 +2631,6 @@ fn install_body(
                 }
 
                 busty_meta::BodyOp::Call { to, path, type_args, args } => {
-                    // The callee is resolved from the *declaring* crate's root, the
-                    // same walk a local type takes: a path the dependency publishes
-                    // is a name this crate does not share.
-                    // A shipped function (`core::iter::once`) resolves through this
-                    // crate's floor; the declaring crate's root carries only scaffold
-                    // modules for shipped paths.
-                    let caller_root = match path.split("::").next() {
-                        Some("core" | "std" | "alloc") => CRATE_ROOT,
-                        _ => base.unwrap_or(CRATE_ROOT),
-                    };
-                    let Some(def) = extern_fn_def(store, res, caller_root, path) else { return None };
                     let mut carried = Vec::with_capacity(args.len());
                     for arg in args {
                         let arg = match arg {
@@ -2660,6 +2650,25 @@ fn install_body(
                         let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                         typed.push(ty);
                     }
+                    if let Some(rest) = path.strip_prefix("vtable:") {
+                        let mut fields = rest.split(':');
+                        let slot = fields.next().and_then(|text| text.parse::<u32>().ok())?;
+                        let unsafety = fields.next()? == "1";
+                        let ret = typed.pop()?;
+                        ops.push(ImportedOp::VtableCall { to: *to, slot, unsafety, params: typed, ret, args: carried });
+                        continue;
+                    }
+                    // The callee is resolved from the *declaring* crate's root, the
+                    // same walk a local type takes: a path the dependency publishes
+                    // is a name this crate does not share.
+                    // A shipped function (`core::iter::once`) resolves through this
+                    // crate's floor; the declaring crate's root carries only scaffold
+                    // modules for shipped paths.
+                    let caller_root = match path.split("::").next() {
+                        Some("core" | "std" | "alloc") => CRATE_ROOT,
+                        _ => base.unwrap_or(CRATE_ROOT),
+                    };
+                    let Some(def) = extern_fn_def(store, res, caller_root, path) else { return None };
                     ops.push(ImportedOp::Call { to: *to, def, type_args: typed, args: carried })
                 }
                 busty_meta::BodyOp::MethodCall { to, self_local, self_ty, method, type_args, autoref, args } => {

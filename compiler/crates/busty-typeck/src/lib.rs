@@ -8555,6 +8555,16 @@ impl<'a> Checker<'a> {
                     _ => None,
                 }
             }
+            // `&T` has two spellings in this store: a `ParamRef` from a signature
+            // and a `PrimRef` over a parameter element from an `Option<&T>` payload.
+            // They are the same one-word reference, and unifying them is what lets
+            // `Option<&T>` meet `OptRef` in a generic method's own body.
+            (Ty::ParamRef { index: a, mutable: m }, Ty::PrimRef { elem: ElemTy::Param(b), mutable: n })
+            | (Ty::PrimRef { elem: ElemTy::Param(a), mutable: m }, Ty::ParamRef { index: b, mutable: n })
+                if m == n && a == b =>
+            {
+                Some(Ty::ParamRef { index: a, mutable: m })
+            }
             // `&0` against `&u8`, or a `get`'s `Option<&u8>` against the same: the
             // element is what settles, and the reference the two agree on.
             (Ty::PrimRef { elem: a, mutable: m }, Ty::PrimRef { elem: b, mutable: n }) if m == n => {

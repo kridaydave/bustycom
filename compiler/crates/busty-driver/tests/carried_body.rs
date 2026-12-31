@@ -1284,3 +1284,36 @@ impl<T> Holder<T> {
     assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
     assert_eq!(stdout, "false true\n", "which is what rustc prints for it");
 }
+
+/// A generic `Iterator` impl whose `next` forwards through a trait object: the
+/// call is a vtable slot, so the carried body records `vtablecall` and the
+/// generic parameter's `Option<&T>` return settles through the unified reference
+/// spelling.
+#[test]
+fn a_generic_iterator_carries_its_vtable_call() {
+    let dir = scratch("vtable-call");
+    let out = dependency_of(
+        &dir,
+        "\
+use core::ops::Deref;
+trait Walk<'a, T: 'a>: Iterator<Item = &'a T> {}
+struct NoDrop<T: ?Sized>(core::mem::ManuallyDrop<T>);
+impl<T: ?Sized> Deref for NoDrop<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.0 }
+}
+pub struct Iter<'a, T: 'a> {
+    inner: Box<NoDrop<dyn Walk<'a, T> + 'a>>,
+}
+impl<'a, T> Iterator for Iter<'a, T> {
+    type Item = &'a T;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next()
+    }
+}
+",
+    );
+    let text = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
+    assert!(text.contains("body\tIter<param:0>::next#"), "the generic iterator body is carried: {text}");
+    assert!(text.contains("\tvtable:0:0\t"), "its trait-object call is a vtable slot: {text}");
+}

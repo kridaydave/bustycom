@@ -573,6 +573,33 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 index,
             }))
         }
+        Rvalue::Call { callee: Callee::Vtable { slot, sig }, args } => {
+            let Some(signature) = ctx.store.fn_ptrs.get(*sig as usize) else {
+                return Err("a vtable call whose signature this body does not carry".to_owned());
+            };
+            let mut params = Vec::with_capacity(signature.params.len());
+            for param in &signature.params {
+                let Some(spelled) = ctx.spell(*param) else {
+                    return Err(format!("a vtable call parameter of `{}`, a type this image cannot spell", param.name()));
+                };
+                params.push(spelled);
+            }
+            let Some(ret) = ctx.spell(signature.ret) else {
+                return Err(format!("a vtable call return of `{}`, a type this image cannot spell", signature.ret.name()));
+            };
+            let mut carried = Vec::with_capacity(args.len());
+            for arg in args {
+                carried.push(carried_operand(arg, ctx)?);
+            }
+            let mut type_args = params;
+            type_args.push(ret);
+            Ok(Some(busty_meta::BodyOp::Call {
+                to: ctx.at(to.0)?,
+                path: format!("vtable:{slot}:{}", if signature.unsafety { "1" } else { "0" }),
+                type_args,
+                args: carried,
+            }))
+        }
         Rvalue::Call { callee: Callee::Func(def), args } => {
             // A call whose callee declares type parameters of its own is checked
             // here at an *instantiation* of the callee, and the type arguments that
@@ -2554,6 +2581,36 @@ fn instantiate_body(
                     Rvalue::Remove { base: carried_place(*base, *deref, *field), index, elem },
                 ));
             }
+            busty_resolve::ImportedOp::VtableCall { to, slot, unsafety, params, ret, args } => {
+                let mut concrete = Vec::with_capacity(params.len());
+                for ty in params {
+                    let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                        return Err(format!("a vtable call parameter `{}` does not settle at this instantiation", ty.name()));
+                    };
+                    concrete.push(ty);
+                }
+                let Some(ret) = subst_with_closures(res, store, *ret, args_types, closure_map) else {
+                    return Err(format!("a vtable call return `{}` does not settle at this instantiation", ret.name()));
+                };
+                let sig = store.intern_fn_ptr(busty_store::FnSig { params: concrete, ret, unsafety: *unsafety });
+                let mut operands = Vec::with_capacity(args.len());
+                for arg in args {
+                    match arg {
+                        busty_resolve::ImportedOperand::Local(at) => operands.push(Operand::Copy(Local(*at))),
+                        busty_resolve::ImportedOperand::Int { value, ty } => {
+                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                                return Err(format!("a vtable call argument `{}` does not settle at this instantiation", ty.name()));
+                            };
+                            operands.push(Operand::Int(*value, ty));
+                        }
+                        busty_resolve::ImportedOperand::Unit => operands.push(Operand::Unit),
+                    }
+                }
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::Call { callee: Callee::Vtable { slot: *slot, sig }, args: operands },
+                ));
+            }
             busty_resolve::ImportedOp::MethodCall { to, self_local, self_ty, method, type_args, autoref, args } => {
                 let Some(dispatch) = subst_with_closures(res, store, *self_ty, args_types, closure_map) else {
                     return Err(format!("a method's type `{}` does not settle at this instantiation", self_ty.name()));
@@ -3220,6 +3277,14 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
                 }
             }
             busty_resolve::ImportedOp::Call { to, args, .. } => {
+                took(&mut held, *to);
+                for arg in args {
+                    if let busty_resolve::ImportedOperand::Local(local) = arg {
+                        give(&mut held, *local);
+                    }
+                }
+            }
+            busty_resolve::ImportedOp::VtableCall { to, args, .. } => {
                 took(&mut held, *to);
                 for arg in args {
                     if let busty_resolve::ImportedOperand::Local(local) = arg {

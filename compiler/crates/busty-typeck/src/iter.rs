@@ -2037,7 +2037,17 @@ match name.as_str() {
         }
         let Some(iterator) = self.iterator_trait() else { return Ok(None) };
         if self.res.impl_method(ty, iterator, "next").is_none() {
-            return Ok(None);
+            // A dependency's generic `Iterator` impl may have its `next` row
+            // withheld when the body cannot be carried, but the impl still tells
+            // the checker the associated `Item`. Keep the ordinary builtins out
+            // of this fallback: if they have no `Item` binding here their own
+            // method lookup already answers `next`.
+            let subject = self.projection(ty);
+            if !self.res.implements(self.store, ty, iterator)
+                || self.res.assoc_unique(&mut *self.store, subject, iterator, "Item").is_none()
+            {
+                return Ok(None);
+            }
         }
         if self.res.candidates(ty, name).iter().any(|method| method.trait_def.is_none()) {
             return Ok(None);
