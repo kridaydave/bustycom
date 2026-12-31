@@ -214,6 +214,12 @@
       "reason": "capability landing naming its draw: clap_derive's `Punctuated::<Self, Token![,]>::parse_terminated` wall. The path parser keeps a qualifier's type arguments in `PathExpr`, typeck instantiates the qualifier before resolving the associated item, and metadata carries function-pointer signatures (`MetaTy::FnPtr`) and associated-function values (`BodyOp::AssocFn`, `Rvalue::AssocFn`, `TExprKind::AssocFn`) so syn's `Punctuated::parse_terminated` and `parse_terminated_with` bodies cross (`BUSTYMETA33` / `BUSTYBODY32`). The memory lane measured +20,416 B against the base built from origin/master (over the 4,096 B allowance); the 24,576 B cap leaves room for base drift. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "fix/parse-terminated",
       "repay": "none claimed; the next landing on the clap_derive ladder absorbs the draw"
+    },
+    {
+      "bytes": 8192,
+      "reason": "clap_derive's `syn::__private::parse_parens` wall: private types named by public function signatures (including reexported functions) are published under braced paths, and reexported signatures use signature_ty. Measured +5,392 B against the base on the memory lane (+5,520 .text, -128 .rodata), over the 4,096 B allowance; the 8,192 B cap leaves room for base drift. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "fix/private-signature-types",
+      "repay": "none claimed; the next clap_derive landing absorbs the draw"
     }
   ]
 }
