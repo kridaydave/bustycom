@@ -2749,10 +2749,16 @@ fn install_body(
                         _ => return None,
                     };
                     let head = res.template_of(head);
-                    let declared = res
+                    let declared = match res
                         .method(head, method)
                         .filter(|row| row.receiver.is_none() && row.trait_def.is_none())
-                        .map(|row| row.def)?;
+                        .map(|row| row.def)
+                    {
+                        Some(def) => def,
+                        None => {
+                            return None;
+                        }
+                    };
                     ops.push(ImportedOp::Call { to: *to, def: declared, type_args: typed, args: carried })
                 }
                 busty_meta::BodyOp::Closure { to, id } => ops.push(ImportedOp::Closure { to: *to, id: *id }),
@@ -10910,13 +10916,19 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     } else {
                         self.carried_sources.insert(def, (krate.clone(), carried_key(&path, &symbol), path.clone()));
                     }
+                    let self_def = match self_ty {
+                        Ty::Adt(adt) => adt,
+                        Ty::Ref { def, .. } => def,
+                        Ty::App(app) => self.apps.get(app as usize).map(|(def, _)| *def).unwrap_or(def),
+                        _ => def,
+                    };
                     extern_sig(store, &mut *self, adts, &mut opaques, params, ret).and_then(|(params, ret)| {
                         let sig = FnSig { unsafety: false, params, ret };
                         self.sigs.push(def, sig.clone());
                         self.push_method(Method {
                             self_ty,
                             impl_def: def,
-                            self_def: def,
+                            self_def,
                             vis: Vis::Public,
                             at: match self_ty {
                                 Ty::Adt(adt) => self.module_of(adt),
