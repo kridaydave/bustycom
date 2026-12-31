@@ -2053,6 +2053,62 @@ impl Builder<'_> {
                     self.assign(result, Rvalue::Call { callee: Callee::Func(*callee), args: vec![reference, formatter] });
                     self.note_fmt_result(formatter, result, *ret);
                 }
+                TFmtPart::Bound { trait_def, slot, expr: value, ret } => {
+                    // A reference formats as its pointee (`&&str` is a `&str`), and
+                    // the pointee is read through the reference before it is
+                    // formatted. `fmt` borrows its receiver, so when the reference
+                    // names a place the borrow takes the pointee's own address:
+                    // copying the pointee out first would hand `fmt` a second owner
+                    // of whatever the pointee holds, and the statement's release of
+                    // that copy would free what the original still owns.
+                    let reference = match (&value.kind, value.ty) {
+                        // An element read out of a sequence: `println!("{:?}", v[0])`
+                        // is `Deref(IndexRef)` — the address of the slot, then the
+                        // pointee. The borrow is that address, so the element is
+                        // formatted where the sequence holds it. Copying the pointee
+                        // out first made the statement the owner of a buffer the
+                        // vector still names, and the vector's own release freed it
+                        // again: `free(): double free detected in tcache 2`.
+                        (TExprKind::Deref(inner), Ty::Adt(def))
+                            if matches!(inner.kind, TExprKind::IndexRef { .. }) =>
+                        {
+                            let TExprKind::IndexRef { base, index, .. } = &inner.kind else {
+                                unreachable!("guarded above")
+                            };
+                            let base = self.place(base);
+                            let index = self.lower_expr(index)?;
+                            let address = self.temp(inner.ty);
+                            self.assign(address, Rvalue::ElementRef { base, index });
+                            let element = Place { local: address, projections: vec![Projection::Deref] };
+                            let reference = self.temp(Ty::Ref { def, mutable: false });
+                            self.assign(reference, Rvalue::Borrow(element));
+                            Operand::Copy(reference)
+                        }
+                        (TExprKind::Deref(inner), Ty::Adt(def)) if self.is_place_expr(inner) => {
+                            let mut place = self.receiver_place(inner)?.0;
+                            place.projections.push(Projection::Deref);
+                            let reference = self.temp(Ty::Ref { def, mutable: false });
+                            self.assign(reference, Rvalue::Borrow(place));
+                            Operand::Copy(reference)
+                        }
+                        (TExprKind::Read { place }, Ty::Adt(def)) => {
+                            let place = self.place(place);
+                            let reference = self.temp(Ty::Ref { def, mutable: false });
+                            self.assign(reference, Rvalue::Borrow(place));
+                            Operand::Copy(reference)
+                        }
+                        _ => {
+                            let (operand, holder) = self.lower_fmt_argument(value)?;
+                            if let Some(local) = holder {
+                                pending.push(PendingDrop::Value(local));
+                            }
+                            self.borrow_adt(operand, value.ty)?
+                        }
+                    };
+                    let result = self.temp(*ret);
+                    self.assign(result, Rvalue::Call { callee: Callee::Bound { trait_def: *trait_def, slot: *slot, self_ty: value.ty }, args: vec![reference, formatter] });
+                    self.note_fmt_result(formatter, result, *ret);
+                }
             }
         }
         Ok(())
@@ -3051,6 +3107,7 @@ impl Builder<'_> {
     fn borrow_adt(&mut self, operand: Operand, ty: Ty) -> Result<Operand, ()> {
         let reference_ty = match ty {
             Ty::Adt(def) => Ty::Ref { def, mutable: false },
+            Ty::Param(index) => Ty::ParamRef { index, mutable: false },
             Ty::Char => Ty::PrimRef { elem: busty_store::ElemTy::Char, mutable: false },
             // A borrowed trait object is handed over as it stands: `Display::fmt`
             // written for `dyn Expected` takes `&dyn Expected`, which is the value
