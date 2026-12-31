@@ -20008,6 +20008,7 @@ self.is_place(base)
             }
         }
         self.infer_open_bounds_from_impls(def, &settled.2, span);
+        self.infer_into_bound_args(def, &settled.2);
         // A `where I: IntoIterator<Item = Comparator>` on the callee asks what the
         // instantiation's associated type is, and the call is where that is settled:
         // an argument that is still a variable here is the type it stands for.
@@ -20028,6 +20029,29 @@ self.is_place(base)
             return Err(());
         }
         Ok(settled)
+    }
+
+    fn infer_into_bound_args(&mut self, def: DefId, inst: &[Ty]) {
+        let params = self.res.params(def).to_vec();
+        let subst: Vec<Ty> = inst.iter().map(|ty| self.settled(*ty)).collect();
+        for (index, param) in params.iter().enumerate() {
+            let Some(slot) = inst.get(index).copied() else { continue };
+            let self_ty = self.settled(slot);
+            if mentions_open(self_ty, self.store, 0) {
+                continue;
+            }
+            let bounds: Vec<(DefId, Vec<Ty>)> = self.res.param_bounds(param).into_iter().map(|(bound, args)| (bound, args.to_vec())).collect();
+            for (bound, args) in bounds {
+                if args.len() != 1 || !self.res.trait_of(bound).is_some_and(|decl| decl.name == "Into") {
+                    continue;
+                }
+                if let Some(target) = self.res.subst_ty(self.store, args[0], &subst)
+                    && mentions_open(target, self.store, 0)
+                {
+                    let _ = self.unify(target, self_ty);
+                }
+            }
+        }
     }
 
     fn infer_open_bounds_from_impls(&mut self, def: DefId, inst: &[Ty], span: Span) {
@@ -20466,10 +20490,11 @@ self.is_place(base)
                                 params.push(self.expand_alias_top(ty, Span::DUMMY));
                             }
                             let ret = self.res.subst_shape(&mut *self.store, bound.sig.ret, inst);
+                            let ret = self.expand_alias_top(ret, Span::DUMMY);
                             Some(FnSig {
                                 unsafety: bound.sig.unsafety,
                                 params,
-                                ret: self.expand_alias_top(ret, Span::DUMMY),
+                                ret,
                             })
                         }
                         // A parameter bounded by a trait whose blanket impl requires

@@ -23746,10 +23746,14 @@ fn ty_of(
                 for arg in args {
                     concrete.push(ty_of(store, res, module, arg, scope, what, span, diags)?);
                 }
-                if res.aliases.get(def).is_none() && what == "a call-trait bound" {
+                if what == "a call-trait bound" && res.aliases.get(def).is_none() {
                     return if concrete.is_empty() { Some(Ty::Adt(def)) } else { Some(res.app(def, concrete)) };
                 }
-                return expand_alias(store, res, def, &concrete, name, span, diags);
+                let expanded = expand_alias(store, res, def, &concrete, name, span, diags);
+                if what == "a call-trait bound" && expanded.is_none() {
+                    return if concrete.is_empty() { Some(Ty::Adt(def)) } else { Some(res.app(def, concrete)) };
+                }
+                return expanded;
             }
             // The name resolved to the shipped `Option` — an import of it, or a
             // qualified path such as `std::option::Option<T>`. The type it names
