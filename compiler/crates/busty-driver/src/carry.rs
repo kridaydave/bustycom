@@ -1228,6 +1228,12 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
         // `panic!(<message>)`: the message is the body's own literal and the place
         // is what the declaring crate's driver resolved for this statement. A
         // dependent cannot invent either, so both cross.
+        Rvalue::Call { callee: Callee::PanicFrame, args } if args.is_empty() => {
+            Ok(Some(busty_meta::BodyOp::PanicFrame { to: ctx.at(to.0)? }))
+        }
+        Rvalue::Call { callee: Callee::PanicNote, args } if args.is_empty() => {
+            Ok(Some(busty_meta::BodyOp::PanicNote { to: ctx.at(to.0)? }))
+        }
         Rvalue::Call { callee: Callee::Panic(index), args } if args.is_empty() => {
             let Some(literal) = literals.get(*index as usize) else {
                 return Err("a panic whose message the body does not carry".to_owned());
@@ -1432,7 +1438,9 @@ fn encode_body_at<'a>(
     named_fns: &std::cell::RefCell<Vec<DefId>>,
     named_methods: &std::cell::RefCell<Vec<DefId>>,
 ) -> Result<CarriedBody, String> {
-    if mir.params == 0 && !nested {
+    if path.contains("push_value") || path.contains("push_punct") {
+    }
+    if mir.params == 0 && !nested && res.params(mir.owner).is_empty() {
         return Err("a body with no parameters, which is a concrete function this build emits as an object".to_owned());
     }
     let folded = folded_borrows(mir, res)?;
@@ -3027,6 +3035,12 @@ fn instantiate_body(
             busty_resolve::ImportedOp::Inert { from, deref, field } => {
                 block.statements.push(Statement::Inert(carried_place(*from, *deref, *field)));
             }
+            busty_resolve::ImportedOp::PanicFrame { to } => {
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::Call { callee: Callee::PanicFrame, args: Vec::new() }));
+            }
+            busty_resolve::ImportedOp::PanicNote { to } => {
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::Call { callee: Callee::PanicNote, args: Vec::new() }));
+            }
             busty_resolve::ImportedOp::InertPath { from, place } => {
                 let mut projections = Vec::new();
                 if !place.is_empty() && place != "-" {
@@ -3300,7 +3314,9 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
             | busty_resolve::ImportedOp::OptionNone { to, .. }
             | busty_resolve::ImportedOp::OptionTag { to, .. }
             | busty_resolve::ImportedOp::OptionAsRef { to, .. }
-            | busty_resolve::ImportedOp::Panic { to, .. } => took(&mut held, *to),
+            | busty_resolve::ImportedOp::Panic { to, .. }
+            | busty_resolve::ImportedOp::PanicFrame { to }
+            | busty_resolve::ImportedOp::PanicNote { to } => took(&mut held, *to),
             // Reading the payload out of an `Option` moves its one owning value
             // into the destination, leaving nothing for the option local to hold.
             busty_resolve::ImportedOp::OptionPayload { to, from, .. } => {

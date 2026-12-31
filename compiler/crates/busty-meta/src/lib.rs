@@ -3032,6 +3032,9 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// `BUSTYBODY28` adds `constlit`: a constant value carried with its type and data.
 /// `BUSTYBODY29` adds `arraylit`: a fixed array literal carried with its operands.
 /// `BUSTYBODY30` adds `makeslice`: a slice view over a carried array place.
+/// `BUSTYBODY35` adds `panicframe` and `panicnote`, the frame and backtrace
+/// note a formatted panic writes.
+///
 /// `BUSTYBODY34` adds `freebox`, releasing a box's allocation after its payload
 /// moved out.
 ///
@@ -3039,7 +3042,7 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// spelling.
 /// `BUSTYBODY32` adds `heap` and `optionasref`, and carries a trait object's
 /// arguments and ownership flags on the `dyn:` token.
-pub const BODY_MAGIC: &str = "BUSTYBODY34";
+pub const BODY_MAGIC: &str = "BUSTYBODY35";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -3455,6 +3458,10 @@ pub enum BodyOp {
     /// the one thing a dependent cannot invent, because it is a fact about the
     /// library's source and not about this program's.
     Panic { to: u32, at: String, message: String },
+    /// `to = panic frame`: the frame a formatted panic writes before its message.
+    PanicFrame { to: u32 },
+    /// `to = panic note`: the backtrace note a formatted panic writes after it.
+    PanicNote { to: u32 },
     /// `to = { shim, env }`: a closure value the body builds, by its entry in the
     /// body's own `closures`. The shim is the nested body's symbol and the value has
     /// no environment here (a capturing closure is withheld).
@@ -3893,6 +3900,16 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&left.encode());
                     out.push('\t');
                     out.push_str(&right.encode());
+                    out.push('\n');
+                }
+                BodyOp::PanicFrame { to } => {
+                    out.push_str("panicframe\t");
+                    out.push_str(&to.to_string());
+                    out.push('\n');
+                }
+                BodyOp::PanicNote { to } => {
+                    out.push_str("panicnote\t");
+                    out.push_str(&to.to_string());
                     out.push('\n');
                 }
                 BodyOp::Panic { to, at, message } => {
@@ -4370,6 +4387,8 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::Const { .. }
                 | BodyOp::Drop { .. }
                 | BodyOp::Panic { .. }
+                | BodyOp::PanicFrame { .. }
+                | BodyOp::PanicNote { .. }
                 | BodyOp::Closure { .. }
                 | BodyOp::ClosureCall { .. }
                 | BodyOp::AssocCall { .. }
@@ -4452,6 +4471,8 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::Const { .. }
         | BodyOp::Drop { .. }
         | BodyOp::Panic { .. }
+                | BodyOp::PanicFrame { .. }
+                | BodyOp::PanicNote { .. }
         | BodyOp::Closure { .. }
         | BodyOp::ClosureCall { .. }
         | BodyOp::AssocCall { .. }
@@ -4538,6 +4559,8 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::MethodCall { .. }
                 | BodyOp::Drop { .. }
                 | BodyOp::Panic { .. }
+                | BodyOp::PanicFrame { .. }
+                | BodyOp::PanicNote { .. }
                 | BodyOp::Closure { .. }
                 | BodyOp::ClosureCall { .. }
                 | BodyOp::AssocCall { .. }
@@ -5398,6 +5421,16 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::Panic { to, at, message });
             }
+            Some("panicframe") => {
+                let to = parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::PanicFrame { to });
+            }
+            Some("panicnote") => {
+                let to = parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::PanicNote { to });
+            }
             Some("borrow") | Some("read") => {
                 let borrow = line.starts_with("borrow");
                 let number = |parts: &mut std::str::Split<'_, char>| {
@@ -5576,7 +5609,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY34\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY35\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());

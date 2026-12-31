@@ -158,13 +158,10 @@ fn main() {
     assert_eq!(String::from_utf8_lossy(&ran.stdout), "dep::deep::Deep\n");
 }
 
-/// A function the dependency declares with its own type parameters is a name this
-/// image cannot carry — the `fn` record has no field for generics — so the call is
-/// refused **by name**. It used to be published as a function of no type parameters,
-/// which refused this spelling `E0107` and accepted a bare `name_of()` into a link
-/// error against a template symbol no object holds.
+/// A generic function with no value parameters still carries: its body crosses as
+/// a template and the dependent instantiates it at the written type.
 #[test]
-fn a_dependencys_generic_function_is_withheld_by_name() {
+fn a_dependencys_generic_zero_arg_function_crosses() {
     let dir = scratch("generic");
     let dep = "\
 pub struct My;
@@ -180,12 +177,8 @@ fn main() {
     println!(\"{}\", helper::name_of::<helper::My>());
 }
 ";
-    let refused = compile(&dir, app, &["--crate-type", "bin", "--emit=link", "--extern", &format!("helper={}", lib.display())], "probe");
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert_ne!(refused.status.code(), Some(0), "the call is refused");
-    assert!(
-        stderr.contains("`helper::name_of` is a generic function `helper` declares")
-            && stderr.contains("carries no body for a dependency's generic item"),
-        "the refusal names the shape that withheld it, not an arity the function does not have: {stderr}"
-    );
+    let compiled = compile(&dir, app, &["--crate-type", "bin", "--emit=link", "--extern", &format!("helper={}", lib.display())], "probe");
+    assert_eq!(compiled.status.code(), Some(0), "the dependent compiles: {}", String::from_utf8_lossy(&compiled.stderr));
+    let ran = Command::new(dir.join("out").join("probe")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "helper::My\n");
 }
