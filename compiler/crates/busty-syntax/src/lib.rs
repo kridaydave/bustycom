@@ -11947,16 +11947,30 @@ impl BuiltinExpansion {
             }
             ExprKind::StructLit(payload) => {
                 let StructLitExpr { path, path_span, type_args, fields, rest } = &**payload;
+                let mut written = type_args.clone();
+                for ty in written.iter_mut() {
+                    self.expand_one_type(ty, *path_span, diags, depth);
+                }
                 keep(ExprKind::StructLit(Box::new(StructLitExpr {
                 path: path.clone(),
                 path_span: *path_span,
-                type_args: type_args.clone(),
+                type_args: written,
                 fields: fields
                     .iter()
                     .map(|(name, expr, span)| (name.clone(), self.expr(expr, diags, failed, depth), *span))
                     .collect(),
                 rest: rest.as_ref().map(|base| Box::new(self.expr(base, diags, failed, depth))),
             })))
+            }
+            ExprKind::Path(payload) => {
+                let mut payload = (**payload).clone();
+                for ty in payload.type_args.iter_mut() {
+                    self.expand_one_type(ty, payload.span, diags, depth);
+                }
+                for ty in payload.qualifier_type_args.iter_mut() {
+                    self.expand_one_type(ty, payload.span, diags, depth);
+                }
+                keep(ExprKind::Path(Box::new(payload)))
             }
             ExprKind::Str(_) | ExprKind::ByteStr(_) | ExprKind::Unit => keep(expr.kind.clone()),
             ExprKind::Try(inner) => keep(ExprKind::Try(Box::new(self.expr(inner, diags, failed, depth)))),
@@ -12064,7 +12078,6 @@ impl BuiltinExpansion {
             | ExprKind::Char(_)
             | ExprKind::Str(_)
             | ExprKind::Unit
-            | ExprKind::Path(_)
             | ExprKind::Break { .. }
             | ExprKind::Continue { .. }
             | ExprKind::Unsupported(_)

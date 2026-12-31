@@ -1585,6 +1585,37 @@ fn qualifier_type_arguments_reach_an_associated_method() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A `Result` return defers a method's signature until the floor is installed;
+/// its own type parameters have to survive that wait. The qualifier's type
+/// argument can also be a `macro_rules!` type, as syn's `Token![,]` is.
+#[test]
+fn a_type_macro_and_a_deferred_generic_method_cross() {
+    let dir = scratch("type-macro-deferred");
+    compile_dependency(
+        &dir,
+        "pub struct W(pub u64);\n\
+         impl W {\n\
+             pub fn take<F>(&self, _f: F) -> Result<i64, i64> { Ok(self.0 as i64) }\n\
+         }\n",
+    );
+    let (code, stderr) = compile_dependent(
+        &dir,
+        "macro_rules! unit { [] => { u8 }; }\n\
+         struct P<T>(T);\n\
+         impl<T> P<T> { fn get(&self) -> i64 { 4 } }\n\
+         fn main() {\n\
+             let w = dep::W(2);\n\
+             let r = match w.take(1u8) { Ok(v) => v, Err(_) => 0 };\n\
+             let p = P(1u8);\n\
+             println!(\"{} {}\", r, P::<unit![]>::get(&p));\n\
+         }\n",
+    );
+    assert_eq!(code, Some(0), "the deferred method's parameter and the type macro both resolve:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "2 4\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_tuple_return_crosses_the_image() {
     let dir = scratch("tuple-return");
