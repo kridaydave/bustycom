@@ -45238,6 +45238,28 @@ self.is_place(base)
                             return Ok(Some(TExpr { ty: Ty::FnItem(clone), span, kind: TExprKind::FnItem(clone) }));
                         }
                     }
+                } else if !method.impl_params().is_empty() {
+                    // `Wrap::<i64>::get`: the qualifier's written arguments settle
+                    // the impl's parameters, so the address is that instantiation's.
+                    let inst = match self.res.shape_of(method.self_ty) {
+                        Some((template, args)) => {
+                            let header = self.res.app(template, args);
+                            let mut vars: Vec<Ty> = method.impl_params().iter().map(|_| self.fresh_generic(span)).collect();
+                            let expected = self.res.subst_shape(&mut *self.store, header, &vars);
+                            if self.unify(self.pointee_head(expected), self.pointee_head(self_ty)).is_some() {
+                                vars.iter().map(|var| self.settled(*var)).collect()
+                            } else {
+                                vars
+                            }
+                        }
+                        None => Vec::new(),
+                    };
+                    if inst.len() == method.impl_params().len() && inst.iter().all(|arg| self.res.is_closed(*arg)) {
+                        if let Some(clone) = self.instantiate_checked(method.def, &inst, span) {
+                            return Ok(Some(TExpr { ty: Ty::FnItem(clone), span, kind: TExprKind::FnItem(clone) }));
+                        }
+                        return Err(());
+                    }
                 }
             }
             refusal(
