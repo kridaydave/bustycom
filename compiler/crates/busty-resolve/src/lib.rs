@@ -1084,6 +1084,7 @@ pub enum ImportedOp {
     AssocFn { to: u32, trait_def: DefId, name: String, self_ty: Ty, ty: Ty },
     OptionSome { to: u32, value: ImportedOperand },
     Heap { to: u32, value: ImportedOperand },
+    FreeBox { from: u32, deref: bool, field: Option<u32> },
     /// `to = <trait_def>::<method>(args…)`: a call to a trait's associated function,
     /// resolved at the instantiation to the impl `<self_ty> as <trait_def>` provides.
     TraitAssocCall { to: u32, trait_def: DefId, method: String, self_ty: Ty, type_args: Vec<Ty>, args: Vec<ImportedOperand> },
@@ -2934,6 +2935,9 @@ fn install_body(
                     };
                     ops.push(ImportedOp::Heap { to: *to, value })
                 }
+                busty_meta::BodyOp::FreeBox { from, deref, field } => {
+                    ops.push(ImportedOp::FreeBox { from: *from, deref: *deref, field: *field })
+                }
                 busty_meta::BodyOp::OptionNone { to, elem } => {
                     let Some(elem) = resolve_meta_ty(store, res, elem, &paths, opaques) else { return None };
                     ops.push(ImportedOp::OptionNone { to: *to, elem })
@@ -3195,6 +3199,7 @@ fn install_body(
                 | busty_meta::BodyOp::MakeSlice { .. }
                 | busty_meta::BodyOp::OptionSome { .. }
                 | busty_meta::BodyOp::Heap { .. }
+                | busty_meta::BodyOp::FreeBox { .. }
                 | busty_meta::BodyOp::OptionNone { .. }
                 | busty_meta::BodyOp::OptionTag { .. }
                 | busty_meta::BodyOp::OptionPayload { .. }
