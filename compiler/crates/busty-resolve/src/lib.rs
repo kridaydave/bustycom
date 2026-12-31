@@ -1757,6 +1757,8 @@ pub enum DeferredRecord {
         receiver: Option<ReceiverKind>,
         params: Vec<busty_meta::MetaTy>,
         ret: busty_meta::MetaTy,
+        type_params: Vec<Option<busty_meta::MetaTy>>,
+        bounds: Vec<Vec<busty_meta::MetaBound>>,
         adts: HashMap<String, DefId>,
     },
     TraitMethod {
@@ -10857,13 +10859,21 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                         self.extern_symbols.push((def, symbol.clone()));
                     })
                 }
-                DeferredRecord::Method { params, ret, adts, self_ty, receiver, .. } => {
+                DeferredRecord::Method { params, ret, adts, self_ty, receiver, type_params, bounds, .. } => {
                     let self_ty = *self_ty;
                     let receiver = *receiver;
+                    let own = extern_method_params_with_bounds(
+                        store, &mut *self, adts, &mut opaques, type_params, bounds, CRATE_ROOT,
+                    );
+                    self.push_params(def, own.clone());
+                    if own.is_empty() {
+                        self.extern_symbols.push((def, symbol.clone()));
+                    } else {
+                        self.carried_sources.insert(def, (krate.clone(), carried_key(&path, &symbol), path.clone()));
+                    }
                     extern_sig(store, &mut *self, adts, &mut opaques, params, ret).and_then(|(params, ret)| {
                         let sig = FnSig { unsafety: false, params, ret };
                         self.sigs.push(def, sig.clone());
-                        self.extern_symbols.push((def, symbol.clone()));
                         self.push_method(Method {
                             self_ty,
                             impl_def: def,
@@ -10873,7 +10883,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                                 Ty::Adt(adt) => self.module_of(adt),
                                 _ => CRATE_ROOT,
                             },
-                            params: None,
+                            params: boxed_method_params(Vec::new(), own),
                             trait_def: None,
                             name: path.rsplit("::").next().unwrap_or("").to_owned(),
                             def,
@@ -13483,6 +13493,8 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     receiver,
                     params: method.params.clone(),
                     ret: method.ret.clone(),
+                    type_params: method.type_params.clone(),
+                    bounds: method.bounds.clone(),
                     adts: adts.clone(),
                 });
                 continue;
