@@ -1823,6 +1823,7 @@ fn extern_method_params_with_bounds(
     calls: &[Option<busty_meta::MetaCall>],
     root: ModuleId,
 ) -> Vec<GenericParam> {
+    let root = opaques.base.unwrap_or(root);
     type_params
         .iter()
         .enumerate()
@@ -1861,21 +1862,28 @@ fn extern_method_params_with_bounds(
                     param.markers.push("?Sized".to_owned());
                     continue;
                 }
-                let Some((_, trait_def)) = extern_trait_def(store, res, root, &bound.path) else { continue };
-                let Some(args) = &bound.args else { continue };
-                let mut resolved = Vec::with_capacity(args.len());
-                let mut ok = true;
-                for arg in args {
-                    match resolve_meta_ty(store, res, arg, adts, opaques) {
-                        Some(ty) => resolved.push(ty),
-                        None => {
-                            ok = false;
-                            break;
+                let mut found_trait = extern_trait_def(store, res, root, &bound.path);
+                if found_trait.is_none()
+                    && let Some((_, trait_name)) = split_item_path(&bound.path)
+                {
+                    found_trait = extern_trait_by_name(store, res, root, trait_name);
+                }
+                let Some((_, trait_def)) = found_trait else { continue };
+                let mut resolved = Vec::new();
+                if let Some(args) = &bound.args {
+                    let mut ok = true;
+                    for arg in args {
+                        match resolve_meta_ty(store, res, arg, adts, opaques) {
+                            Some(ty) => resolved.push(ty),
+                            None => {
+                                ok = false;
+                                break;
+                            }
                         }
                     }
-                }
-                if !ok {
-                    continue;
+                    if !ok {
+                        continue;
+                    }
                 }
                 param.bounds.push(trait_def);
                 if !resolved.is_empty() {
@@ -10920,8 +10928,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 DeferredRecord::Method { params, ret, adts, self_ty, receiver, type_params, bounds, calls, .. } => {
                     let self_ty = *self_ty;
                     let receiver = *receiver;
+                    let method_root = opaques.base.unwrap_or(CRATE_ROOT);
                     let own = extern_method_params_with_bounds(
-                        store, &mut *self, adts, &mut opaques, type_params, bounds, calls, CRATE_ROOT,
+                        store, &mut *self, adts, &mut opaques, type_params, bounds, calls, method_root,
                     );
                     self.push_params(def, own.clone());
                     if own.is_empty() {
@@ -13547,6 +13556,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             if names_a_result(&method.params, &method.ret)
                 || names_a_cow_str(&method.params, &method.ret)
                 || names_an_app(&method.params, &method.ret)
+                || method.bounds.iter().any(|bounds| !bounds.is_empty())
             {
                 res.deferred.push(DeferredRecord::Method {
                     krate: krate.name.clone(),
@@ -15130,6 +15140,42 @@ fn ensure_dispatch_trait(store: &mut Store, res: &mut Resolution, module: Module
         owner: None,
     });
     def
+}
+
+/// A dependency's trait whose record was filed under its public re-export path
+/// while a carried method's bound still names the private module it was written
+/// in (`lookahead::Peek` for `parse::Peek`). The trait itself is the only one
+/// with that name in the image; a name two distinct traits share is left
+/// unresolved rather than guessed.
+fn extern_trait_by_name(
+    store: &mut Store,
+    res: &Resolution,
+    root: ModuleId,
+    name: &str,
+) -> Option<(ModuleId, DefId)> {
+    let want = store.intern_str(name);
+    let mut stack = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    let mut found: Option<(ModuleId, DefId)> = None;
+    while let Some(module) = stack.pop() {
+        if !seen.insert(module) {
+            continue;
+        }
+        let row = &res.modules.modules[module as usize];
+        for entry in &row.types {
+            if entry.name == want && res.trait_of(entry.def).is_some() {
+                match found {
+                    Some((_, def)) if def == entry.def => {}
+                    Some(_) => return None,
+                    None => found = Some((module, entry.def)),
+                }
+            }
+        }
+        for child in &row.children {
+            stack.push(child.module);
+        }
+    }
+    found
 }
 
 /// The trait an `impl … for …` in an image names, as the def this compilation
@@ -23076,6 +23122,9 @@ fn ty_of(
                     // supplies no arguments: a plain alias expands here, a generic
                     // one is a missing-generics refusal (`expand_alias` reports it).
                     if store.defs.get(def as usize).map(|row| row.kind) == Some(def_kind::ALIAS) {
+                        if res.aliases.get(def).is_none() && what == "a call-trait bound" {
+                            return Some(Ty::Adt(def));
+                        }
                         return expand_alias(store, res, def, &[], name, span, diags);
                     }
                     // A name written with no argument list takes the
@@ -23247,6 +23296,9 @@ fn ty_of(
             match found {
                 Ok(def) => {
                     if store.defs.get(def as usize).map(|row| row.kind) == Some(def_kind::ALIAS) {
+                        if res.aliases.get(def).is_none() && what == "a call-trait bound" {
+                            return Some(Ty::Adt(def));
+                        }
                         return expand_alias(store, res, def, &[], &segments.join("::"), span, diags);
                     }
                     // The same rule at a path: `m::Proxy` written bare takes the
@@ -23500,6 +23552,9 @@ fn ty_of(
                 let mut concrete = Vec::with_capacity(args.len());
                 for arg in args {
                     concrete.push(ty_of(store, res, module, arg, scope, what, span, diags)?);
+                }
+                if res.aliases.get(def).is_none() && what == "a call-trait bound" {
+                    return if concrete.is_empty() { Some(Ty::Adt(def)) } else { Some(res.app(def, concrete)) };
                 }
                 return expand_alias(store, res, def, &concrete, name, span, diags);
             }

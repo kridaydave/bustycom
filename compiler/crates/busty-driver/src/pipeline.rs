@@ -5664,7 +5664,17 @@ fn metadata_image(
             let own_count = total.saturating_sub(impl_param_count);
             let own_params: Vec<Option<busty_meta::MetaTy>> = vec![None; own_count];
             let item_path = format!("{self_name}::{}", method.name);
-            let key = busty_resolve::carried_key(&item_path, &busty_codegen::item_symbol(&prefix, method.def));
+            let symbol = busty_codegen::item_symbol(&prefix, method.def);
+            let mut key = busty_resolve::carried_key(&item_path, &symbol);
+            if carried.body(&key).is_none() {
+                if let Some(found) = carried
+                    .bodies
+                    .iter()
+                    .find(|body| body.path.rsplit_once('#').is_some_and(|(_, seen)| seen == symbol))
+                {
+                    key = found.path.clone();
+                }
+            }
             if carried.body(&key).is_none() {
                 withhold_generic_method(&mut index, carried, &item_path, &key, diags);
                 continue;
