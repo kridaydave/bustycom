@@ -59,9 +59,9 @@ const ADAPTERS: [&str; 14] = [
     "flatten", "peekable",
 ];
 /// The calls that end a sequence with a value.
-const CONSUMERS: [&str; 20] = [
+const CONSUMERS: [&str; 21] = [
     "collect", "count", "sum", "for_each", "last", "next", "nth", "find", "find_map", "fold", "try_fold", "any", "all",
-    "position", "product", "peek", "max", "min", "min_by_key", "max_by_key",
+    "position", "rposition", "product", "peek", "max", "min", "min_by_key", "max_by_key",
 ];
 
 /// Whether an expression names the conversion trait method used as a value:
@@ -450,6 +450,8 @@ enum Ask {
     All(TExpr),
     /// The position of the first item the closure answers `true` for.
     Position(TExpr),
+    /// The position of the last item the closure answers `true` for.
+    RPosition(TExpr),
     /// `min_by_key`/`max_by_key`: keep the item whose key is least/greatest.
     ExtremeByKey { f: TExpr, key: Ty, later_wins: bool },
 }
@@ -517,8 +519,8 @@ enum Terminal {
     Any { r: LocalId, f: LocalId, f_ty: Ty },
     All { r: LocalId, f: LocalId, f_ty: Ty },
     /// The answer `position` starts at (no item yet), the test, and the counter
-    /// it answers with.
-    Position { r: LocalId, f: LocalId, f_ty: Ty, count: LocalId },
+    /// it answers with. `last` keeps scanning after a hit and overwrites it.
+    Position { r: LocalId, f: LocalId, f_ty: Ty, count: LocalId, last: bool },
     /// `min_by_key`/`max_by_key`: the selected item, its key, and the closure.
     BestByKey { r: LocalId, best: LocalId, best_key: LocalId, seen: LocalId, f: LocalId, f_ty: Ty, key: Ty, later_wins: bool },
 }
@@ -3488,7 +3490,7 @@ match name.as_str() {
                 }
                 self.chain_block(chain, Ask::TryFold { init, f, option, out }, span, expected)
             }
-            "any" | "all" | "position" => {
+            "any" | "all" | "position" | "rposition" => {
                 if args.len() != 1 {
                     self.diags.error(
                         Code::WRONG_ARG_COUNT,
@@ -3502,6 +3504,7 @@ match name.as_str() {
                 let ask = match name {
                     "any" => Ask::Any(f),
                     "all" => Ask::All(f),
+                    "rposition" => Ask::RPosition(f),
                     _ => Ask::Position(f),
                 };
                 self.chain_block(chain, ask, span, expected)
@@ -3994,7 +3997,19 @@ match name.as_str() {
                 block.push(TStmt::Let { local: r, init: Some(none) });
                 let count = self.mint(usize_ty(), true, span);
                 block.push(TStmt::Let { local: count, init: Some(int(0, usize_ty(), span)) });
-                (Terminal::Position { r, f: local, f_ty, count }, Ty::Option { elem })
+                (Terminal::Position { r, f: local, f_ty, count, last: false }, Ty::Option { elem })
+            }
+            Ask::RPosition(f) => {
+                let f_ty = f.ty;
+                let local = self.mint(f_ty, true, span);
+                block.push(TStmt::Let { local, init: Some(f) });
+                let elem = ElemTy::Int(IntTy::Usize);
+                let r = self.mint(Ty::Option { elem }, true, span);
+                let none = TExpr { ty: Ty::Option { elem }, span, kind: TExprKind::None { elem } };
+                block.push(TStmt::Let { local: r, init: Some(none) });
+                let count = self.mint(usize_ty(), true, span);
+                block.push(TStmt::Let { local: count, init: Some(int(0, usize_ty(), span)) });
+                (Terminal::Position { r, f: local, f_ty, count, last: true }, Ty::Option { elem })
             }
         };
         self.run(Input::Source(chain.source), &prepared, &elems, item, &terminal, span, &mut block)?;
@@ -4810,18 +4825,17 @@ match name.as_str() {
             // `position`: the counter is stepped after the test, so the item that
             // matched answers with the number of items before it — and a `filter`
             // above it counts only what it let through.
-            Terminal::Position { r, f, f_ty, count } => {
+            Terminal::Position { r, f, f_ty, count, last } => {
                 let arg = self.closure_item(*f_ty, cur, cur_ty, span);
                 let hit = call(read(*f, *f_ty, span), arg, Ty::Bool, span);
                 let at = some(read(*count, usize_ty(), span), ElemTy::Int(IntTy::Usize), span);
+                let mut stmts = vec![assign(*r, at, span)];
+                if !*last {
+                    stmts.push(TStmt::Expr(diverging(TExprKind::Break { label: None }, span)));
+                }
                 body.push(if_stmt(
                     hit,
-                    TBlock {
-                        stmts: vec![assign(*r, at, span), TStmt::Expr(diverging(TExprKind::Break { label: None }, span))],
-                        tail: None,
-                        ty: Ty::Unit,
-                        diverges: false,
-                    },
+                    TBlock { stmts, tail: None, ty: Ty::Unit, diverges: false },
                     false,
                     span,
                 ));
