@@ -2053,10 +2053,21 @@ fn instantiate_body(
                 if res.trait_of(*trait_def).is_some_and(|decl| decl.name == "Clone")
                     && matches!(self_ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char)
                 {
-                    block.statements.push(Statement::Assign(
-                        Local(*to),
-                        Rvalue::Use(Operand::Copy(Local(self_local))),
-                    ));
+                    let receiver_ty = locals.get(self_local as usize).copied();
+                    let value = match (autoref, receiver_ty) {
+                        (
+                            None,
+                            Some(
+                                Ty::Ref { .. }
+                                | Ty::AppRef { .. }
+                                | Ty::PrimRef { .. }
+                                | Ty::ParamRef { .. }
+                                | Ty::RefTo { .. },
+                            ),
+                        ) => Rvalue::Deref(Operand::Copy(Local(self_local))),
+                        _ => Rvalue::Use(Operand::Copy(Local(self_local))),
+                    };
+                    block.statements.push(Statement::Assign(Local(*to), value));
                     continue;
                 }
                 let operator = res.trait_of(*trait_def).and_then(|decl| match decl.name.as_str() {

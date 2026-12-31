@@ -1233,3 +1233,24 @@ pub fn twice_clone<T: Clone>(x: T) -> (T, T) { (x.clone(), x) }
     assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
     assert_eq!(stdout, "42 42\n", "which is what rustc prints for it");
 }
+
+/// A carried generic method that clones a field through a reference must load
+/// the field, not copy the reference word into the scalar result.
+#[test]
+fn a_carried_clone_of_a_generic_field_reads_the_value() {
+    let dir = scratch("generic-clone-field");
+    let out = dependency_of(
+        &dir,
+        "\
+pub struct Boxed<T> { pub v: T }
+impl<T: Clone> Boxed<T> { pub fn dup(&self) -> T { self.v.clone() } }
+",
+    );
+    let (code, stdout, stderr) = program(
+        &dir,
+        &out,
+        "fn main() {\n    let b = dep::Boxed { v: 5u32 };\n    println!(\"{}\", b.dup());\n}\n",
+    );
+    assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
+    assert_eq!(stdout, "5\n", "which is what rustc prints for it");
+}
