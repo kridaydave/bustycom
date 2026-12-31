@@ -6850,10 +6850,19 @@ fn spell_signature_ty(
                 Ty::RefTo { pointee, mutable } => {
                     let inner = *store.pointees.get(pointee as usize)?;
                     let spelled = spell_signature_ty(res, store, inner, adt_name, depth + 1)?;
-                    match spelled {
-                        busty_meta::MetaTy::Adt(_) => None,
-                        other => Some(busty_meta::MetaTy::Ref { path: other.encode(), mutable }),
-                    }
+                    Some(busty_meta::MetaTy::Ref { path: spelled.encode(), mutable })
+                }
+                Ty::App(app) => {
+                    let (def, args) = res.apps.get(app as usize)?.clone();
+                    let path = adt_name(def)?;
+                    let args = args.iter().map(|arg| spell_signature_ty(res, store, *arg, adt_name, depth + 1)).collect::<Option<Vec<_>>>()?;
+                    Some(busty_meta::MetaTy::App { path, args })
+                }
+                Ty::FnPtr(row) => {
+                    let sig = store.fn_ptrs.get(row as usize)?.clone();
+                    let params = sig.params.iter().map(|param| spell_signature_ty(res, store, *param, adt_name, depth + 1)).collect::<Option<Vec<_>>>()?;
+                    let ret = spell_signature_ty(res, store, sig.ret, adt_name, depth + 1)?;
+                    Some(busty_meta::MetaTy::FnPtr { params, ret: Box::new(ret), unsafety: sig.unsafety })
                 }
                 _ => ty_to_meta(ty, adt_name, store),
             },
@@ -6888,6 +6897,61 @@ pub(crate) fn ty_to_meta_public(
     store: &Store,
 ) -> Option<busty_meta::MetaTy> {
     ty_to_meta(ty, adt_name, store)
+}
+
+pub(crate) fn ty_to_meta_with_res(
+    ty: Ty,
+    res: &busty_resolve::Resolution,
+    adt_name: &dyn Fn(DefId) -> Option<String>,
+    store: &Store,
+) -> Option<busty_meta::MetaTy> {
+    if let Some((ok, err)) = result_operands(res, store, ty) {
+        let ok = ty_to_meta_with_res(ok, res, adt_name, store)?;
+        let err = ty_to_meta_with_res(err, res, adt_name, store)?;
+        return Some(busty_meta::MetaTy::Result { ok: Box::new(ok), err: Box::new(err) });
+    }
+    match ty {
+        Ty::App(app) => {
+            let (def, args) = res.apps.get(app as usize)?;
+            let path = adt_name(*def)?;
+            let args = args
+                .iter()
+                .map(|arg| ty_to_meta_with_res(*arg, res, adt_name, store))
+                .collect::<Option<Vec<_>>>()?;
+            Some(busty_meta::MetaTy::App { path, args })
+        }
+        Ty::FnPtr(row) => {
+            let sig = store.fn_ptrs.get(row as usize)?.clone();
+            let params = sig
+                .params
+                .iter()
+                .map(|param| ty_to_meta_with_res(*param, res, adt_name, store))
+                .collect::<Option<Vec<_>>>()?;
+            let ret = ty_to_meta_with_res(sig.ret, res, adt_name, store)?;
+            Some(busty_meta::MetaTy::FnPtr { params, ret: Box::new(ret), unsafety: sig.unsafety })
+        }
+        Ty::RefTo { pointee, mutable } => {
+            let inner = *store.pointees.get(pointee as usize)?;
+            let spelled = ty_to_meta_with_res(inner, res, adt_name, store)?;
+            Some(busty_meta::MetaTy::Ref { path: spelled.encode(), mutable })
+        }
+        Ty::Adt(def) => match adt_name(def) {
+            Some(path) => Some(busty_meta::MetaTy::Adt(path)),
+            None => {
+                let (template, args) = match res.instance(def) {
+                    Some(row) => (row.template, row.args.to_vec()),
+                    None => res.floor_instance(def)?,
+                };
+                let path = adt_name(template)?;
+                let args = args
+                    .iter()
+                    .map(|arg| ty_to_meta_with_res(*arg, res, adt_name, store))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(busty_meta::MetaTy::App { path, args })
+            }
+        },
+        other => ty_to_meta_public(other, adt_name, store),
+    }
 }
 
 fn ty_to_meta(
@@ -7020,6 +7084,12 @@ fn ty_to_meta(
         // dependent's instantiation is held to the arguments it writes, and a
         // bound this image cannot judge would be a promise nothing keeps.
         Ty::Param(at) => Some(MetaTy::Param(at)),
+        Ty::FnPtr(row) => {
+            let sig = store.fn_ptrs.get(row as usize)?;
+            let params = sig.params.iter().map(|ty| ty_to_meta(*ty, adt_name, store)).collect::<Option<Vec<_>>>()?;
+            let ret = ty_to_meta(sig.ret, adt_name, store)?;
+            Some(MetaTy::FnPtr { params, ret: Box::new(ret), unsafety: sig.unsafety })
+        }
         // `Box<T>`: the container spelling is its own path with the argument list,
         // so an impl keyed on `Box<T>` and a signature naming one cross.
         Ty::Box(row) => {
@@ -7057,10 +7127,7 @@ fn ty_to_meta(
         Ty::RefTo { pointee, mutable } => {
             let inner = *store.pointees.get(pointee as usize)?;
             let spelled = ty_to_meta(inner, adt_name, store)?;
-            match spelled {
-                MetaTy::Adt(_) => None,
-                other => Some(MetaTy::Ref { path: other.encode(), mutable }),
-            }
+            Some(MetaTy::Ref { path: spelled.encode(), mutable })
         }
         _ => None,
     }

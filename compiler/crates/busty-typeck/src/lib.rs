@@ -779,6 +779,7 @@ pub enum TExprKind {
     /// associated constant: the carried body resolves the value from the impl for
     /// the concrete `T` at its instantiation.
     AssocConst { self_ty: Ty, trait_def: DefId, name: String },
+    AssocFn { self_ty: Ty, trait_def: DefId, name: String },
     /// `s.get(i)` / `s.get_unchecked(i)`: the address of `s[i]` without the panic
     /// a plain index makes. `checked` is whether an absent element is a `None`
     /// (`get`) or the caller has promised the index is in bounds
@@ -3355,7 +3356,7 @@ fn shift_block(block: &mut TBlock) {
 
 fn shift_expr(expr: &mut TExpr) {
     match &mut expr.kind {
-        TExprKind::ConstData(_) | TExprKind::AssocConst { .. } => {}
+        TExprKind::ConstData(_) | TExprKind::AssocConst { .. } | TExprKind::AssocFn { .. } => {}
         TExprKind::Local(local) => shift_local(local),
         TExprKind::Read { place }
         | TExprKind::Move { place }
@@ -7061,7 +7062,7 @@ impl<'a> Checker<'a> {
             });
             ctor_args.push(ExprTree {
                 span,
-                kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name], type_args: Vec::new(), span })),
+                kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name], type_args: Vec::new(), span, qualifier_type_args: Vec::new() })),
             });
         }
         want.ret = if inst.is_empty() { Ty::Adt(adt_def) } else { self.res.app(adt_def, inst) };
@@ -8532,6 +8533,19 @@ impl<'a> Checker<'a> {
             // address are closed: two of them agree when they are the same one.
             (Ty::Closure(a), Ty::Closure(b)) if a == b => Some(Ty::Closure(a)),
             (Ty::FnPtr(a), Ty::FnPtr(b)) if a == b => Some(Ty::FnPtr(a)),
+            (Ty::FnPtr(a), Ty::FnPtr(b)) => {
+                let left = self.store.fn_ptrs.get(a as usize)?.clone();
+                let right = self.store.fn_ptrs.get(b as usize)?.clone();
+                if left.unsafety != right.unsafety || left.params.len() != right.params.len() {
+                    return None;
+                }
+                let mut params = Vec::with_capacity(left.params.len());
+                for (one, other) in left.params.iter().zip(right.params.iter()) {
+                    params.push(self.unify(*one, *other)?);
+                }
+                let ret = self.unify(left.ret, right.ret)?;
+                Some(Ty::FnPtr(self.store.intern_fn_ptr(FnSig { unsafety: left.unsafety, params, ret })))
+            }
             (Ty::FnItem(a), Ty::FnItem(b)) if a == b => Some(Ty::FnItem(a)),
             // A box agrees with a box when its pointee does, on the same rule as
             // the `RefTo` arm below: `fn take<T>(b: Box<T>)` called with a
@@ -8846,7 +8860,7 @@ impl<'a> Checker<'a> {
         let so_far = "<whether every byte so far is ASCII>";
         let read = |name: &str| ExprTree {
             span,
-            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new(), qualifier_type_args: Vec::new() })),
         };
         let call0 = |on: ExprTree, name: &str| ExprTree {
             span,
@@ -18910,7 +18924,7 @@ self.is_place(base)
             if self.lookup_local(name).is_some() || self.captured_name(name) {
                 let callee_expr = ExprTree {
                     span: callee_span,
-                    kind: ExprKind::Path(Box::new(PathExpr { segments: callee.to_vec(), type_args: Vec::new(), span: callee_span })),
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: callee.to_vec(), type_args: Vec::new(), span: callee_span, qualifier_type_args: Vec::new() })),
                 };
                 // The callee is checked here rather than through `check_expr`, so a
                 // local that is both a value and a type name still calls its value.
@@ -19552,7 +19566,7 @@ self.is_place(base)
                     }
                     let callee_expr = ExprTree {
                         span: callee_span,
-                        kind: ExprKind::Path(Box::new(PathExpr { segments: callee.to_vec(), type_args: Vec::new(), span: callee_span })),
+                        kind: ExprKind::Path(Box::new(PathExpr { segments: callee.to_vec(), type_args: Vec::new(), span: callee_span, qualifier_type_args: Vec::new() })),
                     };
                     return self.check_value_call(&callee_expr, args, span);
                 };
@@ -19733,7 +19747,7 @@ self.is_place(base)
             }
             let callee_expr = ExprTree {
                 span: callee_span,
-                kind: ExprKind::Path(Box::new(PathExpr { segments: vec![callee.to_owned()], type_args: Vec::new(), span: callee_span })),
+                kind: ExprKind::Path(Box::new(PathExpr { segments: vec![callee.to_owned()], type_args: Vec::new(), span: callee_span, qualifier_type_args: Vec::new() })),
             };
             return self.check_value_call(&callee_expr, args, span);
         };
@@ -30668,7 +30682,7 @@ self.is_place(base)
                         let filled = "<the value this resize fills with>";
                         let at = |name: &str| ExprTree {
                             span,
-                            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+                            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new(), qualifier_type_args: Vec::new() })),
                         };
                         let called = |on: ExprTree, name: &str, args: Vec<ExprTree>| ExprTree {
                             span,
@@ -31523,7 +31537,7 @@ self.is_place(base)
                 let value = "<the value this then_some carries>";
                 let read = |name: &str| ExprTree {
                     span,
-                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new(), qualifier_type_args: Vec::new() })),
                 };
                 let some = ExprTree {
                     span,
@@ -41383,7 +41397,7 @@ self.is_place(base)
         let iter_span = iter.span;
         let iter_path = ExprTree {
             span: iter_span,
-            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![iter_name.to_owned()], type_args: Vec::new(), span: iter_span })),
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![iter_name.to_owned()], type_args: Vec::new(), span: iter_span, qualifier_type_args: Vec::new() })),
         };
         // The loop's own iterator: the value itself, or — for a `Rev<I>` — the `I` it
         // wraps, which is the one `next_back` is a method of.
@@ -41525,7 +41539,7 @@ self.is_place(base)
         let item_name = "<the item of this for loop>";
         let read = |name: &str| ExprTree {
             span,
-            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], type_args: Vec::new(), span })),
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], type_args: Vec::new(), span, qualifier_type_args: Vec::new() })),
         };
         let next_call = ExprTree {
             span,
@@ -41721,7 +41735,7 @@ self.is_place(base)
         let item = "<the element this clone copies>";
         let at = |name: &str| ExprTree {
             span,
-            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new(), qualifier_type_args: Vec::new() })),
         };
         let called = |on: ExprTree, name: &str, args: Vec<ExprTree>| ExprTree {
             span,
@@ -41825,7 +41839,7 @@ self.is_place(base)
         let item = "<the item this cloned copies>";
         let at = |name: &str| ExprTree {
             span,
-            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new(), qualifier_type_args: Vec::new() })),
         };
         let cloned = ExprTree {
             span,
@@ -41926,7 +41940,7 @@ self.is_place(base)
         let item = "<the item this extend absorbs>";
         let read_item = ExprTree {
             span,
-            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![item.to_owned()], type_args: Vec::new(), span })),
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![item.to_owned()], type_args: Vec::new(), span, qualifier_type_args: Vec::new() })),
         };
         let pushed = ExprTree {
             span,
@@ -43004,7 +43018,7 @@ self.is_place(base)
         let item = "<the item of this for loop>";
         let read = ExprTree {
             span,
-            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![item.to_owned()], type_args: Vec::new(), span })),
+            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![item.to_owned()], type_args: Vec::new(), span, qualifier_type_args: Vec::new() })),
         };
         let destructured = ExprTree {
             span,
@@ -43176,7 +43190,7 @@ self.is_place(base)
                 mutable: *mutable,
                 inner: Box::new(Self::rooted_at(inner, name, span)),
             },
-            _ => ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], type_args: Vec::new(), span })),
+            _ => ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], type_args: Vec::new(), span, qualifier_type_args: Vec::new() })),
         };
         ExprTree { span: expr.span, kind }
     }
@@ -44685,7 +44699,7 @@ self.is_place(base)
             }
             let hidden = ExprTree {
                 span: param.span,
-                kind: ExprKind::Path(Box::new(PathExpr { segments: vec![local_name], type_args: Vec::new(), span: param.span })),
+                kind: ExprKind::Path(Box::new(PathExpr { segments: vec![local_name], type_args: Vec::new(), span: param.span, qualifier_type_args: Vec::new() })),
             };
             let init = match deref {
                 true => ExprTree { span: param.span, kind: ExprKind::Unary(UnOp::Deref, Box::new(hidden)) },
@@ -45070,6 +45084,32 @@ self.is_place(base)
     /// every instantiation, and one address cannot: rustc takes `S::<u8>::get`
     /// because the turbofish names the instantiation, and a bare name is its
     /// `E0283` rather than a value.
+    /// An associated function of a trait bound on an open parameter, read as a
+    /// function pointer: `T::parse` in syn's `Punctuated::parse_terminated`.
+    fn declared_bound_fn_item(&mut self, base: Ty, name: &str, span: Span) -> Option<TExpr> {
+        let index = match self.representative(base) {
+            Ty::Param(index) | Ty::ParamRef { index, .. } => index,
+            _ => return None,
+        };
+        let param = self.res.params(self.param_owner).get(index as usize)?.clone();
+        let bounds = self.res.param_bounds(&param);
+        let defs: Vec<DefId> = bounds.iter().map(|(def, _)| *def).collect();
+        let busty_resolve::NearestDeclared::One(trait_def, _slot, method) = self.res.nearest_declared_method(&defs, name) else {
+            return None;
+        };
+        if method.receiver.is_some() {
+            return None;
+        }
+        let args = bounds.iter().find(|(def, _)| *def == trait_def).map(|(_, args)| args.to_vec()).unwrap_or_default();
+        let mut inst = Vec::with_capacity(args.len() + 1);
+        inst.push(Ty::Param(index));
+        inst.extend(args);
+        let params = method.params.iter().map(|ty| self.res.subst_shape(&mut *self.store, *ty, &inst)).collect();
+        let ret = self.res.subst_shape(&mut *self.store, method.ret, &inst);
+        let ty = Ty::FnPtr(self.store.intern_fn_ptr(FnSig { unsafety: false, params, ret }));
+        Some(TExpr { ty, span, kind: TExprKind::AssocFn { self_ty: Ty::Param(index), trait_def, name: name.to_owned() } })
+    }
+
     fn method_item_value(
         &mut self,
         self_ty: Ty,
@@ -52914,7 +52954,7 @@ self.is_place(base)
                 let value_name = "<the value this clone copies>";
                 let at = |name: &str| ExprTree {
                     span,
-                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new(), qualifier_type_args: Vec::new() })),
                 };
                 let called = |on: ExprTree, name: &str, args: Vec<ExprTree>| ExprTree {
                     span,
@@ -52980,7 +53020,7 @@ self.is_place(base)
                 let other_value = "<the value this comparison holds>";
                 let at = |name: &str| ExprTree {
                     span,
-                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new(), qualifier_type_args: Vec::new() })),
                 };
                 let called = |on: ExprTree, name: &str, args: Vec<ExprTree>| ExprTree {
                     span,
@@ -53106,7 +53146,7 @@ self.is_place(base)
                 let value_name = "<the value this clone copies>";
                 let at = |name: &str| ExprTree {
                     span,
-                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new() })),
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new(), qualifier_type_args: Vec::new() })),
                 };
                 let called = |on: ExprTree, name: &str, args: Vec<ExprTree>| ExprTree {
                     span,
@@ -54613,7 +54653,7 @@ self.is_place(base)
             let at = |depth: usize| {
                 let mut receiver = ExprTree {
                     span,
-                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![held.to_owned()], span, type_args: Vec::new() })),
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![held.to_owned()], span, type_args: Vec::new(), qualifier_type_args: Vec::new() })),
                 };
                 for _ in 0..depth {
                     receiver = ExprTree { span, kind: ExprKind::Unary(UnOp::Deref, Box::new(receiver)) };
@@ -56043,7 +56083,7 @@ self.function_item_of(segments)
                 (Ty::Tuple(self.store.intern_tuple(&members)), TExprKind::Tuple(checked))
             }
             ExprKind::Path(payload) => {
-                let PathExpr { segments, type_args, .. } = &**payload;
+                let PathExpr { segments, type_args, qualifier_type_args, .. } = &**payload;
 {
                 // A turbofish in value position names one instantiation of a
                 // generic function and nothing else: a local, a variant, a constant
@@ -56100,7 +56140,8 @@ self.function_item_of(segments)
                                             segments: vec!["__a0".to_owned()],
                                             type_args: Vec::new(),
                                             span,
-                                        })),
+                qualifier_type_args: Vec::new(),
+            })),
                                     }],
                                 })),
                             };
@@ -56151,10 +56192,16 @@ self.function_item_of(segments)
                     let path_ty: Option<Ty> = if qualifier.len() == 1 && qualifier[0] == "Self" {
                         self.self_ty
                     } else if qualifier.len() == 1 {
-                        let named = self
-                            .param_ty(&qualifier[0])
-                            .or_else(|| primitive_ty(&qualifier[0]))
-                            .or_else(|| self.try_type_path(qualifier, span).map(|def| self.alias_denoted(def)));
+                        let named = if !qualifier_type_args.is_empty() {
+                            self.ty_of(
+                                &TySrc::App { name: qualifier[0].clone(), args: qualifier_type_args.clone() },
+                                span,
+                            )
+                        } else {
+                            self.param_ty(&qualifier[0])
+                                .or_else(|| primitive_ty(&qualifier[0]))
+                                .or_else(|| self.try_type_path(qualifier, span).map(|def| self.alias_denoted(def)))
+                        };
                         match named {
                             Some(ty) => Some(ty),
                             // A prelude trait with no `use` to bind its name:
@@ -56386,6 +56433,9 @@ self.function_item_of(segments)
                         // folded initialiser, at the constant's own type.
                         if let Some(found) = self.assoc_const_read(path_ty, None, &name, &format!("{def}::{name}"), span)? {
                             return Ok(found);
+                        }
+                        if let Some(found) = self.declared_bound_fn_item(path_ty, &name, span) {
+                            return self.item_value_at(found, span, expected);
                         }
                         // `Point::new` used as a value is a function item: one
                         // inherent associated function with no type parameters
@@ -56758,7 +56808,8 @@ self.function_item_of(segments)
                                         segments: vec!["__a0".to_owned()],
                                         type_args: Vec::new(),
                                         span,
-                                    })),
+                qualifier_type_args: Vec::new(),
+            })),
                                 }],
                             })),
                         };
@@ -61799,6 +61850,7 @@ impl Finalize<'_> {
         match &mut expr.kind {
             TExprKind::ConstData(_)
             | TExprKind::AssocConst { .. }
+            | TExprKind::AssocFn { .. }
             | TExprKind::Str(_)
             | TExprKind::Unit
             | TExprKind::VecClear(_)

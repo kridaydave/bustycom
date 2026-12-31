@@ -532,6 +532,7 @@ impl Tree {
                 segments: segments.into_iter().map(|segment| segment.to_owned()).collect(),
                 type_args: Vec::new(),
                 span,
+                qualifier_type_args: Vec::new(),
             })),
             Node::Binary { op, lhs, rhs } => {
                 ExprKind::Binary(op, Box::new(self.to_expr(lhs)), Box::new(self.to_expr(rhs)))

@@ -418,7 +418,7 @@ impl<'a> CodegenItem<'a> {
                     | Rvalue::VecFromSlice(operand)
                     | Rvalue::BorrowedElems(operand)
                     | Rvalue::MakeDyn { value: operand, .. } => vec![operand],
-                    Rvalue::CStrBox(_) | Rvalue::StrBox(_) | Rvalue::VecBox(_) | Rvalue::StrIntoBytes(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) | Rvalue::AssocConst { .. } => Vec::new(),
+                    Rvalue::CStrBox(_) | Rvalue::StrBox(_) | Rvalue::VecBox(_) | Rvalue::StrIntoBytes(_) | Rvalue::CStrRef(_) | Rvalue::CStrBytes(_) | Rvalue::AssocConst { .. } | Rvalue::AssocFn { .. } => Vec::new(),
                     Rvalue::Binary(_, left, right) => vec![left, right],
                     // An address can also be a call's argument, which is how a
                     // function item is passed to a `fn(..)` parameter.
@@ -3303,6 +3303,9 @@ impl LlvmBackend {
                 match rvalue {
                     Rvalue::AssocConst { .. } => {
                         return Err("an unresolved associated constant of a type parameter reached code generation".to_owned());
+                    }
+                    Rvalue::AssocFn { .. } => {
+                        return Err("an unresolved associated function of a type parameter reached code generation".to_owned());
                     }
                     Rvalue::Read(place) => {
                         let (pointer, ty) = place_address(item, place, &mut temps, &mut ir)?;

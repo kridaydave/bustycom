@@ -1171,7 +1171,7 @@ impl ConstArgExpr {
         let span = Span::DUMMY;
         let kind = match self {
             ConstArgExpr::Int(value) => ExprKind::Int { value: IntValue::from_i128(*value), suffix: None },
-            ConstArgExpr::Path(segments) => ExprKind::Path(Box::new(PathExpr { segments: segments.clone(), type_args: Vec::new(), span })),
+            ConstArgExpr::Path(segments) => ExprKind::Path(Box::new(PathExpr { segments: segments.clone(), type_args: Vec::new(), span, qualifier_type_args: Vec::new() })),
             ConstArgExpr::Unary(op, inner) => ExprKind::Unary(*op, Box::new(inner.expr_tree())),
             ConstArgExpr::Binary(op, left, right) => {
                 ExprKind::Binary(*op, Box::new(left.expr_tree()), Box::new(right.expr_tree()))
@@ -2236,6 +2236,10 @@ pub struct PathExpr {
     /// this path stands for, and one address per instantiation is what a value
     /// position needs. Empty for a path written with no type arguments.
     pub type_args: Vec<TySrc>,
+    /// Arguments written on a type segment before the last slot — `Punctuated::<
+    /// Self, Token![,]>::parse_terminated`. They instantiate the qualifier the
+    /// associated item is read from.
+    pub qualifier_type_args: Vec<TySrc>,
     pub span: Span,
 }
 
@@ -7711,7 +7715,7 @@ fn len_expr(expr: &syn::Expr, cfg: Option<&CfgSet>) -> Option<ExprTree> {
             if path.path.segments.iter().any(|segment| !matches!(segment.arguments, syn::PathArguments::None)) {
                 return None;
             }
-            ExprKind::Path(Box::new(PathExpr { segments, type_args: Vec::new(), span }))
+            ExprKind::Path(Box::new(PathExpr { segments, type_args: Vec::new(), span, qualifier_type_args: Vec::new() }))
         }
         syn::Expr::Unary(unary) => {
             let op = match unary.op {
@@ -8804,16 +8808,29 @@ fn expr_tree_at(expr: &syn::Expr, lines: &dyn SpanSource, file: FileId) -> ExprT
             // past, because `syn` is the reference tree the differential test
             // compares the fast parser against.
             let mut type_args: Vec<TySrc> = Vec::new();
+            let mut qualifier_type_args: Vec<TySrc> = Vec::new();
+            let mut early_args = 0;
             let last = path.path.segments.len().saturating_sub(1);
             for (position, segment) in path.path.segments.iter().enumerate() {
                 match &segment.arguments {
                     syn::PathArguments::None => {}
-                    syn::PathArguments::AngleBracketed(written) if position == last => {
+                    syn::PathArguments::AngleBracketed(written) => {
+                        let target = if position == last {
+                            &mut type_args
+                        } else if early_args == 0 {
+                            early_args += 1;
+                            &mut qualifier_type_args
+                        } else {
+                            return ExprTree {
+                                span,
+                                kind: ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
+                            };
+                        };
                         for arg in &written.args {
                             match arg {
                                 syn::GenericArgument::Lifetime(_) => {}
                                 _ => match generic_arg_src(arg, cfg) {
-                                    Some(src) => type_args.push(src),
+                                    Some(src) => target.push(src),
                                     None => {
                                         return ExprTree {
                                             span,
@@ -8832,10 +8849,16 @@ fn expr_tree_at(expr: &syn::Expr, lines: &dyn SpanSource, file: FileId) -> ExprT
                     }
                 }
             }
+            if !qualifier_type_args.is_empty() && !type_args.is_empty() {
+                return ExprTree {
+                    span,
+                    kind: ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
+                };
+            }
             let segments = path_segments(&path.path);
             match segments.is_empty() {
                 true => ExprKind::Unsupported(format!("the path `{}`", quote::quote!(#path))),
-                false => ExprKind::Path(Box::new(PathExpr { segments, type_args, span })),
+                false => ExprKind::Path(Box::new(PathExpr { segments, type_args, span, qualifier_type_args })),
             }
         }
         // `<T as Trait>::N`: an associated constant read through a trait, or a
@@ -13913,7 +13936,7 @@ fn format_pieces(
                         }
                         ExprTree {
                             span,
-                            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], type_args: Vec::new(), span })),
+                            kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], type_args: Vec::new(), span, qualifier_type_args: Vec::new() })),
                         }
                     }
                     None => {
@@ -14779,7 +14802,7 @@ const ASSERT_RIGHT_LABEL: &str = "\n right: ";
 /// A name the expansion itself bound, read back as the place it is.
 #[cfg(feature = "syn-frontend")]
 fn local_path(name: &str, span: Span) -> ExprTree {
-    ExprTree { span, kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], type_args: Vec::new(), span })) }
+    ExprTree { span, kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], type_args: Vec::new(), span, qualifier_type_args: Vec::new() })) }
 }
 
 /// `*place`: the value a name the expansion bound to a reference points at. The
@@ -17236,7 +17259,7 @@ pub(crate) fn indexed_compound_assign(base: ExprTree, index: ExprTree, op: BinOp
     let name = format!("$index{}", span.lo);
     let bound = || ExprTree {
         span,
-        kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.clone()], type_args: Vec::new(), span })),
+        kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.clone()], type_args: Vec::new(), span, qualifier_type_args: Vec::new() })),
     };
     let read = ExprTree {
         span,

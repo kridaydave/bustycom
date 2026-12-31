@@ -55,7 +55,7 @@ pub fn ident<T>(value: T) -> T { value }
 pub fn take<T>(a: T, b: T) -> T { let x = a; x }
 pub fn keep<T>(value: T) { let _held = value; }
 fn helper() {}
-pub fn make_pair<T: Copy>(value: T) -> (T, T) { let _f: fn() = helper; (value, value) }
+pub fn make_pair<T: Copy>(value: T) -> (T, T) { let _s = \"withheld\"; (value, value) }
 pub fn pick<T>(value: T) -> T { let next = |n: u64| n + 1; let _ = next(1); value }
 
 pub struct Tag(pub u64);
@@ -305,7 +305,7 @@ fn the_side_body_file_carries_what_the_image_withholds() {
     let side = out.join("libdep.bmeta");
     assert!(side.exists(), "the side body file is written beside the image: {}", side.display());
     let text = std::fs::read_to_string(&side).expect("readable");
-    assert!(text.starts_with("BUSTYBODY31\n"), "the file names its own format and version: {text}");
+    assert!(text.starts_with("BUSTYBODY32\n"), "the file names its own format and version: {text}");
     assert!(text.contains("body\tident\t1\tparam:0"), "a carried body, with its parameter list: {text}");
     assert!(text.contains("body\ttake\t2\tparam:0"), "and one with two value parameters: {text}");
     assert!(text.contains("block\t0\n"), "every body is blocks, in index order: {text}");
@@ -313,7 +313,7 @@ fn the_side_body_file_carries_what_the_image_withholds() {
         .lines()
         .find(|line| line.starts_with("withheld\tmake_pair\t"))
         .unwrap_or_else(|| panic!("the body this format cannot spell is withheld by name: {text}"));
-    assert!(withheld.contains("cannot spell"), "and by reason: {withheld}");
+    assert!(withheld.contains("an operand that is not a value read out of a local"), "and by reason: {withheld}");
     // The image publishes the carried items as functions, and withholds the other.
     let image = std::fs::read_to_string(out.join("libdep.rmeta")).expect("the image");
     assert!(image.lines().any(|line| line.starts_with("fn\tident\t\t-\tparam:0")), "a carried fn is published: {image}");
@@ -894,7 +894,7 @@ fn a_borrow_of_a_field_passed_to_a_call_crosses() {
     let dir = scratch("field-borrow");
     let out = dependency(&dir);
     let bodies = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side body file");
-    assert!(bodies.starts_with("BUSTYBODY31\n"), "the file names the format that spells a place: {bodies}");
+    assert!(bodies.starts_with("BUSTYBODY32\n"), "the file names the format that spells a place: {bodies}");
     assert!(bodies.contains("borrow\t"), "the borrow is a carried statement: {bodies}");
     assert!(bodies.contains("\td.f0\n"), "and its place is one dereference and one field: {bodies}");
     assert!(!bodies.contains("withheld\tMachine::keep_and_bump"), "the body is carried, not withheld: {bodies}");

@@ -1612,15 +1612,20 @@ impl<'a> Parser<'a> {
             });
         }
         let span = self.span_from(start);
-        // `f::<T>` with no call: the written arguments name one instantiation, and
-        // that instantiation is the value — an item's address, or the argument a
-        // call later takes. Arguments on an *earlier* segment (`Vec::<u8>::new`)
-        // name a template on the way to an associated item, which is a different
-        // shape and stays refused.
-        if !leading_arg_lists.is_empty() {
+        // `f::<T>` with no call names one instantiation; arguments on an
+        // *earlier* segment (`Punctuated::<Self, Token![,]>::parse_terminated`)
+        // instantiate the qualifier the associated item is read from.
+        let mut qualifier_type_args: Vec<TySrc> = Vec::new();
+        if leading_arg_lists.len() > 1 || (!leading_arg_lists.is_empty() && !last_args.is_empty()) {
             return Ok(ExprTree { span, kind: ExprKind::Unsupported(format!("the path `{}`", segments.join("::"))) });
         }
-        Ok(ExprTree { span, kind: ExprKind::Path(Box::new(PathExpr { segments, type_args: last_args, span })) })
+        if let Some(list) = leading_arg_lists.into_iter().next() {
+            qualifier_type_args = list;
+        }
+        Ok(ExprTree {
+            span,
+            kind: ExprKind::Path(Box::new(PathExpr { segments, type_args: last_args, qualifier_type_args, span })),
+        })
     }
 
     /// Read a dotted path, collecting per-segment turbofish arguments. Returns the
@@ -2115,7 +2120,7 @@ impl<'a> Parser<'a> {
             } else {
                 let value = ExprTree {
                     span: name_span,
-                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![field_name_text(&field)], type_args: Vec::new(), span: name_span })),
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![field_name_text(&field)], type_args: Vec::new(), span: name_span, qualifier_type_args: Vec::new() })),
                 };
                 if !gated_out {
                     fields.push((field, value, self.span_from(field_start)));
@@ -3057,7 +3062,7 @@ impl<'a> Parser<'a> {
                     let span = self.span_from(start);
                     return Ok(ArrayLen::Expr(Box::new(ExprTree {
                         span,
-                        kind: ExprKind::Path(Box::new(PathExpr { segments, type_args: Vec::new(), span })),
+                        kind: ExprKind::Path(Box::new(PathExpr { segments, type_args: Vec::new(), span, qualifier_type_args: Vec::new() })),
                     })));
                 }
                 let self_ty = if head == "Self" { TySrc::Named("Self".to_owned()) } else { named_ty(&head) };
