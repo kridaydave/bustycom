@@ -75,3 +75,40 @@ fn main() {
     assert_eq!(ours, theirs, "the bytes differ from rustc's");
     assert_eq!(ours, "3 3 3\n");
 }
+
+/// A closure type argument settles the blanket impl's `T` from its own
+/// `FnOnce(..) -> Result<T, ()>` row, exactly as a function item does, so the
+/// projection over the generic parameter is `Result<u32, ()>` for both.
+#[test]
+fn a_closure_type_argument_settles_the_projected_output() {
+    let source = "\
+trait Call {
+    type Out;
+    fn call(self, s: &str) -> Result<Self::Out, ()>;
+}
+impl<F, T> Call for F
+where
+    F: FnOnce(&str) -> Result<T, ()>,
+{
+    type Out = T;
+    fn call(self, s: &str) -> Result<Self::Out, ()> {
+        self(s)
+    }
+}
+fn via<T: Call>(x: T, s: &str) -> Result<T::Out, ()> {
+    x.call(s)
+}
+fn item(s: &str) -> Result<u32, ()> {
+    if s.is_empty() { Err(()) } else { Ok(4) }
+}
+fn main() {
+    let c = |s: &str| -> Result<u32, ()> { if s.is_empty() { Err(()) } else { Ok(4) } };
+    let a = match via(item, \"x\") { Ok(v) => v, Err(()) => 0 };
+    let b = match via(c, \"x\") { Ok(v) => v, Err(()) => 0 };
+    println!(\"{a} {b}\");
+}
+";
+    let (ours, theirs) = run_both("fn-once-projection", source);
+    assert_eq!(ours, theirs, "the bytes differ from rustc's");
+    assert_eq!(ours, "4 4\n");
+}

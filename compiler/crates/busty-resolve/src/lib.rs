@@ -7585,15 +7585,17 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 continue;
             }
             // An impl parameter bounded by a callable (`F: FnOnce(..) -> T`) whose
-            // implementing type is a function item settles the parameters its
-            // signature names: `impl<F: FnOnce(TokenMarker) -> T, T: Token> Peek for F`
-            // over `Comma::<TokenMarker>` has `T` = `Comma`.
+            // implementing type is a function item, function pointer or closure
+            // settles the parameters its signature names: `impl<F: FnOnce(TokenMarker)
+            // -> T, T: Token> Peek for F` over `Comma::<TokenMarker>` has `T` =
+            // `Comma`, and a closure argument's row says the same output.
             for index in 0..params.len() {
                 let Some(actual) = binds[index] else { continue };
                 let Some(call) = params[index].call.as_ref() else { continue };
                 let sig = match actual {
                     Ty::FnItem(def) => self.sig(def).cloned(),
                     Ty::FnPtr(id) => store.fn_ptrs.get(id as usize).cloned(),
+                    Ty::Closure(id) => store.closures.get(id as usize).map(|row| row.sig.clone()),
                     _ => None,
                 };
                 let Some(sig) = sig else { continue };
@@ -8590,6 +8592,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         let closed = match arg {
             Ty::FnItem(def) => self.sig(def).cloned(),
             Ty::FnPtr(row) => store.fn_ptrs.get(row as usize).cloned(),
+            Ty::Closure(id) => store.closures.get(id as usize).map(|row| row.sig.clone()),
             Ty::Param(open) => own.get(open as usize).and_then(|mine| mine.call.as_ref()).map(|asker| asker.sig.clone()),
             _ => None,
         };
