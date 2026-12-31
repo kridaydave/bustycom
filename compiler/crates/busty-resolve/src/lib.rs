@@ -21121,14 +21121,6 @@ fn where_subject_bound(
     }
     let mut roots = Vec::new();
     subject_roots(store, res, subject, &mut roots);
-    for (_, args) in &applied {
-        for arg in args {
-            subject_roots(store, res, *arg, &mut roots);
-        }
-    }
-    for bound in &assoc {
-        subject_roots(store, res, bound.ty, &mut roots);
-    }
     match roots.as_slice() {
         // Nothing of the item's to substitute: the predicate is either true or the
         // declaration is wrong, and rustc says which at the clause — once the
