@@ -7560,6 +7560,13 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             .collect();
         let mut out: Vec<Ty> = Vec::new();
         for (template, params, assoc, trait_args) in headers {
+            // A blanket impl over a bare parameter (`impl<F, T> Parser for F`) does
+            // not settle an open parameter's projection: `F: Parser` leaves
+            // `F::Output` a projection until the instantiation names what satisfies
+            // it. Letting the blanket row answer bound it to its unconstrained `T`.
+            if matches!(self_ty, Ty::Param(_)) && matches!(template, Ty::Param(_)) {
+                continue;
+            }
             let Some((_, binding)) = assoc.iter().find(|(declared, _)| declared == name) else { continue };
             if matches!(template, Ty::Param(_)) && trait_def.is_some_and(|def| self.is_into_iterator_trait(def)) && sequence_into_iter(self_ty) {
                 continue;
@@ -7859,7 +7866,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // `<I as IntoIterator>::Item` to `<I as Iterator>::Item`, inventing a
         // bound the parameter never carried. Leave it as the projection it is
         // until an instantiation supplies the self type.
-        if matches!(self_ty, Ty::Param(_)) {
+        if matches!(self_ty, Ty::Param(_) | Ty::GenVar(_)) {
             return Some(self.projection(store, self_ty, row.trait_def, &name));
         }
         // A row written with the trait's arguments selects its impl by them: the
