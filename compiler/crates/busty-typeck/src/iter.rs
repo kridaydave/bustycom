@@ -2052,7 +2052,13 @@ match name.as_str() {
         if self.res.candidates(ty, name).iter().any(|method| method.trait_def.is_none()) {
             return Ok(None);
         }
-        let Some(item) = self.assoc_binding_in(ty, iterator, "Item", span) else { return Err(()) };
+        let subject = self.projection(ty);
+        if !self.self_settled(subject) {
+            return Ok(None);
+        }
+        let Some(item) = self.res.assoc_unique(&mut *self.store, subject, iterator, "Item") else {
+            return Ok(None);
+        };
         match ElemTy::of(self.store, item) {
             Some(elem) => Ok(Some(elem)),
             None => Ok(None),
