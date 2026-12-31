@@ -2698,10 +2698,24 @@ fn instantiate_body(
                         }
                     }
                 }
-                block.statements.push(Statement::Assign(
-                    Local(*to),
-                    Rvalue::Borrow(busty_mir::Place { local: Local(*from), projections }),
-                ));
+                let dest = locals.get(*to as usize).copied();
+                // Borrowing an unsized pointee through a double dereference must
+                // pass through the fat pointer (`*x`), not build a thin borrow.
+                if matches!(dest, Some(Ty::Str | Ty::StrMut | Ty::StrPointee | Ty::Slice { .. } | Ty::Dyn { .. }))
+                    && projections.len() >= 2
+                    && matches!(projections.last(), Some(busty_mir::Projection::Deref))
+                {
+                    projections.pop();
+                    block.statements.push(Statement::Assign(
+                        Local(*to),
+                        Rvalue::Read(busty_mir::Place { local: Local(*from), projections }),
+                    ));
+                } else {
+                    block.statements.push(Statement::Assign(
+                        Local(*to),
+                        Rvalue::Borrow(busty_mir::Place { local: Local(*from), projections }),
+                    ));
+                }
             }
             busty_resolve::ImportedOp::ClosureCall { to, callee, args } => {
                 let mut operands = Vec::with_capacity(args.len());
