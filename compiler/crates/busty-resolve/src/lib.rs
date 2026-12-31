@@ -1855,6 +1855,10 @@ fn extern_method_params_with_bounds(
             };
             let Some(list) = bounds.get(at) else { return param };
             for bound in list {
+                if bound.path == "?Sized" {
+                    param.markers.push("?Sized".to_owned());
+                    continue;
+                }
                 let Some((_, trait_def)) = extern_trait_def(store, res, root, &bound.path) else { continue };
                 let Some(args) = &bound.args else { continue };
                 let mut resolved = Vec::with_capacity(args.len());

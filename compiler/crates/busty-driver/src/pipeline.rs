@@ -6326,7 +6326,7 @@ fn publish_methods(
             let own_bounds: Vec<Vec<busty_meta::MetaBound>> = declared
                 .iter()
                 .map(|param| {
-                    param
+                    let mut list: Vec<busty_meta::MetaBound> = param
                         .bounds
                         .iter()
                         .filter_map(|&trait_def| {
@@ -6348,7 +6348,11 @@ fn publish_methods(
                             };
                             Some(busty_meta::MetaBound { path, args, bindings })
                         })
-                        .collect()
+                        .collect();
+                    if param.markers.iter().any(|marker| marker == "?Sized") {
+                        list.push(busty_meta::MetaBound { path: "?Sized".to_owned(), args: None, bindings: Vec::new() });
+                    }
+                    list
                 })
                 .collect();
             let own_calls: Vec<Option<busty_meta::MetaCall>> = declared
