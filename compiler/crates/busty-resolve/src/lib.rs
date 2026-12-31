@@ -1058,6 +1058,7 @@ pub enum ImportedOp {
     /// `to = <path>(<args…>)`: a call to an ordinary function the declaring crate
     /// publishes, resolved here to the def its image registers.
     Call { to: u32, def: DefId, type_args: Vec<Ty>, args: Vec<ImportedOperand> },
+    VtableCall { to: u32, slot: u32, unsafety: bool, params: Vec<Ty>, ret: Ty, args: Vec<ImportedOperand> },
     /// `to = <self_local>:<self_ty>::<method>(…)`: a method of a type, resolved
     /// here to the row the image registers for it and minted at its own type
     /// arguments where it declares any.
@@ -2662,6 +2663,27 @@ fn install_body(
                     }
                     ops.push(ImportedOp::Call { to: *to, def, type_args: typed, args: carried })
                 }
+                busty_meta::BodyOp::VtableCall { to, slot, unsafety, params, ret, args } => {
+                    let mut typed = Vec::with_capacity(params.len());
+                    for ty in params {
+                        let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                        typed.push(ty);
+                    }
+                    let Some(ret) = resolve_meta_ty(store, res, ret, &paths, opaques) else { return None };
+                    let mut carried = Vec::with_capacity(args.len());
+                    for arg in args {
+                        let arg = match arg {
+                            busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
+                            busty_meta::MetaOperand::Unit => ImportedOperand::Unit,
+                            busty_meta::MetaOperand::Int { value, ty } => {
+                                let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                                ImportedOperand::Int { value: *value, ty }
+                            }
+                        };
+                        carried.push(arg);
+                    }
+                    ops.push(ImportedOp::VtableCall { to: *to, slot: *slot, unsafety: *unsafety, params: typed, ret, args: carried })
+                }
                 busty_meta::BodyOp::MethodCall { to, self_local, self_ty, method, type_args, autoref, args } => {
                     let Some(self_ty) = resolve_meta_ty(store, res, self_ty, &paths, opaques) else { return None };
                     let mut typed = Vec::with_capacity(type_args.len());
@@ -3121,6 +3143,7 @@ fn install_body(
                 | busty_meta::BodyOp::Binary { .. }
                 | busty_meta::BodyOp::Unit { .. }
                 | busty_meta::BodyOp::Call { .. }
+                | busty_meta::BodyOp::VtableCall { .. }
                 | busty_meta::BodyOp::MethodCall { .. }
                 | busty_meta::BodyOp::Drop { .. }
                 | busty_meta::BodyOp::Panic { .. }
