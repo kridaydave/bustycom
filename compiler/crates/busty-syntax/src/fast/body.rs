@@ -16,6 +16,7 @@
 //! as the `syn` front end names it, so a refusal downstream reads the same either
 //! way.
 
+use crate::BodyInner;
 use super::lex::{self, Delim, Kind, Token};
 use crate::{
     ArmTree, ArrayLen, AssignExpr, BinOp, BodyTree, CallExpr, CallValueExpr, CastExpr, ClosureExpr, ClosureParamTree, ExprKind,
@@ -416,7 +417,7 @@ impl<'a> Parser<'a> {
                 // ends here and the statement the source wrote *before* it is the
                 // tail if it was written bare.
                 if !gated_out {
-                    return Ok(BodyTree { stmts, tail: Some(Box::new(expr)) });
+                    return Ok(BodyTree::new(BodyInner { stmts, tail: Some(Box::new(expr)) }));
                 }
                 break;
             } else if ends_statement_bare(&expr.kind) || brace_macro {
@@ -445,7 +446,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Ok(BodyTree { stmts, tail })
+        Ok(BodyTree::new(BodyInner { stmts, tail }))
     }
 
     /// Whether the current token opens one of rustc's block-like expressions,
@@ -1745,13 +1746,13 @@ impl<'a> Parser<'a> {
             self.block_depth -= 1;
             self.skip_balanced();
             let span = self.span_from(start);
-            return Ok(BodyTree {
+            return Ok(BodyTree::new(BodyInner {
                 stmts: vec![StmtTree {
                     span,
                     form: StmtForm::Unsupported(format!("a block nested more than {MAX_BLOCK_DEPTH} levels deep")),
                 }],
                 tail: None,
-            });
+            }));
         }
         let body = self.block_body()?;
         self.block_depth -= 1;
@@ -1820,7 +1821,7 @@ impl<'a> Parser<'a> {
                 span,
                 kind: ExprKind::Loop(Box::new(LoopExpr {
                     label,
-                    body: BodyTree { stmts: vec![StmtTree { span, form: StmtForm::Expr(test) }], tail: None },
+                    body: BodyTree::new(BodyInner { stmts: vec![StmtTree { span, form: StmtForm::Expr(test) }], tail: None }),
                 })),
             });
         }
@@ -1894,7 +1895,7 @@ impl<'a> Parser<'a> {
             }
             Cond::Bin(BinOp::And, l, r) => {
                 let taken = self.condition_tree(*r, then, otherwise.clone(), span);
-                let then2 = BodyTree { stmts: Vec::new(), tail: Some(Box::new(taken)) };
+                let then2 = BodyTree::new(BodyInner { stmts: Vec::new(), tail: Some(Box::new(taken)) });
                 self.condition_tree(*l, then2, otherwise, span)
             }
             // `t || let Some(x) = o`: rustc forbids `||` beside a `let` in a
@@ -2865,7 +2866,7 @@ impl<'a> Parser<'a> {
                 let (path, _l, _s) = self.pattern_path()?;
                 bounds.push(DynBound::Trait(path));
             }
-            return Ok(TySrc::Dyn { path: segments, args, bounds, bindings });
+            return Ok(TySrc::Dyn(Box::new(crate::DynTy { path: segments, args, bounds, bindings })));
         }
         if self.at_kw("impl") {
             // One bare bound, as `dyn` reads one: a richer `impl Trait + …`
@@ -2927,7 +2928,7 @@ impl<'a> Parser<'a> {
             return Ok(TySrc::Unsupported("the type `<…>`".to_owned()));
         }
         let name = self.expect_ident()?.to_owned();
-        Ok(TySrc::Qualified { self_ty: Box::new(self_ty), trait_path, trait_args, name })
+        Ok(TySrc::Qualified(Box::new(crate::QualifiedTy { self_ty: Box::new(self_ty), trait_path, trait_args, name })))
     }
 
     fn path_ty(&mut self) -> Result<TySrc, Refusal> {
@@ -3060,7 +3061,7 @@ impl<'a> Parser<'a> {
                     })));
                 }
                 let self_ty = if head == "Self" { TySrc::Named("Self".to_owned()) } else { named_ty(&head) };
-                return Ok(ArrayLen::Assoc { self_ty: Box::new(self_ty), trait_path: None, name });
+                return Ok(ArrayLen::Assoc(Box::new(crate::ArrayAssoc { self_ty: Box::new(self_ty), trait_path: None, name })));
             }
         }
         // Rewind and parse a full constant expression.

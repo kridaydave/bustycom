@@ -44,7 +44,7 @@ use busty_mono::InstanceIndex;
 use busty_span::{FileId, Footprint, SourceMap, Span};
 use busty_store::{def_kind, def_sig, hir_kind, BodyData, Counts, DefId, DefRow, ElemTy, HirNode, Store, Ty};
 use busty_syntax::{
-    BodyTree, Derive, Expand, ExprKind, FmtExpr, Frontend, ItemData, ItemTree, LetPatStmt, LetStmt, StmtForm,
+    BodyInner, BodyTree, Derive, Expand, ExprKind, FmtExpr, Frontend, ItemData, ItemTree, LetPatStmt, LetStmt, StmtForm,
 };
 use busty_typeck::{build_coherence, check_body, check_item_const, ParamName};
 
@@ -2738,6 +2738,8 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         }
     });
     let proc_macro_build = inv.crate_types.iter().any(|kind| matches!(kind, crate::cli::CrateType::ProcMacro));
+    release_crate_sources(s);
+    crate::trim_heap();
     let mut resolution = busty_resolve::register(
         &mut s.store,
         parsed,
@@ -2748,6 +2750,7 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
         proc_macro_build,
         &mut s.diags,
     );
+    restore_crate_sources(s);
     // The modules the splice left out, recorded against the resolver before any
     // phase asks about one: a demand-only module the crate does not need has a node
     // in the surface table and no text in the crate, and a path through it must not
@@ -8415,7 +8418,7 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
                     Ok(mut written) => {
                         let origin = format!("`#[derive({})]`", builtin.iter().map(|derive| derive.name.as_str()).collect::<Vec<_>>().join(", "));
                         for item in &mut written {
-                            item.origin = Some(origin.clone());
+                            item.origin = Some(Box::new(origin.clone()));
                         }
                         made.append(&mut written);
                     }
@@ -8514,7 +8517,7 @@ fn expand_one(
         Ok(mut items) => {
             let origin = format!("`#[derive({})]` from crate `{}`", derive.path, resolved.krate);
             for item in &mut items {
-                item.origin = Some(origin.clone());
+                item.origin = Some(Box::new(origin.clone()));
             }
             Some(items)
         }
@@ -9006,6 +9009,9 @@ fn compact_const(constant: &mut busty_syntax::ConstTree) {
 }
 
 fn compact_attrs(attrs: &mut busty_syntax::Attrs) {
+    if attrs.is_empty() {
+        return;
+    }
     attrs.list.shrink_to_fit();
     for attr in &mut attrs.list {
         attr.path.shrink_to_fit();
@@ -9014,6 +9020,9 @@ fn compact_attrs(attrs: &mut busty_syntax::Attrs) {
 }
 
 fn compact_generics(generics: &mut busty_syntax::GenericsTree) {
+    if generics.is_empty() {
+        return;
+    }
     generics.params.shrink_to_fit();
     for param in &mut generics.params {
         param.name.shrink_to_fit();
@@ -9103,7 +9112,8 @@ fn compact_ty(ty: &mut busty_syntax::TySrc) {
             compact_ty(elem);
             match len {
                 ArrayLen::Param(name) => name.shrink_to_fit(),
-                ArrayLen::Assoc { self_ty, trait_path, name } => {
+                ArrayLen::Assoc(a) => {
+                    let busty_syntax::ArrayAssoc { self_ty, trait_path, name } = &mut **a;
                     compact_ty(self_ty);
                     if let Some(path) = trait_path {
                         path.shrink_to_fit();
@@ -9123,7 +9133,8 @@ fn compact_ty(ty: &mut busty_syntax::TySrc) {
             }
             compact_ty(ret);
         }
-        TySrc::Qualified { self_ty, trait_path, trait_args, name } => {
+        TySrc::Qualified(q) => {
+            let busty_syntax::QualifiedTy { self_ty, trait_path, trait_args, name } = &mut **q;
             compact_ty(self_ty);
             trait_path.shrink_to_fit();
             for segment in trait_path.iter_mut() {
@@ -9135,7 +9146,8 @@ fn compact_ty(ty: &mut busty_syntax::TySrc) {
             }
             name.shrink_to_fit();
         }
-        TySrc::Dyn { path, args, bounds, bindings } => {
+        TySrc::Dyn(d) => {
+            let busty_syntax::DynTy { path, args, bounds, bindings } = &mut **d;
             path.shrink_to_fit();
             args.shrink_to_fit();
             for arg in args.iter_mut() {
@@ -9244,10 +9256,10 @@ fn expand_bodies(items: &mut [ItemTree], expansion: &mut dyn Expand, diags: &mut
             // rides in as a block tail and comes back out the same way.
             ItemData::Const(constant) => {
                 if let Some(value) = &constant.value {
-                    let wrap = busty_syntax::BodyTree { stmts: Vec::new(), tail: Some(Box::new((**value).clone())) };
+                    let wrap = busty_syntax::BodyTree::new(busty_syntax::BodyInner { stmts: Vec::new(), tail: Some(Box::new((**value).clone())) });
                     match expansion.expand_body(&wrap, diags) {
-                        Some(expanded) => {
-                            if let Some(tail) = expanded.tail {
+                        Some(mut expanded) => {
+                            if let Some(tail) = expanded.tail.take() {
                                 constant.value = Some(std::rc::Rc::new(*tail));
                             } else {
                                 ok = false;
@@ -9450,6 +9462,34 @@ fn crate_texts(s: &Session) -> Option<Vec<&str>> {
         .iter()
         .map(|file| s.sources.get(*file).filter(|_| !s.sources.text_dropped(*file)).map(|file| file.src.as_str()))
         .collect()
+}
+
+/// Release every crate file's text around the resolve peak: registration reads
+/// the lowered tree and the store, never the source map, so the source text is
+/// dead weight while the resolver tables are built. The item pass and the
+/// diagnostics renderer are the next readers, and both run after the text is
+/// restored from the file the name points at.
+fn release_crate_sources(s: &mut Session) {
+    for file in s.crate_files.clone() {
+        if let Some(held) = s.sources.get(file) {
+            if !held.name.starts_with('<') && std::path::Path::new(&held.name).is_file() {
+                s.sources.drop_text(file);
+            }
+        }
+    }
+}
+
+fn restore_crate_sources(s: &mut Session) {
+    for file in s.crate_files.clone() {
+        if let Some(held) = s.sources.get(file) {
+            if held.dropped {
+                let name = held.name.clone();
+                if let Ok(text) = std::fs::read_to_string(&name) {
+                    s.sources.set_text(file, text);
+                }
+            }
+        }
+    }
 }
 
 fn names_the_prelude(s: &Session) -> bool {
@@ -9832,7 +9872,7 @@ fn lower_body(
         let end_hir = s.store.hir.len() as u32;
         let body_id = s.store.add_body(BodyData { owner: def, first_hir, end_hir, stmts: 0 });
         debug_assert_eq!(body_id as usize, s.bodies.len());
-        s.bodies.push(Some(Box::new(LoweredBody { span: Some(span), ast: BodyTree::default(), params, scope })));
+        s.bodies.push(Some(Box::new(LoweredBody { span: Some(*span), ast: BodyTree::default(), params, scope })));
         return Some(body_id as usize);
     }
     let body = std::mem::take(&mut f.body);
@@ -10035,7 +10075,7 @@ fn hoist_nested_items(s: &mut Session, items: &mut Vec<ItemTree>) {
         s: &mut Session,
         f: &mut busty_syntax::FnTree,
     ) -> Option<(Vec<(ItemTree, Option<Span>)>, Vec<(busty_syntax::UseLeaf, Option<Span>)>)> {
-        let Some(span) = f.body_span else {
+        let Some(span) = f.body_span.as_deref().copied() else {
             return Some((busty_syntax::nested_items_scoped(&f.body), busty_syntax::nested_uses_scoped(&f.body)));
         };
         let src = s.sources.get(span.file).map(|file| file.src.as_str())?;
@@ -10193,7 +10233,7 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
         seen: Option<&HashSet<busty_resolve::ItemKey>>,
     ) -> Vec<(ItemTree, Option<(FileId, u32)>)> {
         let mut owned = None;
-        let body = match f.body_span {
+        let body = match f.body_span.as_deref().copied() {
             None => &f.body,
             Some(span) => {
                 let Some(src) = s.sources.get(span.file).map(|file| file.src[span.lo as usize..span.hi as usize].to_owned()) else {
@@ -10360,7 +10400,7 @@ fn materialise_const_fns(s: &mut Session, items: &mut [ItemTree]) -> bool {
         if !f.constness {
             return true;
         }
-        let Some(span) = f.body_span else {
+        let Some(span) = f.body_span.as_deref().copied() else {
             return true;
         };
         let Some(src) = s.sources.get(span.file).map(|file| file.src.clone()) else {
@@ -11972,7 +12012,7 @@ mod tests {
             kind: busty_syntax::ItemKind::Fn,
             tokens: Default::default(),
             data: ItemData::Other,
-            origin: Some("`#[derive(Helpers)]`".to_owned()),
+            origin: Some(Box::new("`#[derive(Helpers)]`".to_owned())),
             scope: None,
         };
         let mut written = ItemTree {
@@ -11982,7 +12022,7 @@ mod tests {
             kind: busty_syntax::ItemKind::Mod,
             tokens: Default::default(),
             data: ItemData::Mod(busty_syntax::ModTree { name: "inner".to_owned(), name_span: at, items: Some(vec![leaf]), file: None, visibility: busty_syntax::Vis::Private, attrs: Default::default() }),
-            origin: Some("`#[derive(Helpers)]`".to_owned()),
+            origin: Some(Box::new("`#[derive(Helpers)]`".to_owned())),
             scope: None,
         };
         let outer = busty_syntax::MacroScope { modules: std::sync::Arc::new(vec!["outer".to_owned()]), seq: 7 };
@@ -12009,7 +12049,7 @@ mod tests {
             kind: busty_syntax::ItemKind::Opaque,
             tokens: Default::default(),
             data: ItemData::Other,
-            origin: Some("`#[derive(Unsupported)]` from crate `mymac`".to_owned()),
+            origin: Some(Box::new("`#[derive(Unsupported)]` from crate `mymac`".to_owned())),
             scope: None,
         };
         let (span, message) = refuse_item(&produced).expect("an item of no named kind is refused");
@@ -13519,7 +13559,7 @@ mod tests {
         let big = (BodyCache::BYTES as usize / std::mem::size_of::<busty_syntax::StmtTree>()) + 1;
         let mut cache = BodyCache::new();
         cache.insert(1, BodyTree::default());
-        cache.insert(2, BodyTree { stmts: Vec::with_capacity(big), tail: None });
+        cache.insert(2, BodyTree::new(BodyInner { stmts: Vec::with_capacity(big), tail: None }));
         assert!(cache.get(2).is_some(), "the body just parsed was dropped");
         assert!(cache.get(1).is_none(), "a body larger than the bound kept the window's others");
         assert_eq!(cache.entries.len(), 1, "one over-bound body is one entry");

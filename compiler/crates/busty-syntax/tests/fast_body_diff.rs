@@ -137,6 +137,17 @@ fn fingerprint(tree: &busty_syntax::BodyTree, loose: bool) -> String {
             out.push_str("<tokens erased>\n");
             continue;
         }
+        if trimmed.starts_with("tokens: Some(") {
+            let mut depth = paren_delta(line);
+            while depth > 0 {
+                match lines.next() {
+                    Some(next) => depth += paren_delta(next),
+                    None => break,
+                }
+            }
+            out.push_str("<tokens erased>\n");
+            continue;
+        }
         // The `arguments_error` free text is also `syn`-rendered prose (a parse
         // error message); keep its Some/None presence but not its wording.
         if let Some(pos) = trimmed.find("arguments_error: Some(") {

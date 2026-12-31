@@ -32,6 +32,7 @@
 //! not been converted, and that round trip is what proves the representation
 //! lossless for every shape it accepts.
 
+use crate::BodyInner;
 use busty_span::{FileId, Span};
 use busty_store::{FieldName, IntTy};
 
@@ -520,7 +521,7 @@ impl Tree {
                 StmtTree { span, form }
             })
             .collect();
-        BodyTree { stmts, tail: self.body(id).tail.map(|tail| Box::new(self.to_expr(tail))) }
+        BodyTree::new(BodyInner { stmts, tail: self.body(id).tail.map(|tail| Box::new(self.to_expr(tail))) })
     }
 
     pub fn to_expr(&self, node: NodeId) -> ExprTree {
