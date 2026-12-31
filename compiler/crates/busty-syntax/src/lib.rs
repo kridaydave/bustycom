@@ -11042,7 +11042,11 @@ impl BuiltinExpansion {
             item.scope = Some(MacroScope { modules: self.module_path(), seq });
             self.context = item.scope.clone();
             match item.kind {
-                ItemKind::MacroDef => self.define(&item, diags),
+                // The `macro_rules!` is not defined here: the walk that spliced
+                // this expansion in visits its items in order and registers it
+                // there, so an exported one reaches the resolver and the metadata
+                // image rather than living only in this engine.
+                ItemKind::MacroDef => made.push(item),
                 ItemKind::MacroCall => match self.include_tokens(&item) {
                     Some(tokens) => {
                         if let Some((spliced, file)) = self.splice_include(&item, tokens, diags, item_dir.as_deref()) {
