@@ -2278,7 +2278,13 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
     // text (a few hundred kB of rodata) on the one crate shape that can never
     // use it, and the empty crate's peak is exactly that faulting.
     let mut demanded: Vec<&'static str> = Vec::new();
-    if !s.ablate_prelude && (inv.test || (!parsed.items.is_empty() && names_the_prelude(s))) {
+    if !s.ablate_prelude
+        && (inv.test
+            || Session::is_print_ast_census(inv)
+            || !externs.crates.is_empty()
+            || !externs.dependencies.is_empty()
+            || (!parsed.items.is_empty() && names_the_prelude(s)))
+    {
         // The floor's `alloc::rc` re-export names `crate::std::rc`, so it is spliced
         // exactly when this crate reaches `std::rc` — the same word scan that keeps
         // the `"rc"` fragment. Both or neither: an always-present `pub use` of a
@@ -9500,8 +9506,116 @@ fn names_the_prelude(s: &Session) -> bool {
     if files.iter().any(|text| writes_a_shape(text)) {
         return true;
     }
-    let words = prelude_words();
-    files.iter().any(|text| names_a_word(text, words))
+    let (types, members) = prelude_declared_names();
+    files.iter().any(|text| names_a_prelude_reference(text, types, members))
+}
+
+fn prelude_declared_names() -> &'static (std::collections::HashSet<String>, std::collections::HashSet<String>) {
+    static NAMES: std::sync::OnceLock<(std::collections::HashSet<String>, std::collections::HashSet<String>)> =
+        std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut types: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut members: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut add = |source: &str| crate::prelude::declared_name_sets(source, &mut types, &mut members);
+        let surface = std::iter::once(CORE_PRELUDE())
+            .chain(std::iter::once(CORE_FMT_BUILDERS()))
+            .chain(std::iter::once(CORE_PRELUDE_AFTER_FMT()))
+            .chain(std::iter::once(CORE_HASHERS()))
+            .chain(std::iter::once(CORE_PTR()))
+            .chain(std::iter::once(CORE_PRELUDE_AFTER_HASHES()))
+            .chain(std::iter::once(CORE_ALLOC_REEXPORTS()))
+            .chain(std::iter::once(ALLOC_CRATE_BASE()))
+            .chain(std::iter::once(ALLOC_CRATE_MEMBERS()))
+            .chain(std::iter::once(ALLOC_CRATE_CLOSE()));
+        for source in surface {
+            add(source);
+        }
+        for bundle in crate::prelude::every_fragment() {
+            bundle.with(|text| add(text));
+        }
+        for name in ["core", "std", "alloc", "proc_macro"] {
+            types.insert(name.to_owned());
+        }
+        (types, members)
+    })
+}
+
+fn names_a_prelude_reference(
+    text: &str,
+    types: &std::collections::HashSet<String>,
+    members: &std::collections::HashSet<String>,
+) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            index += 2;
+            while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
+                index += 1;
+            }
+            index += 2;
+            continue;
+        }
+        if bytes[index] == b'"' {
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index += 2;
+                    continue;
+                }
+                let end = bytes[index] == b'"';
+                index += 1;
+                if end {
+                    break;
+                }
+            }
+            continue;
+        }
+        if bytes[index] == b'\'' {
+            let mut next = index + 1;
+            if bytes.get(next) == Some(&b'\\') {
+                next += 2;
+            } else {
+                next += 1;
+            }
+            if bytes.get(next) == Some(&b'\'') {
+                index = next + 1;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        if bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_' {
+            let start = index;
+            while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_') {
+                index += 1;
+            }
+            let word = &text[start..index];
+            if types.contains(word) {
+                return true;
+            }
+            if members.contains(word) {
+                let mut before = start;
+                while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+                    before -= 1;
+                }
+                let dot = before > 0 && bytes[before - 1] == b'.';
+                let path = before >= 2 && bytes[before - 1] == b':' && bytes[before - 2] == b':';
+                if dot || path {
+                    return true;
+                }
+            }
+            continue;
+        }
+        index += 1;
+    }
+    false
 }
 
 /// Whether a file writes a form whose *resolution* reads a prelude item: a method
@@ -9518,12 +9632,22 @@ fn writes_a_shape(text: &str) -> bool {
             while index < bytes.len() && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_') {
                 index += 1;
             }
-            if matches!(&text[start..index], "for" | "impl" | "trait" | "dyn" | "as" | "derive") {
+            if matches!(&text[start..index], "for" | "trait" | "dyn" | "derive") {
                 return true;
             }
             continue;
         }
-        if matches!(byte, b'.' | b'!' | b'?' | b'|') {
+        if byte == b'#' {
+            let mut at = index + 1;
+            if bytes.get(at) == Some(&b'!') {
+                at += 1;
+            }
+            if bytes.get(at) == Some(&b'[') {
+                index = at + 1;
+                continue;
+            }
+        }
+        if matches!(byte, b'!' | b'?' | b'|') {
             return true;
         }
         index += 1;
@@ -11619,15 +11743,15 @@ mod tests {
         assert!(s.preludes().is_empty(), "an empty crate parsed a prelude");
     }
 
-    /// And a crate that names one still gets both, because the words the decision
-    /// is made on are the preludes' own text.
+    /// And a crate that names a prelude item still gets both, because the
+    /// decision reads the names the preludes declare.
     #[test]
     fn a_crate_that_names_the_prelude_reads_it() {
-        let path = write_crate("fn main() {\n    let x: u64 = 1;\n    let _ = x;\n}\n");
+        let path = write_crate("fn main() {\n    let x: Option<u64> = None;\n    let _ = x;\n}\n");
         let inv = inv_for(&path, "");
         let mut s = session_with(&inv);
         assert_eq!(compile(&inv, &mut s), Status::Success);
-        assert_eq!(s.preludes().len(), 2, "a crate naming `u64` read no prelude");
+        assert_eq!(s.preludes().len(), 2, "a crate naming `Option` read no prelude");
     }
 
     /// The order is the deliverable: an empty crate runs every phase in the
