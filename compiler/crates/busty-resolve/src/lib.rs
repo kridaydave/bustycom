@@ -15116,6 +15116,12 @@ fn walk_meta_paths(ty: &busty_meta::MetaTy, push: &mut impl FnMut(&str)) {
         | MetaTy::Vec { elem }
         | MetaTy::Option { elem } => walk_meta_paths(elem, push),
         MetaTy::Ptr { pointee, .. } => walk_meta_paths(pointee, push),
+        MetaTy::FnPtr { params, ret, .. } => {
+            for param in params {
+                walk_meta_paths(param, push);
+            }
+            walk_meta_paths(ret, push);
+        }
         MetaTy::Result { ok, err } => {
             walk_meta_paths(ok, push);
             walk_meta_paths(err, push);
