@@ -3694,6 +3694,13 @@ fn spell_internal_roots(mut path: String) -> String {
     /// The shipped `core`/`std` root a first path segment names. The crate's own
     /// module of that name wins, which is why this is only consulted after a
     /// lookup in the crate has failed.
+    /// The trait arguments an impl header wrote, by its def: `IntoResettable<usize>`
+    /// for `usize` and `IntoResettable<ValueRange>` for a blanket caller are two
+    /// trait instantiations a call's expected type distinguishes.
+    pub fn impl_trait_args(&self, impl_def: DefId) -> Option<Vec<Ty>> {
+        self.impls.iter().find(|header| header.def == impl_def).map(|header| header.trait_args().to_vec())
+    }
+
     pub fn floor_root(&self, name: &str) -> Option<ModuleId> {
         self.floor_roots.iter().find(|(root, _)| root == name).map(|(_, id)| *id)
     }
