@@ -19170,12 +19170,15 @@ self.is_place(base)
                 {
                     return Ok(call);
                 }
-                // `Self::Sig::into(bits)`: a *method* reached through its own
-                // path, whose target the declaration names — one `Into<U>` bound
-                // answers it and two are rustc's `E0282`.
-                if matches!(item.as_str(), "from" | "into") {
-                    let traits = self.declared_assoc_bound_traits(&qualifier[0], &qualifier[1]);
-                    if let Some(call) = self.bound_assoc_fn(traits, base, item, args, hint, span, callee_span)? {
+                // `T::Approx::peek()` and `Self::Sig::into(bits)`: a trait's
+                // associated function reached through its own projection, whose
+                // trait the associated type's declaration names.
+                let traits = self.declared_assoc_bound_traits(&qualifier[0], &qualifier[1]);
+                if let Some(call) = self.bound_assoc_fn(traits.clone(), base, item, args, hint, span, callee_span)? {
+                    return Ok(call);
+                }
+                for (trait_def, _) in traits {
+                    if let Some(call) = self.trait_decl_assoc_call(base, trait_def, item, args, span, callee_span, hint)? {
                         return Ok(call);
                     }
                 }
@@ -45197,6 +45200,34 @@ self.is_place(base)
     /// An associated function of a trait bound on an open parameter, read as a
     /// function pointer: `T::parse` in syn's `Punctuated::parse_terminated`.
     fn declared_bound_fn_item(&mut self, base: Ty, name: &str, span: Span) -> Option<TExpr> {
+        if let Ty::Assoc(id) = self.representative(base) {
+            let row = self.res.projection_row(id)?;
+            let (_, bounds) = self
+                .res
+                .assoc_decl_bounds
+                .iter()
+                .find(|((owner, id), _)| *owner == row.trait_def && *id == row.name)
+                .cloned()?;
+            let defs: Vec<DefId> = bounds.iter().map(|bound| bound.def).collect();
+            let busty_resolve::NearestDeclared::One(trait_def, _slot, method) = self.res.nearest_declared_method(&defs, name) else {
+                return None;
+            };
+            if method.receiver.is_some() {
+                return None;
+            }
+            let args = bounds.iter().find(|bound| bound.def == trait_def).and_then(|bound| bound.args.clone()).unwrap_or_default();
+            let mut inst = Vec::with_capacity(1 + args.len());
+            inst.push(Ty::Assoc(id));
+            inst.extend(args);
+            let params = method.params.iter().map(|ty| self.res.subst_shape(&mut *self.store, *ty, &inst)).collect();
+            let ret = self.res.subst_shape(&mut *self.store, method.ret, &inst);
+            let ty = Ty::FnPtr(self.store.intern_fn_ptr(FnSig { unsafety: false, params, ret }));
+            return Some(TExpr {
+                ty,
+                span,
+                kind: TExprKind::AssocFn { self_ty: Ty::Assoc(id), trait_def, name: name.to_owned() },
+            });
+        }
         let index = match self.representative(base) {
             Ty::Param(index) | Ty::ParamRef { index, .. } => index,
             _ => return None,
