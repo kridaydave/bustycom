@@ -25633,6 +25633,20 @@ self.is_place(base)
                 None => true,
             })
             .collect();
+        let mut unique: Vec<busty_resolve::Method> = Vec::with_capacity(candidates.len());
+        for method in candidates {
+            let duplicate = unique.iter().any(|seen| {
+                seen.def == method.def
+                    && seen.impl_def == method.impl_def
+                    && seen.trait_def == method.trait_def
+                    && seen.self_ty == method.self_ty
+                    && seen.provided == method.provided
+            });
+            if !duplicate {
+                unique.push(method);
+            }
+        }
+        let mut candidates = unique;
         if candidates.is_empty() {
             return Lookup::Missing;
         }
@@ -26490,7 +26504,16 @@ self.is_place(base)
                     self.res.trait_of(*bound).is_some_and(|decl| decl.name == "Iterator")
                 })
         });
+        let open_bounds_hold = method.impl_params().iter().zip(resolved.iter()).all(|(param, arg)| {
+            !matches!(arg, Ty::Param(_))
+                || self
+                    .res
+                    .param_bounds(param)
+                    .iter()
+                    .all(|(bound, _)| self.bound_reaches_trait(*arg, *bound))
+        });
         if !faked_iterator_bound
+            && open_bounds_hold
             && self.res.bounds_hold(self.store, &method.impl_params(), &resolved)
             && call_bound_failure(self.store, self.res, method.impl_params(), &resolved).is_none()
         {
