@@ -61220,8 +61220,20 @@ impl Finalize<'_> {
                     *expr = TExpr { ty: target, span, kind: TExprKind::Call { callee, inst, args: vec![value] } };
                     return;
                 }
+                self.diags.error(
+                    Code::UNSUPPORTED,
+                    span,
+                    "this `.into()` conversion has a `From` implementation whose `from` method is not carried in the dependency's metadata image".to_owned(),
+                );
+                self.ok = false;
+                return;
             }
         }
+        self.diags.error(
+            Code::UNSUPPORTED,
+            span,
+            "this `.into()` conversion has no `From` implementation this build can call".to_owned(),
+        );
         self.ok = false;
     }
 
