@@ -2182,6 +2182,26 @@ fn a_dependencys_enum_variant_is_importable() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A dependency's generic method whose body compares a concrete type against an
+/// open parameter through a subject bound (`where Ident: PartialEq<I>`) carries
+/// its body and dispatches at the dependent's instantiation.
+#[test]
+fn a_dependencys_generic_method_with_a_subject_bound_is_carried() {
+    let dir = scratch("subject-bound-method");
+    compile_dependency(
+        &dir,
+        "pub struct Ident { pub v: u32 }\n         impl PartialEq<u32> for Ident { fn eq(&self, other: &u32) -> bool { self.v == *other } }\n         pub struct Wrap { pub id: Ident }\n         impl Wrap {\n             pub fn is_ident<I>(&self, other: &I) -> bool\n             where Ident: PartialEq<I>\n             { &self.id == other }\n         }\n",
+    );
+    let (code, stderr) = compile_dependent(
+        &dir,
+        "fn main() { let w = dep::Wrap { id: dep::Ident { v: 7 } }; println!(\"{} {}\", w.is_ident(&7u32), w.is_ident(&8u32)); }\n",
+    );
+    assert_eq!(code, Some(0), "a generic method with a subject bound is nameable:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "true false\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A `pub use` of a type the **compiler ships** is one every crate this build
 /// compiles already has: the image carries the absolute path rather than the
 /// declaration, and the dependent walks it in its own tree. serde_core's
