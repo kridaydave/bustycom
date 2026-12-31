@@ -956,6 +956,8 @@ impl Intrinsic {
             139 => Intrinsic::BTreeKeyTake,
             140 => Intrinsic::BTreeValTake,
             141 => Intrinsic::DequeTake,
+            142 => Intrinsic::Fail,
+            143 => Intrinsic::Failed,
             144 => Intrinsic::LinesNext,
             // The alternate form's four, appended after `LinesNext`: every id
             // before them keeps the position it had, and these are the four nobody

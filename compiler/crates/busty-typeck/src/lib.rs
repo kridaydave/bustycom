@@ -1646,6 +1646,8 @@ pub enum TFmtPart {
     /// `<T as Display|Debug>::fmt(&expr, f)`, the impl the type's own block provides.
     /// `ret` is that method's result type, the discardable `fmt::Result`.
     Call { callee: DefId, inst: Vec<Ty>, expr: Box<TExpr>, ret: Ty },
+    /// `<T as Display|Debug>::fmt(&expr, f)` through a type parameter's bound.
+    Bound { trait_def: DefId, slot: u32, expr: Box<TExpr>, ret: Ty },
     /// `<dyn Trait as Display|Debug>::fmt(&expr, f)`: the same call, dispatched
     /// through the object's own table. `slot` is the position `fmt` holds in the
     /// flattened table and `sig` the signature it is called at.
@@ -3471,7 +3473,7 @@ fn shift_expr(expr: &mut TExpr) {
                     | TFmtPart::SliceDbg { expr, .. }
                     | TFmtPart::BTreeMapDbg { expr, .. }
                     | TFmtPart::BTreeWalkDbg { expr, .. }
-                    | TFmtPart::Call { expr, .. } | TFmtPart::Ptr(expr) => shift_expr(expr),
+                    | TFmtPart::Call { expr, .. } | TFmtPart::Bound { expr, .. } | TFmtPart::Ptr(expr) => shift_expr(expr),
                     TFmtPart::Char { expr, .. } => shift_expr(expr),
                     TFmtPart::Spec { inner, .. } => match &mut **inner {
                         TFmtPart::Int { expr, .. }
@@ -16300,7 +16302,7 @@ self.is_place(base)
             && spec.sign == FmtSign::None
             && !spec.zero
             && !spec.exp
-            && matches!(&part, TFmtPart::Call { .. } | TFmtPart::Dyn { .. })
+            && matches!(&part, TFmtPart::Call { .. } | TFmtPart::Bound { .. } | TFmtPart::Dyn { .. })
         {
             return Ok(vec![part]);
         }
@@ -16314,12 +16316,12 @@ self.is_place(base)
             // A `char` displays through the floor's `impl Display for char`, which
             // pads the scalar's UTF-8 through the formatter — so its flags reach a
             // leaf of its own, and the impl is not consulted.
-            TFmtPart::Call { expr, .. } | TFmtPart::Dyn { expr, .. }
+            TFmtPart::Call { expr, .. } | TFmtPart::Bound { expr, .. } | TFmtPart::Dyn { expr, .. }
                 if matches!(self.representative(ty), Ty::Char) =>
             {
                 TFmtPart::Char { expr: expr.clone(), spec: *spec }
             }
-            TFmtPart::Call { .. } | TFmtPart::Dyn { .. } => {
+            TFmtPart::Call { .. } | TFmtPart::Bound { .. } | TFmtPart::Dyn { .. } => {
                 refusal(
                     self.diags,
                     span,
@@ -17099,6 +17101,33 @@ self.is_place(base)
                     return Err(());
                 }
             }
+        }
+        Ty::Param(_) => {
+            let trait_def = match debug {
+                true => builtins.debug,
+                false => builtins.display,
+            };
+            let Some(trait_def) = trait_def else {
+                refusal(self.diags, span, "a formatting trait, in a crate built without its `core::fmt` floor");
+                return Err(());
+            };
+            if !self.bound_reaches_trait(ty, trait_def) {
+                let trait_name = match debug { true => "Debug", false => "Display" };
+                let name = self.ty_text(ty);
+                refusal(
+                    self.diags,
+                    arg.span,
+                    &format!(
+                        "formatting a `{name}` with `{trait_name}` (this build formats integers, `bool`, string slices and types that implement `{trait_name}`)",
+                    ),
+                );
+                return Err(());
+            }
+            let (trait_def, slot, method) = match self.res.nearest_declared_method(&[trait_def], "fmt") {
+                busty_resolve::NearestDeclared::One(trait_def, slot, method) => (trait_def, slot, method),
+                _ => return Err(()),
+            };
+            TFmtPart::Bound { trait_def, slot, expr: Box::new(arg), ret: method.ret }
         }
         other => {
             let trait_name = match debug { true => "Debug", false => "Display" };
@@ -39552,7 +39581,10 @@ self.is_place(base)
         // The type behind any chain of references: a wrapper's `Deref` row is
         // filed under the wrapper, not the address of it.
         let peeled = peel_reference(self.res, self.store, base_ty);
-        if !scalar && self.res.impl_method(peeled, display_def, "fmt").is_none() {
+        if !scalar
+            && self.res.impl_method(peeled, display_def, "fmt").is_none()
+            && !self.bound_reaches_trait(peeled, display_def)
+        {
             // A wrapper whose `Deref` target is `str` answers `to_string` with
             // the text it borrows: `rr.to_string()` through `&&S` is `str`'s own
             // row, and the blanket `ToString` must not shadow it with a Display
@@ -63077,6 +63109,11 @@ impl Finalize<'_> {
                         }
                         TFmtPart::Call { callee, inst, expr: arg, ret } => {
                             self.instantiate_callee(callee, inst, arg.span);
+                            let span = arg.span;
+                            *ret = self.concrete(*ret, span);
+                            self.expr(arg, false);
+                        }
+                        TFmtPart::Bound { expr: arg, ret, .. } => {
                             let span = arg.span;
                             *ret = self.concrete(*ret, span);
                             self.expr(arg, false);
