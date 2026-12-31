@@ -27564,6 +27564,18 @@ self.is_place(base)
             Ty::Unit => (Ty::Unit, TExprKind::Unit),
             Ty::Option { elem } => (Ty::Option { elem }, TExprKind::None { elem }),
             Ty::Vec { elem } => (Ty::Vec { elem }, TExprKind::VecNew { elem, capacity: None }),
+            Ty::Adt(def) if matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::BTreeSet, _))) => {
+                let Some((_, params)) = self.builtin_at(Ty::Adt(def)) else { return None };
+                let Some(&elem) = params.first() else { return None };
+                if self.btree_key_width(elem).is_none() {
+                    return None;
+                }
+                let cmp = match self.representative(elem) {
+                    Ty::Adt(adt) => self.order_key(adt),
+                    _ => None,
+                };
+                (Ty::Adt(def), TExprKind::BTreeNew { key: elem, value: Ty::Unit, cmp })
+            }
             // rustc has `impl Default for &OsStr` (the empty view), which
             // `Option<&OsStr>::unwrap_or_default` asks for.
             Ty::Ref { def, mutable: false } if self.store.prelude.is_some_and(|prelude| def == prelude.os_str) => (
@@ -33790,7 +33802,7 @@ self.is_place(base)
         if let Some((walk, walk_key, walk_value)) = self.btree_walk_of(receiver_expr.ty) {
             return self.check_btree_walk_method(receiver_expr, walk, walk_key, walk_value, name, args, span);
         }
-        if let Some(checked) = self.check_btreeset_method(receiver_expr.clone(), name, args, expected, span) {
+        if let Some(checked) = self.check_btreeset_method(receiver, receiver_expr.clone(), name, args, expected, span) {
             return checked;
         }
         if let Some(checked) = self.check_hashset_method(receiver_expr.clone(), name, args, span) {
@@ -43780,7 +43792,7 @@ self.is_place(base)
                     let var_ty = match self.representative(elem) {
                         Ty::Str | Ty::String => Ty::Str,
                         other => match ElemTy::of(self.store, other) {
-                            Some(elem) => Ty::PrimRef { elem, mutable: false },
+                            Some(elem) => self.borrow_of(elem, false),
                             None => {
                                 refusal(self.diags, span, &format!("a `for` loop over a set of `{}`", self.shown(other)));
                                 return Err(());
@@ -51530,25 +51542,7 @@ self.is_place(base)
     /// than ordered by its bytes, which would be a wrong table instead of a
     /// missing one.
     fn order_key(&self, def: DefId) -> Option<DefId> {
-        derived_order(self.res, def).or_else(|| {
-            let method = self.res.method(def, "cmp")?;
-            let borrowed_self = method.sig.params.iter().all(|ty| matches!(ty, Ty::Ref { def: open, mutable: false } if *open == def));
-            let ord = method
-                .trait_def
-                .and_then(|trait_def| self.res.trait_of(trait_def))
-                .is_some_and(|declared| declared.name == "Ord");
-            let ordering_return = match method.sig.ret {
-                Ty::Int(IntTy::I64) => true,
-                Ty::Adt(order_def) => {
-                    let path = ["core".to_owned(), "cmp".to_owned(), "Ordering".to_owned()];
-                    self.res
-                        .item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, Namespace::Type, Span::DUMMY)
-                        .is_ok_and(|found| found == order_def)
-                }
-                _ => false,
-            };
-            (ord && ordering_return && borrowed_self && method.sig.params.len() == 2).then_some(method.def)
-        })
+        order_key_of(self.res, self.store, def)
     }
 
     /// The `&T` a sequence method borrows its element as. rustc spells every one
@@ -52654,8 +52648,17 @@ self.is_place(base)
             return Some(Err(()));
         }
         let Some(ty) = expected.map(|expected| self.representative(expected)) else {
-            self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
-            return Some(Err(()));
+            let elem = self.fresh_generic(span);
+            let Some(def) = self.res.instantiate(self.store, def, &[elem]) else {
+                refusal(self.diags, span, "a `BTreeSet` whose open element did not instantiate");
+                return Some(Err(()));
+            };
+            self.open_maps.push((def, span));
+            return Some(Ok(TExpr {
+                ty: Ty::Adt(def),
+                span,
+                kind: TExprKind::BTreeNew { key: elem, value: Ty::Unit, cmp: None },
+            }));
         };
         let Some((busty_store::BuiltinKind::BTreeSet, params)) = self.builtin_at(ty) else {
             self.diags.error(Code::TYPE_MISMATCH, span, format!("mismatched types: expected `{}`, found `BTreeSet<_>`", self.shown(ty)));
@@ -53982,6 +53985,7 @@ self.is_place(base)
     /// list with a membership scan.
     fn check_btreeset_method(
         &mut self,
+        receiver: &ExprTree,
         receiver_expr: TExpr,
         name: &str,
         args: &[ExprTree],
@@ -54030,6 +54034,26 @@ self.is_place(base)
         let Some(&elem) = params.first() else {
             refusal(self.diags, span, "a `BTreeSet` instantiation with no element");
             return Some(Err(()));
+        };
+        let elem = if matches!(self.representative(elem), Ty::GenVar(_)) && matches!(name, "insert" | "contains" | "remove") && !args.is_empty() {
+            let seen = self.probe_rolled_back(|checker| {
+                checker.check_expr(&args[0], None).ok().map(|read| checker.representative(read.ty))
+            });
+            if let Some(seen) = seen {
+                let target = match name {
+                    "insert" => Some(seen),
+                    _ => match self.needle_element(seen) {
+                        Some(found) => Some(found.ty(self.store)),
+                        None => None,
+                    },
+                };
+                if let Some(target) = target {
+                    let _ = self.unify(elem, target);
+                }
+            }
+            self.representative(elem)
+        } else {
+            elem
         };
         if self.btree_key_width(elem).is_none() {
             refusal(self.diags, span, &self.btree_key_refusal("a `BTreeSet` of ", elem));
@@ -54182,6 +54206,58 @@ self.is_place(base)
                     span,
                     kind: TExprKind::BTreeSetRange { set: place, set_ty: Ty::Adt(def), from, to, inclusive: *inclusive },
                 }))
+            }
+            "clone" => {
+                if !arity(0, self) {
+                    return Some(Err(()));
+                }
+                let out = "<the set this clone builds>";
+                let item_name = "<the item this clone copies>";
+                let at = |name: &str| ExprTree {
+                    span,
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new(), qualifier_type_args: Vec::new() })),
+                };
+                let called = |on: ExprTree, name: &str, args: Vec<ExprTree>| ExprTree {
+                    span,
+                    kind: ExprKind::MethodCall(Box::new(MethodCallExpr { receiver: Box::new(on), name: name.to_owned(), name_span: span, type_args: Vec::new(), args })),
+                };
+                let walked = match self.representative(receiver_expr.ty) {
+                    Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. } => receiver.clone(),
+                    _ => ExprTree { span, kind: ExprKind::Ref { mutable: false, inner: Box::new(receiver.clone()) } },
+                };
+                let item_clone = if self.representative(elem) == Ty::String {
+                    called(at(item_name), "to_string", Vec::new())
+                } else {
+                    called(at(item_name), "clone", Vec::new())
+                };
+                let insert = called(at(out), "insert", vec![item_clone]);
+                let walk = ExprTree {
+                    span,
+                    kind: ExprKind::For(Box::new(ForExpr {
+                        label: None,
+                        head: PatTree::Binding { name: item_name.to_owned(), mutable: false, by_ref: None, span },
+                        iter: Box::new(walked),
+                        body: BodyTree::new(BodyInner { stmts: vec![StmtTree { span, form: StmtForm::Expr(insert) }], tail: None }),
+                    })),
+                };
+                let empty = ExprTree {
+                    span,
+                    kind: ExprKind::Call(Box::new(CallExpr { callee: vec!["BTreeSet".to_owned(), "new".to_owned()], callee_span: span, type_args: Vec::new(), args: Vec::new() })),
+                };
+                let block = ExprTree {
+                    span,
+                    kind: ExprKind::Block(Box::new(BodyTree::new(BodyInner {
+                        stmts: vec![
+                            StmtTree {
+                                span,
+                                form: StmtForm::Let(Box::new(LetStmt { is_const: false, name: out.to_owned(), name_span: span, mutable: true, ty: None, init: Some(empty) })),
+                            },
+                            StmtTree { span, form: StmtForm::Expr(walk) },
+                        ],
+                        tail: Some(Box::new(at(out))),
+                    }))),
+                };
+                Some(self.check_expr(&block, Some(Ty::Adt(def))))
             }
             other => {
                 refusal(self.diags, span, &format!("a `BTreeSet` method this build does not implement (`{other}`)"));
@@ -60701,6 +60777,34 @@ fn finalize_body(
 /// Free rather than a method because two phases ask it: the checker, where an
 /// annotated table names its key, and the finaliser, where a table built with no
 /// annotation settles one.
+fn order_key_of(res: &Resolution, store: &Store, def: DefId) -> Option<DefId> {
+    derived_order(res, def).or_else(|| {
+        let method = res.method(def, "cmp").cloned().or_else(|| {
+            res.candidates(Ty::Adt(def), "cmp").into_iter().find(|method| {
+                method
+                    .trait_def
+                    .and_then(|trait_def| res.trait_of(trait_def))
+                    .is_some_and(|declared| declared.name == "Ord")
+            })
+        })?;
+        let borrowed_self = method.sig.params.iter().all(|ty| matches!(ty, Ty::Ref { def: open, mutable: false } if *open == def));
+        let ord = method
+            .trait_def
+            .and_then(|trait_def| res.trait_of(trait_def))
+            .is_some_and(|declared| declared.name == "Ord");
+        let ordering_return = match method.sig.ret {
+            Ty::Int(IntTy::I64) => true,
+            Ty::Adt(order_def) => {
+                let path = ["core".to_owned(), "cmp".to_owned(), "Ordering".to_owned()];
+                res.item_path(store, busty_resolve::CRATE_ROOT, &path, false, Namespace::Type, Span::DUMMY)
+                    .is_ok_and(|found| found == order_def)
+            }
+            _ => false,
+        };
+        (ord && ordering_return && borrowed_self && method.sig.params.len() == 2).then_some(method.def)
+    })
+}
+
 fn derived_order(res: &Resolution, def: DefId) -> Option<DefId> {
     let method = res.method(def, busty_store::KEY_CMP)?;
     // The shape is checked and not assumed: a method of this name a program wrote
@@ -62994,7 +63098,7 @@ impl Finalize<'_> {
                 // by its own bytes (an integer, a `bool`, a `char`, a `&str`).
                 if cmp.is_none() {
                     if let Ty::Adt(def) = self.representative(*key) {
-                        *cmp = derived_order(self.res, def);
+                        *cmp = order_key_of(self.res, self.store, def);
                     }
                 }
             }
@@ -63035,10 +63139,12 @@ impl Finalize<'_> {
                 self.expr(entry, false);
             }
             TExprKind::BTreeIter { map_ty, .. } => *map_ty = self.settle_map_ty(*map_ty),
-            TExprKind::BTreeSetInsert { elem, .. } | TExprKind::BTreeSetContains { elem, .. } | TExprKind::BTreeSetRemove { elem, .. } => {
+            TExprKind::BTreeSetInsert { elem, set_ty, .. } | TExprKind::BTreeSetContains { elem, set_ty, .. } | TExprKind::BTreeSetRemove { elem, set_ty, .. } => {
+                *set_ty = self.settle_map_ty(*set_ty);
                 self.expr(elem, false);
             }
-            TExprKind::BTreeClear(_) | TExprKind::BTreeSetIter { .. } | TExprKind::BTreeAppend { .. } => {}
+            TExprKind::BTreeSetIter { set_ty, .. } => *set_ty = self.settle_map_ty(*set_ty),
+            TExprKind::BTreeClear(_) | TExprKind::BTreeAppend { .. } => {}
             TExprKind::BTreeWalkNew { .. } => {}
             TExprKind::BTreeWalkEntry { index, map_ty, .. } => {
                 *map_ty = self.settle_map_ty(*map_ty);
@@ -63048,7 +63154,8 @@ impl Finalize<'_> {
                 self.expr(elem, false);
             }
             TExprKind::HashSetLen { .. } | TExprKind::HashSetClear { .. } | TExprKind::HashSetNew { .. } => {}
-            TExprKind::BTreeSetRange { from, to, .. } => {
+            TExprKind::BTreeSetRange { from, to, set_ty, .. } => {
+                *set_ty = self.settle_map_ty(*set_ty);
                 for end in [from, to].into_iter().flatten() {
                     self.expr(end, false);
                 }
