@@ -5474,9 +5474,31 @@ fn metadata_image(
                                 }
                                 bounds_groups.push(list);
                             }
-                            Some((self_meta, self_name, trait_args, assoc, bounds_groups))
+                            let mut calls = Vec::new();
+                            for param in res.params(header.def) {
+                                match &param.call {
+                                    None => calls.push(None),
+                                    Some(call) => {
+                                        let kind = match call.kind {
+                                            busty_store::CallKind::Fn => "Fn",
+                                            busty_store::CallKind::FnMut => "FnMut",
+                                            busty_store::CallKind::FnOnce => "FnOnce",
+                                        }
+                                        .to_owned();
+                                        let params = call
+                                            .sig
+                                            .params
+                                            .iter()
+                                            .map(|ty| spell(*ty))
+                                            .collect::<Option<Vec<_>>>()?;
+                                        let ret = spell(call.sig.ret)?;
+                                        calls.push(Some(busty_meta::MetaCall { kind, params, ret }));
+                                    }
+                                }
+                            }
+                            Some((self_meta, self_name, trait_args, assoc, bounds_groups, calls))
                         })();
-                        if let Some((self_meta, self_name, trait_args, assoc, bounds)) = spelled {
+                        if let Some((self_meta, self_name, trait_args, assoc, bounds, calls)) = spelled {
                             let record = index.generic_impls.len();
                             index.generic_impls.push(busty_meta::MetaGenericImpl {
                                 trait_path: trait_path.clone(),
@@ -5484,6 +5506,7 @@ fn metadata_image(
                                 trait_args,
                                 assoc,
                                 bounds,
+                                calls,
                             });
                             generic_spelled_impls.push(SpelledImpl {
                                 def: header.def,

@@ -492,11 +492,13 @@ an obligation through it is refused rather than answered with a body this crate 
 **Since `BUSTYMETA26` a generic impl keyed on a container crosses with its methods**
 and each method's body in the side file: `quote`'s
 `impl<T: ToTokens> ToTokens for Option<T>` is the shape `syn` needs. The header writes
-`generic-impl	<trait>	<self>	<args>	<assoc>	<bounds>` where the self type carries
+`generic-impl	<trait>	<self>	<args>	<assoc>	<bounds>	<calls>` where the self type carries
 `param:<pos>` (`Option<param:0>`) and the bounds are the parameter's, `;`-separated per
 parameter with `|` between bounds. Since `BUSTYMETA30` a parameter with no bounds is
 written `-`, so an all-empty parameter list keeps its length rather than reading back as
-none. Its methods are `generic-trait-method` rows with the same shape as a `trait-method`
+none. Since `BUSTYMETA34` the last field carries each parameter's callable bound
+(`FnOnce:fn(&ParseBuffer)->Result<param:0,Error>`), which is what settles `T` in
+`F::Output` for `impl<F: FnOnce(..) -> T, T> Parser for F`. Its methods are `generic-trait-method` rows with the same shape as a `trait-method`
 row, their `impl_ix` naming the `generic-impl` record,
 and the method's body is filed under `<self>::<name>#<symbol>` like a generic
 function's (`Option<param:0>::to_tokens#...`). A dependent registers the impl with its

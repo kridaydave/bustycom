@@ -48,6 +48,10 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA34` carries the callable signatures on a generic impl's parameters
+/// (`impl<F: FnOnce(ParseStream) -> Result<T>, T> Parser for F`), so a projection
+/// over a function item can settle its `T` from the item's signature.
+///
 /// `BUSTYMETA33` adds a function-pointer token (`fn(..) -> ..`) so a generic
 /// body with a callback parameter can carry the local type it calls through.
 ///
@@ -317,7 +321,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA33";
+pub const MAGIC: &str = "BUSTYMETA34";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -1587,6 +1591,18 @@ pub struct MetaGenericImpl {
     /// Bounds on each parameter of the impl, in declaration order. A parameter
     /// with none is an empty entry, so the outer length is the parameter count.
     pub bounds: Vec<Vec<MetaBound>>,
+    /// The callable bound on each parameter, in the same order: `F: FnOnce(..)
+    /// -> T` on the `Parser` blanket impl is what lets `F::Output` settle `T`
+    /// from a function item's signature.
+    pub calls: Vec<Option<MetaCall>>,
+}
+
+/// One impl parameter's callable bound: the call trait and its signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaCall {
+    pub kind: String,
+    pub params: Vec<MetaTy>,
+    pub ret: MetaTy,
 }
 
 /// One dependency's decoded index: the items, types and impls a crate may refer
@@ -1944,6 +1960,20 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
             })
             .collect();
         out.push_str(&groups.join(";"));
+        out.push('\t');
+        let calls: Vec<String> = item
+            .calls
+            .iter()
+            .map(|call| match call {
+                None => "-".to_owned(),
+                Some(call) => format!(
+                    "{}:{}",
+                    call.kind,
+                    MetaTy::FnPtr { params: call.params.clone(), ret: Box::new(call.ret.clone()), unsafety: false }.encode()
+                ),
+            })
+            .collect();
+        out.push_str(&calls.join(";"));
         out.push('\n');
     }
     for method in &index.generic_trait_methods {
@@ -2430,12 +2460,31 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                         })
                         .collect::<Result<Vec<_>, _>>()?,
                 };
+                let calls = match parts.next().unwrap_or("") {
+                    "" => Vec::new(),
+                    text => text
+                        .split(';')
+                        .map(|entry| {
+                            if entry == "-" {
+                                return Ok(None);
+                            }
+                            let (kind, sig) = entry.split_once(':').ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                            match MetaTy::decode(sig) {
+                                Some(MetaTy::FnPtr { params, ret, .. }) => {
+                                    Ok(Some(MetaCall { kind: kind.to_owned(), params, ret: *ret }))
+                                }
+                                _ => Err(MetaError::Record(line.to_owned())),
+                            }
+                        })
+                        .collect::<Result<Vec<_>, MetaError>>()?,
+                };
                 index.generic_impls.push(MetaGenericImpl {
                     trait_path: trait_path.to_owned(),
                     self_ty: MetaTy::decode(self_ty).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                     trait_args,
                     assoc,
                     bounds,
+                    calls,
                 });
             }
             Some("generic-trait-method") => {
@@ -6170,6 +6219,11 @@ return	copy	1
                 args: Some(Vec::new()),
                 bindings: Vec::new(),
             }]],
+            calls: vec![Some(MetaCall {
+                kind: "FnOnce".to_owned(),
+                params: vec![MetaTy::Param(0)],
+                ret: MetaTy::Unit,
+            })],
         });
         index.generic_impls.push(MetaGenericImpl {
             trait_path: "From".to_owned(),
@@ -6177,6 +6231,7 @@ return	copy	1
             trait_args: vec![MetaTy::Param(0)],
             assoc: Vec::new(),
             bounds: vec![Vec::new()],
+            calls: Vec::new(),
         });
         index.generic_trait_methods.push(MetaTraitMethod {
             impl_ix: Some(0),
