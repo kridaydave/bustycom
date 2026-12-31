@@ -1346,3 +1346,29 @@ impl A {
     assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
     assert_eq!(stdout, "r=1\n", "which is what rustc prints for it");
 }
+
+/// A generic body that calls an associated function on an associated type:
+/// `T::Token::peek()` resolves through the bound `Peek::Token: Token` even when
+/// `Token` has a blanket impl requiring another bound.
+#[test]
+fn a_carried_body_calls_a_function_on_an_associated_type_bound() {
+    let dir = scratch("assoc-type-bound-fn");
+    let out = dependency_of(
+        &dir,
+        "\
+pub trait Token { fn peek() -> bool; }
+pub trait CustomToken { fn peek() -> bool; }
+impl<T: CustomToken> Token for T { fn peek() -> bool { T::peek() } }
+pub trait Peek { type Token: Token; }
+pub struct Buffer;
+impl Buffer {
+    pub fn peek<T: Peek>(&self) -> bool {
+        T::Token::peek()
+    }
+}
+",
+    );
+    let text = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
+    assert!(text.contains("body\tBuffer::peek#"), "the generic body is carried: {text}");
+    assert!(text.contains("\ntraitassoc\t"), "the associated function is a bound call: {text}");
+}
