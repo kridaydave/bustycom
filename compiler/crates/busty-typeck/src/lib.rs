@@ -3210,7 +3210,7 @@ fn resolve_elem_ty(
                 // elsewhere, so the settled variable names it here.
                 Ty::Box(row) => ElemTy::Box(row),
                 other => match ElemTy::of(store, other) {
-                    Some(settled) if !settled.is_open() => settled,
+                    Some(settled) if !settled.is_open() || matches!(settled, ElemTy::Param(_)) => settled,
                     _ => elem,
                 },
             }
@@ -25458,6 +25458,14 @@ self.is_place(base)
     /// payload's `&self` row is asked first, and `(&bag).into_iter()` is the
     /// reference's impl because that one takes `self`.
     fn applicable_method_of(&mut self, ty: Ty, name: &str, span: Span, needs_receiver: bool, shape: ReceiverShape) -> Lookup {
+        // A value receiver is probed by value before auto-borrowing it: when a
+        // trait is implemented for both `T` and `&T` (`IntoIterator for Punctuated`
+        // and for `&Punctuated`), the by-value method is the answer for a value.
+        if shape == ReceiverShape::Any && needs_receiver {
+            if let Lookup::Found(method, inst) = self.applicable_method_of(ty, name, span, true, ReceiverShape::ByValue) {
+                return Lookup::Found(method, inst);
+            }
+        }
         // For `&T`, rustc's first probe step holds both an impl for `&T` whose
         // method takes `self` and the pointee's own inherent method taking `&self`;
         // an inherent method wins that step. Asking the pointee's inherent method
@@ -25566,6 +25574,12 @@ self.is_place(base)
             if fits {
                 applies.push(method);
             }
+        }
+        // A blanket impl over a bare parameter is the fallback, not a peer of an
+        // impl for the receiver's own type: `impl<I: Iterator> IntoIterator for I`
+        // must not make `Punctuated`'s concrete `IntoIterator` ambiguous.
+        if applies.len() > 1 && applies.iter().any(|method| !matches!(method.self_ty, Ty::Param(_))) {
+            applies.retain(|method| !matches!(method.self_ty, Ty::Param(_)));
         }
         // A raw pointer's own impl is chosen before the coercion: `impl<T> P for
         // *const T` and `impl<T> P for *mut T` both fit a `*mut` receiver, because a
@@ -56578,7 +56592,21 @@ self.function_item_of(segments)
                                     // that pins none is rustc's `type annotations
                                     // needed`, not a value this build invents.
                                     let written = format!("{def}::{name}");
-                                    let item = match self.instantiated_fn_item(method.def, expected, span) {
+                                    let qualifier = match self.res.shape_of(path_ty) {
+                                        Some((_, args))
+                                            if !args.is_empty()
+                                                && args.len() == self.res.params(method.def).len()
+                                                && args.iter().all(|arg| self.res.is_closed(*arg)) =>
+                                        {
+                                            Some(args)
+                                        }
+                                        _ => None,
+                                    };
+                                    let instantiated = match qualifier {
+                                        Some(args) => self.instantiate_checked(method.def, &args, span).map(Some).ok_or(()),
+                                        None => self.instantiated_fn_item(method.def, expected, span),
+                                    };
+                                    let item = match instantiated {
                                         Ok(Some(clone)) => TExpr { ty: Ty::FnItem(clone), span, kind: TExprKind::FnItem(clone) },
                                         Ok(None) => {
                                             let params = self.params_named(method.def);
@@ -60933,7 +60961,7 @@ impl Finalize<'_> {
                 return ElemTy::Box(row);
             }
             return match ElemTy::of(self.store, settled) {
-                Some(settled) if !settled.is_open() => settled,
+                Some(settled) if !settled.is_open() || matches!(settled, ElemTy::Param(_)) => settled,
                 _ => elem,
             };
         }

@@ -192,6 +192,9 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
             let parts = elems.iter().map(|elem| self.spell(*elem)).collect::<Option<Vec<_>>>()?;
             return Some(busty_meta::MetaTy::Tuple { elems: parts });
         }
+        if let Ty::Vec { elem } = ty {
+            return Some(busty_meta::MetaTy::Vec { elem: Box::new(self.spell(elem.ty(self.store))?) });
+        }
         if matches!(ty, Ty::Never) {
             return Some(busty_meta::MetaTy::Unit);
         }
@@ -491,6 +494,10 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                         .join("."),
                 },
             }));
+        }
+        Statement::FreeBox(place) => {
+            let (from, deref, field) = place_shape(place)?;
+            return Ok(Some(busty_meta::BodyOp::FreeBox { from: ctx.at(from)?, deref, field }));
         }
         Statement::Store { place, value } => {
             let value = carried_operand(value, ctx)?;
@@ -3035,6 +3042,9 @@ fn instantiate_body(
                 }
                 block.statements.push(Statement::Inert(busty_mir::Place { local: Local(*from), projections }));
             }
+            busty_resolve::ImportedOp::FreeBox { from, deref, field } => {
+                block.statements.push(Statement::FreeBox(carried_place(*from, *deref, *field)));
+            }
             busty_resolve::ImportedOp::Binary { to, op, left, right } => {
                 let Some(symbol) = bin_op(op) else {
                     return Err(format!("an operator this build does not spell (`{op}`)"));
@@ -3347,6 +3357,11 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
             }
             busty_resolve::ImportedOp::InertPath { from, place } => {
                 if place.is_empty() || place == "-" {
+                    give(&mut held, *from);
+                }
+            }
+            busty_resolve::ImportedOp::FreeBox { from, deref, field } => {
+                if !deref && field.is_none() {
                     give(&mut held, *from);
                 }
             }
