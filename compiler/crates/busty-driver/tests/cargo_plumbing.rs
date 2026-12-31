@@ -2202,6 +2202,38 @@ fn a_dependencys_generic_method_with_a_subject_bound_is_carried() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A dependency's generic method returning an associated output of its own type
+/// parameter stays a projection across the image: a blanket `Parser` impl for
+/// `F: FnOnce(..)` must not bind it to `()`.
+#[test]
+fn a_dependencys_generic_method_keeps_its_parameter_projection() {
+    let dir = scratch("parameter-projection");
+    compile_dependency(
+        &dir,
+        "pub trait Parser: Sized { type Output; fn parse2(self) -> Result<Self::Output>; }\n\
+         pub type Result<T, E = ()> = std::result::Result<T, E>;\n\
+         pub struct ParseStream;\n\
+         impl<F, T> Parser for F where F: FnOnce(ParseStream) -> Result<T> {\n\
+             type Output = T;\n\
+             fn parse2(self) -> Result<T> { let _ = self; Err(()) }\n\
+         }\n\
+         pub struct Attribute { pub v: u32 }\n\
+         impl Attribute {\n\
+             pub fn parse_args_with<F: Parser>(&self, parser: F) -> Result<F::Output> {\n\
+                 let _ = parser; Err(())\n\
+             }\n\
+         }\n",
+    );
+    let image = std::fs::read_to_string(dir.join("out").join("libdep.rmeta")).expect("the image");
+    assert!(image.contains("method\tAttribute\tparse_args_with\t"), "the method is carried:\n{image}");
+    assert!(
+        image.contains("Result<assoc:Parser#Output#param:0,()>"),
+        "its return keeps the parameter's projection:\n{image}"
+    );
+    assert!(!image.contains("withheld\tAttribute::parse_args_with"), "not withheld:\n{image}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A `pub use` of a type the **compiler ships** is one every crate this build
 /// compiles already has: the image carries the absolute path rather than the
 /// declaration, and the dependent walks it in its own tree. serde_core's
