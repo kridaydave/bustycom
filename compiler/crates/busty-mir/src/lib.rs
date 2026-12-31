@@ -4513,6 +4513,7 @@ impl Builder<'_> {
         match &expr.kind {
             TExprKind::Int(value) => Ok(Operand::Int(*value, expr.ty)),
             TExprKind::Unit => Ok(Operand::Unit),
+            TExprKind::DeferredInto { .. } => Err(()),
             // A `&str`'s *value* is its exact bytes: the terminator a `printf`
             // format or a message needs belongs to that use, not to the text, and
             // keeping it here would give `"shared"` one address and `b"shared"`

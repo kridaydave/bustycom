@@ -1438,6 +1438,9 @@ pub enum TExprKind {
     /// instantiation arguments in `inst` name the concrete clone a symbol is
     /// emitted for.
     Call { callee: DefId, inst: Vec<Ty>, args: Vec<TExpr> },
+    /// A `.into()` whose target type is still an inference variable. Finalisation
+    /// resolves it once a later use settles the variable.
+    DeferredInto { value: Box<TExpr> },
     /// A struct or enum value: `fields` are in the variant's declaration order,
     /// and `variant` is `Some` for an enum constructor and `None` for a struct.
     Struct { def: DefId, inst: Vec<Ty>, variant: Option<u32>, fields: Vec<TExpr> },
@@ -3400,6 +3403,7 @@ fn shift_expr(expr: &mut TExpr) {
         TExprKind::FieldMove { base, .. } => shift_expr(base),
         TExprKind::OptionAsRefThrough { base, .. } => shift_expr(base),
         TExprKind::Call { args, .. } => args.iter_mut().for_each(shift_expr),
+        TExprKind::DeferredInto { value } => shift_expr(value),
         TExprKind::CallValue { callee, args } => {
             shift_expr(callee);
             args.iter_mut().for_each(shift_expr);
@@ -38476,6 +38480,13 @@ self.is_place(base)
                 return Ok(Some(TExpr { ty: target, span, kind: TExprKind::Tuple(fields) }));
             }
         }
+        if mentions_open(target, self.store, 0) {
+            return Ok(Some(TExpr {
+                ty: target,
+                span,
+                kind: TExprKind::DeferredInto { value: Box::new(receiver_expr) },
+            }));
+        }
         let Some(from_def) = self.res.builtin_trait_def("From") else { return Ok(None) };
         if !self.res.implements_args(self.store, target, from_def, &[recv_ty], &[], &[]) {
             return Ok(None);
@@ -61136,6 +61147,50 @@ impl Finalize<'_> {
     /// A bound associated function whose `Self` has settled to a concrete type
     /// becomes the concrete impl method call; a body instantiated at an argument
     /// would otherwise emit an unresolved bound callee.
+    fn settle_deferred_into(&mut self, expr: &mut TExpr) {
+        if !matches!(expr.kind, TExprKind::DeferredInto { .. }) {
+            return;
+        }
+        let TExprKind::DeferredInto { value } = std::mem::replace(&mut expr.kind, TExprKind::Unit) else {
+            return;
+        };
+        let mut value = *value;
+        self.expr(&mut value, false);
+        let recv_ty = self.resolve(value.ty);
+        let target = self.resolve(expr.ty);
+        let span = expr.span;
+        if recv_ty == target {
+            let mut value = value;
+            value.ty = target;
+            *expr = value;
+            return;
+        }
+        if target == Ty::String && recv_ty == Ty::Str {
+            *expr = TExpr { ty: target, span, kind: TExprKind::StrToString(Box::new(value)) };
+            return;
+        }
+        if let (Ty::Int(src), Ty::Int(dst)) = (recv_ty, target) {
+            if primitive_from(src, dst) {
+                *expr = TExpr {
+                    ty: target,
+                    span,
+                    kind: TExprKind::Cast { value: Box::new(value), to: target },
+                };
+                return;
+            }
+        }
+        if let Some(from_def) = self.res.builtin_trait_def("From") {
+            if self.res.implements_args(self.store, target, from_def, &[recv_ty], &[], &[]) {
+                if let Some((mut callee, mut inst)) = self.res.impl_method_for_operand(target, from_def, "from", recv_ty) {
+                    self.instantiate_callee(&mut callee, &mut inst, span);
+                    *expr = TExpr { ty: target, span, kind: TExprKind::Call { callee, inst, args: vec![value] } };
+                    return;
+                }
+            }
+        }
+        self.ok = false;
+    }
+
     fn settle_bound_assoc(&mut self, expr: &mut TExpr) {
         let (trait_def, slot, mut self_ty, mut own_args, mut args) = match &mut expr.kind {
             TExprKind::BoundAssocCall { trait_def, slot, self_ty, own_args, args } => {
@@ -61992,6 +62047,7 @@ impl Finalize<'_> {
         self.span = expr.span;
         self.settle_str_parse(expr);
         self.settle_bound_assoc(expr);
+        self.settle_deferred_into(expr);
         expr.ty = self.resolve(expr.ty);
         // An array is a length, not a list: a repeat's count is held to
         // `MAX_REPEAT_LEN` where it is read and a written length to `MAX_ARRAY_LEN`
@@ -62011,6 +62067,7 @@ impl Finalize<'_> {
             }
         }
         match &mut expr.kind {
+            TExprKind::DeferredInto { value } => self.expr(value, false),
             TExprKind::ConstData(_)
             | TExprKind::AssocConst { .. }
             | TExprKind::AssocFn { .. }
