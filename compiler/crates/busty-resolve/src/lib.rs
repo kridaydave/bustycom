@@ -1860,7 +1860,13 @@ fn extern_method_params_with_bounds(
                     param.markers.push("?Sized".to_owned());
                     continue;
                 }
-                let Some((_, trait_def)) = extern_trait_def(store, res, root, &bound.path) else { continue };
+                let mut found_trait = extern_trait_def(store, res, root, &bound.path);
+                if found_trait.is_none()
+                    && let Some((_, trait_name)) = split_item_path(&bound.path)
+                {
+                    found_trait = extern_trait_by_name(store, res, root, trait_name);
+                }
+                let Some((_, trait_def)) = found_trait else { continue };
                 let mut resolved = Vec::new();
                 if let Some(args) = &bound.args {
                     let mut ok = true;
@@ -15121,6 +15127,42 @@ fn ensure_dispatch_trait(store: &mut Store, res: &mut Resolution, module: Module
         owner: None,
     });
     def
+}
+
+/// A dependency's trait whose record was filed under its public re-export path
+/// while a carried method's bound still names the private module it was written
+/// in (`lookahead::Peek` for `parse::Peek`). The trait itself is the only one
+/// with that name in the image; a name two distinct traits share is left
+/// unresolved rather than guessed.
+fn extern_trait_by_name(
+    store: &mut Store,
+    res: &Resolution,
+    root: ModuleId,
+    name: &str,
+) -> Option<(ModuleId, DefId)> {
+    let want = store.intern_str(name);
+    let mut stack = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    let mut found: Option<(ModuleId, DefId)> = None;
+    while let Some(module) = stack.pop() {
+        if !seen.insert(module) {
+            continue;
+        }
+        let row = &res.modules.modules[module as usize];
+        for entry in &row.types {
+            if entry.name == want && res.trait_of(entry.def).is_some() {
+                match found {
+                    Some((_, def)) if def == entry.def => {}
+                    Some(_) => return None,
+                    None => found = Some((module, entry.def)),
+                }
+            }
+        }
+        for child in &row.children {
+            stack.push(child.module);
+        }
+    }
+    found
 }
 
 /// The trait an `impl … for …` in an image names, as the def this compilation
