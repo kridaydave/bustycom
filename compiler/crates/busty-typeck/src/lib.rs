@@ -46180,7 +46180,15 @@ self.is_place(base)
         // the source did not write — `expected `Vec<u8>`, found `Map<…>`` — where
         // this build's model is that the chain *is* the `Vec`.
         if let Some(want @ (Ty::Vec { .. } | Ty::String)) = expected.map(|ty| self.representative(ty)) {
-            let value = self.check_expr(&args[0], None)?;
+            // A direct `.iter()` here asks for the sequence this build's boxed
+            // iterator is, not the shipped `slice::Iter` an imported image may
+            // have spliced into the prelude. `ChainSeq` carries that demand
+            // without refusing the chain as a collection.
+            let materialise = match (&args[0].kind, want) {
+                (ExprKind::MethodCall(payload), Ty::Vec { elem }) if payload.name == "iter" && payload.args.is_empty() => Some(Ty::ChainSeq { elem }),
+                _ => None,
+            };
+            let value = self.check_expr(&args[0], materialise)?;
             return self.coerce(span, want, value);
         }
         let value = self.check_expr(&args[0], pointee)?;

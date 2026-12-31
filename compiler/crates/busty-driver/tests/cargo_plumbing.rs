@@ -565,6 +565,57 @@ fn a_slice_iter_answer_crosses_an_image_the_dependent_never_names() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A dependency whose image names `slice::Iter` splices the slice surface into a
+/// dependent that never asks for it. A borrowed `Vec<T>` handed to a boxed
+/// iterator must still take this build's materialised sequence lowering, not the
+/// shipped slice iterator the spliced surface now makes an unconstrained `.iter()`
+/// answer.
+#[test]
+fn a_boxed_borrowed_vec_iter_is_not_the_spliced_slice_iter() {
+    let dir = scratch("boxed-slice-iter");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    std::fs::write(
+        dir.join("dep.rs"),
+        "pub struct Parser;\n\nimpl Parser {\n    pub fn new() -> Parser { Parser }\n    pub fn iter<'a>(&'a self, xs: &'a [i64]) -> std::slice::Iter<'a, i64> { xs.iter() }\n    pub fn count(&self, xs: &[i64]) -> i64 { self.iter(xs).len() as i64 }\n}\n",
+    )
+    .expect("the dependency");
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "dep".as_ref(),
+        "--edition=2024".as_ref(),
+        "--crate-type".as_ref(),
+        "lib".as_ref(),
+        "--emit=metadata,link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        dir.join("dep.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the dependency compiles:\n{stderr}");
+    std::fs::write(
+        dir.join("app.rs"),
+        "fn borrowed(v: &Vec<i64>) -> Box<dyn Iterator<Item = &i64> + '_> { Box::new(v.iter()) }\n\nfn main() {\n    let _ = dep::Parser::new();\n    let v: Vec<i64> = vec![1, 2, 3];\n    let mut sum = 0i64;\n    for x in borrowed(&v) { sum += *x; }\n    println!(\"{sum}\");\n}\n",
+    )
+    .expect("the app");
+    let dep_extern = format!("dep={}", out.join("libdep.rlib").display());
+    let (code, _, stderr) = run(&[
+        "--crate-name".as_ref(),
+        "app".as_ref(),
+        "--edition=2024".as_ref(),
+        "--emit=link".as_ref(),
+        "--out-dir".as_ref(),
+        out.as_os_str(),
+        "--extern".as_ref(),
+        dep_extern.as_ref(),
+        dir.join("app.rs").as_os_str(),
+    ]);
+    assert_eq!(code, Some(0), "the app compiles:\n{stderr}");
+    let output = Command::new(out.join("app")).output().expect("the app runs");
+    assert!(output.status.success(), "the app exits cleanly");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "6\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A dependency's image spells `Cow<str>` on a method, and the dependent never
 /// writes `Cow`: the floor's alloc surface still has to carry the record's answer
 /// type for the image to read.
