@@ -14033,7 +14033,10 @@ self.is_place(base)
     ) -> Option<(DefId, Vec<Ty>, FnSig, busty_resolve::Method)> {
         let trait_def = self.res.builtin_trait_def(trait_name)?;
         let subject = self.representative(subject);
-        let (callee, inst) = self.res.impl_method(subject, trait_def, method)?;
+        let exact = matches!(subject, Ty::Ref { .. } | Ty::AppRef { .. })
+            .then(|| self.res.impl_method_in_exact(&self.store, subject, trait_def, method))
+            .flatten();
+        let (callee, inst) = exact.or_else(|| self.res.impl_method(subject, trait_def, method))?;
         let found = self.res.methods.iter().find(|found| found.def == callee).cloned()?;
         let shape = self.shape_of_sig(&found.sig, &inst);
         Some((callee, inst, shape, found))
@@ -14201,11 +14204,15 @@ self.is_place(base)
         if self.subject_bound_compares(left, right) {
             return true;
         }
+        let exact = matches!(left, Ty::Ref { .. } | Ty::AppRef { .. });
         [("PartialEq", "eq"), ("PartialOrd", "lt")].iter().any(|(name, method)| {
-            self.res
-                .builtin_trait_def(name)
-                .and_then(|trait_def| self.res.impl_method_for_operand(left, trait_def, method, right))
-                .is_some()
+            let Some(trait_def) = self.res.builtin_trait_def(name) else { return false };
+            self.res.impl_method_for_operand(left, trait_def, method, right).is_some()
+                || (exact
+                    && self
+                        .res
+                        .impl_method_for_operand_exact(&self.store, left, trait_def, method, right)
+                        .is_some())
         })
     }
 
@@ -14967,7 +14974,26 @@ self.is_place(base)
         // `t == "x"` is `PartialEq<&str>`, and `&t == "x"` is its blanket over
         // `PartialEq<str>` (clap_builder's `Str` and `Id` write both).
         let mut operand_str: Option<bool> = None;
-        let (subject, borrowed) = match (left_ty, right_ty) {
+        let method = match op {
+            BinOp::Eq | BinOp::Ne => "eq",
+            BinOp::Lt => "lt",
+            BinOp::Le => "le",
+            BinOp::Gt => "gt",
+            BinOp::Ge => "ge",
+            _ => return None,
+        };
+        let trait_name = match matches!(op, BinOp::Eq | BinOp::Ne) {
+            true => "PartialEq",
+            false => "PartialOrd",
+        };
+        let exact_ref = matches!(left_ty, Ty::Ref { .. } | Ty::AppRef { .. })
+            && self.res.builtin_trait_def(trait_name).is_some_and(|trait_def| {
+                self.res.impl_method_for_operand_exact(&self.store, left_ty, trait_def, method, right_ty).is_some()
+            });
+        let (subject, borrowed) = if exact_ref {
+            (left_ty, left_ty)
+        } else {
+            match (left_ty, right_ty) {
             (Ty::Adt(a), Ty::Adt(b)) if a == b => (Ty::Adt(a), Ty::Ref { def: a, mutable: false }),
             // A value compared with text: its own `impl PartialEq<&str>`, which is
             // the operand's spelling — the `&str` it was written as.
@@ -15021,22 +15047,11 @@ self.is_place(base)
                 };
                 (stripped, borrowed)
             }
-        };
-        let method = match op {
-            BinOp::Eq | BinOp::Ne => "eq",
-            BinOp::Lt => "lt",
-            BinOp::Le => "le",
-            BinOp::Gt => "gt",
-            BinOp::Ge => "ge",
-            _ => return None,
+            }
         };
         // The method is the *trait's*, not any method of that name: an inherent
         // `fn eq` and a crate's own `trait Mine { fn eq }` are different functions,
         // and rustc's `a == b` calls `PartialEq::eq` or nothing.
-        let trait_name = match matches!(op, BinOp::Eq | BinOp::Ne) {
-            true => "PartialEq",
-            false => "PartialOrd",
-        };
         let found = self
             .res
             .builtin_trait_def(trait_name)
@@ -15048,6 +15063,9 @@ self.is_place(base)
             // operand is read through its reference, the same shape the subject is:
             // `&OsStr == &OsStr` names `PartialEq` for the `OsStr` both sides carry.
             .and_then(|trait_def| {
+                if exact_ref {
+                    return self.res.impl_method_for_operand_exact(&self.store, subject, trait_def, method, right_ty);
+                }
                 let operand = match right_ty {
                     Ty::Ref { def, .. } => Ty::Adt(def),
                     Ty::AppRef { app, .. } => Ty::App(app),
@@ -15085,7 +15103,11 @@ self.is_place(base)
             return Some(Err(()));
         };
         let shape = self.shape_of_sig(&found.sig, &inst);
-        let receiver = left.reference(borrowed, span);
+        let receiver_ty = match exact_ref {
+            true => shape.params.first().copied().unwrap_or(borrowed),
+            false => borrowed,
+        };
+        let receiver = left.reference(receiver_ty, span);
         // The argument is borrowed as the impl declares it: `impl PartialEq<Mask>
         // for Flag` takes `&Mask`, and a borrow built from the left side's def
         // would hand it a `&Flag`.

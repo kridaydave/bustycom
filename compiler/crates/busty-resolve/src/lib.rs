@@ -6928,6 +6928,15 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// `impl<A: ?Sized, B: ?Sized> PartialEq<&B> for &A` over `PartialEq<str>`. The
     /// record [`Resolution::bare_str_impl_args`] keeps is what tells them apart;
     /// `None` asks either.
+    /// The operand-selected method on the exact type written, without the
+    /// reference peeling `impl_method_for_operand_written` performs. A program can
+    /// write `impl PartialEq<Rhs> for &T`, and that impl is chosen before the
+    /// pointee's own.
+    pub fn impl_method_for_operand_exact(&self, store: &Store, ty: Ty, trait_def: DefId, name: &str, rhs: Ty) -> Option<(DefId, Vec<Ty>)> {
+        let rhs = self.head(rhs);
+        self.impl_method_in_matching(store, ty, trait_def, Some(&[rhs]), name, false)
+    }
+
     pub fn impl_method_for_operand_written(
         &self,
         ty: Ty,
