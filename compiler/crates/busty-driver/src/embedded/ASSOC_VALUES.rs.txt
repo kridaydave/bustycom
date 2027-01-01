@@ -5,6 +5,9 @@ String::new()
 pub fn __assoc_string_as_str(s: &String) -> &str {
 s.as_str()
 }
+pub fn __assoc_string_as_ref(s: &String) -> &str {
+s.as_str()
+}
 pub fn __assoc_string_into_boxed_str(s: String) -> Box<str> {
 s.into_boxed_str()
 }

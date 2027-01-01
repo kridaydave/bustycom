@@ -947,6 +947,8 @@ impl Intrinsic {
             129 => Intrinsic::ThreadJoin,
             130 => Intrinsic::ThreadSleep,
             131 => Intrinsic::AvailableParallelism,
+            142 => Intrinsic::Fail,
+            143 => Intrinsic::Failed,
             133 => Intrinsic::FileClose,
             134 => Intrinsic::CommandDrop,
             135 => Intrinsic::ReadDirClose,
@@ -4493,6 +4495,8 @@ mod tests {
         assert_eq!(Intrinsic::SetClear.code(), 126);
         assert_eq!(Intrinsic::from_code(101), None, "101 is `CellGet`'s position; an arm here steals an id that is lowered from its method");
         assert_eq!(Intrinsic::from_code(102), None, "102 is `CellSet`'s position, for the same reason");
+        assert_eq!(Intrinsic::from_code(142), Some(Intrinsic::Fail));
+        assert_eq!(Intrinsic::from_code(143), Some(Intrinsic::Failed));
         for code in 0u8..=255 {
             if let Some(decoded) = Intrinsic::from_code(code) {
                 assert_eq!(decoded.code(), code, "`from_code({code})` answers a variant whose own id is {}", decoded.code());

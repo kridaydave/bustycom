@@ -1639,6 +1639,7 @@ impl Builder<'_> {
     ) -> Result<(), ()> {
         for part in parts {
             match part {
+                TFmtPart::Pending { .. } => return Err(()),
                 TFmtPart::Spec { spec, inner } => {
                     self.lower_spec_part(formatter, spec, inner, pending)?;
                 }
@@ -6539,7 +6540,12 @@ impl Builder<'_> {
                 let value = self.lower_expr(option)?;
                 let held = self.temp(option.ty);
                 self.assign(held, Rvalue::Use(value));
-                let Ty::Option { elem } = option.ty else { return Err(()) };
+                let payload_ty = match option.ty {
+                    Ty::Option { elem } => elem.ty(self.store),
+                    Ty::OptRef { elem, mutable, raw } => Ty::optref_payload(elem, mutable, raw),
+                    _ => return Err(()),
+                };
+                let Ty::Vec { elem } = expr.ty else { return Err(()) };
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::VecNew { elem });
                 let some_bb = self.new_block();
@@ -6548,7 +6554,7 @@ impl Builder<'_> {
                 self.assign(tag, Rvalue::OptionTag { value: Place::of(held), negated: false });
                 self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: join });
                 self.switch_to(some_bb);
-                let payload = self.temp(elem.ty(self.store));
+                let payload = self.temp(payload_ty);
                 self.assign(payload, Rvalue::OptionPayload(Place::of(held)));
                 self.emit(Statement::Push { base: Place { local: dest, projections: Vec::new() }, value: Operand::Copy(payload) });
                 self.terminate(Terminator::Goto(join));
@@ -6967,6 +6973,7 @@ impl Builder<'_> {
                     (Ty::FnItem(def), _) => Callee::Func(def),
                     (Ty::FnPtr(_), _) => Callee::Ptr(value),
                     (Ty::Closure(_), _) => Callee::Closure(value),
+                    (Ty::Param(_), _) => Callee::Closure(value),
                     _ => return Err(()),
                 };
                 let temp = self.temp(expr.ty);

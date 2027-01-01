@@ -11675,6 +11675,21 @@ impl BuiltinExpansion {
                 // bare name however absolute the path that reached it was.
                 let leading_colon = leading_colon && rebinding.is_none();
                 let path: &[String] = rebinding.as_deref().unwrap_or(path);
+                // `syn::__private::quote::quote!` reaches the `quote` crate's exported
+                // macro through a module re-export; this build's crate images carry
+                // exported macros and no crate-module re-export table, so read the
+                // one standard path the derives use through its own crate.
+                if path.len() >= 2 && path[path.len() - 2] == "quote" && path[path.len() - 1] == "quote" {
+                    if let Some(definition) = self.exported_macro("quote", "quote").cloned() {
+                        return match self.expand_expression("quote", &definition, tokens.clone(), expr.span, diags, depth) {
+                            Some(expanded) => expanded,
+                            None => {
+                                *failed = true;
+                                keep(ExprKind::Unsupported(kind_name(&expr.kind)))
+                            }
+                        };
+                    }
+                }
                 // `crate::name!` reaches the macro `#[macro_export]` put in the crate
                 // root; a path that does not name one is rustc's E0433, not a macro
                 // this build declines to read. `crate::a::b!` for a plain `macro_rules!`
@@ -11794,7 +11809,8 @@ impl BuiltinExpansion {
                 // `vec!` reads its own tokens (the `;` form is not an expression
                 // list) and so does `asm!` (`inout(reg) p` is not one either), so a
                 // failed generic parse is no refusal for either.
-                let reads_its_own_tokens = !leading_colon
+                let reads_its_own_tokens = (path.last().map(|name| name.as_str()) == Some("quote"))
+                    || (!leading_colon
                     && ((path.len() == 1 && path[0] == "vec")
                         // `stringify!` prints whatever tokens it is given, and its
                         // argument need not be an expression: `syn` writes
@@ -11806,7 +11822,7 @@ impl BuiltinExpansion {
                         || (path.len() == 3
                             && (path[0] == "core" || path[0] == "std")
                             && path[1] == "arch"
-                            && path[2] == "asm"));
+                            && path[2] == "asm")));
                 if let Some(why) = arguments_error {
                     if !reads_its_own_tokens {
                     diags.error(

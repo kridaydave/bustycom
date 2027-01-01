@@ -3032,6 +3032,8 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// `BUSTYBODY28` adds `constlit`: a constant value carried with its type and data.
 /// `BUSTYBODY29` adds `arraylit`: a fixed array literal carried with its operands.
 /// `BUSTYBODY30` adds `makeslice`: a slice view over a carried array place.
+/// `BUSTYBODY36` adds the `f<path>` operand: a function item handed to a call.
+///
 /// `BUSTYBODY35` adds `panicframe` and `panicnote`, the frame and backtrace
 /// note a formatted panic writes.
 ///
@@ -3042,7 +3044,7 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// spelling.
 /// `BUSTYBODY32` adds `heap` and `optionasref`, and carries a trait object's
 /// arguments and ownership flags on the `dyn:` token.
-pub const BODY_MAGIC: &str = "BUSTYBODY35";
+pub const BODY_MAGIC: &str = "BUSTYBODY36";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -3070,8 +3072,9 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 28] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 29] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY35", BodyVersion::Reads),
     ("BUSTYBODY29", BodyVersion::Reads),
     ("BUSTYBODY28", BodyVersion::Reads),
     ("BUSTYBODY27", BodyVersion::Reads),
@@ -3532,6 +3535,7 @@ pub enum MetaOperand {
     Local(u32),
     Int { value: i128, ty: MetaTy },
     Unit,
+    FnAddr(String),
 }
 
 impl MetaOperand {
@@ -3542,6 +3546,7 @@ impl MetaOperand {
             MetaOperand::Local(at) => format!("l{at}"),
             MetaOperand::Int { value, ty } => format!("i{value}:{}", ty.encode()),
             MetaOperand::Unit => "u".to_owned(),
+            MetaOperand::FnAddr(path) => format!("f{path}"),
         }
     }
 
@@ -3554,6 +3559,7 @@ impl MetaOperand {
                 Some(MetaOperand::Int { value: value.parse().ok()?, ty: MetaTy::decode(ty)? })
             }
             'u' if chars.as_str().is_empty() => Some(MetaOperand::Unit),
+            'f' => Some(MetaOperand::FnAddr(chars.as_str().to_owned())),
             _ => None,
         }
     }
@@ -5609,7 +5615,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY35\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY36\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());

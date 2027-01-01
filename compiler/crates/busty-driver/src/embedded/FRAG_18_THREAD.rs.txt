@@ -83,6 +83,11 @@ F: Fn() -> T,
 {
 loop {}
 }
+/// Whether the current thread is unwinding. This build does not unwind — a
+/// panic exits the process — so no executing code is ever panicking.
+pub fn panicking() -> bool {
+false
+}
 /// Sleep for `dur`: one `nanosleep`, and a wake that came early is retried
 /// by the kernel's own remainder, as `std`'s does.
 pub fn sleep(dur: Duration) {

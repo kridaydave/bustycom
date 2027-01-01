@@ -2386,9 +2386,10 @@ pub fn classify(
             res.lookup_value(store, module, name).map(|_| module)
         })
     };
-    let assoc_paths: [(&'static str, &'static str); 11] = [
+    let assoc_paths: [(&'static str, &'static str); 12] = [
         ("String", "new"),
         ("String", "as_str"),
+        ("String", "as_ref"),
         ("String", "into_boxed_str"),
         ("Vec", "new"),
         ("Vec", "as_slice"),

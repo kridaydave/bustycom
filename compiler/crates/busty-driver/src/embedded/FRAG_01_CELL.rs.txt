@@ -114,6 +114,11 @@ cell.into_inner()
 /// reaches it, and a value's glue names a drop symbol — `Ref`'s release is
 /// `BuiltinRelease::SharedBorrow` in `busty-codegen`, one decrement of the
 /// cell's `Cell<isize>`, which is why this type carries the reference.
+impl<T: Default> Default for RefCell<T> {
+fn default() -> Self {
+RefCell::new(T::default())
+}
+}
 pub struct Ref<'a, T> {
 borrow: &'a Cell<isize>,
 p: __ptr<T>,

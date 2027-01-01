@@ -6088,10 +6088,18 @@ fn publish_reexports(
                             let ret = signature_ty(res, store, sig.ret, &published_name);
                             match (params, ret) {
                                 (Some(params), Some(ret)) => {
+                                    let defaults: Vec<Option<Ty>> = res.params(*def).iter().map(|param| param.default).collect();
+                                    let mut type_params: Vec<Option<busty_meta::MetaTy>> = Vec::with_capacity(defaults.len());
+                                    for default in defaults {
+                                        type_params.push(match default {
+                                            Some(ty) => signature_ty(res, store, ty, &published_name),
+                                            None => None,
+                                        });
+                                    }
                                     new_fns.push(busty_meta::MetaFn {
                                         path,
                                         symbol: busty_codegen::item_symbol(prefix, *def),
-                                        type_params: Vec::new(),
+                                        type_params,
                                         params,
                                         ret,
                                         unsafety: unsafe_def(store, *def),

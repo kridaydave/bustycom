@@ -226,6 +226,11 @@
       "reason": "clap_derive's `syn::__private::parse_parens` wall: private types named by public function signatures (including reexported functions) are published under braced paths, and reexported signatures use signature_ty. Measured +5,392 B against the base on the memory lane (+5,520 .text, -128 .rodata), over the 4,096 B allowance; the 8,192 B cap leaves room for base drift. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "fix/private-signature-types",
       "repay": "none claimed; the next clap_derive landing absorbs the draw"
+    },
+    {
+      "bytes": 20480,
+      "reason": "serde_derive's formatting, match, macro-re-export, closure/map and Punctuated iterator ladder: the memory lane measured the release image 22,928 B over its base against the 16,384 B allowed by the original draw (4,096 + 12,288), so this raises the branch cap by 6,544 B to 20,480 B (allowed 24,576). Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "fix/parameter-method-candidates"
     }
   ]
 }

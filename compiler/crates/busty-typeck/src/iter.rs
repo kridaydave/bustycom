@@ -1865,6 +1865,7 @@ match name.as_str() {
                 | TExprKind::Call { .. }
                 | TExprKind::MethodCall { .. }
                 | TExprKind::CallValue { .. }
+                | TExprKind::OptionUnwrap { .. }
                 | TExprKind::Move { .. } => {
                     let local = self.mint(Ty::Vec { elem }, false, span);
                     prelude.push(TStmt::Let { local, init: Some(value.clone()) });
