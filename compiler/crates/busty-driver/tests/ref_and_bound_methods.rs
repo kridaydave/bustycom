@@ -41,9 +41,10 @@ fn an_iterator_blanket_impl_does_not_shadow_a_reference_method() {
 impl<T: Iterator> ExtIterator for T { fn q(self) -> u8 { 0 } }
 pub trait ExtRef { fn q(&self) -> u8; }
 impl<T: ?Sized> ExtRef for T { fn q(&self) -> u8 { 1 } }
+fn call(t: &Vec<u8>) -> u8 { t.q() }
 fn main() {
     let v: Vec<u8> = vec![1, 2];
-    println!("{}", (&v).q());
+    println!("{}", call(&v));
 }
 "#,
     );
