@@ -610,9 +610,46 @@ impl<'a> Checker<'a> {
         span: Span,
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
-        let ExprKind::Range { .. } = &receiver.kind else { return Ok(None) };
+        let ExprKind::Range { start, end, inclusive } = &receiver.kind else { return Ok(None) };
         if !is_iter_name(name) {
             return Ok(None);
+        }
+        // `(0usize..).map(f)` is an unbounded walk consumed one item at a time
+        // (`quote`'s repetition interpolation): keep it lazy as `core::iter::RangeMap`
+        // rather than trying to materialise an endless vector.
+        if name == "map" && args.len() == 1 && written.is_empty() && start.is_some() && end.is_none() {
+            let start_expr = start.as_ref().expect("checked start");
+            let mut counter = self.check_expr(start_expr, None)?;
+            let var_ty = self.representative(counter.ty);
+            if !matches!(var_ty, Ty::Int(_) | Ty::IntVar(_)) {
+                refusal(self.diags, span, &format!("an iterator over a range of `{}`", self.shown(var_ty)));
+                return Err(());
+            }
+            let width = match var_ty {
+                Ty::IntVar(_) => {
+                    let _ = self.unify(var_ty, Ty::Int(IntTy::I32));
+                    Ty::Int(IntTy::I32)
+                }
+                other => other,
+            };
+            counter = self.coerce(span, width, counter)?;
+            let _ = inclusive;
+            let want = FnSig { unsafety: false, params: vec![width], ret: self.fresh_generic(span) };
+            let (f, _ret) = self.iter_closure(&args[0], &want, None, span)?;
+            let f_ty = f.ty;
+            let Some(template) = self.iteration_trait("RangeMap") else {
+                refusal(self.diags, span, "the shipped `core::iter::RangeMap` is missing");
+                return Err(());
+            };
+            let Some(def) = self.res.instantiate(self.store, template, &[f_ty]) else {
+                refusal(self.diags, span, "a `RangeMap` whose closure type did not settle");
+                return Err(());
+            };
+            return Ok(Some(TExpr {
+                ty: Ty::Adt(def),
+                span,
+                kind: TExprKind::Struct { def, inst: vec![f_ty], variant: None, fields: vec![counter, f] },
+            }));
         }
         let Some(mut source) = self.range_source(receiver, span)? else {
             return Ok(None);
