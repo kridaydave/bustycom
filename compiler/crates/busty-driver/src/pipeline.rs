@@ -3109,7 +3109,12 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
                 };
                 resolution.chain = job.chain.clone();
                 let (mir, imported_closures) = match crate::carry::instantiate(&mut s.store, &mut resolution, &imported, &job.args, job.instance) {
-                    Ok(built) => built,
+                    Ok(built) => {
+                        if let Some(sig) = resolution.sigs.get_mut(job.instance) {
+                            sig.ret = built.0.ret;
+                        }
+                        built
+                    }
                     // The reason is the encoder's own sentence: "a value of type
                     // `Text` is left behind", "`m` is a body the declaration
                     // provides" — a reader has to know *which* shape stopped it,
@@ -5042,9 +5047,12 @@ fn metadata_image(
                 index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Generic });
                 continue;
             };
-            let Some(ret) = signature_ty(res, store, sig.ret, &published_name) else {
-                index.opaque.push(busty_meta::MetaOpaque { path: path.clone(), shape: busty_meta::MetaShape::Generic });
-                continue;
+            let ret = match signature_ty(res, store, sig.ret, &published_name) {
+                Some(ret) => ret,
+                None => busty_meta::MetaTy::Opaque {
+                    size: busty_store::size_of(sig.ret, &res.layouts, &store.tuples, &store.pointees),
+                    align: busty_store::align_of(sig.ret, &res.layouts, &store.tuples, &store.pointees),
+                },
             };
             let defaults: Vec<Option<Ty>> = res.params(def).iter().map(|param| param.default).collect();
             let mut type_params: Vec<Option<busty_meta::MetaTy>> = Vec::with_capacity(defaults.len());

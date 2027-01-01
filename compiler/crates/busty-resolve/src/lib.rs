@@ -13584,6 +13584,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 adts.insert(path, def);
             }
         }
+        let mut struct_defs_by_symbol: HashMap<String, DefId> = HashMap::new();
         for structure in &krate.structs {
             let Some((module_path, name)) = split_item_path(&structure.path) else {
                 diags.error(
@@ -13595,13 +13596,53 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             };
             let module = ensure_extern_modules(store, res, root, &module_path);
             let name: &str = name;
-            let kind = match structure.kind {
-                busty_meta::MetaKind::Struct => def_kind::STRUCT,
-                busty_meta::MetaKind::Enum => def_kind::ENUM,
-                busty_meta::MetaKind::Union => def_kind::UNION,
+            let existing = if structure.symbol.is_empty() {
+                None
+            } else {
+                struct_defs_by_symbol.get(&structure.symbol).copied()
             };
-            let def = push_extern_def(store, name, kind);
-            res.places.push((def, module));
+            let def = match existing {
+                Some(def) => def,
+                None => {
+                    let kind = match structure.kind {
+                        busty_meta::MetaKind::Struct => def_kind::STRUCT,
+                        busty_meta::MetaKind::Enum => def_kind::ENUM,
+                        busty_meta::MetaKind::Union => def_kind::UNION,
+                    };
+                    let def = push_extern_def(store, name, kind);
+                    res.places.push((def, module));
+                    if !structure.symbol.is_empty() {
+                        struct_defs_by_symbol.insert(structure.symbol.clone(), def);
+                        res.extern_symbols.push((def, structure.symbol.clone()));
+                    }
+                    // The layout attributes the declaring crate wrote, carried by the
+                    // record: a dependent's `layout_of` reads exactly these three, so an
+                    // imported type is placed as its own crate placed it. Before v13 they
+                    // were false/0/false here and a `#[repr(align(N))]` type was dropped
+                    // by the writer instead of crossing.
+                    let repr = structure.repr;
+                    res.adts.push(
+                        def,
+                        AdtDef {
+                            name: name.to_owned(),
+                            kind: match structure.kind {
+                                busty_meta::MetaKind::Struct => AdtKind::Struct,
+                                busty_meta::MetaKind::Enum => AdtKind::Enum,
+                                busty_meta::MetaKind::Union => AdtKind::Union,
+                            },
+                            variants: Vec::new(),
+                            transparent: repr.transparent,
+                            align: repr.align,
+                            c_order: repr.c_order,
+                            // The declaring crate's `#[non_exhaustive]`, which is the whole
+                            // of what it promises a dependent: the attribute decides
+                            // nothing inside the crate that wrote it.
+                            non_exhaustive: structure.non_exhaustive,
+                        },
+                    );
+                    def
+                }
+            };
             res.modules.modules[module as usize].types.push(Name {
                 name: store.intern_str(name),
                 def,
@@ -13610,38 +13651,6 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 owner: None,
             });
             adts.insert(structure.path.clone(), def);
-            // The type's own symbol, which the image carries for the same reason a
-            // `fn` record carries one: a def id is this compilation's, so a
-            // dependent that has to name the type's identity — `TypeId`'s fold —
-            // cannot derive it. A type is never called, so nothing links it.
-            if !structure.symbol.is_empty() {
-                res.extern_symbols.push((def, structure.symbol.clone()));
-            }
-            // The layout attributes the declaring crate wrote, carried by the
-            // record: a dependent's `layout_of` reads exactly these three, so an
-            // imported type is placed as its own crate placed it. Before v13 they
-            // were false/0/false here and a `#[repr(align(N))]` type was dropped
-            // by the writer instead of crossing.
-            let repr = structure.repr;
-            res.adts.push(
-                def,
-                AdtDef {
-                    name: name.to_owned(),
-                    kind: match structure.kind {
-                        busty_meta::MetaKind::Struct => AdtKind::Struct,
-                        busty_meta::MetaKind::Enum => AdtKind::Enum,
-                        busty_meta::MetaKind::Union => AdtKind::Union,
-                    },
-                    variants: Vec::new(),
-                    transparent: repr.transparent,
-                    align: repr.align,
-                    c_order: repr.c_order,
-                    // The declaring crate's `#[non_exhaustive]`, which is the whole
-                    // of what it promises a dependent: the attribute decides
-                    // nothing inside the crate that wrote it.
-                    non_exhaustive: structure.non_exhaustive,
-                },
-            );
         }
         // A private field whose type the image could not name arrives as its
         // layout; the defs those make are registered once these loops are done,
@@ -13653,8 +13662,12 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // never names the item is a program rustc compiles. `quote` stopped at its
         // import line on five such names in `proc-macro2` alone.
         let mut unspellable: Vec<(String, busty_meta::MetaShape)> = Vec::new();
+        let mut filled_structs: std::collections::HashSet<DefId> = std::collections::HashSet::new();
         for structure in &krate.structs {
             let Some(def) = adts.get(&structure.path).copied() else { continue };
+            if !filled_structs.insert(def) {
+                continue;
+            }
             if structure.variants.iter().any(|variant| variant.fields.iter().any(|field| names_an_app_in(&field.ty))) {
                 res.deferred.push(DeferredRecord::Struct {
                     krate: krate.name.clone(),
