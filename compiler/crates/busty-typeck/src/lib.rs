@@ -11234,6 +11234,19 @@ impl<'a> Checker<'a> {
     fn assoc_type_on(&mut self, self_ty: Ty, name: &str, span: Span) -> Option<Ty> {
         let self_ty = self.projection(self_ty);
         if !self.res.is_closed(self_ty) {
+            if let Ty::Param(index) = self.representative(self_ty) {
+                let bounds: Vec<DefId> = self
+                    .res
+                    .params(self.param_owner)
+                    .get(index as usize)
+                    .map(|param| param.bounds.clone())
+                    .unwrap_or_default();
+                for bound in bounds {
+                    if let Some(trait_def) = self.res.assoc_declaring(bound, name) {
+                        return Some(self.res.projection(&mut self.store, self_ty, trait_def, name));
+                    }
+                }
+            }
             refusal(
                 self.diags,
                 span,
@@ -39137,6 +39150,11 @@ self.is_place(base)
         }
         let receiver_expr = self.check_expr(receiver, None)?;
         let recv_ty = self.representative(receiver_expr.ty);
+        let target = if matches!(target, Ty::Option { elem: ElemTy::GenVar(_) }) && matches!(recv_ty, Ty::Option { .. }) {
+            self.unify(target, recv_ty).unwrap_or(target)
+        } else {
+            target
+        };
         if recv_ty == target {
             return Ok(Some(receiver_expr));
         }
@@ -49178,14 +49196,16 @@ self.is_place(base)
         let outer_indexed = std::mem::replace(&mut self.indexed_scrutinee, None);
         // A `Some(_)` pattern names the scrutinee's type: an open generic call
         // under `?` (`while let semi @ Some(_) = input.parse()?`) settles from it.
-        let pattern_hint = if matches!(scrutinee.kind, ExprKind::Try(_) | ExprKind::Call(_) | ExprKind::MethodCall(_))
-            && self.probe_rolled_back(|c| {
-                c.check_expr(scrutinee, None)
-                    .ok()
-                    .is_some_and(|e| matches!(c.representative(e.ty), Ty::GenVar(_) | Ty::Param(_) | Ty::IntVar(_) | Ty::FloatVar(_)))
-            })
-        {
-            arms.first().and_then(|arm| self.pattern_some_hint(&arm.pattern, span))
+        let pattern_hint = if matches!(scrutinee.kind, ExprKind::Try(_) | ExprKind::Call(_) | ExprKind::MethodCall(_)) {
+            let needs_hint = self.probe_rolled_back(|c| match c.check_expr(scrutinee, None) {
+                Ok(e) => Some(matches!(c.representative(e.ty), Ty::GenVar(_) | Ty::Param(_) | Ty::IntVar(_) | Ty::FloatVar(_))),
+                Err(()) => Some(true),
+            });
+            if needs_hint.unwrap_or(false) {
+                arms.first().and_then(|arm| self.pattern_some_hint(&arm.pattern, span))
+            } else {
+                None
+            }
         } else {
             None
         };
