@@ -116,6 +116,14 @@ fn main() {
 }
 "#;
     assert_eq!(run_against_dep("ref-dispatch", dep, app), "7 5\n");
+    let unqualified = r#"use dep::{Base, Describe};
+fn main() {
+    let b = Base(5);
+    let r = &b;
+    println!("{} {}", Describe::describe(&r), b.describe());
+}
+"#;
+    assert_eq!(run_against_dep("ref-dispatch-unqualified", dep, unqualified), "7 5\n");
 }
 
 #[test]
@@ -133,4 +141,12 @@ fn main() {
 }
 "#;
     assert_eq!(run_against_dep("ref-delegate", dep, app), "6 5\n");
+    let unqualified = r#"use dep::{Base, Describe};
+fn main() {
+    let b = Base(5);
+    let r = &b;
+    println!("{} {}", Describe::describe(&r), b.describe());
+}
+"#;
+    assert_eq!(run_against_dep("ref-delegate-unqualified", dep, unqualified), "6 5\n");
 }
