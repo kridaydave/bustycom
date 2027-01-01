@@ -976,3 +976,7 @@ rustdoc = "/path/to/compiler/target/release/bustc"
 ```
 
 A configured workspace then needs no environment at all.
+
+`BUSTYMETA36` spells a constant type argument as `const:<value>`, so a
+const-generic application such as `HasIterator<false>` crosses with its argument
+rather than as the bare template.
