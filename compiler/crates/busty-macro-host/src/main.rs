@@ -131,7 +131,8 @@ impl ServeHost {
                 protocol: None,
                 crate_name: None,
                 tokens: None,
-                macros: krate.macros().into_iter().map(|m| (m.name, m.kind)).collect(),
+                macros: krate.macros().into_iter().map(|m| (m.name.clone(), m.kind)).collect(),
+                macro_helpers: krate.macros().into_iter().filter(|m| !m.helper_attributes.is_empty()).map(|m| (m.name.clone(), m.helper_attributes.clone())).collect(),
                 peak_vm_hwm_kb: Some(vm_kb().0),
                 vm_rss_kb: None,
                 load_vm_hwm_kb,
@@ -147,6 +148,7 @@ impl ServeHost {
                         crate_name: None,
                         tokens: Some(tokens),
                         macros: Vec::new(),
+                        macro_helpers: Vec::new(),
                         peak_vm_hwm_kb: Some(vm_kb().0),
                         vm_rss_kb: None,
                         load_vm_hwm_kb,
@@ -223,6 +225,16 @@ fn success(krate: &str, response: &Response) -> String {
             .collect::<Vec<_>>()
             .join(";");
         out.push_str(",\"macros\":");
+        out.push_str(&json::quote(&list));
+    }
+    if !response.macro_helpers.is_empty() {
+        let list = response
+            .macro_helpers
+            .iter()
+            .map(|(name, helpers)| format!("{name}={}", helpers.join(",")))
+            .collect::<Vec<_>>()
+            .join(";");
+        out.push_str(",\"macro_helpers\":");
         out.push_str(&json::quote(&list));
     }
     if let Some(peak) = response.peak_vm_hwm_kb {

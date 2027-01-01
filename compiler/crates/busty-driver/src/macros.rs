@@ -104,6 +104,12 @@ impl ProcMacros {
         self.registry.resolve(derive)
     }
 
+    /// The helper attributes the derive's dylib declares:
+    /// `#[proc_macro_derive(Parser, attributes(command, arg, …))]`.
+    pub fn helper_attributes(&self, derive: &Derive) -> Vec<String> {
+        self.registry.helper_attributes(derive)
+    }
+
     /// Expand one derive over the item's token text.
     ///
     /// A refusal the *transport* makes (a flooded pipe, a dead host) cannot name
@@ -164,7 +170,16 @@ fn load(externs: Vec<(String, PathBuf)>, diags: &mut Diags) -> Option<(HostProce
                 let macros = response
                     .macros
                     .iter()
-                    .map(|(name, kind)| MacroInfo { name: name.clone(), kind: *kind, helper_attributes: Vec::new() })
+                    .map(|(name, kind)| MacroInfo {
+                        name: name.clone(),
+                        kind: *kind,
+                        helper_attributes: response
+                            .macro_helpers
+                            .iter()
+                            .find(|(known, _)| known == name)
+                            .map(|(_, helpers)| helpers.clone())
+                            .unwrap_or_default(),
+                    })
                     .collect();
                 let extern_name = (krate != name).then_some(name);
                 crates.push(CrateInfo { name: krate, extern_name, path, macros });
@@ -202,6 +217,16 @@ pub fn declarations(inv: &Invocation, diags: &mut Diags) -> Option<Vec<(String, 
 }
 
 impl Registry {
+    fn helper_attributes(&self, derive: &Derive) -> Vec<String> {
+        let Ok(resolved) = self.resolve(derive) else { return Vec::new() };
+        self.crates
+            .iter()
+            .find(|krate| krate.path == resolved.dylib)
+            .and_then(|krate| krate.macros.iter().find(|info| info.name == resolved.macro_name))
+            .map(|info| info.helper_attributes.clone())
+            .unwrap_or_default()
+    }
+
     /// Which crate declares this derive.
     ///
     /// A qualified path (`hello_derive::Greeting`) names its crate. A bare name is
