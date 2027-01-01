@@ -40,13 +40,13 @@ fn scratch(name: &str) -> PathBuf {
 /// `tests/carried_body.rs`, and its acceptance is a program printing rustc's bytes.
 const DEP: &str = r#"
 fn helper() {}
-pub fn ident<T>(v: T) -> T { let _f: fn() = helper; v }
+pub fn ident<T>(v: T) -> T { let _f: fn() = helper; let d = 1u64; let _ = 2u64 / d; v }
 
 pub fn plain(v: u32) -> u32 { v + 1 }
 
 pub mod geo {
     fn helper() {}
-    pub fn wide<T>(v: T) -> T { let _f: fn() = helper; v }
+    pub fn wide<T>(v: T) -> T { let _f: fn() = helper; let d = 1u64; let _ = 2u64 / d; v }
 }
 "#;
 

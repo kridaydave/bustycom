@@ -1463,6 +1463,21 @@ fn const_data_ir(
             if members.is_empty() {
                 return Err("a static of an aggregate with no member".to_owned());
             }
+            let field_types = layout.members(item.layouts, item.tuples, item.pointees);
+            let natural = field_types
+                .iter()
+                .map(|ty| busty_store::align_of(*ty, item.layouts, item.tuples, item.pointees).max(1))
+                .max()
+                .unwrap_or(1);
+            if layout.align > natural {
+                let element = match layout.align {
+                    2 => "i16",
+                    4 => "i32",
+                    8 => "i64",
+                    _ => "i128",
+                };
+                members.push(format!("[0 x {element}] zeroinitializer"));
+            }
             Ok((ty_text, format!("{{ {} }}", members.join(", "))))
         }
         (Ty::Tuple(row), ConstData::Agg(elements)) => {

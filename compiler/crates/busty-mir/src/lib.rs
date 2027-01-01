@@ -10997,7 +10997,13 @@ impl Builder<'_> {
         };
         match pattern {
             TPat::Bind(local) => {
-                bind(self, Local(*local), Rvalue::Use(Operand::Copy(scrutinee_local)));
+                let same_as_scrutinee = self.mir.locals.get(*local as usize).copied()
+                    == self.mir.locals.get(scrutinee_local.0 as usize).copied();
+                let value = match through.is_empty() || same_as_scrutinee {
+                    true => Rvalue::Use(Operand::Copy(scrutinee_local)),
+                    false => Rvalue::Read(place.clone()),
+                };
+                bind(self, Local(*local), value);
                 let ty = self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit);
                 self.empty_moved_place(place, ty);
             }
