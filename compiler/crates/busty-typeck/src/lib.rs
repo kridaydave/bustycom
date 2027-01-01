@@ -24021,7 +24021,7 @@ self.is_place(base)
             );
             return Err(());
         }
-        let exact_subject = subject_override.is_some();
+        let exact_subject = subject_override.is_some() && matches!(self.representative(subject), Ty::Ref { .. });
         let implemented = by_written.or_else(|| {
             if exact_subject {
                 if let Some(found) = self.res.impl_method_in_fitting_exact(self.store, subject, trait_def, item) {
