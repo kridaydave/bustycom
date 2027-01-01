@@ -49985,7 +49985,7 @@ self.is_place(base)
         // A variant pattern, and a bare name that names an item (every other
         // `Binding` returned above), reads through the layer to a structure: the
         // inner pattern is matched where the reference points.
-        if matches!(pattern, PatTree::Variant { .. } | PatTree::Binding { .. }) {
+        if matches!(pattern, PatTree::Variant { .. } | PatTree::Struct { .. } | PatTree::Binding { .. }) {
             return Some((self.representative(layer.ty), layer.mutable));
         }
         if matches!(pattern, PatTree::Tuple { .. }) && matches!(self.representative(layer.ty), Ty::Tuple(_)) {
