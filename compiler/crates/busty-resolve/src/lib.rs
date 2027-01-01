@@ -9805,6 +9805,23 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             // only itself and an open one binds whatever the receiver holds.
             Ty::Option { elem } => match actual {
                 Ty::Option { elem: theirs } => self.match_template_elem_in(pointees, elem, theirs, binds),
+                // `Option<&T>`, `Option<&mut T>` and `Option<*const T>` are the
+                // niche'd `OptRef`; an `impl<T> Trait for Option<T>` meets one by
+                // binding its parameter to the reference payload.
+                Ty::OptRef { elem: theirs, mutable, raw } => match elem {
+                    ElemTy::Param(index) => {
+                        let payload = Ty::optref_payload(theirs, mutable, raw);
+                        match binds.get_mut(index as usize) {
+                            Some(slot @ None) => {
+                                *slot = Some(payload);
+                                true
+                            }
+                            Some(Some(bound)) => *bound == payload,
+                            None => false,
+                        }
+                    }
+                    _ => false,
+                },
                 _ => false,
             },
             Ty::Array { elem, len } => match actual {
