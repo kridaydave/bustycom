@@ -1659,6 +1659,7 @@ match name.as_str() {
     /// sequence this build indexes, so the same `ForBTreeSet` loop a `for` head
     /// uses is the walk; the vector is the chain's own source afterwards.
     fn btreeset_iter_chain(&mut self, receiver: TExpr, span: Span) -> Result<Option<Chain>, ()> {
+        let mut prelude = Vec::new();
         let (place, def) = match &receiver.kind {
             TExprKind::Local(local) => match self.representative(receiver.ty) {
                 Ty::Adt(def) => (TPlace { local: *local, projections: Vec::new() }, def),
@@ -1674,7 +1675,19 @@ match name.as_str() {
                 }
                 _ => return Ok(None),
             },
-            _ => return Ok(None),
+            _ => match self.representative(receiver.ty) {
+                Ty::Ref { def, .. } => {
+                    let local = self.mint(receiver.ty, false, span);
+                    prelude.push(TStmt::Let { local, init: Some(receiver.clone()) });
+                    (TPlace { local, projections: vec![TProjection::Deref] }, def)
+                }
+                Ty::Adt(def) => {
+                    let local = self.mint(receiver.ty, false, span);
+                    prelude.push(TStmt::Let { local, init: Some(receiver.clone()) });
+                    (TPlace { local, projections: Vec::new() }, def)
+                }
+                _ => return Ok(None),
+            },
         };
         let Some((busty_store::BuiltinKind::BTreeSet, params)) = self.res.builtin_kind(def) else {
             return Ok(None);
@@ -1691,7 +1704,6 @@ match name.as_str() {
             Some(inner) => inner,
             None => return Ok(None),
         };
-        let mut prelude = Vec::new();
         let flat = self.mint(Ty::Vec { elem: inner }, true, span);
         prelude.push(TStmt::Let { local: flat, init: Some(vec_new(inner, span)) });
         let var = self.mint(var_ty, false, span);
