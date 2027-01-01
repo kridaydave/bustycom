@@ -4687,6 +4687,58 @@ fn metadata_image(
         });
         public_module[id] = public_module[parent as usize] && this_public;
     }
+    // A module a public `pub use` re-exports out of a private module is part of
+    // the surface at the re-export's path: `serde_core`'s `pub mod __private {
+    // pub use crate::private::*; }` names `__private::string`. The declaration's
+    // own path is not one a dependent can write, so the re-export's path is the
+    // one the image publishes the module — and the items inside it — under.
+    for id in 1..modules.len() {
+        if public_module[id] {
+            continue;
+        }
+        let spliced = match modules[id].def {
+            Some(def) => shipped_def(store, preludes, def),
+            None => true,
+        };
+        if spliced || res.extern_image_of(id as busty_resolve::ModuleId).is_some() {
+            continue;
+        }
+        let alias = (0..modules.len()).filter(|i| public_module[*i]).find_map(|i| {
+            let mut path = module_paths[i].clone()?;
+            res.public_reexports(store, i as busty_resolve::ModuleId)
+                .into_iter()
+                .find(|reexport| reexport.module == Some(id as busty_resolve::ModuleId))
+                .map(|reexport| {
+                    path.push(reexport.name);
+                    path
+                })
+        });
+        let Some(alias) = alias else { continue };
+        module_paths[id] = Some(alias);
+        public_module[id] = true;
+    }
+    // A public child of a module that became public above is public with it, at
+    // the path that module is now published under.
+    for id in 1..modules.len() {
+        if public_module[id] {
+            continue;
+        }
+        let Some(parent) = modules[id].parent else { continue };
+        if parent == busty_resolve::CRATE_ROOT || !public_module[parent as usize] {
+            continue;
+        }
+        let this_public = modules[parent as usize].children.iter().any(|child| {
+            child.module as usize == id && store.get_str(child.name) == Some(modules[id].name.as_str()) && matches!(child.vis, busty_syntax::Vis::Public)
+        });
+        let Some(parent_path) = module_paths[parent as usize].clone() else { continue };
+        if !this_public {
+            continue;
+        }
+        let mut path = parent_path;
+        path.push(modules[id].name.clone());
+        module_paths[id] = Some(path);
+        public_module[id] = true;
+    }
 
     // Every public ADT's path, for encoding a signature that names one.
     // The crate's own surface only: the shipped floor is the compiler's (a
@@ -5942,9 +5994,14 @@ fn publish_reexports(
                 let inner = module_paths.get(module as usize).cloned().flatten();
                 let foreign = res.extern_image_of(module);
                 match inner.filter(|inner| !inner.is_empty() && public_module[module as usize] && foreign.is_none()) {
-                    Some(inner) => {
+                    // A module the image publishes under the re-export's own path
+                    // (one re-exported out of a private module) is already the
+                    // record a dependent reads; a re-export pointing at itself
+                    // would say it twice.
+                    Some(inner) if inner.join("::") != path => {
                         index.reexports.push(busty_meta::MetaReexport { path: path.clone(), target: inner.join("::") })
                     }
+                    Some(_) => {}
                     // `pub use quote;` — a whole crate root under this crate's name
                     // for it. The root is another crate's, so no path in this image
                     // reaches it; what a dependent can resolve is the crate, and it
