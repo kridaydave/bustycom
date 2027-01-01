@@ -13038,6 +13038,7 @@ fn extern_receiver_ty(store: &mut Store, self_ty: Ty, kind: ReceiverKind) -> Opt
         (Ty::DynPointee { def, row: packed }, _) => Some(Ty::Dyn { def, row: packed.of_like(packed.args(), mutable, false, packed.markers()) }),
         (Ty::StrPointee, ReceiverKind::Ref) => Some(Ty::Str),
         (Ty::StrPointee, _) => Some(Ty::StrMut),
+        (Ty::Slice { elem, raw: false, .. }, _) => Some(Ty::Slice { elem, mutable, raw: false }),
         // A generic impl keyed on a container — `impl<T> Trait for Option<T>`
         // or `for Box<T>` — borrows its receiver the way a local one does: the
         // `RefTo` row a written `&Option<T>` resolves to.
