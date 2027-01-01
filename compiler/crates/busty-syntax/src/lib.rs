@@ -13895,6 +13895,20 @@ fn format_pieces(
     let mut specs = Vec::new();
     let mut text = String::new();
     let mut used = 0usize;
+    // `format!` arguments can be named (`format!("{note}", note = value)`). The
+    // assignment is not a positional value: it binds the placeholder of that name.
+    let mut positional: Vec<ExprTree> = Vec::new();
+    let mut named_args: Vec<(String, ExprTree)> = Vec::new();
+    for arg in args {
+        if let ExprKind::Assign(payload) = &arg.kind {
+            if payload.compound.is_none() && payload.place.derefs == 0 && payload.place.fields.is_empty() {
+                named_args.push((payload.place.base.clone(), (*payload.value).clone()));
+                continue;
+            }
+        }
+        positional.push(arg.clone());
+    }
+    let mut used_named: Vec<String> = Vec::new();
     let chars: Vec<char> = format.chars().collect();
     let mut index = 0usize;
     while index < chars.len() {
@@ -13954,6 +13968,14 @@ fn format_pieces(
                     },
                 };
                 let expr = match named {
+                    Some(name) if named_args.iter().any(|(arg_name, _)| arg_name == name) => {
+                        used_named.push(name.to_owned());
+                        named_args
+                            .iter()
+                            .find(|(arg_name, _)| arg_name == name)
+                            .map(|(_, value)| value.clone())
+                            .expect("the named argument is present")
+                    }
                     Some(name) => {
                         // The spec is classified first, so a shape this build does
                         // not read at all (`{0}`, `{a.b}`) is answered as that,
@@ -13988,13 +14010,13 @@ fn format_pieces(
                         }
                     }
                     None => {
-                        let Some(expr) = args.get(used) else {
+                        let Some(expr) = positional.get(used) else {
                             refuse(
                                 diags,
                                 format!(
                                     "`{macro_name}!` has more format placeholders than the {n} argument{s} it was given",
-                                    n = args.len(),
-                                    s = if args.len() == 1 { "" } else { "s" }
+                                    n = positional.len(),
+                                    s = if positional.len() == 1 { "" } else { "s" }
                                 ),
                             );
                             return None;
@@ -14027,7 +14049,7 @@ fn format_pieces(
     if !text.is_empty() {
         pieces.push(FmtPiece::Lit(text));
     }
-    if used != args.len() {
+    if used != positional.len() {
         // Only positional placeholders take a slot; an inline `{name}` takes none,
         // so the count is named as positional rather than as every placeholder.
         refuse(
@@ -14035,11 +14057,15 @@ fn format_pieces(
             format!(
                 "`{macro_name}!` takes {used} positional format placeholder{} but {} argument{} {} supplied in this build",
                 if used == 1 { "" } else { "s" },
-                args.len(),
-                if args.len() == 1 { "" } else { "s" },
-                if args.len() == 1 { "was" } else { "were" }
+                positional.len(),
+                if positional.len() == 1 { "" } else { "s" },
+                if positional.len() == 1 { "was" } else { "were" }
             ),
         );
+        return None;
+    }
+    if let Some((name, _)) = named_args.iter().find(|(name, _)| !used_named.iter().any(|used| used == name)) {
+        refuse(diags, format!("`{macro_name}!` has an unused named format argument `{name}`"));
         return None;
     }
     Some((pieces, specs))
