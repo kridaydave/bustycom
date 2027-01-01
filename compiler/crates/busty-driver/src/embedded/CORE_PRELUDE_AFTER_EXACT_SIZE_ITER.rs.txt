@@ -89,6 +89,25 @@ if self.value.is_some() {
 }
 }
 }
+/// `core::iter::FromFn`: a walk driven by a closure, rustc's `from_fn`.
+/// Each `next` calls the closure once and answers its `Option`.
+pub struct FromFn<F> {
+f: F,
+}
+/// `iter::from_fn(f)`: the walk that calls `f` until it answers `None`.
+pub fn from_fn<F, T>(f: F) -> FromFn<F>
+where F: FnMut() -> Option<T>
+{
+FromFn { f }
+}
+impl<F, T> Iterator for FromFn<F>
+where F: FnMut() -> Option<T>
+{
+type Item = T;
+fn next(&mut self) -> Option<T> {
+(self.f)()
+}
+}
 }
 // `core::array::IntoIter`: rustc's owned walk over an array. An array taken by
 // value yields its elements in order, and its iterator type is this one — named
