@@ -671,8 +671,30 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                         args: carried,
                     }));
                 }
-                let Some(self_ty) = ctx.spell(row.self_ty) else {
-                    return Err(format!("a call to a method of `{}`, a type this image cannot spell", row.self_ty.name()));
+                // The method row for a generic type is the template's own self type
+                // (`Punctuated<param:0, param:1>`), which a body with fewer type
+                // parameters cannot substitute. The receiver local names the
+                // concrete Self the call actually dispatched on — peel the
+                // receiver's borrow for `&self`/`&mut self`.
+                let concrete_self = (|| {
+                    let Operand::Copy(receiver) = args.first()? else { return None };
+                    let receiver_ty = *ctx.local_tys.get(receiver.0 as usize)?;
+                    Some(match row.receiver {
+                        Some(busty_syntax::ReceiverKind::Ref | busty_syntax::ReceiverKind::MutRef) => match receiver_ty {
+                            Ty::Ref { def, .. } => Ty::Adt(def),
+                            Ty::AppRef { app, .. } => Ty::App(app),
+                            Ty::PrimRef { elem, .. } => elem.ty(ctx.store),
+                            Ty::RefTo { pointee, .. } => ctx.store.pointee_of(pointee)?,
+                            Ty::ParamRef { index, .. } => Ty::Param(index),
+                            other => other,
+                        },
+                        Some(busty_syntax::ReceiverKind::Value) => receiver_ty,
+                        None => return None,
+                    })
+                })();
+                let carried_self = concrete_self.filter(|_| !ctx.res.is_closed(row.self_ty)).unwrap_or(row.self_ty);
+                let Some(self_ty) = ctx.spell(carried_self) else {
+                    return Err(format!("a call to a method of `{}`, a type this image cannot spell", carried_self.name()));
                 };
                 let mut type_args = Vec::with_capacity(typed.len());
                 for ty in typed {
