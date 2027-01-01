@@ -30268,26 +30268,63 @@ self.is_place(base)
                 // a third, so the method consumes both — and a temporary needs no
                 // place, which is what lets `x.into_iter().chain(y)` read.
                 if name == "chain" && args.len() == 1 {
-                    let other = self.check_expr(&args[0], None)?;
-                    // rustc's `chain` takes any `IntoIterator`, and the one this
-                    // build's callers pass beside a vector is an `Option` — whose
-                    // materialised answer is the vector of nought or one it becomes.
-                    let second = match self.representative(other.ty) {
-                        Ty::Option { elem: held } if held == elem => TExpr {
-                            ty: Ty::Vec { elem },
-                            span: other.span,
-                            kind: TExprKind::OptionIntoIter { option: Box::new(other) },
-                        },
-                        // The rest of rustc's `IntoIterator` here is a walk this
-                        // build materialises: `iter::once(x)` and a crate's own
-                        // `impl Iterator` are gathered at the collection the step's
-                        // item names, exactly as an adapter above one walks them.
-                        // A shape `collect` cannot gather falls to the coercion,
-                        // which reports the mismatch rustc would.
-                        _ => match self.iter_value_call(other.clone(), "collect", &[], &[], span, Some(receiver_expr.ty))? {
-                            Some(gathered) => gathered,
-                            None => self.coerce(span, receiver_expr.ty, other)?,
-                        },
+                    // A `Punctuated` argument has its own `IntoIterator`; it is
+                    // gathered by the real `into_iter().collect()` path rather than
+                    // being coerced to a vector. Probe its type first so the check
+                    // is not run twice and its move happens once.
+                    let punctuated = self
+                        .probe_rolled_back(|checker| {
+                            checker.check_expr(&args[0], None).ok().map(|expr| checker.representative(expr.ty))
+                        })
+                        .is_some_and(|ty| {
+                            self.res.decompose(ty).is_some_and(|(template, _)| {
+                                self.res.adt_name(template).is_some_and(|name| name == "Punctuated")
+                            })
+                        });
+                    let second = if punctuated {
+                        let iter_call = ExprTree {
+                            span,
+                            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                                receiver: Box::new(args[0].clone()),
+                                name: "into_iter".to_owned(),
+                                name_span: span,
+                                type_args: Vec::new(),
+                                args: Vec::new(),
+                            })),
+                        };
+                        let collect_call = ExprTree {
+                            span,
+                            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                                receiver: Box::new(iter_call),
+                                name: "collect".to_owned(),
+                                name_span: span,
+                                type_args: Vec::new(),
+                                args: Vec::new(),
+                            })),
+                        };
+                        self.check_expr(&collect_call, Some(receiver_expr.ty))?
+                    } else {
+                        let other = self.check_expr(&args[0], None)?;
+                        // rustc's `chain` takes any `IntoIterator`, and the one this
+                        // build's callers pass beside a vector is an `Option` — whose
+                        // materialised answer is the vector of nought or one it becomes.
+                        match self.representative(other.ty) {
+                            Ty::Option { elem: held } if held == elem => TExpr {
+                                ty: Ty::Vec { elem },
+                                span: other.span,
+                                kind: TExprKind::OptionIntoIter { option: Box::new(other) },
+                            },
+                            // The rest of rustc's `IntoIterator` here is a walk this
+                            // build materialises: `iter::once(x)` and a crate's own
+                            // `impl Iterator` are gathered at the collection the step's
+                            // item names, exactly as an adapter above one walks them.
+                            // A shape `collect` cannot gather falls to the coercion,
+                            // which reports the mismatch rustc would.
+                            _ => match self.iter_value_call(other.clone(), "collect", &[], &[], span, Some(receiver_expr.ty))? {
+                                Some(gathered) => gathered,
+                                None => self.coerce(span, receiver_expr.ty, other)?,
+                            },
+                        }
                     };
                     if self.representative(second.ty) != self.representative(receiver_expr.ty) {
                         self.diags.error(
