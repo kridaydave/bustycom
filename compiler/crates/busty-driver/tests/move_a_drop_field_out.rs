@@ -399,3 +399,43 @@ fn main() {{
         "the temporary spelling is not the reference one:\n{ours}"
     );
 }
+
+/// A field whose type is a generic wrapper is a move, not a copy: `Inner<T>` as
+/// an open application was answered "owns nothing", so `let c = self.value`
+/// copied the three words and the parent's release freed the buffer the copy
+/// still owned. The shape is `RefCell::into_inner`'s body, which the proc-macro
+/// host hit inside a `bustc`-built dylib.
+#[test]
+fn a_generic_wrapped_field_is_moved_not_copied() {
+    let source = r#"
+struct Inner<T> {
+    value: T,
+}
+
+impl<T> Inner<T> {
+    fn into_inner(self) -> T {
+        self.value
+    }
+}
+
+struct Wrap<T> {
+    tag: u64,
+    value: Inner<T>,
+}
+
+impl<T> Wrap<T> {
+    fn into_inner(self) -> T {
+        let cell = self.value;
+        cell.into_inner()
+    }
+}
+
+fn main() {
+    let w = Wrap { tag: 7, value: Inner { value: vec![1u8, 2, 3] } };
+    let v = w.into_inner();
+    println!("{:?} {}", v, v.len());
+}
+"#;
+    let out = same_as_rustc(source, "generic-wrapped-field-move");
+    assert_eq!(out, "[1, 2, 3] 3\n");
+}
