@@ -4177,6 +4177,13 @@ fn read_externs(inv: &Invocation, diags: &mut Diags) -> Option<busty_resolve::Ex
     if !ok {
         return None;
     }
+    // A proc-macro crate carries no metadata image, but it is still in the extern
+    // prelude: `use clap_derive::{self, Parser};` names its root and the macros its
+    // dylib declares.
+    let proc_macro_crates = match crate::macros::declarations(inv, diags) {
+        Some(declared) => declared,
+        None => return None,
+    };
     // The crates the direct dependencies were linked against: cargo hands a
     // dependent only its *direct* dependencies as `--extern`, while an image's
     // record may name a type of any image its crate linked. Each archive is found
@@ -4214,7 +4221,7 @@ fn read_externs(inv: &Invocation, diags: &mut Diags) -> Option<busty_resolve::Ex
         let name = index.name.clone();
         dependencies.push((name, index));
     }
-    ok.then_some(busty_resolve::Externs { crates, dependencies, body_files })
+    ok.then_some(busty_resolve::Externs { crates, dependencies, body_files, proc_macro_crates })
 }
 
 /// The shape that keeps a public item out of the image: a generic item's

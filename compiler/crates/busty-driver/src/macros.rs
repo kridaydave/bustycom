@@ -79,61 +79,12 @@ impl ProcMacros {
     /// dylib cannot be used: a build that cannot expand a derive must stop, not
     /// compile around it.
     pub fn open(inv: &Invocation, diags: &mut Diags) -> Option<ProcMacros> {
-        let externs: Vec<(String, PathBuf)> = inv
-            .externs
-            .iter()
-            .filter(|extern_crate| extern_crate.is_proc_macro())
-            .map(|extern_crate| (extern_crate.name.clone(), extern_crate.path.clone()))
-            .collect();
+        let externs = proc_macro_externs(inv);
         if externs.is_empty() {
             return None;
         }
-        let binary = match host_binary() {
-            Ok(binary) => binary,
-            Err(message) => {
-                diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
-                return None;
-            }
-        };
-        let mut host = match HostProcess::spawn(&binary) {
-            Ok(host) => host,
-            Err(error) => {
-                report(diags, &error, Span::DUMMY);
-                return None;
-            }
-        };
-        let mut crates = Vec::new();
-        let mut failed = false;
-        for (name, path) in externs {
-            match host.request(&Request::list(&path)) {
-                Ok(response) if response.ok => {
-                    let krate = response.crate_name.unwrap_or_else(|| name.clone());
-                    let macros = response
-                        .macros
-                        .iter()
-                        .map(|(name, kind)| MacroInfo { name: name.clone(), kind: *kind, helper_attributes: Vec::new() })
-                        .collect();
-                    let extern_name = (krate != name).then_some(name);
-                    crates.push(CrateInfo { name: krate, extern_name, path, macros });
-                }
-                Ok(response) => {
-                    let error = response.error.unwrap_or_else(|| {
-                        MacroError::new(ErrorCode::Load, "the host refused the crate without a reason")
-                    });
-                    let error = MacroError { krate: error.krate.or(Some(name.clone())), ..error };
-                    report(diags, &error, Span::DUMMY);
-                    failed = true;
-                }
-                Err(error) => {
-                    report(diags, &error, Span::DUMMY);
-                    failed = true;
-                }
-            }
-        }
-        if failed {
-            return None;
-        }
-        Some(ProcMacros { host, registry: Registry { crates } })
+        let (host, registry) = load(externs, diags)?;
+        Some(ProcMacros { host, registry })
     }
 
     /// Which crate declares this derive.
@@ -153,6 +104,89 @@ impl ProcMacros {
             ..error
         })
     }
+}
+
+impl Registry {
+    /// The crates a path can address, each with the names it declares.
+    fn declared(&self) -> Vec<(String, Vec<String>)> {
+        self.crates
+            .iter()
+            .map(|krate| {
+                (krate.addressed_as().to_owned(), krate.macros.iter().map(|m| m.name.clone()).collect())
+            })
+            .collect()
+    }
+}
+
+fn proc_macro_externs(inv: &Invocation) -> Vec<(String, PathBuf)> {
+    inv.externs
+        .iter()
+        .filter(|extern_crate| extern_crate.is_proc_macro())
+        .map(|extern_crate| (extern_crate.name.clone(), extern_crate.path.clone()))
+        .collect()
+}
+
+/// List every proc-macro `--extern` through the host, for both expansion and
+/// resolution. `None` after a diagnostic when the host or a dylib cannot be used.
+fn load(externs: Vec<(String, PathBuf)>, diags: &mut Diags) -> Option<(HostProcess, Registry)> {
+    let binary = match host_binary() {
+        Ok(binary) => binary,
+        Err(message) => {
+            diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
+            return None;
+        }
+    };
+    let mut host = match HostProcess::spawn(&binary) {
+        Ok(host) => host,
+        Err(error) => {
+            report(diags, &error, Span::DUMMY);
+            return None;
+        }
+    };
+    let mut crates = Vec::new();
+    let mut failed = false;
+    for (name, path) in externs {
+        match host.request(&Request::list(&path)) {
+            Ok(response) if response.ok => {
+                let krate = response.crate_name.unwrap_or_else(|| name.clone());
+                let macros = response
+                    .macros
+                    .iter()
+                    .map(|(name, kind)| MacroInfo { name: name.clone(), kind: *kind, helper_attributes: Vec::new() })
+                    .collect();
+                let extern_name = (krate != name).then_some(name);
+                crates.push(CrateInfo { name: krate, extern_name, path, macros });
+            }
+            Ok(response) => {
+                let error = response.error.unwrap_or_else(|| {
+                    MacroError::new(ErrorCode::Load, "the host refused the crate without a reason")
+                });
+                let error = MacroError { krate: error.krate.or(Some(name.clone())), ..error };
+                report(diags, &error, Span::DUMMY);
+                failed = true;
+            }
+            Err(error) => {
+                report(diags, &error, Span::DUMMY);
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        return None;
+    }
+    Some((host, Registry { crates }))
+}
+
+/// The proc-macro `--extern` crates this compilation links, each with the macro
+/// names its dylib declares. Resolution puts each name in the extern prelude, so a
+/// crate can `use dep::{self, Derive};` the way it can for any other dependency.
+pub fn declarations(inv: &Invocation, diags: &mut Diags) -> Option<Vec<(String, Vec<String>)>> {
+    let externs = proc_macro_externs(inv);
+    if externs.is_empty() {
+        return Some(Vec::new());
+    }
+    let (_, registry) = load(externs, diags)?;
+    Some(registry.declared())
 }
 
 impl Registry {

@@ -90,6 +90,13 @@ pub struct Externs {
     /// dependency that re-exported one as a whole binds its public re-export
     /// path to the same hidden root.
     pub dependencies: Vec<(String, MetaIndex)>,
+    /// The proc-macro `--extern` crates this build links, each with the macro names
+    /// its dylib declares. A proc-macro crate carries no metadata image here (its
+    /// dylib is loaded by the host for expansion, not read as an item index), yet
+    /// rustc puts it in the extern prelude: `use dep::{self}` binds the crate root
+    /// and `use dep::Derive;` binds a macro name, which is how clap re-exports its
+    /// derives.
+    pub proc_macro_crates: Vec<(String, Vec<String>)>,
 }
 
 /// One module of the tree. The crate root is [`CRATE_ROOT`]; every other module
@@ -2046,6 +2053,11 @@ pub struct Resolution {
     /// path a dependent wrote into a crate this build *did* read is answered with
     /// the shape that withheld the item rather than as a name that does not exist.
     pub extern_images: Vec<ExternImage>,
+    /// The crate roots of the proc-macro `--extern` crates this build links, and
+    /// the macro names each dylib declares. The root is an empty module: a
+    /// proc-macro crate exposes no items, only macros, and the names answer the
+    /// macro namespace of an import without an item row to bind.
+    pub proc_macro_crates: Vec<(ModuleId, Vec<String>)>,
     /// The records an image wrote whose signature names the floor's `Result`, in
     /// the order the images were read: their signatures are settled once the
     /// floor's own declaration has parameters. See [`DeferredRecord`].
@@ -3995,7 +4007,19 @@ fn spell_internal_roots(mut path: String) -> String {
             return Some(CRATE_ROOT);
         }
         let root = self.child(store, CRATE_ROOT, name)?.module;
-        self.extern_images.iter().any(|image| image.root == root).then_some(root)
+        (self.extern_images.iter().any(|image| image.root == root)
+            || self.proc_macro_crates.iter().any(|(seen, _)| *seen == root))
+        .then_some(root)
+    }
+
+    /// Whether `module` is a proc-macro crate root whose dylib declares the macro
+    /// `last`. A proc-macro crate's only public names are its macros, which have no
+    /// item row: the import binds the macro name and nothing else.
+    pub fn proc_macro_named(&self, module: ModuleId, last: &str) -> bool {
+        self.proc_macro_crates
+            .iter()
+            .find(|(root, _)| *root == module)
+            .is_some_and(|(_, macros)| macros.iter().any(|name| name == last))
     }
 
     /// A leading `::name` may also name a crate root this build holds only for
@@ -15011,6 +15035,30 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 .collect(),
         });
     }
+    // The proc-macro crates: an empty root in the extern prelude, under the name
+    // `--extern` gave it, with the macro names its dylib declares. A crate that
+    // writes `use clap_derive::{self, Parser}` resolves the root and the macro
+    // names there; the dylib itself is loaded only when a derive is expanded.
+    for (name, macros) in &externs.proc_macro_crates {
+        if res.child(store, CRATE_ROOT, name).is_some() || res.floor_root(name).is_some() {
+            diags.error(
+                Code::UNSUPPORTED,
+                Span::DUMMY,
+                format!(
+                    "the dependency `{name}` is named like a module this crate already has, and this build cannot resolve two crates under one name"
+                ),
+            );
+            continue;
+        }
+        let root = push_floor_module(res, CRATE_ROOT, name);
+        res.modules.modules[CRATE_ROOT as usize].children.push(Child {
+            name: store.intern_str(name),
+            module: root,
+            vis: Vis::Public,
+            imported: false,
+        });
+        res.proc_macro_crates.push((root, macros.clone()));
+    }
 }
 
 /// The module a path names, when this image already carries every segment of it.
@@ -17349,6 +17397,12 @@ pub fn resolve_leaf(
     if res.extern_macro_with_arms(module, last) {
         return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
     }
+    // `use clap_derive::{self, Args, Parser, …}` — a name a proc-macro crate's dylib
+    // declares: the macro namespace owns it and no item row exists to bind, the
+    // same shape an exported `macro_rules!` takes.
+    if res.proc_macro_named(module, last) {
+        return Ok((Target { module: None, defs: Vec::new(), variants: Vec::new() }, name));
+    }
     // `pub use anyhow as format_err;` — an import of a macro *this* crate wrote.
     // A `#[macro_export]` definition is a name at the crate root's macro
     // namespace whoever wrote it (anyhow's `anyhow` lives in `src/macros.rs` and
@@ -18910,6 +18964,7 @@ pub fn register(
         macros: Vec::new(),
         proc_macro_derives: Vec::new(),
         extern_images: Vec::new(),
+        proc_macro_crates: Vec::new(),
         deferred: Vec::new(),
         result_instances: HashMap::new(),
         floor_instances: HashMap::new(),
