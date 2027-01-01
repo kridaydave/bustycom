@@ -6749,7 +6749,7 @@ fn declaration_ty(
                     other => Some(busty_meta::MetaTy::Ref { path: other.encode(), mutable }),
                 }
             }
-            _ => ty_to_meta(ty, adt_name, store),
+            _ => stored_ty_to_meta(res, store, ty, adt_name),
         },
     }
 }
