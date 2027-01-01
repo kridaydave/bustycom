@@ -46582,9 +46582,18 @@ self.is_place(base)
     /// differ in one direction only — a safe function coerces into an `unsafe fn`
     /// pointer and not back — which is the coercion a `#[target_feature]` body and
     /// `memchr`'s `unsafe_ifunc!` both rely on.
-    fn fn_item_is_the_pointer(&self, def: DefId, id: u32) -> bool {
-        let (Some(item), Some(ptr)) = (self.res.sig(def), self.store.fn_ptrs.get(id as usize)) else { return false };
-        if item.params != ptr.params || item.ret != ptr.ret {
+    fn fn_item_is_the_pointer(&mut self, def: DefId, id: u32) -> bool {
+        let Some(item) = self.res.sig(def).cloned() else { return false };
+        let Some(ptr) = self.store.fn_ptrs.get(id as usize).cloned() else { return false };
+        if item.params.len() != ptr.params.len() {
+            return false;
+        }
+        for (left, right) in item.params.iter().zip(ptr.params.iter()) {
+            if left != right && self.unify(*left, *right).is_none() {
+                return false;
+            }
+        }
+        if item.ret != ptr.ret && self.unify(item.ret, ptr.ret).is_none() {
             return false;
         }
         let item_unsafe = self.store.defs.get(def as usize).is_some_and(|row| row.sig & busty_store::def_sig::UNSAFE != 0);
