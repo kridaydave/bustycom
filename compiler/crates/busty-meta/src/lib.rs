@@ -3071,6 +3071,9 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// `BUSTYBODY28` adds `constlit`: a constant value carried with its type and data.
 /// `BUSTYBODY29` adds `arraylit`: a fixed array literal carried with its operands.
 /// `BUSTYBODY30` adds `makeslice`: a slice view over a carried array place.
+/// `BUSTYBODY38` adds `btreewalknew`: a BTreeMap or BTreeSet walk value built
+/// from the table's block and length, so a generic impl's `iter()` method can
+/// cross a crate boundary.
 /// `BUSTYBODY37` adds the `fnaddr` record: a function item address stored into a
 /// local, which a carried body hands to a call taking a closure.
 /// `BUSTYBODY36` adds the `f<path>` operand: a function item handed to a call.
