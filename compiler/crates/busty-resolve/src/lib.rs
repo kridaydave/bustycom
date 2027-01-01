@@ -2412,6 +2412,12 @@ pub struct Resolution {
     /// bind their projections exist: their fields are substituted again once the
     /// bindings are in, and the layouts follow from that answer.
     pub pending_layouts: Vec<(DefId, DefId, Vec<Ty>)>,
+    /// Imported struct and enum records whose fields wait for the prelude's
+    /// generic applications: an instantiation of one of them before its record
+    /// settles clones an empty field list, so it is remembered here and rebuilt
+    /// when the record fills.
+    deferred_imports: std::collections::HashSet<DefId>,
+    pending_import_clones: Vec<(DefId, DefId, Vec<Ty>)>,
     /// Whether the impls that bind associated types have been read. A projection
     /// that is still open before this point may yet be bound; after it, an
     /// instantiation that still carries one is one nothing binds.
@@ -5802,6 +5808,62 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     pub fn push_params(&mut self, def: DefId, params: Vec<GenericParam>) {
         if !params.is_empty() {
             self.generics.push(def, params);
+        }
+    }
+
+    /// Rebuild the instantiations a deferred record minted while its fields were
+    /// still empty, now that the record has filled.
+    fn refresh_deferred_clones(&mut self, store: &mut Store, template: DefId) {
+        if !self.deferred_imports.remove(&template) {
+            return;
+        }
+        let Some(template_adt) = self.adt(template).cloned() else { return };
+        let pending = std::mem::take(&mut self.pending_import_clones);
+        for (clone, from, args) in pending {
+            if from != template {
+                self.pending_import_clones.push((clone, from, args));
+                continue;
+            }
+            let mut variants = Vec::with_capacity(template_adt.variants.len());
+            let mut ok = true;
+            for variant in &template_adt.variants {
+                let mut fields = Vec::with_capacity(variant.fields.len());
+                for field in &variant.fields {
+                    match self.subst_ty(store, field.ty, &args) {
+                        Some(ty) => fields.push(FieldDef { ty, ..field.clone() }),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                variants.push(VariantDef { fields, ..variant.clone() });
+            }
+            if !ok {
+                continue;
+            }
+            let adt = AdtDef { variants, ..template_adt.clone() };
+            let layout = layout_from_adt(&adt);
+            self.set_adt(clone, adt);
+            match self.layouts.get_mut(clone) {
+                Some(row) => *row = layout,
+                None => self.layouts.push(clone, layout),
+            }
+        }
+    }
+
+    /// Write `def`'s parameter row, replacing a provisional one written before the
+    /// record it came from was settled.
+    pub fn set_params(&mut self, def: DefId, params: Vec<GenericParam>) {
+        if params.is_empty() {
+            return;
+        }
+        match self.generics.get_mut(def) {
+            Some(row) => *row = params,
+            None => self.generics.push(def, params),
         }
     }
 
@@ -11704,6 +11766,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                     self.layouts.push(def, layout_from_adt(&adt));
                 }
                 self.adts.push(def, adt);
+                if self.deferred_imports.contains(&template) {
+                    self.pending_import_clones.push((def, template, args.to_vec()));
+                }
                 def
             }
             _ => return None,
@@ -13404,18 +13469,8 @@ fn fill_extern_struct(
         res.unit_structs.push(def);
     }
     res.set_adt(def, adt);
-    let mut structure_params = structure.params.clone();
-    if structure_params.is_empty() && (structure.kind == busty_meta::MetaKind::Enum || !structure.path.contains('{')) {
-        let ceiling = structure
-            .variants
-            .iter()
-            .flat_map(|variant| variant.fields.iter())
-            .filter_map(|field| meta_ty_param_ceiling(&field.ty))
-            .max();
-        if let Some(last) = ceiling {
-            structure_params = (0..=last).map(|_| busty_meta::MetaParam { default: None, is_const: false }).collect();
-        }
-    }
+    res.refresh_deferred_clones(store, def);
+    let structure_params = extern_struct_params(structure);
     if !structure_params.is_empty() {
         let mut params = Vec::with_capacity(structure_params.len());
         for (at, param) in structure_params.iter().enumerate() {
@@ -13435,9 +13490,52 @@ fn fill_extern_struct(
                 span: Span::DUMMY,
             });
         }
-        res.push_params(def, params);
+        res.set_params(def, params);
     }
     Ok(())
+}
+
+/// The parameters an imported struct or enum record declares: its own written
+/// list, or — when the record names none but its fields mention parameters — the
+/// ceiling those positions reach. A record whose path is spelled with a braced
+/// module segment carries its list explicitly.
+fn extern_struct_params(structure: &busty_meta::MetaStruct) -> Vec<busty_meta::MetaParam> {
+    let mut structure_params = structure.params.clone();
+    if structure_params.is_empty() && (structure.kind == busty_meta::MetaKind::Enum || !structure.path.contains('{')) {
+        let ceiling = structure
+            .variants
+            .iter()
+            .flat_map(|variant| variant.fields.iter())
+            .filter_map(|field| meta_ty_param_ceiling(&field.ty))
+            .max();
+        if let Some(last) = ceiling {
+            structure_params = (0..=last).map(|_| busty_meta::MetaParam { default: None, is_const: false }).collect();
+        }
+    }
+    structure_params
+}
+
+/// The provisional parameter row a deferred struct record registers before its
+/// fields are settled: an arity every record that names the type can be held to.
+fn extern_struct_params_row(structure: &busty_meta::MetaStruct) -> Vec<GenericParam> {
+    extern_struct_params(structure)
+        .iter()
+        .enumerate()
+        .map(|(at, param)| GenericParam {
+            name: format!("P{at}"),
+            bounds: Vec::new(),
+            markers: Vec::new(),
+            call: None,
+            assoc: Vec::new(),
+            applied: Vec::new(),
+            higher_ranked: Vec::new(),
+            subject: Vec::new(),
+            is_const: param.is_const,
+            const_ty: None,
+            default: None,
+            span: Span::DUMMY,
+        })
+        .collect()
 }
 
 fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, diags: &mut Diags) {
@@ -13693,6 +13791,11 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 continue;
             }
             if structure.variants.iter().any(|variant| variant.fields.iter().any(|field| names_an_app_in(&field.ty))) {
+                let provisional = extern_struct_params_row(structure);
+                if !provisional.is_empty() {
+                    res.set_params(def, provisional);
+                }
+                res.deferred_imports.insert(def);
                 res.deferred.push(DeferredRecord::Struct {
                     krate: krate.name.clone(),
                     record: structure.path.clone(),
@@ -19023,6 +19126,8 @@ pub fn register(
         stuck_projection: None,
         layout_refusals: Vec::new(),
         pending_layouts: Vec::new(),
+        deferred_imports: std::collections::HashSet::new(),
+        pending_import_clones: Vec::new(),
         impls_read: false,
         instantiation_settled: false,
         unlaid_field: None,
