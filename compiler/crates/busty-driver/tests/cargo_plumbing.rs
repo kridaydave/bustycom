@@ -2680,6 +2680,20 @@ fn a_dependency_associated_function_accepts_a_type_turbofish() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "5\n");
 }
 
+/// A dependency's const-generic function carries the const parameter kind, so a
+/// written value is accepted rather than read as a type argument.
+#[test]
+fn a_dependency_const_generic_function_accepts_a_value() {
+    let (code, stderr, binary) = compile_pair(
+        "const-generic-function",
+        "pub fn plain<const B: bool>() -> u32 { 7 }\n",
+        "fn main() { println!(\"{} {}\", dep::plain::<true>(), dep::plain::<false>()); }\n",
+    );
+    assert_eq!(code, Some(0), "a const-generic function crosses and runs:\n{stderr}");
+    let output = Command::new(&binary).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "7 7\n");
+}
+
 #[test]
 fn a_crate_reexports_its_own_enum_variants() {
     let dir = scratch("enum-variant-reexport");

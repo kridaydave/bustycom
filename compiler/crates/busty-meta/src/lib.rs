@@ -48,6 +48,10 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA37` records whether each type parameter of a generic function is a
+/// const parameter, so a dependent's `plain::<true>()` supplies a value rather
+/// than a type.
+///
 /// `BUSTYMETA36` adds a constant type-argument token (`const:<value>`), so a
 /// const-generic application such as `HasIterator<false>` crosses a crate
 /// boundary with its argument instead of as the bare template.
@@ -329,7 +333,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA36";
+pub const MAGIC: &str = "BUSTYMETA37";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -780,6 +784,8 @@ pub struct MetaFn {
     /// here and its signature in `param:<pos>` form; one whose body did not is
     /// `withheld` instead, exactly as it was before this version.
     pub type_params: Vec<Option<MetaTy>>,
+    /// Whether each type parameter is a const parameter, in the same order.
+    pub const_params: Vec<bool>,
     pub params: Vec<MetaTy>,
     pub ret: MetaTy,
     /// Whether the declaration was written `unsafe fn`. A call to one needs an
@@ -1865,6 +1871,25 @@ fn decode_type_params(field: Option<&str>, line: &str) -> Result<Vec<Option<Meta
     }
 }
 
+fn encode_const_params(params: &[bool]) -> String {
+    params.iter().map(|is_const| if *is_const { "+" } else { "-" }).collect()
+}
+
+fn decode_const_params(field: Option<&str>, count: usize, line: &str) -> Result<Vec<bool>, MetaError> {
+    match field.unwrap_or("") {
+        "" => Ok(vec![false; count]),
+        text if text.len() == count => text
+            .chars()
+            .map(|mark| match mark {
+                '+' => Ok(true),
+                '-' => Ok(false),
+                _ => Err(MetaError::Record(line.to_owned())),
+            })
+            .collect(),
+        _ => Err(MetaError::Record(line.to_owned())),
+    }
+}
+
 pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
     let mut out = String::new();
     out.push_str(MAGIC);
@@ -1883,6 +1908,8 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         // function with none writes the field empty.
         out.push('\t');
         out.push_str(&encode_type_params(&function.type_params));
+        out.push('\t');
+        out.push_str(&encode_const_params(&function.const_params));
         out.push('\t');
         out.push_str(&function.params.iter().map(MetaTy::encode).collect::<Vec<_>>().join(","));
         out.push('\t');
@@ -2338,6 +2365,7 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                         })
                         .collect::<Result<Vec<Option<MetaTy>>, MetaError>>()?,
                 };
+                let const_params = decode_const_params(parts.next(), type_params.len(), line)?;
                 let params = parts.next().unwrap_or("");
                 let ret = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let params = match params.is_empty() {
@@ -2348,6 +2376,7 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                     path: path.to_owned(),
                     symbol: symbol.to_owned(),
                     type_params,
+                    const_params,
                     params,
                     ret: MetaTy::decode(ret).ok_or_else(|| MetaError::Record(line.to_owned()))?,
                     unsafety: read_safety(parts.next(), line)?,
@@ -6180,6 +6209,7 @@ return	copy	1
             path: path.to_owned(),
             symbol: "busty_dep_4".to_owned(),
             type_params: Vec::new(),
+            const_params: Vec::new(),
             params: vec![MetaTy::Primitive("i64".to_owned()), MetaTy::Str, MetaTy::Slice { elem: Box::new(MetaTy::Primitive("u8".to_owned())), mutable: true }],
             ret: MetaTy::Adt("Point".to_owned()),
             unsafety: true,

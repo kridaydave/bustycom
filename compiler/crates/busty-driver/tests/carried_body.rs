@@ -316,8 +316,8 @@ fn the_side_body_file_carries_what_the_image_withholds() {
     assert!(withheld.contains("an operand that is not a value read out of a local"), "and by reason: {withheld}");
     // The image publishes the carried items as functions, and withholds the other.
     let image = std::fs::read_to_string(out.join("libdep.rmeta")).expect("the image");
-    assert!(image.lines().any(|line| line.starts_with("fn\tident\t\t-\tparam:0")), "a carried fn is published: {image}");
-    assert!(image.lines().any(|line| line.starts_with("fn\ttake\t\t-\tparam:0,param:0")), "and so is its neighbour: {image}");
+    assert!(image.lines().any(|line| line.starts_with("fn\tident\t\t-\t-\tparam:0")), "a carried fn is published: {image}");
+    assert!(image.lines().any(|line| line.starts_with("fn\ttake\t\t-\t-\tparam:0,param:0")), "and so is its neighbour: {image}");
     assert!(image.lines().any(|line| line == "withheld\tmake_pair\tgeneric"), "the unspelled body stays withheld: {image}");
     assert!(!image.lines().any(|line| line.starts_with("fn\tmake_pair\t")), "and is not published: {image}");
 }

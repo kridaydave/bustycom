@@ -5052,12 +5052,14 @@ fn metadata_image(
                     None => None,
                 });
             }
+            let const_params: Vec<bool> = res.params(def).iter().map(|param| param.is_const).collect();
             index.fns.push(busty_meta::MetaFn {
                 path,
                 // No object holds a symbol for a template: the dependent emits the
                 // instantiation under its own name, so this crate names none.
                 symbol: String::new(),
                 type_params,
+                const_params,
                 params,
                 ret,
                 unsafety: unsafe_def(store, def),
@@ -5107,6 +5109,7 @@ fn metadata_image(
             path,
             symbol: busty_codegen::item_symbol(&prefix, def),
             type_params: Vec::new(),
+            const_params: Vec::new(),
             params,
             ret,
             unsafety: unsafe_def(store, def),
@@ -5132,10 +5135,12 @@ fn metadata_image(
                     None => None,
                 });
             }
+            let const_params: Vec<bool> = res.params(*def).iter().map(|param| param.is_const).collect();
             index.fns.push(busty_meta::MetaFn {
                 path: path.clone(),
                 symbol: String::new(),
                 type_params,
+                const_params,
                 params,
                 ret,
                 unsafety: unsafe_def(store, *def),
@@ -5149,6 +5154,7 @@ fn metadata_image(
             path: path.clone(),
             symbol: busty_codegen::item_symbol(&prefix, *def),
             type_params: Vec::new(),
+            const_params: Vec::new(),
             params,
             ret,
             unsafety: unsafe_def(store, *def),
@@ -6103,10 +6109,12 @@ fn publish_reexports(
                                             None => None,
                                         });
                                     }
+                                    let const_params: Vec<bool> = res.params(*def).iter().map(|param| param.is_const).collect();
                                     new_fns.push(busty_meta::MetaFn {
                                         path,
                                         symbol: busty_codegen::item_symbol(prefix, *def),
                                         type_params,
+                                        const_params,
                                         params,
                                         ret,
                                         unsafety: unsafe_def(store, *def),
