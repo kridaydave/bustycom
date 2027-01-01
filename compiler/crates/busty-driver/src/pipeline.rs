@@ -708,7 +708,7 @@ fn splice_floor(wants: Floor) -> String {
             + if wants.alloc_crate && wants.alloc.sync { stripped(ALLOC_CRATE_SYNC()) } else { 0 }
             + if wants.alloc_crate && wants.alloc.collections { stripped(ALLOC_CRATE_COLLECTIONS()) } else { 0 }
             + if wants.alloc_crate && wants.alloc.ffi { stripped(ALLOC_CRATE_FFI()) } else { 0 }
-            + if wants.proc_macro { stripped(crate::prelude::PROC_MACRO_CRATE()) } else { 0 },
+            + if wants.proc_macro { stripped(crate::prelude::proc_macro_surface(wants.proc_macro_build)) } else { 0 },
     );
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE());
     // `core::any`'s trait is inside the module `CORE_PRELUDE` opens, so the

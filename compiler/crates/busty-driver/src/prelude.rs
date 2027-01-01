@@ -1715,10 +1715,30 @@ pub const PROC_MACRO_ANSWER_CAPACITY: usize = 65535;
 /// procedural macro, and so does this build — which is what keeps the API a
 /// program sees identical to the one rustc gives it.
 pub fn proc_macro_surface(build: bool) -> &'static str {
-    match build {
-        true => PROC_MACRO_CRATE_BUILD(),
-        false => PROC_MACRO_CRATE(),
+    if build {
+        return PROC_MACRO_CRATE_BUILD();
     }
+    static NON_BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NON_BUILD.get_or_init(|| {
+        let mut text = PROC_MACRO_CRATE_BUILD().to_owned();
+        text = text.replace(
+            "pub fn is_available() -> bool { true }",
+            "pub fn is_available() -> bool { false }\nfn outside_a_procedural_macro<T>() -> T { panic!(\"procedural macro API is used outside of a procedural macro\") }",
+        );
+        text = text.replace(
+            "pub fn new(string: &str, span: Span) -> Ident { Ident { text: String::from(string), span: span } }\npub fn new_raw(string: &str, span: Span) -> Ident { Ident { text: String::from(string), span: span } }",
+            "pub fn new(string: &str, span: Span) -> Ident {\nif !is_available() { let _: u8 = crate::__busty_proc_macro_crate::outside_a_procedural_macro(); }\nIdent { text: String::from(string), span: span }\n}\npub fn new_raw(string: &str, span: Span) -> Ident {\nif !is_available() { let _: u8 = crate::__busty_proc_macro_crate::outside_a_procedural_macro(); }\nIdent { text: String::from(string), span: span }\n}",
+        );
+        text = text.replace(
+            "            pub fn from_str_checked(src: &str) -> core::result::Result<TokenStream, LexError> {\n                let buf = src.as_bytes();\n                let mut pos: usize = 0;\n                let trees = lex_until(src, buf, &mut pos, false, 0)?;\n                Ok(TokenStream { trees: trees })\n            }\n            pub fn from_str_unchecked(src: &str) -> TokenStream {\n                match TokenStream::from_str_checked(src) {\n                    Ok(ts) => ts,\n                    Err(_) => TokenStream::new(),\n                }\n            }",
+            "            pub fn from_str_checked(src: &str) -> core::result::Result<TokenStream, LexError> {\n                if !is_available() { let _: core::result::Result<TokenStream, LexError> = outside_a_procedural_macro(); }\n                let buf = src.as_bytes();\n                let mut pos: usize = 0;\n                let trees = lex_until(src, buf, &mut pos, false, 0)?;\n                Ok(TokenStream { trees: trees })\n            }\n            pub fn from_str_unchecked(src: &str) -> TokenStream {\n                let buf = src.as_bytes();\n                let mut pos: usize = 0;\n                match lex_until(src, buf, &mut pos, false, 0) {\n                    Ok(trees) => TokenStream { trees: trees },\n                    Err(_) => TokenStream::new(),\n                }\n            }",
+        );
+        text = text.replace(
+            "            impl core::iter::ExactSizeIterator for IntoIter { fn len(&self) -> usize { self.items.len() - self.pos } }\n",
+            "",
+        );
+        text
+    })
 }
 
 /// The `proc_macro` crate's surface inside a `--crate-type proc-macro` build.
