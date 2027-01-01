@@ -2694,6 +2694,35 @@ fn a_dependency_const_generic_function_accepts_a_value() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "7 7\n");
 }
 
+/// A carried generic method whose body resolves `Into::into` with a parameter
+/// argument must not let the conversion fallback choose an open impl.
+#[test]
+fn a_dependency_generic_method_with_nested_impl_into_is_callable() {
+    let (code, stderr, binary) = compile_pair(
+        "generic-nested-into",
+        "use std::ffi::OsString;\n\
+         pub struct RawArgs { pub items: Vec<OsString> }\n\
+         pub struct Cursor { pub cursor: usize }\n\
+         impl RawArgs {\n\
+             pub fn insert(&mut self, cursor: &Cursor, insert_items: impl IntoIterator<Item = impl Into<OsString>>) {\n\
+                 self.items.splice(cursor.cursor..cursor.cursor, insert_items.into_iter().map(Into::into));\n\
+             }\n\
+         }\n",
+        "fn main() {\n\
+             if false {\n\
+                 let mut raw = dep::RawArgs { items: Vec::new() };\n\
+                 let cursor = dep::Cursor { cursor: 0 };\n\
+                 let command = \"hi\".to_owned();\n\
+                 raw.insert(&cursor, [&command]);\n\
+             }\n\
+             println!(\"ok\");\n\
+         }\n",
+    );
+    assert_eq!(code, Some(0), "a carried generic conversion method crosses:\n{stderr}");
+    let output = Command::new(&binary).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n");
+}
+
 #[test]
 fn a_crate_reexports_its_own_enum_variants() {
     let dir = scratch("enum-variant-reexport");
