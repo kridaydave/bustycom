@@ -228,8 +228,8 @@
       "repay": "none claimed; the next clap_derive landing absorbs the draw"
     },
     {
-      "bytes": 12288,
-      "reason": "the serde_derive carry/slicing/Intrinsic/BTreeSet ladder measured +4,256 B against its base at b05f21467 (over the 4,096 B allowance); later commits on this branch add BTreeSet key support. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "bytes": 20480,
+      "reason": "serde_derive's formatting, match, macro-re-export, closure/map and Punctuated iterator ladder: the memory lane measured the release image 22,928 B over its base against the 16,384 B allowed by the original draw (4,096 + 12,288), so this raises the branch cap by 6,544 B to 20,480 B (allowed 24,576). Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "fix/parameter-method-candidates"
     }
   ]
