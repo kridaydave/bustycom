@@ -181,10 +181,10 @@ each exits or is killed with. A case that busty refuses under `BUSTY002`, the co
 implemented yet, is counted `refused`: a result, not a failure. A `pass` case that busty compiles
 into a different program, crashes on, or refuses under any other code — `BUSTY001` and a compiler
 error code included — is `failed`, a bug; an `error` case is the one place a refusal is a pass,
-because rejection is what it asks for. Of 3031 cases, 2950 pass, 81 are refusals and 0 fail. The
-2950 passes are of two kinds: 2321 are programs that wrote the bytes rustc's binary wrote, and 629
+because rejection is what it asks for. Of 3031 cases, 2951 pass, 80 are refusals and 0 fail. The
+2951 passes are of two kinds: 2322 are programs that wrote the bytes rustc's binary wrote, and 629
 are invalid programs both compilers refused with the same code — a refusal is never counted as a
-pass of a program that must run. The floor is a minimum of 2950 cases passing of 3031 cases in the
+pass of a program that must run. The floor is a minimum of 2951 cases passing of 3031 cases in the
 corpus, and this run sits 0 pass and 0 cases above those rungs; the corpus cannot shrink, and the
 scheduled writer raises the rungs to what master measures, so a branch that adds a case states no
 count and edits no line of the floor.
@@ -200,7 +200,7 @@ count and edits no line of the floor.
 | errors | 361 | 347 | 14 | 0 |
 | expr | 658 | 648 | 10 | 0 |
 | ffi | 18 | 16 | 2 | 0 |
-| fmt | 127 | 122 | 5 | 0 |
+| fmt | 127 | 123 | 4 | 0 |
 | items | 764 | 740 | 24 | 0 |
 | macros | 87 | 85 | 2 | 0 |
 | net | 1 | 1 | 0 | 0 |
@@ -217,9 +217,9 @@ count and edits no line of the floor.
 | unions | 4 | 4 | 0 | 0 |
 | unsafe | 58 | 58 | 0 | 0 |
 | vec | 95 | 91 | 4 | 0 |
-| **total** | **3031** | **2950** | **81** | **0** |
+| **total** | **3031** | **2951** | **80** | **0** |
 
-The corpus is `conformance/corpus` at sha256 `094f3ff3d2a29126`, 3031 cases — one file each, or a
+The corpus is `conformance/corpus` at sha256 `f5400dafd0ea4ada`, 3031 cases — one file each, or a
 directory of files for a crate with modules: a header naming the behaviour the case demands, then
 the source. This scoreboard was written with `bustc` (which answers `rustc 1.99.0 (busty compiler
 0.1.0)`) against `rustc 1.100.1 (20ddd0171 2026-11-25)`; the gate re-derives every case against
