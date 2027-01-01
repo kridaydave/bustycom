@@ -59,9 +59,9 @@ const ADAPTERS: [&str; 14] = [
     "flatten", "peekable",
 ];
 /// The calls that end a sequence with a value.
-const CONSUMERS: [&str; 21] = [
+const CONSUMERS: [&str; 23] = [
     "collect", "count", "sum", "for_each", "last", "next", "nth", "find", "find_map", "fold", "try_fold", "any", "all",
-    "position", "rposition", "product", "peek", "max", "min", "min_by_key", "max_by_key",
+    "position", "rposition", "product", "peek", "max", "min", "min_by_key", "max_by_key", "partition", "unzip",
 ];
 
 /// Whether an expression names the conversion trait method used as a value:
@@ -454,6 +454,10 @@ enum Ask {
     RPosition(TExpr),
     /// `min_by_key`/`max_by_key`: keep the item whose key is least/greatest.
     ExtremeByKey { f: TExpr, key: Ty, later_wins: bool },
+    /// `partition(f)`: split the items into two vectors by the predicate.
+    Partition(TExpr),
+    /// `unzip()`: split each `(A, B)` item into two vectors.
+    Unzip,
 }
 
 /// One step after the block's declarations are laid down: each closure and each
@@ -542,6 +546,10 @@ enum Terminal {
     Position { r: LocalId, f: LocalId, f_ty: Ty, count: LocalId, last: bool },
     /// `min_by_key`/`max_by_key`: the selected item, its key, and the closure.
     BestByKey { r: LocalId, best: LocalId, best_key: LocalId, seen: LocalId, f: LocalId, f_ty: Ty, key: Ty, later_wins: bool },
+    /// `partition`: the two vectors the predicate splits the items into.
+    Partition { left: LocalId, right: LocalId, f: LocalId, f_ty: Ty },
+    /// `unzip`: the two vectors the `(A, B)` items split into.
+    Unzip { left: LocalId, right: LocalId, first_ty: Ty, second_ty: Ty },
 }
 
 /// What a `collect::<Result<Vec<T>, E>>()` target and a chain of `Result<T, E>`
@@ -3276,6 +3284,27 @@ match name.as_str() {
 
                 self.chain_block(chain, Ask::Product, span, expected)
             }
+            "partition" => {
+                if args.len() != 1 {
+                    self.diags.error(
+                        Code::WRONG_ARG_COUNT,
+                        span,
+                        format!("this method takes 1 argument but {} were supplied", args.len()),
+                    );
+                    return Err(());
+                }
+                let want = FnSig {
+                    unsafety: false,
+                    params: vec![reference_to(self.store, chain.elem(), false)],
+                    ret: Ty::Bool,
+                };
+                let (f, _) = self.iter_closure(&args[0], &want, None, span)?;
+                self.chain_block(chain, Ask::Partition(f), span, expected)
+            }
+            "unzip" => {
+                self.iter_no_args(args, span)?;
+                self.chain_block(chain, Ask::Unzip, span, expected)
+            }
             "for_each" => {
                 if args.len() != 1 {
                     self.diags.error(
@@ -4066,6 +4095,57 @@ match name.as_str() {
                 };
                 (terminal, summed)
             }
+            Ask::Partition(f) => {
+                let vec_ty = Ty::Vec { elem: item };
+                let left = self.mint(vec_ty, true, span);
+                block.push(TStmt::Let { local: left, init: Some(vec_new(item, span)) });
+                let right = self.mint(vec_ty, true, span);
+                block.push(TStmt::Let { local: right, init: Some(vec_new(item, span)) });
+                let f_ty = f.ty;
+                let f_local = self.mint(f_ty, true, span);
+                block.push(TStmt::Let { local: f_local, init: Some(f) });
+                let row = self.store.intern_tuple(&[vec_ty, vec_ty]);
+                (Terminal::Partition { left, right, f: f_local, f_ty }, Ty::Tuple(row))
+            }
+            Ask::Unzip => {
+                let item_ty = self.representative(item.ty(self.store));
+                let Ty::Tuple(row) = item_ty else {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        span,
+                        format!("mismatched types: `unzip` needs a tuple item, found `{}`", self.shown(item_ty)),
+                    );
+                    return Err(());
+                };
+                let members = self.store.tuple_of(row).map(<[Ty]>::to_vec).unwrap_or_default();
+                let [first_ty, second_ty] = members.as_slice() else {
+                    self.diags.error(
+                        Code::PATTERN_FIELD_COUNT,
+                        span,
+                        format!("this `unzip` item has {} elements, but a pair has 2", members.len()),
+                    );
+                    return Err(());
+                };
+                let (first_ty, second_ty) = (self.representative(*first_ty), self.representative(*second_ty));
+                let (Some(first_elem), Some(second_elem)) =
+                    (ElemTy::of(self.store, first_ty), ElemTy::of(self.store, second_ty))
+                else {
+                    refusal(
+                        self.diags,
+                        span,
+                        &format!("an `unzip` of `{}` elements this build cannot hold", self.shown(item_ty)),
+                    );
+                    return Err(());
+                };
+                let left_ty = Ty::Vec { elem: first_elem };
+                let right_ty = Ty::Vec { elem: second_elem };
+                let left = self.mint(left_ty, true, span);
+                block.push(TStmt::Let { local: left, init: Some(vec_new(first_elem, span)) });
+                let right = self.mint(right_ty, true, span);
+                block.push(TStmt::Let { local: right, init: Some(vec_new(second_elem, span)) });
+                let row = self.store.intern_tuple(&[left_ty, right_ty]);
+                (Terminal::Unzip { left, right, first_ty, second_ty }, Ty::Tuple(row))
+            }
             Ask::ExtremeByKey { f, key, later_wins } => {
                 let (option, payload) = self.option_of(item);
                 let r = self.mint(option, true, span);
@@ -4257,23 +4337,38 @@ match name.as_str() {
         let tail = match ty {
             Ty::Unit => None,
             _ => {
-                let result = match terminal {
-                    Terminal::Collect { out } | Terminal::CollectString { out } => *out,
-                    Terminal::CollectResult { result, .. } => *result,
-                    Terminal::Count { n } => *n,
-                    Terminal::Sum { acc } | Terminal::Product { acc } => *acc,
-                    Terminal::Fold { acc, .. } => *acc,
-                    Terminal::TryFold { r, .. } => *r,
-                    Terminal::Last { r }
-                    | Terminal::Next { r }
-                    | Terminal::Find { r, .. }
-                    | Terminal::FindMap { r, .. }
-                    | Terminal::Best { r, .. }
-                    | Terminal::BestByKey { r, .. } => *r,
-                    Terminal::Any { r, .. } | Terminal::All { r, .. } | Terminal::Position { r, .. } => *r,
-                    Terminal::ForEach { .. } => unreachable!("a `for_each` has no value"),
-                };
-                Some(Box::new(read(result, ty, span)))
+                if let Terminal::Partition { left, right, .. } | Terminal::Unzip { left, right, .. } = terminal {
+                    self.locals[*left as usize].moved = true;
+                    self.locals[*right as usize].moved = true;
+                    let left_ty = self.locals[*left as usize].ty;
+                    let right_ty = self.locals[*right as usize].ty;
+                    Some(Box::new(TExpr {
+                        ty,
+                        span,
+                        kind: TExprKind::Tuple(vec![read(*left, left_ty, span), read(*right, right_ty, span)]),
+                    }))
+                } else {
+                    let result = match terminal {
+                        Terminal::Collect { out } | Terminal::CollectString { out } => *out,
+                        Terminal::CollectResult { result, .. } => *result,
+                        Terminal::Count { n } => *n,
+                        Terminal::Sum { acc } | Terminal::Product { acc } => *acc,
+                        Terminal::Fold { acc, .. } => *acc,
+                        Terminal::TryFold { r, .. } => *r,
+                        Terminal::Last { r }
+                        | Terminal::Next { r }
+                        | Terminal::Find { r, .. }
+                        | Terminal::FindMap { r, .. }
+                        | Terminal::Best { r, .. }
+                        | Terminal::BestByKey { r, .. } => *r,
+                        Terminal::Any { r, .. } | Terminal::All { r, .. } | Terminal::Position { r, .. } => *r,
+                        Terminal::Partition { .. } | Terminal::Unzip { .. } => {
+                            unreachable!("a partition or unzip answer is a tuple")
+                        }
+                        Terminal::ForEach { .. } => unreachable!("a `for_each` has no value"),
+                    };
+                    Some(Box::new(read(result, ty, span)))
+                }
             }
         };
         Ok(TExpr { ty, span, kind: TExprKind::Block(TBlock { stmts: block, tail, ty, diverges: false }) })
@@ -4836,6 +4931,63 @@ match name.as_str() {
                     ty: Ty::Unit,
                     span,
                     kind: TExprKind::VecPush { base: place(*out), value: Box::new(read(ok_local, *item_ok_ty, span)) },
+                }));
+            }
+            Terminal::Partition { left, right, f, f_ty } => {
+                let arg = self.closure_item(*f_ty, cur, cur_ty, span);
+                let hit = call(read(*f, *f_ty, span), arg, Ty::Bool, span);
+                let then = TBlock {
+                    stmts: vec![TStmt::Expr(TExpr {
+                        ty: Ty::Unit,
+                        span,
+                        kind: TExprKind::VecPush { base: place(*left), value: Box::new(value.clone()) },
+                    })],
+                    tail: None,
+                    ty: Ty::Unit,
+                    diverges: false,
+                };
+                let otherwise = TExpr {
+                    ty: Ty::Unit,
+                    span,
+                    kind: TExprKind::Block(TBlock {
+                        stmts: vec![TStmt::Expr(TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::VecPush { base: place(*right), value: Box::new(value) },
+                        })],
+                        tail: None,
+                        ty: Ty::Unit,
+                        diverges: false,
+                    }),
+                };
+                body.push(TStmt::Expr(TExpr {
+                    ty: Ty::Unit,
+                    span,
+                    kind: TExprKind::If { cond: Box::new(hit), then, otherwise: Some(Box::new(otherwise)) },
+                }));
+            }
+            Terminal::Unzip { left, right, first_ty, second_ty } => {
+                let local = self.mint(cur_ty, false, span);
+                body.push(TStmt::Let { local, init: Some(value) });
+                let first = TExpr {
+                    ty: *first_ty,
+                    span,
+                    kind: TExprKind::Read { place: TPlace { local, projections: vec![TProjection::Field(0)] } },
+                };
+                let second = TExpr {
+                    ty: *second_ty,
+                    span,
+                    kind: TExprKind::Read { place: TPlace { local, projections: vec![TProjection::Field(1)] } },
+                };
+                body.push(TStmt::Expr(TExpr {
+                    ty: Ty::Unit,
+                    span,
+                    kind: TExprKind::VecPush { base: place(*left), value: Box::new(first) },
+                }));
+                body.push(TStmt::Expr(TExpr {
+                    ty: Ty::Unit,
+                    span,
+                    kind: TExprKind::VecPush { base: place(*right), value: Box::new(second) },
                 }));
             }
             Terminal::Count { n } => {
