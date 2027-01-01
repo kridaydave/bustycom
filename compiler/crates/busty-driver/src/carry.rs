@@ -1734,6 +1734,17 @@ fn build_vtable_for(
     if matches!(concrete, Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. }) {
         return Err("a trait object over an open type has no table".to_owned());
     }
+    // A transparent wrapper around the implementing type (`syn`'s `NoDrop<T>`
+    // around its private iterator) is not the vtable's concrete type; the type it
+    // wraps is what carries the trait methods.
+    let mut concrete = concrete;
+    while let Some((template, args)) = res.decompose(concrete) {
+        if args.len() == 1 && matches!(res.adt_name(template), Some("NoDrop" | "ManuallyDrop")) {
+            concrete = args[0];
+        } else {
+            break;
+        }
+    }
     let mut methods = Vec::new();
     for (declaring, index) in res.vtable_methods(trait_def) {
         let Some(method) = res.trait_method(declaring, index).cloned() else { continue };
@@ -2142,6 +2153,9 @@ fn instantiate_body(
                         .copied()
                         .ok_or_else(|| "a trait-object coercion whose value is not a local".to_owned())?;
                     let concrete = match source {
+                        Ty::Box(id) => store
+                            .pointee_of(id)
+                            .ok_or_else(|| "a trait-object coercion over an unknown boxed pointee".to_owned())?,
                         Ty::Ref { def, .. } => Ty::Adt(def),
                         Ty::AppRef { app, .. } => Ty::App(app),
                         Ty::RefTo { pointee, .. } => store
@@ -3514,6 +3528,12 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
     let mut deref_copies = vec![false; held.len()];
     for op in &imported.blocks[at].ops {
         match op {
+            busty_resolve::ImportedOp::Cast { to, value, .. } => {
+                took(&mut held, *to);
+                if let busty_resolve::ImportedOperand::Local(local) = value {
+                    give(&mut held, *local);
+                }
+            }
             busty_resolve::ImportedOp::Copy { to, .. }
             | busty_resolve::ImportedOp::FnAddr { to, .. }
             | busty_resolve::ImportedOp::Borrow { to, .. }
