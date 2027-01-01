@@ -32471,6 +32471,108 @@ self.is_place(base)
                             kind: TExprKind::StringTruncate { base: place, len: Box::new(len) },
                         });
                     }
+                    // `s.pop()`: rustc's inherent method removes the last scalar and
+                    // answers it, or `None` for an empty string. The pop is written
+                    // over `char_indices().last()` and `truncate`, so the UTF-8
+                    // boundary and the ownership of the buffer are the operations
+                    // this build already has.
+                    ("pop", 0) => {
+                        if !self.is_place(receiver) {
+                            refusal(self.diags, span, "`pop` on a `String` that is not a place");
+                            return Err(());
+                        }
+                        let pair_name = "__busty_pop_pair";
+                        let call = |receiver: ExprTree, method: &str, args: Vec<ExprTree>| ExprTree {
+                            span,
+                            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                                receiver: Box::new(receiver),
+                                name: method.to_owned(),
+                                name_span: span,
+                                type_args: Vec::new(),
+                                args,
+                            })),
+                        };
+                        let field = |base: ExprTree, field: u32| ExprTree {
+                            span,
+                            kind: ExprKind::Field(Box::new(FieldExpr {
+                                base: Box::new(base),
+                                field: busty_store::FieldName::Index(field),
+                                field_span: span,
+                            })),
+                        };
+                        let pair = ExprTree {
+                            span,
+                            kind: ExprKind::Path(Box::new(PathExpr {
+                                segments: vec![pair_name.to_owned()],
+                                type_args: Vec::new(),
+                                qualifier_type_args: Vec::new(),
+                                span,
+                            })),
+                        };
+                        let last = call(call(receiver.clone(), "char_indices", Vec::new()), "last", Vec::new());
+                        let truncate = call(receiver.clone(), "truncate", vec![field(pair.clone(), 0)]);
+                        let some_char = ExprTree {
+                            span,
+                            kind: ExprKind::Call(Box::new(CallExpr {
+                                callee: vec!["Some".to_owned()],
+                                callee_span: span,
+                                type_args: Vec::new(),
+                                args: vec![field(pair, 1)],
+                            })),
+                        };
+                        let some_arm = ArmTree {
+                            pattern: PatTree::Variant {
+                                path: vec!["Some".to_owned()],
+                                path_span: span,
+                                args: vec![PatTree::Binding {
+                                    name: pair_name.to_owned(),
+                                    mutable: false,
+                                    by_ref: None,
+                                    span,
+                                }],
+                                parens: true,
+                                rest: None,
+                            },
+                            guard: None,
+                            body: ExprTree {
+                                span,
+                                kind: ExprKind::Block(Box::new(BodyTree::new(BodyInner {
+                                    stmts: vec![StmtTree { span, form: StmtForm::Expr(truncate) }],
+                                    tail: Some(Box::new(some_char)),
+                                }))),
+                            },
+                            span,
+                        };
+                        let none_arm = ArmTree {
+                            pattern: PatTree::Variant {
+                                path: vec!["None".to_owned()],
+                                path_span: span,
+                                args: Vec::new(),
+                                parens: false,
+                                rest: None,
+                            },
+                            guard: None,
+                            body: ExprTree {
+                                span,
+                                kind: ExprKind::Path(Box::new(PathExpr {
+                                    segments: vec!["None".to_owned()],
+                                    type_args: Vec::new(),
+                                    qualifier_type_args: Vec::new(),
+                                    span,
+                                })),
+                            },
+                            span,
+                        };
+                        let popped = ExprTree {
+                            span,
+                            kind: ExprKind::Match(Box::new(MatchExpr {
+                                scrutinee: Box::new(last),
+                                arms: vec![some_arm, none_arm],
+                                for_head: false,
+                            })),
+                        };
+                        return self.check_expr(&popped, expected);
+                    }
                     // `s.split_off(at)`: the suffix from `at` copied into a new
                     // owning string, the receiver cut back to `at` — the same view
                     // and copy `s[at..].to_owned()` makes, then `truncate`.
