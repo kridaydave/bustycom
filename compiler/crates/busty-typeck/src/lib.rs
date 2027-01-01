@@ -19578,10 +19578,10 @@ self.is_place(base)
                         if !type_args_ok(self, callee_span) {
                             return Err(());
                         }
-                        return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span, true, &[]);
+                        return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span, true, &[], None);
                     }
                     let written = self.trait_written_args(trait_def, &qualifier[0], type_args, callee_span)?;
-                    return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span, true, &written);
+                    return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span, true, &written, None);
                 }
             }
             // Not a qualifier over a type: the whole path may name a tuple struct's
@@ -23678,6 +23678,7 @@ self.is_place(base)
         span: Span,
         operand_selects: bool,
         written: &[Ty],
+        subject_override: Option<Ty>,
     ) -> Result<TExpr, ()> {
         let trait_name = self.res.trait_name(self.store, trait_def).to_owned();
         if trait_name == "Default" && item == "default" && args.is_empty() {
@@ -23818,6 +23819,16 @@ self.is_place(base)
         // rest of the block — `Clone::clone(&inner)` followed by a read of
         // `inner.name` reported E0505 on a program rustc runs.
         self.borrows.truncate(borrows_before);
+        // `<T as Trait>::method(value)` over a parameter the declaration bounds by
+        // that trait dispatches through the bound, not through a concrete impl of
+        // `T` — the same call the method spelling `value.method()` makes.
+        if let Some(subject) = subject_override {
+            if self.bound_reaches_trait(subject, trait_def) {
+                if let Some(call) = self.declared_bound_call(receiver_expr.clone(), item, callee_span, rest, span, hint)? {
+                    return Ok(call);
+                }
+            }
+        }
         // A receiver that is already an object of this trait dispatches through
         // its table, exactly as a method call on it does. In `Expected::fmt(self,
         // f)` with `self: &dyn Expected` the name is the object's own method, not
@@ -23841,26 +23852,29 @@ self.is_place(base)
         // `E0308`. `Clone::clone(s)` and `Clone::clone(5)` do not compile under
         // rustc, and a `&self` method handed a `&mut` reads through it.
         let already_ref = self.receiver_reference(receiver_ty);
-        let subject = match (receiver_kind, already_ref) {
-            (busty_syntax::ReceiverKind::Value, _) => receiver_ty,
-            (busty_syntax::ReceiverKind::MutRef, Some((false, pointee))) => {
-                let pointee = self.shown(pointee);
-                self.diags.error(
-                    Code::TYPE_MISMATCH,
-                    span,
-                    format!("mismatched types: expected `&mut {pointee}`, found `{}`", self.shown(receiver_ty)),
-                );
-                return Err(());
-            }
-            (_, Some((_, pointee))) => pointee,
-            (_, None) => {
-                self.diags.error(
-                    Code::TYPE_MISMATCH,
-                    span,
-                    format!("mismatched types: expected `&{ty}`, found `{ty}`", ty = self.shown(receiver_ty)),
-                );
-                return Err(());
-            }
+        let subject = match subject_override {
+            Some(subject) => subject,
+            None => match (receiver_kind, already_ref) {
+                (busty_syntax::ReceiverKind::Value, _) => receiver_ty,
+                (busty_syntax::ReceiverKind::MutRef, Some((false, pointee))) => {
+                    let pointee = self.shown(pointee);
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        span,
+                        format!("mismatched types: expected `&mut {pointee}`, found `{}`", self.shown(receiver_ty)),
+                    );
+                    return Err(());
+                }
+                (_, Some((_, pointee))) => pointee,
+                (_, None) => {
+                    self.diags.error(
+                        Code::TYPE_MISMATCH,
+                        span,
+                        format!("mismatched types: expected `&{ty}`, found `{ty}`", ty = self.shown(receiver_ty)),
+                    );
+                    return Err(());
+                }
+            },
         };
         // `Debug::fmt(error, f)` where `error: &(dyn Error + Send + Sync)`: the
         // trait written is a supertrait of the object's, and rustc calls it through
@@ -24450,7 +24464,7 @@ self.is_place(base)
         // as its first argument, and one without is the associated function.
         if self.res.foreign_member_carried(trait_def, item) {
             if self.res.trait_member_receiver(self.store, trait_def, item).flatten().is_some() {
-                return self.check_trait_qualified_call(trait_def, item, callee_span, args, None, span, false, &[]).map(Some);
+                return self.check_trait_qualified_call(trait_def, item, callee_span, args, None, span, false, &[], None).map(Some);
             }
             if let Some(self_ty) = self.ty_of(&payload.self_ty, callee_span) {
                 if let Some(call) = self.trait_item_call(self_ty, trait_def, item, args, span, callee_span)? {
@@ -24486,7 +24500,10 @@ self.is_place(base)
         // (`impl<I: Iterator> IntoIterator for I`) there is no associated-function
         // row to find at all.
         if let Some(Some(_)) = self.res.trait_member_receiver(self.store, trait_def, item) {
-            return self.check_trait_qualified_call(trait_def, item, callee_span, args, None, span, false, &[]).map(Some);
+            let subject = self.ty_of(&payload.self_ty, callee_span);
+            return self
+                .check_trait_qualified_call(trait_def, item, callee_span, args, None, span, false, &[], subject)
+                .map(Some);
         }
         let Some(callee) = self.spell_type_path(&payload.self_ty, item) else { return Ok(None) };
         let call = self.check_call(&callee, callee_span, &[], args, None, span)?;
@@ -24551,7 +24568,7 @@ self.is_place(base)
             if let Some(bounds) = bounds {
                 if let busty_resolve::NearestDeclared::One(trait_def, _, method) = self.res.nearest_declared_method(&bounds, item) {
                     match self.res.trait_member_receiver(self.store, trait_def, item) {
-                        Some(Some(_)) => return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span, true, &[]),
+                        Some(Some(_)) => return self.check_trait_qualified_call(trait_def, item, callee_span, args, hint, span, true, &[], None),
                         Some(None)
                             if !matches!(item, "from" | "into" | "default")
                                 && (method.default.is_none() || self.res.trait_name(self.store, trait_def) == "Deserialize") =>
@@ -24610,7 +24627,7 @@ self.is_place(base)
         // built from (`Unsigned::fmt(self, buf)` in `itoa`).
         if let Some((def, _)) = self.decompose(self_ty) {
             if self.res.trait_of(def).is_some() {
-                return self.check_trait_qualified_call(def, item, callee_span, args, hint, span, true, &[]);
+                return self.check_trait_qualified_call(def, item, callee_span, args, hint, span, true, &[], None);
             }
         }
         // `f32::from_bits(x)` / `f64::from_bits(x)`: the inverse of `to_bits`,
@@ -26452,7 +26469,19 @@ self.is_place(base)
             }
             return false;
         }
-        if self.res.bounds_hold(self.store, &method.impl_params(), &resolved)
+        // `Vec` and `[T]` are treated as `Iterator` by the builtin sequence model
+        // so a chain's consumers answer on them; that answer must not select an
+        // unrelated blanket impl (`impl<T: Iterator> Ext for T`) over the sequence's
+        // own method.
+        let faked_iterator_bound = method.impl_params().iter().enumerate().any(|(index, param)| {
+            let Some(arg) = resolved.get(index) else { return false };
+            matches!(self.representative(*arg), Ty::Vec { .. } | Ty::Array { .. } | Ty::Slice { .. })
+                && self.res.param_bounds(param).iter().any(|(bound, _)| {
+                    self.res.trait_of(*bound).is_some_and(|decl| decl.name == "Iterator")
+                })
+        });
+        if !faked_iterator_bound
+            && self.res.bounds_hold(self.store, &method.impl_params(), &resolved)
             && call_bound_failure(self.store, self.res, method.impl_params(), &resolved).is_none()
         {
             return true;

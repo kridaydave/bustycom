@@ -5463,7 +5463,19 @@ fn metadata_image(
             };
             if !res.params(header.def).is_empty()
                 && (busty_resolve::generic_container_name(store, header.self_ty).is_some()
-                    || matches!(header.self_ty, Ty::Param(0) | Ty::Adt(_) | Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. })
+                    || matches!(
+                        header.self_ty,
+                        Ty::Param(0)
+                            | Ty::ParamRef { .. }
+                            | Ty::GenRef { .. }
+                            | Ty::Adt(_)
+                            | Ty::Ref { .. }
+                            | Ty::AppRef { .. }
+                            | Ty::RefTo { .. }
+                            | Ty::SlicePointee { .. }
+                            | Ty::Slice { .. }
+                            | Ty::ArrayParam { .. }
+                    )
                     || phantom_over_param)
                 && !shipped_def(store, preludes, header.def)
             {
@@ -6794,6 +6806,13 @@ fn stored_ty_to_meta(
                 let inner = store.pointee_of(pointee)?;
                 let inner = stored_ty_to_meta(res, store, inner, adt_name)?;
                 Some(busty_meta::MetaTy::Ref { path: inner.encode(), mutable })
+            }
+            Ty::Assoc(id) => {
+                let row = res.projection_row(id)?;
+                let name = store.get_str(row.name)?.to_owned();
+                let trait_path = res.publishable_path(store, row.trait_def)?;
+                let self_ty = stored_ty_to_meta(res, store, row.self_ty, adt_name)?;
+                Some(busty_meta::MetaTy::Assoc { self_ty: Box::new(self_ty), trait_path, name })
             }
             Ty::Adt(def) => {
                 let template_params = res.params(def).len();
