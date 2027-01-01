@@ -2415,7 +2415,10 @@ match name.as_str() {
                         }
                     },
                     Some(Ty::PrimRef { elem, .. }) => elem,
-                    Some(Ty::RefTo { .. }) | None => match ElemTy::of(self.store, answered) {
+                    Some(Ty::RefTo { .. }) | None => match ElemTy::of(self.store, answered).or_else(|| {
+                        let (def, args) = self.res.decompose(answered)?;
+                        self.res.instantiate(self.store, def, &args).map(ElemTy::Adt)
+                    }) {
                         Some(elem) => elem,
                         None => {
                             refusal(
