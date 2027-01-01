@@ -33293,6 +33293,19 @@ self.is_place(base)
                     if let Some(walk) = self.option_into_iter_value(&receiver_expr, expected, span)? {
                         return Ok(walk);
                     }
+                    let payload = Ty::optref_payload(elem, mutable, raw);
+                    if let Some(Ty::Vec { elem: want }) = expected.map(|ty| self.representative(ty)) {
+                        let _ = self.unify(payload, want.ty(self.store));
+                    }
+                    let Some(payload_elem) = ElemTy::of(self.store, payload) else {
+                        refusal(self.diags, span, &format!("`into_iter` on an `Option` holding a reference to `{}`", self.shown(payload)));
+                        return Err(());
+                    };
+                    return Ok(TExpr {
+                        ty: Ty::Vec { elem: payload_elem },
+                        span,
+                        kind: TExprKind::OptionIntoIter { option: Box::new(receiver_expr) },
+                    });
                 }
                 match (name, args.len()) {
                     ("is_some" | "is_none", 0) => {
