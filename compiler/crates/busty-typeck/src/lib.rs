@@ -25800,6 +25800,10 @@ self.is_place(base)
                         // `Iterator` is in rustc's prelude: an `impl Iterator` and a
                         // `.next()` beside it need no import.
                         || self.prelude_iterator(trait_def)
+                        // The language's own dereference calls its trait without
+                        // `use core::ops::Deref`: a field or method reached through
+                        // a wrapper's `Deref` is not a user call of that name.
+                        || self.deref_trait(trait_def)
                         // `x[i]` names `Index` without writing it: rustc's lowering
                         // is the operator's, so an index expression reaches the trait
                         // out of scope. Only that lookup admits it (`lowering_index`),
@@ -41951,6 +41955,13 @@ self.is_place(base)
     fn iteration_trait(&self, name: &str) -> Option<DefId> {
         let path = ["core".to_owned(), "iter".to_owned(), name.to_owned()];
         self.res.item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, busty_resolve::Namespace::Type, Span::DUMMY).ok()
+    }
+
+    /// Whether `trait_def` is the language's `core::ops::Deref` or `DerefMut`.
+    fn deref_trait(&self, trait_def: DefId) -> bool {
+        self.res
+            .trait_of(trait_def)
+            .is_some_and(|declared| matches!(declared.name.as_str(), "Deref" | "DerefMut"))
     }
 
     /// Whether `trait_def` is the shipped `DoubleEndedIterator`.

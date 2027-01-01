@@ -14502,6 +14502,8 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             }
             let def = push_extern_def(store, &format!("{}#{}#{at}", item.trait_path, item.self_ty), def_kind::IMPL);
             carried.push((trait_def, self_ty, trait_args.clone(), assoc.clone(), def));
+            let trait_name = res.trait_name(store, trait_def);
+            let deref_target = assoc.iter().find(|(name, _)| name == "Target").map(|(_, ty)| *ty);
             res.push_impl(ImplHeader {
                 def,
                 trait_def: Some(trait_def),
@@ -14512,6 +14514,13 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 lists: impl_lists(Vec::new(), trait_args, assoc, Vec::new()),
                 derived: false,
             });
+            if trait_name == "Deref" {
+                if let Some(target) = deref_target {
+                    res.derefs.push(DerefImpl { self_ty, target, method: def, mutable: false });
+                }
+            } else if trait_name == "DerefMut" {
+                res.derefs.push(DerefImpl { self_ty, target: Ty::Unit, method: def, mutable: true });
+            }
             impl_defs.push(Some(def));
             // An impl record with no method row hanging off it: this crate answers
             // the obligation from it and answers no call through it, because the row
