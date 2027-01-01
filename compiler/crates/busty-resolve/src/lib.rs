@@ -6919,6 +6919,12 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         self.impl_method_in_matching(store, ty_matched(self, ty), trait_def, None, name, true)
     }
 
+    /// The method row matching `ty` without peeling a reference: a qualified
+    /// `<&T as Trait>::item` dispatches on `Self = &T`, not on the pointee.
+    pub fn impl_method_in_fitting_exact(&self, store: &Store, ty: Ty, trait_def: DefId, name: &str) -> Option<(DefId, Vec<Ty>)> {
+        self.impl_method_in_matching(store, ty, trait_def, None, name, true)
+    }
+
     fn impl_method_in_matching(&self, store: &Store, subject: Ty, trait_def: DefId, want: Option<&[Ty]>, name: &str, fit_bounds: bool) -> Option<(DefId, Vec<Ty>)> {
         for header in self.impls_of(trait_def) {
             let Some(mut binds) = self.header_binds_in(store, header, subject) else {
