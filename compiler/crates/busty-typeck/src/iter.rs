@@ -1059,6 +1059,7 @@ impl<'a> Checker<'a> {
                 // .into_iter().collect()` has always had.
                 Ty::Vec { elem }
                     if name == "collect"
+                        && matches!(expected.map(|ty| self.representative(ty)), None | Some(Ty::Vec { .. }))
                         && (self.copy_is_a_second_owner(elem.ty(self.store), 0)
                             // A vector a value *built* — `Some(4).into_iter()`, the block
                             // a chain above lowered — is nobody else's either, and handing
@@ -1316,19 +1317,28 @@ impl<'a> Checker<'a> {
     /// the one-item vector the option otherwise materialises into.
     pub(crate) fn option_into_iter_value(&mut self, receiver: &TExpr, expected: Option<Ty>, span: Span) -> Result<Option<TExpr>, ()> {
         let Some(def) = self.res.builtins.option_into_iter else { return Ok(None) };
-        let want = expected.map(|ty| self.representative(ty)).and_then(|ty| {
+        let expected_ty = expected.map(|ty| self.representative(ty));
+        let want = expected_ty.and_then(|ty| {
             let (template, args) = self.res.decompose(ty)?;
             (template == def && args.len() == 1).then(|| args[0])
         });
-        let Some(want) = want else { return Ok(None) };
+        // A collection target other than a vector (`collect::<Punctuated>()`) is
+        // not a demand for the one-item vector: keep the declared walk so the
+        // collection's `FromIterator` sees an iterator.
+        let declared = want.is_some() || expected_ty.is_some_and(|ty| !matches!(ty, Ty::Vec { .. }));
+        if !declared {
+            return Ok(None);
+        }
         let elem_ty = match self.representative(receiver.ty) {
             Ty::Option { elem } => elem.ty(self.store),
             Ty::OptRef { elem, mutable, raw } => Ty::optref_payload(elem, mutable, raw),
             _ => return Ok(None),
         };
-        let want = self.representative(want);
-        if elem_ty != want && self.unify(elem_ty, want).is_none() {
-            return self.mismatch(span, want, elem_ty);
+        if let Some(want) = want {
+            let want = self.representative(want);
+            if elem_ty != want && self.unify(elem_ty, want).is_none() {
+                return self.mismatch(span, want, elem_ty);
+            }
         }
         let Some(inst) = self.res.instantiate(&mut *self.store, def, &[elem_ty]) else {
             refusal(self.diags, span, "an `option::IntoIter` whose instantiation does not settle");
@@ -4360,7 +4370,8 @@ match name.as_str() {
         if !self.res.implements_args(self.store, target, trait_def, &[item_ty], &[], &[]) {
             return None;
         }
-        let (method, inst) = self.conversion_method(target, trait_def, &[item_ty], "from_iter", span)?;
+        let found = self.conversion_method(target, trait_def, &[item_ty], "from_iter", span);
+        let (method, inst) = found?;
         Some((target, method, inst))
     }
 

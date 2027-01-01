@@ -2291,8 +2291,20 @@ fn instantiate_body(
                 let Some(self_ty) = subst_with_closures(res, store, *self_ty, args_types, closure_map) else {
                     return Err(format!("a call's dispatch type `{}` does not settle at this instantiation", self_ty.name()));
                 };
+                // `<I as IntoIterator>::IntoIter` at a concrete builtin sequence is
+                // that sequence in this compiler's model (`Vec`'s walk is the vector
+                // itself). The projection's impl row is absent for those builtins,
+                // so un-project it here before `next` dispatches.
+                let self_ty = match self_ty {
+                    Ty::Assoc(id) if res.projection_row(id).is_some_and(|row| {
+                        res.trait_name(store, row.trait_def) == "IntoIterator"
+                            && store.get_str(row.name) == Some("IntoIter")
+                            && matches!(row.self_ty, Ty::Vec { .. } | Ty::Slice { .. } | Ty::Array { .. })
+                    }) => res.projection_row(id).map(|row| row.self_ty).unwrap_or(self_ty),
+                    other => other,
+                };
                 let inferred;
-                let type_args: &[Ty] = if type_args.is_empty() {
+                let raw_type_args: &[Ty] = if type_args.is_empty() {
                     let result = locals.get(*to as usize).copied();
                     let declared = res.trait_of(*trait_def).and_then(|decl| {
                         decl.methods.iter().chain(decl.declared_methods.iter()).find(|row| row.name == *method).map(|row| row.params.len())
@@ -2306,6 +2318,18 @@ fn instantiate_body(
                     &inferred
                 } else {
                     type_args.as_slice()
+                };
+                // A written argument list from a carried body names the whole
+                // method parameter list (impl parameters first), while the
+                // call's instantiation below appends only the method's own
+                // parameters after the impl's `inst`: take that tail.
+                let own_count = res.trait_of(*trait_def).and_then(|decl| {
+                    decl.methods.iter().chain(decl.declared_methods.iter()).find(|row| row.name == *method).map(|row| row.own_params.len())
+                }).unwrap_or(0);
+                let type_args: &[Ty] = if own_count > 0 && raw_type_args.len() > own_count {
+                    &raw_type_args[raw_type_args.len() - own_count..]
+                } else {
+                    raw_type_args
                 };
                 if method == "next" && matches!(self_ty, Ty::Vec { .. }) && type_args.is_empty() {
                     let mut place = busty_mir::Place { local: Local(self_local), projections: Vec::new() };

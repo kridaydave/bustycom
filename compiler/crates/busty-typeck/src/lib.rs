@@ -9239,6 +9239,13 @@ impl<'a> Checker<'a> {
                 if self.collect_receiver && self.is_declared_iterator(self.representative(ty)) {
                     return Ok(self.representative(ty));
                 }
+                // An `Option<T>::into_iter()` is lowered to its one-item vector;
+                // a `collect` over it still decides the collection at the call
+                // (its `FromIterator`), so the receiver's materialised Vec is not
+                // a demand of its own.
+                if self.collect_receiver && matches!(self.representative(ty), Ty::Vec { .. } | Ty::String) {
+                    return Ok(self.representative(ty));
+                }
                 // The same for the iterator a generic `I: IntoIterator` names:
                 // `<I as IntoIterator>::IntoIter` is a projection rather than a
                 // declared type, so it fell past the exception above and the
