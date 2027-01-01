@@ -10198,6 +10198,10 @@ pub struct BuiltinExpansion {
     /// from, when that is not the directory of its span's file: the driver sets it
     /// from [`ItemTree::dir`] for each item it hands over.
     item_dir: Option<std::sync::Arc<std::path::PathBuf>>,
+    /// Whether the walk is inside the body of a macro expansion: a block a macro
+    /// wrote may end in a macro invocation whose expansion is statements, while a
+    /// block written in the source may not.
+    expanding: bool,
     /// The `#[macro_export]` definitions the walk has read, by name, as the token
     /// text a dependent's metadata image carries. This is the *whole* crate's set
     /// once `expand_file` has walked it, which is what makes a dependent's image
@@ -12188,7 +12192,9 @@ impl BuiltinExpansion {
                 // The walk is inside the frame too: a macro this expansion calls
                 // parses its own output on top of it, and a literal the outer
                 // transcriber wrote must still read as that transcriber's.
+                let was_expanding = std::mem::replace(&mut self.expanding, true);
                 let expanded = as_expansion(literals, || self.expr(&tree, diags, &mut failed, depth + 1));
+                self.expanding = was_expanding;
                 match failed {
                     true => None,
                     false => Some(expanded),
@@ -12454,7 +12460,9 @@ impl BuiltinExpansion {
                     block_tree(&block, &lines, at.file)
                 });
                 let mut failed = false;
+                let was_expanding = std::mem::replace(&mut self.expanding, true);
                 let mut body = as_expansion(literals, || self.block(&tree, diags, &mut failed, depth + 1));
+                self.expanding = was_expanding;
                 if failed {
                     return None;
                 }
@@ -12570,6 +12578,9 @@ impl BuiltinExpansion {
         // than dropped.
         let tail = match body.tail.as_deref() {
             None => None,
+            Some(call @ ExprTree { kind: ExprKind::Macro(_), .. }) if !self.expanding => {
+                Some(Box::new(self.expr(call, diags, failed, depth)))
+            }
             Some(call @ ExprTree { kind: ExprKind::Macro(_), .. }) => {
                 let mut spliced = self.statement(call, diags, failed, depth);
                 match spliced.pop() {
