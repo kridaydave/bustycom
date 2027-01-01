@@ -321,7 +321,15 @@ path to that crate — its own `--extern` image when cargo handed it over, and
 otherwise the archive this crate was linked against (the image's `link` records say
 which one, and the reader finds it in the `-L` paths). A re-exported crate the
 dependent cannot find at all is `withheld … foreign`, never a name that resolves to
-a module of the dependent's own. A `macro-reexport` record is a macro a crate re-exported out of a
+a module of the dependent's own. A A `proc-macro-reexport` record is a derive or other macro a crate re-exported
+out of a **proc-macro crate it links**: `clap`'s `pub use clap_derive::{Args,
+Parser}` makes `clap::Parser` a derive a dependent may write, and a dependent
+handed only `clap` has no `--extern clap_derive` of its own. The record carries
+the path the `pub use` gave, the proc-macro crate's name, the macro's name and
+the dylib file the declaring crate linked it from (`libclap_derive-<hash>.so`);
+the reader finds that file beside the archive that carried the record and opens
+it, so the dependent expands the derive without cargo ever passing the crate.
+A `macro-reexport` record is a macro a crate re-exported out of a
 crate this compiler **ships**: `pub use alloc::format;` and
 `pub use core::{concat, format_args, stringify};` are anyhow's `__private` module,
 and its `bail!` expands to `::anyhow::__private::format_args!` / `format!`. The

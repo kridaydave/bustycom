@@ -5857,7 +5857,15 @@ fn metadata_image(
     // value a dependent reads where it names it, so the record carries the value
     // the dependency folded rather than a symbol (nothing links a constant).
     publish_assoc_consts(&mut index, &*store, &*res, &kept, &spelled_impls, &shipped_paths, diags);
-    let published = publish_reexports(&mut index, store, res, &module_paths, &public_module, preludes, &shipped_paths, &kept, &prefix);
+    let proc_macro_externs: Vec<(String, String)> = inv
+        .externs
+        .iter()
+        .filter(|extern_crate| extern_crate.is_proc_macro())
+        .filter_map(|extern_crate| {
+            Some((extern_crate.name.clone(), extern_crate.path.file_name()?.to_str()?.to_owned()))
+        })
+        .collect();
+    let published = publish_reexports(&mut index, store, res, &module_paths, &public_module, preludes, &shipped_paths, &kept, &prefix, &proc_macro_externs);
     // A type's inherent methods come last, and cover every type the image ended up
     // carrying: a type published under a `pub use` path is reachable exactly like
     // one declared in a public module, and `ryu`'s `Buffer` is one. The walk reads
@@ -5944,6 +5952,7 @@ fn publish_reexports(
     shipped_paths: &[(DefId, String)],
     carried: &[(DefId, String)],
     prefix: &str,
+    proc_macro_externs: &[(String, String)],
 ) -> Vec<(busty_store::DefId, String)> {
     // Collected before anything is written: resolving a re-export borrows the
     // resolver, and publishing to it borrows the store mutably.
@@ -5989,14 +5998,30 @@ fn publish_reexports(
             if reexport.module.is_none() && reexport.defs.is_empty() && reexport.variants.is_empty() {
                 if !kind_first {
                     if let Some(name) = shipped_macro(res, &reexport.target_path) {
-                        index.macro_reexports.push(busty_meta::MetaMacroReexport { path, name });
+                        index.macro_reexports.push(busty_meta::MetaMacroReexport { path: path.clone(), name });
                     } else if let Some(target) = reexport.builtin.and_then(busty_resolve::builtin_canonical_path) {
                         // A builtin collection type re-exported out of a shipped
                         // module binds no def (`pub use std::vec::Vec;`): the image
                         // records the re-export path and the builtin it names, and
                         // a dependent reads it as the same path its own resolver
                         // answers through the shipped module.
-                        index.reexports.push(busty_meta::MetaReexport { path, target: format!("::{target}") });
+                        index.reexports.push(busty_meta::MetaReexport { path: path.clone(), target: format!("::{target}") });
+                    }
+                    // `pub use clap_derive::{Args, Parser}`: a macro of a proc-macro
+                    // crate this compilation links, published under the path this
+                    // crate's surface gives it. A dependent handed only this crate
+                    // has no `--extern` for the declaring one, so the record names it
+                    // and the dylib file to open.
+                    if reexport.target_path.len() >= 2 {
+                        let krate = &reexport.target_path[0];
+                        if let Some((_, dylib)) = proc_macro_externs.iter().find(|(name, _)| name == krate) {
+                            index.proc_macro_reexports.push(busty_meta::MetaProcMacroReexport {
+                                path: path.clone(),
+                                krate: krate.clone(),
+                                name: reexport.target_path[reexport.target_path.len() - 1].clone(),
+                                dylib: dylib.clone(),
+                            });
+                        }
                     }
                 }
                 continue;
@@ -8651,6 +8676,37 @@ impl PendingShape {
 /// failed — is a diagnostic and a `false`: the caller stops the phase, so the run
 /// does not lower the items that were produced up to the moment of the refusal and
 /// bury the cause under the errors that follow from compiling them.
+/// The proc-macro dylibs a direct dependency re-exported: an image records a
+/// macro of a proc-macro crate under the path this crate's surface gave it,
+/// with the dylib file the declaring crate linked it from, and a crate handed
+/// only that dependency opens the file beside the archive that named it.
+fn reexported_proc_macros(inv: &Invocation) -> Vec<(String, std::path::PathBuf)> {
+    let mut out: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for extern_crate in &inv.externs {
+        if extern_crate.is_proc_macro() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(meta_path(&extern_crate.path)) else { continue };
+        let Ok(index) = busty_meta::read_meta(&bytes) else { continue };
+        for item in &index.proc_macro_reexports {
+            if out.iter().any(|(name, _)| name == &item.krate) {
+                continue;
+            }
+            let candidate = inv
+                .codegen
+                .link_search
+                .iter()
+                .map(|dir| std::path::Path::new(dir).join(&item.dylib))
+                .chain(extern_crate.path.parent().map(|dir| dir.join(&item.dylib)))
+                .find(|path| path.is_file());
+            if let Some(path) = candidate {
+                out.push((item.krate.clone(), path));
+            }
+        }
+    }
+    out
+}
+
 fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags) -> bool {
     let carried = |item: &ItemTree| -> Option<Pending> {
         match &item.data {
@@ -8685,7 +8741,11 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
         return true;
     }
     let errors_before = diags.errors();
-    let links_proc_macro = inv.externs.iter().any(|extern_crate| extern_crate.is_proc_macro());
+    // The proc-macro crates this compilation has no `--extern` for but a
+    // dependency re-exported: `clap::Parser` is `clap_derive::Parser`, and the
+    // dylib its image named is opened beside the archive that carried it.
+    let reexported = reexported_proc_macros(inv);
+    let links_proc_macro = inv.externs.iter().any(|extern_crate| extern_crate.is_proc_macro()) || !reexported.is_empty();
     let mut host: Option<crate::macros::ProcMacros> = None;
     let cfg = busty_syntax::CfgSet::for_target(&inv.cfgs);
     let mut expanded = 0usize;
@@ -8712,7 +8772,7 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
                         continue;
                     }
                     if host.is_none() {
-                        match crate::macros::ProcMacros::open(inv, diags) {
+                        match crate::macros::ProcMacros::open_with(inv, &reexported, diags) {
                             Some(opened) => host = Some(opened),
                             None => return false,
                         }
