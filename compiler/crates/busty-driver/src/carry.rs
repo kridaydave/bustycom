@@ -1659,6 +1659,50 @@ fn encode_body_at<'a>(
 /// The table a carried body's trait-object coercion names once the instantiation
 /// has settled the concrete pointee: the same flattening the checker's own
 /// unsizing builds, with each trait method resolved to the impl the type answers.
+fn transparent_vtable_inner(store: &mut Store, res: &mut busty_resolve::Resolution, mut ty: Ty) -> Ty {
+    loop {
+        let Some((def, args)) = res.decompose(ty) else { return ty };
+        let transparent = res.adt(def).is_some_and(|adt| adt.transparent);
+        if args.len() == 1
+            && (matches!(res.builtin_kind(def), Some((busty_store::BuiltinKind::ManuallyDrop, _))) || res.adt_name(def) == Some("ManuallyDrop"))
+        {
+            ty = args[0];
+            continue;
+        }
+        let (field_ty, transparent) = match res.adt(def).and_then(|adt| {
+            adt.sole_variant()
+                .and_then(|variant| (variant.fields.len() == 1).then(|| (variant.fields[0].ty, adt.transparent)))
+        }) {
+            Some(found) => found,
+            None => return ty,
+        };
+        let next = res.subst_shape(store, field_ty, &args);
+        if next == ty {
+            return ty;
+        }
+        // A private transparent wrapper's field type is withheld as an opaque
+        // placeholder in the dependency image (`NoDrop<T>`'s field is opaque),
+        // so the wrapper's one type argument is the inner type it names.
+        let opaque_next = res
+            .decompose(next)
+            .is_some_and(|(inner, _)| store.def_name(inner).is_some_and(|name| name.starts_with("__busty_opaque_")));
+        if transparent && args.len() == 1 && opaque_next {
+            ty = args[0];
+            continue;
+        }
+        let wraps_manually_drop = match res.decompose(next) {
+            Some((inner_def, inner_args)) if inner_args.len() == 1 => {
+                matches!(res.builtin_kind(inner_def), Some((busty_store::BuiltinKind::ManuallyDrop, _))) || res.adt_name(inner_def) == Some("ManuallyDrop")
+            }
+            _ => false,
+        };
+        if !transparent && !wraps_manually_drop {
+            return ty;
+        }
+        ty = next;
+    }
+}
+
 fn build_vtable_for(
     store: &mut Store,
     res: &mut busty_resolve::Resolution,
@@ -2081,8 +2125,24 @@ fn instantiate_body(
                             .ok_or_else(|| "a trait-object coercion over an unknown pointee".to_owned())?,
                         Ty::PrimRef { elem, .. } => elem.ty(store),
                         Ty::RawPtr { elem, .. } => elem.ty(store),
+                        Ty::Box(pointee) => store
+                            .pointee_of(pointee)
+                            .ok_or_else(|| "a trait-object coercion over an unknown pointee".to_owned())?,
                         other => other,
                     };
+                    let mut concrete = concrete;
+                    if row.wrapped() {
+                        let want: Vec<Ty> = store.dyn_args_of(row.args()).to_vec();
+                        let keeps_own_table = res.is_closed(concrete)
+                            && res
+                                .decompose(concrete)
+                                .and_then(|(def, _)| res.adt(def))
+                                .is_some_and(|adt| adt.transparent)
+                            && res.implements_args(store, concrete, trait_def, &want, &[], &[]);
+                        if !keeps_own_table {
+                            concrete = transparent_vtable_inner(store, res, concrete);
+                        }
+                    }
                     let vtable = build_vtable_for(store, res, trait_def, row.args(), concrete)?;
                     block.statements.push(Statement::Assign(
                         Local(*to),
@@ -3364,7 +3424,6 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
             | busty_resolve::ImportedOp::Disc { to, .. }
             | busty_resolve::ImportedOp::Const { to, .. }
             | busty_resolve::ImportedOp::AssocConst { to, .. }
-            | busty_resolve::ImportedOp::Cast { to, .. }
             | busty_resolve::ImportedOp::IntrinsicCall { to, .. }
             | busty_resolve::ImportedOp::MakeStr { to, .. }
             | busty_resolve::ImportedOp::StrLit { to, .. }
@@ -3537,6 +3596,15 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
                     if let busty_resolve::ImportedOperand::Local(local) = arg {
                         give(&mut held, *local);
                     }
+                }
+            }
+            // A non-`Copy` cast moves its operand: boxing a concrete iterator
+            // and unsizing it to the trait object the returned struct holds left
+            // the box counted as still owned at the return.
+            busty_resolve::ImportedOp::Cast { to, value, .. } => {
+                took(&mut held, *to);
+                if let busty_resolve::ImportedOperand::Local(local) = value {
+                    give(&mut held, *local);
                 }
             }
             busty_resolve::ImportedOp::Len { to, .. } => took(&mut held, *to),
