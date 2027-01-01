@@ -39908,6 +39908,13 @@ self.is_place(base)
             }
         };
         let recv_ty = self.representative(receiver_expr.ty);
+        let base_ty = match recv_ty {
+            Ty::Ref { def, .. } => Ty::Adt(def),
+            Ty::AppRef { app, .. } => Ty::App(app),
+            Ty::PrimRef { elem, .. } => elem.ty(self.store),
+            Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).unwrap_or(recv_ty),
+            other => other,
+        };
         // The target the view is of: the type this position wants, or — when nothing
         // here names one — the argument the receiver's own `AsRef` bound was written
         // at. `fn first<T: AsRef<str>>(t: T)` checked at the caller's `String` asks
@@ -39933,11 +39940,13 @@ self.is_place(base)
                 // trait object answers, so the borrowed object is its target even at
                 // a position that names no type (`o.as_ref()` is the tail of a match
                 // arm, as in `clap_builder`'s `any_value_parser`).
-                None => match recv_ty {
+                None => match base_ty {
                     Ty::Dyn { def, row } => Some(Ty::Dyn { def, row: row.of_like(row.args(), false, false, row.markers()) }),
                     // `name.as_ref()` where the position names no target: the
                     // common `String -> &str` conversion, which `get(&name.as_ref())`
-                    // relies on before its key type settles.
+                    // relies on before its key type settles. A receiver behind a
+                    // reference (`&String` in `lines.map(|s| s.as_ref())`) has the
+                    // same conversion once its pointee is read.
                     Ty::String => Some(Ty::Str),
                     _ => None,
                 },
@@ -39968,7 +39977,7 @@ self.is_place(base)
         if let Some(view) = self.box_as_ref_view(&receiver_expr, recv_ty, Some(want), span) {
             return Ok(Some(view));
         }
-        if recv_ty == Ty::String && want == Ty::Str {
+        if base_ty == Ty::String && want == Ty::Str {
             let view = self.check_method_call(receiver, "as_str", span, &[], &[], span, Some(Ty::Str))?;
             return Ok(Some(view));
         }
@@ -40017,12 +40026,6 @@ self.is_place(base)
         // The trait argument the view names: `&str` is `AsRef<str>`'s `str`,
         // `&Path` is `AsRef<Path>`'s `Path`, a slice keeps its element.
         let target = match want {
-            Ty::Ref { def, .. } => Ty::Adt(def),
-            Ty::AppRef { app, .. } => Ty::App(app),
-            Ty::PrimRef { elem, .. } => elem.ty(self.store),
-            other => other,
-        };
-        let base_ty = match recv_ty {
             Ty::Ref { def, .. } => Ty::Adt(def),
             Ty::AppRef { app, .. } => Ty::App(app),
             Ty::PrimRef { elem, .. } => elem.ty(self.store),
