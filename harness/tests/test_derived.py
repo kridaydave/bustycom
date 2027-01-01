@@ -2345,6 +2345,62 @@ class SelfHostedLaneTest(unittest.TestCase):
                         "the step installs before it checks whether it needs to")
 
 
+class SiblingWorkflowHostTest(unittest.TestCase):
+    """`derive.yml`, `denominator.yml` and `forge.yml` stay on the hosted image too.
+
+    `SelfHostedLaneTest` holds the lanes a pull request runs on. These three run on a
+    schedule or a dispatch, where nobody is watching the queue: a lane that asked for the
+    self-hosted box would sit queued with no runner and nothing would say so, which is
+    what happened to the pull-request lanes on 31 Dec. Each selector is read as the value
+    it resolves to, so an anchor holding the box is caught where a literal would be.
+    """
+
+    WORKFLOWS = ("derive.yml", "denominator.yml", "forge.yml")
+
+    def read(self, name):
+        with open(os.path.join(ROOT, ".github", "workflows", name), encoding="utf-8") as f:
+            return f.read()
+
+    def anchor(self, text, name):
+        found = re.search(r"(?ms)^  [A-Z_]+: &%s >-\n((?:    .+\n)+)" % re.escape(name), text)
+        if found:
+            return " ".join(line.strip() for line in found.group(1).splitlines())
+        one = re.search(r"(?m)^  [A-Z_]+: &%s (.+)$" % re.escape(name), text)
+        return one.group(1).strip() if one else None
+
+    def selectors(self, name):
+        text = self.read(name)
+        body = text[text.index("\njobs:\n"):]
+        marks = [(m.start(), m.group(1)) for m in re.finditer(r"(?m)^  ([A-Za-z][\w-]*):$", body)]
+        jobs = {job: body[at:(marks[i + 1][0] if i + 1 < len(marks) else len(body))]
+                for i, (at, job) in enumerate(marks)}
+        out = {}
+        for job, block in jobs.items():
+            found = re.search(r"(?m)^    runs-on: (.+)$", block)
+            value = found.group(1).strip() if found else ""
+            if value.startswith("*"):
+                value = self.anchor(text, value[1:]) or value
+            out[job] = value
+        return out
+
+    def test_every_job_resolves_to_a_hosted_runner(self):
+        for name in self.WORKFLOWS:
+            with self.subTest(workflow=name):
+                selectors = self.selectors(name)
+                self.assertTrue(selectors, "%s has no jobs to read, so this guard is vacuous" % name)
+                for job, selector in selectors.items():
+                    self.assertNotIn("self-hosted", selector,
+                                     "`%s` of %s asks for a self-hosted runner (%r): nothing "
+                                     "watches that queue on a schedule or a dispatch"
+                                     % (job, name, selector))
+                    self.assertNotIn("poopmachine", selector,
+                                     "`%s` of %s asks for the self-hosted box (%r)"
+                                     % (job, name, selector))
+                    self.assertIn("ubuntu-", selector,
+                                  "`%s` of %s does not resolve to a hosted image (%r)"
+                                  % (job, name, selector))
+
+
 class DiagnosticArtifactTest(unittest.TestCase):
     """A diagnostic artifact must not be able to refuse a verdict the log already contains.
 
