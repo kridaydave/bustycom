@@ -2437,6 +2437,7 @@ fn is_wildcard_pattern(pattern: &TPat) -> bool {
     match pattern {
         TPat::Wild | TPat::Bind(_) => true,
         TPat::RefDeref { inner, .. } | TPat::At { inner, .. } => is_wildcard_pattern(inner),
+        TPat::Or(alternatives) => alternatives.iter().any(is_wildcard_pattern),
         _ => false,
     }
 }
