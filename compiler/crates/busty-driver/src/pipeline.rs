@@ -5520,6 +5520,9 @@ fn metadata_image(
                             let mut bounds_groups = Vec::new();
                             for param in res.params(header.def) {
                                 let mut list = Vec::new();
+                                if param.markers.iter().any(|marker| marker == "?Sized") {
+                                    list.push(busty_meta::MetaBound { path: "?Sized".to_owned(), args: None, bindings: Vec::new() });
+                                }
                                 for (bound, args) in res.param_bounds(param) {
                                     let path = match shipped_def(store, preludes, bound) {
                                         true => shipped_trait_path(bound),

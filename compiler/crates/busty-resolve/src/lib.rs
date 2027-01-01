@@ -14490,7 +14490,12 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 for (at, list) in item.bounds.iter().enumerate() {
                     let mut bounds = Vec::new();
                     let mut applied = Vec::new();
+                    let mut markers = Vec::new();
                     for bound in list {
+                        if bound.path == "?Sized" {
+                            markers.push("?Sized".to_owned());
+                            continue;
+                        }
                         let (_, def) = extern_trait_def(store, res, root, &bound.path)?;
                         bounds.push(def);
                         if let Some(args) = &bound.args {
@@ -14522,7 +14527,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     params.push(GenericParam {
                         name: format!("T{at}"),
                         bounds,
-                        markers: Vec::new(),
+                        markers,
                         call,
                         assoc: Vec::new(),
                         applied,
