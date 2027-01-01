@@ -3462,12 +3462,31 @@ impl LlvmBackend {
                                     return Err(format!("no slot for field {index} of variant {variant_index}"));
                                 };
                                 let temp = temps.next();
-                                let member = member_llvm(item, ty);
+                                let declared = layout
+                                    .variants
+                                    .get(variant_index as usize)
+                                    .and_then(|v| v.fields.get(index))
+                                    .copied()
+                                    .unwrap_or(ty);
+                                let member = member_llvm(item, declared);
                                 // A unit payload has no value of its own: the byte
                                 // the layout reserves for it is written as zero.
                                 let value = match member.as_str() == "void" { true => "0".to_owned(), false => value };
                                 let member = match member.as_str() { "void" => "i8".to_owned(), other => other.to_owned() };
-                                { crate::text::w(format_args!("  %{} = insertvalue {} {}, {} {}, {}\n", temp, adt_ty, current, member, value, slot), ir); };
+                                let value_ty = if member == "i8" && irwrite::is_void(item, ty) {
+                                    "i8".to_owned()
+                                } else {
+                                    item.value_llvm(ty)
+                                };
+                                if member != value_ty {
+                                    { crate::text::w(format_args!("  store {} {}, ptr %l{}\n", adt_ty, current, dest.0), ir); };
+                                    let ptr = temps.next();
+                                    { crate::text::w(format_args!("  %{} = getelementptr inbounds {}, ptr %l{}, i32 0, i32 {}\n", ptr, adt_ty, dest.0, slot), ir); };
+                                    { crate::text::w(format_args!("  store {} {}, ptr %{}\n", value_ty, value, ptr), ir); };
+                                    { crate::text::w(format_args!("  %{} = load {}, ptr %l{}\n", temp, adt_ty, dest.0), ir); };
+                                } else {
+                                    { crate::text::w(format_args!("  %{} = insertvalue {} {}, {} {}, {}\n", temp, adt_ty, current, member, value, slot), ir); };
+                                }
                                 current = irwrite::ssa(&temp);
                             }
                             { crate::text::w(format_args!("  store {} {}, ptr %l{}\n", adt_ty, current, dest.0), ir); };

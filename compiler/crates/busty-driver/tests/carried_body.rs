@@ -1315,7 +1315,7 @@ impl<'a, T> Iterator for Iter<'a, T> {
     );
     let text = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
     assert!(text.contains("body\tIter<param:0>::next#"), "the generic iterator body is carried: {text}");
-    assert!(text.contains("\tvtable:0:0\t"), "its trait-object call is a vtable slot: {text}");
+    assert!(text.contains("\tvtable:0:0:next\t"), "its trait-object call is a vtable slot: {text}");
 }
 
 /// A method from a dependency takes an `impl FnMut(..) -> Result<..>` argument:

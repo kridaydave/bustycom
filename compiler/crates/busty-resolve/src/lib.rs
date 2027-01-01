@@ -2705,8 +2705,19 @@ fn install_body(
                     }
                     if let Some(rest) = path.strip_prefix("vtable:") {
                         let mut fields = rest.split(':');
-                        let slot = fields.next().and_then(|text| text.parse::<u32>().ok())?;
+                        let encoded = fields.next().and_then(|text| text.parse::<u32>().ok())?;
                         let unsafety = fields.next()? == "1";
+                        let method_name = fields.next();
+                        let slot = match (method_name, carried.first()) {
+                            (Some(name), Some(ImportedOperand::Local(at))) => match locals.get(*at as usize) {
+                                Some(Ty::Dyn { def, .. }) => res
+                                    .vtable_slot(*def, name)
+                                    .map(|(slot, _, _)| slot)
+                                    .unwrap_or(encoded),
+                                _ => encoded,
+                            },
+                            _ => encoded,
+                        };
                         let ret = typed.pop()?;
                         ops.push(ImportedOp::VtableCall { to: *to, slot, unsafety, params: typed, ret, args: carried });
                         continue;

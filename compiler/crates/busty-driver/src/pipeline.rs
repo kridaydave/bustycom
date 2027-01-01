@@ -6628,7 +6628,7 @@ fn meta_struct_beneath<F: Fn(DefId) -> Option<String>>(
             // dependent could have written that name, and answering it with a
             // shape that has no name would be an answer to something else.
             let spelled = ty_to_meta(field.ty, adt_name, store)
-                .or_else(|| public.then(|| stored_ty_to_meta(res, store, field.ty, adt_name)).flatten());
+                .or_else(|| stored_ty_to_meta(res, store, field.ty, adt_name));
             let ty = match spelled {
                 Some(ty) if !public && meta_names_arch(&ty) => busty_meta::MetaTy::Opaque {
                     size: busty_store::size_of(field.ty, &res.layouts, &store.tuples, &store.pointees),

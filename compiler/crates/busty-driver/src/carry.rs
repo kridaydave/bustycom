@@ -622,12 +622,24 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             }
             let mut type_args = params;
             type_args.push(ret);
-            Ok(Some(busty_meta::BodyOp::Call {
-                to: ctx.at(to.0)?,
-                path: format!("vtable:{slot}:{}", if signature.unsafety { "1" } else { "0" }),
-                type_args,
-                args: carried,
-            }))
+            let receiver = match args.first() {
+                Some(Operand::Copy(local)) => ctx.local_tys.get(local.0 as usize).copied(),
+                _ => None,
+            };
+            let method_name = match receiver {
+                Some(Ty::Dyn { def, .. }) => ctx
+                    .res
+                    .vtable_methods(def)
+                    .get(*slot as usize)
+                    .and_then(|(declaring, index)| ctx.res.trait_method(*declaring, *index))
+                    .map(|method| method.name.clone()),
+                _ => None,
+            };
+            let path = match method_name {
+                Some(name) => format!("vtable:{slot}:{}:{name}", if signature.unsafety { "1" } else { "0" }),
+                None => format!("vtable:{slot}:{}", if signature.unsafety { "1" } else { "0" }),
+            };
+            Ok(Some(busty_meta::BodyOp::Call { to: ctx.at(to.0)?, path, type_args, args: carried }))
         }
         Rvalue::Call { callee: Callee::Func(def), args } => {
             // A call whose callee declares type parameters of its own is checked
