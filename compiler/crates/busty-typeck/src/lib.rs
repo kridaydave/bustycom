@@ -5556,6 +5556,7 @@ struct Checker<'a> {
     /// from the argument; the open check is the only one that can ask whether the
     /// body needs more than the signature promises.
     open: bool,
+    carrying: bool,
     /// The bounds the open check found the declaration does not promise. A
     /// parameter's own bounds, its supertraits and a `where` clause's predicates
     /// are all consulted before a record is made, and anything undecidable —
@@ -6249,6 +6250,7 @@ pub fn check_body(
     // so the block is the first one in the stack rather than a later one.
     let declared_in = res.block_of(row.owner);
     let mut checker = Checker::new(store, res, diags, module, row.owner, owner_name, sig.ret, subst.to_vec(), self_ty, prelude.to_vec(), missing);
+    checker.carrying = carrying;
     checker.declared_params = declared_params;
     checker.instance_args = subst.to_vec();
     checker.block_scopes.extend(declared_in);
@@ -6746,6 +6748,7 @@ impl<'a> Checker<'a> {
             unsafe_depth: 0,
             opaque_needed: false,
             open,
+            carrying: false,
             missing,
             temp_ref_ok: false,
             dyn_branch: false,
@@ -7073,6 +7076,8 @@ impl<'a> Checker<'a> {
                         let _ = self.unify(pattern, *actual);
                     }
                 }
+                let ret = if inst.is_empty() { Ty::Adt(adt_def) } else { self.res.app(adt_def, inst.clone()) };
+                let _ = self.unify(ret, hint.ret);
                 inst = inst.into_iter().map(|ty| self.representative(ty)).collect();
             }
         }
@@ -9420,6 +9425,11 @@ impl<'a> Checker<'a> {
                     // every other position takes, so the type error is that site's
                     // to report and not this one's.
                     None if self.deref_site_checks(span, expected, ty) => Ok(self.representative(ty)),
+                    None if self.carrying
+                        && (self.unsettled_element(expected) || self.names_open_parameter(expected) || self.names_open_parameter(ty)) =>
+                    {
+                        Ok(self.representative(expected))
+                    }
                     None => self.mismatch(span, expected, ty),
                 }
             }
@@ -26141,6 +26151,26 @@ self.is_place(base)
                 matching.push(list);
             }
         }
+        if matching.is_empty()
+            && self.res.trait_of(trait_def).is_some_and(|decl| decl.name == "Extend")
+        {
+            if let Some(Ty::Param(index)) = arg_ty {
+                if let Some(param) = self.res.params(self.param_owner).get(index as usize).cloned() {
+                    for entry in &param.assoc {
+                        if entry.name != "Item" {
+                            continue;
+                        }
+                        let iterating = ["IntoIterator", "Iterator"]
+                            .iter()
+                            .filter_map(|name| self.res.prelude_trait_def(&mut *self.store, name))
+                            .any(|trait_def| trait_def == entry.trait_def);
+                        if iterating {
+                            return Some(vec![entry.ty]);
+                        }
+                    }
+                }
+            }
+        }
         match matching.len() {
             1 => matching.pop(),
             _ => None,
@@ -29035,11 +29065,12 @@ self.is_place(base)
         };
         let collected = written_target.or(expected);
         let receiver_expected = match (name, collected.map(|ty| self.representative(ty))) {
-            ("collect", Some(Ty::Vec { .. } | Ty::String))
+            ("collect", Some(_))
                 if matches!(receiver.kind, ExprKind::MethodCall(_)) && !text_iterator_receiver =>
             {
                 collected
             }
+            ("or_else", Some(ty @ (Ty::Option { .. } | Ty::OptRef { .. }))) => Some(ty),
             _ => None,
         };
         let (mut receiver_expr, mut receiver_local) = match &receiver.kind {
@@ -29100,6 +29131,16 @@ self.is_place(base)
                 }
             },
         };
+        if name == "collect" && args.is_empty() && type_args.is_empty() {
+            if let Some(want) = expected {
+                if matches!(receiver.kind, ExprKind::MethodCall(_))
+                    && matches!(receiver_expr.kind, TExprKind::Block(_) | TExprKind::Call { .. })
+                    && self.representative(receiver_expr.ty) == self.representative(want)
+                {
+                    return Ok(receiver_expr);
+                }
+            }
+        }
         // A receiver that is a reference to a container reads through it: `out.push(v)`
         // on `out: &mut Vec<T>` is `(*out).push(v)`, and every surface below — the
         // builtin container methods, the lookup, the iterator adapters — then sees
@@ -38647,13 +38688,23 @@ self.is_place(base)
                     continue;
                 }
                 let mut named = true;
-                let fits = header.trait_args().iter().zip(trait_args).all(|(wrote, asked)| match wrote {
-                    Ty::Param(_) | Ty::ParamRef { .. } => {
-                        named = false;
-                        true
+                let mut fits = true;
+                for (wrote, asked) in header.trait_args().iter().zip(trait_args) {
+                    match wrote {
+                        Ty::Param(_) | Ty::ParamRef { .. } => named = false,
+                        other => {
+                            let saved_generic = self.generic.clone();
+                            let saved_vars = self.vars.clone();
+                            let ok = self.unify(self.representative(*other), self.representative(*asked)).is_some();
+                            self.generic = saved_generic;
+                            self.vars = saved_vars;
+                            if !ok {
+                                fits = false;
+                                break;
+                            }
+                        }
                     }
-                    other => self.representative(*other) == self.representative(*asked),
-                });
+                }
                 if !fits || (exact && !named) {
                     continue;
                 }
@@ -38673,6 +38724,10 @@ self.is_place(base)
                 let inst = self.instance_of(&method, self_ty, span);
                 return Some((method, inst));
             }
+        }
+        if let Some((method, mut inst)) = self.res.method_at_trait_args(self.store, self_ty, trait_def, name, trait_args) {
+            inst.extend((0..method.own_params().len()).map(|_| self.fresh_generic(span)));
+            return Some((method, inst));
         }
         // A receiver that is still open is what the expectation settles: `let b:
         // ValueRange = (2..).into()` asks about `RangeFrom<?T>`, and the one impl
@@ -44971,6 +45026,7 @@ self.is_place(base)
         // same place.
         let mut sub = Checker {
             open: self.open,
+            carrying: self.carrying,
             missing: &mut *self.missing,
             store: self.store,
             res: self.res,
