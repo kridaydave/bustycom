@@ -54786,10 +54786,7 @@ self.is_place(base)
                 };
                 Some(self.check_expr(&block, Some(Ty::Adt(def))))
             }
-            other => {
-                refusal(self.diags, span, &format!("a `BTreeSet` method this build does not implement (`{other}`)"));
-                Some(Err(()))
-            }
+            _ => None,
         }
     }
 
