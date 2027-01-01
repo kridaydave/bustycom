@@ -5398,7 +5398,10 @@ fn metadata_image(
             Ty::Char => Some("char".to_owned()),
             Ty::Int(int) => Some(int.name().to_owned()),
             Ty::Float(float) => Some(float.name().to_owned()),
-            Ty::Adt(def) => published_name(def),
+            Ty::Adt(def) => stored_ty_to_meta(res, store, ty, &published_name)
+                .map(|ty| ty.encode())
+                .or_else(|| published_name(def)),
+            Ty::App(_) => stored_ty_to_meta(res, store, ty, &published_name).map(|ty| ty.encode()),
             _ => None,
         }
     };
@@ -5624,7 +5627,7 @@ fn metadata_image(
     for SpelledImpl { def: impl_def, trait_def, self_ty, trait_path, self_name, record } in &spelled_impls {
         let rows: Vec<busty_resolve::Method> = res
             .methods
-            .with_head(*self_ty)
+            .iter()
             .filter(|method| method.impl_def == *impl_def && method.trait_def == Some(*trait_def) && method.provided.is_none())
             .cloned()
             .collect();
@@ -6814,6 +6817,15 @@ fn stored_ty_to_meta(
                 let self_ty = stored_ty_to_meta(res, store, row.self_ty, adt_name)?;
                 Some(busty_meta::MetaTy::Assoc { self_ty: Box::new(self_ty), trait_path, name })
             }
+            Ty::App(app) => {
+                let (def, args) = res.apps.get(app as usize)?.clone();
+                let path = adt_name(def)?;
+                let args = args
+                    .iter()
+                    .map(|arg| stored_ty_to_meta(res, store, *arg, adt_name))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(busty_meta::MetaTy::App { path, args })
+            }
             Ty::Adt(def) => {
                 let template_params = res.params(def).len();
                 if res.instance(def).is_none() && res.floor_instance(def).is_none() && template_params > 0 {
@@ -7208,6 +7220,7 @@ fn ty_to_meta(
         // dependent's instantiation is held to the arguments it writes, and a
         // bound this image cannot judge would be a promise nothing keeps.
         Ty::Param(at) => Some(MetaTy::Param(at)),
+        Ty::Const(value) => Some(MetaTy::Const(value)),
         Ty::FnPtr(row) => {
             let sig = store.fn_ptrs.get(row as usize)?;
             let params = sig.params.iter().map(|ty| ty_to_meta(*ty, adt_name, store)).collect::<Option<Vec<_>>>()?;

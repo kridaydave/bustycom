@@ -48,6 +48,10 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA36` adds a constant type-argument token (`const:<value>`), so a
+/// const-generic application such as `HasIterator<false>` crosses a crate
+/// boundary with its argument instead of as the bare template.
+///
 /// `BUSTYMETA34` carries the callable signatures on a generic impl's parameters
 /// (`impl<F: FnOnce(ParseStream) -> Result<T>, T> Parser for F`), so a projection
 /// over a function item can settle its `T` from the item's signature.
@@ -325,7 +329,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA35";
+pub const MAGIC: &str = "BUSTYMETA36";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -429,6 +433,8 @@ pub enum MetaTy {
     /// would fix for every instance. A field whose type mentions no parameter is
     /// spelled as it always was.
     Param(u32),
+    /// A constant type argument, as in `HasIterator<false>`.
+    Const(u64),
     /// `&T` / `&mut T` where `T` is one of that crate's ADTs.
     Ref { path: String, mutable: bool },
     /// `*mut T` / `*const T`: a raw pointer by its pointee and mood.
@@ -501,6 +507,7 @@ impl MetaTy {
             MetaTy::Adt(path) => path.clone(),
             MetaTy::Opaque { size, align } => format!("opaque:{size}/{align}"),
             MetaTy::Param(at) => format!("param:{at}"),
+            MetaTy::Const(value) => format!("const:{value}"),
             MetaTy::Ref { path, mutable: false } => format!("&{path}"),
             MetaTy::Ref { path, mutable: true } => format!("&mut {path}"),
             MetaTy::Ptr { mutable: false, pointee } => format!("*const {}", pointee.encode()),
@@ -630,6 +637,9 @@ fn decode_ty(text: &str) -> Option<MetaTy> {
             }
             if let Some(rest) = text.strip_prefix("param:") {
                 return Some(MetaTy::Param(rest.parse().ok()?));
+            }
+            if let Some(rest) = text.strip_prefix("const:") {
+                return Some(MetaTy::Const(rest.parse().ok()?));
             }
             if let Some(rest) = text.strip_prefix("opaque:") {
                 let (size, align) = rest.split_once('/')?;
@@ -6320,6 +6330,12 @@ return	copy	1
             "core::iter::Iterator"
         ]);
         assert_eq!(read.trait_impls_of("B").next().map(|item| item.trait_args.len()), Some(1));
+    }
+
+    #[test]
+    fn const_type_arguments_round_trip() {
+        let ty = MetaTy::App { path: "__private::HasIterator".to_owned(), args: vec![MetaTy::Const(1)] };
+        assert_eq!(MetaTy::decode(&ty.encode()), Some(ty));
     }
 
     #[test]

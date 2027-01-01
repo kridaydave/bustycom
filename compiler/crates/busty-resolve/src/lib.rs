@@ -14862,7 +14862,22 @@ fn extern_self_ty(
         "char" => Some(Ty::Char),
         token => match IntTy::from_name(token).map(Ty::Int).or_else(|| FloatTy::from_name(token).map(Ty::Float)) {
             Some(ty) => Some(ty),
-            None => extern_adt(store, res, token, adts).map(Ty::Adt),
+            None => {
+                if let Some(busty_meta::MetaTy::App { path, args }) = busty_meta::MetaTy::decode(token) {
+                    if let Some(def) = extern_adt(store, res, &path, adts) {
+                        let mut resolved = Vec::with_capacity(args.len());
+                        for arg in &args {
+                            match arg {
+                                busty_meta::MetaTy::Const(value) => resolved.push(Ty::Const(*value)),
+                                busty_meta::MetaTy::Adt(path) => resolved.push(Ty::Adt(extern_adt(store, res, path, adts)?)),
+                                _ => return None,
+                            }
+                        }
+                        return Some(res.app(def, resolved));
+                    }
+                }
+                extern_adt(store, res, token, adts).map(Ty::Adt)
+            }
         },
     }
 }
@@ -15727,6 +15742,7 @@ fn resolve_meta_ty(
         // A position in the declaration the record describes: the instance's
         // argument, resolved where the instance is built.
         MetaTy::Param(at) => Some(Ty::Param(*at)),
+        MetaTy::Const(value) => Some(Ty::Const(*value)),
         // `&param:<pos>`: the borrow of a declaration's parameter a carried body
         // holds (`impl<T> Trait for Option<T>`'s `&self` pattern binding).
         MetaTy::Ref { path, mutable } => {
