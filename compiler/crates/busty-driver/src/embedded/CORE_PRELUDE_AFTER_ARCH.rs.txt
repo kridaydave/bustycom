@@ -171,6 +171,14 @@ fn fmt(&self, f: &mut Formatter) -> Result {
 f.write_str(self)
 }
 }
+/// `impl Display for String`: rustc's forwarding impl, which reaches the
+/// text's `Display` for a generic carried body instantiated at `String`
+/// (`syn::error::new2<T: Display>`).
+impl Display for String {
+fn fmt(&self, f: &mut Formatter) -> Result {
+f.write_str(self.as_str())
+}
+}
 /// `impl Debug for str`: rustc's own, and the row a `Debug` body reaches when
 /// it hands the formatter a `&str` it already holds — clap_builder's
 /// `Escape` writes `Debug::fmt(self.0, f)` with `self.0: &str`, so `Self` is
