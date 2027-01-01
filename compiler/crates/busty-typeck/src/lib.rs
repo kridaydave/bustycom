@@ -50244,17 +50244,7 @@ self.is_place(base)
                     );
                     return Err(());
                 }
-                if !tag_only && !self.res.is_copy(self.store, self.representative(pointee)) {
-                    refusal(
-                        self.diags,
-                        *span,
-                        &format!(
-                            "a reference pattern whose pointee `{}` is not `Copy` (matching it by value would move out of a borrow)",
-                            self.shown(pointee)
-                        ),
-                    );
-                    return Err(());
-                }
+                let copyable = self.res.is_copy(self.store, self.representative(pointee));
                 self.locals.push(LocalDecl {
                     name: String::new(),
                     ty: pointee,
@@ -50270,6 +50260,17 @@ self.is_place(base)
                 });
                 let local = (self.locals.len() - 1) as LocalId;
                 let inner = self.check_pattern(pattern, pointee, pointee, local, BindMode::Value, None)?;
+                if !tag_only && !copyable && self.pattern_moves(&inner) {
+                    refusal(
+                        self.diags,
+                        *span,
+                        &format!(
+                            "a reference pattern whose pointee `{}` is not `Copy` (matching it by value would move out of a borrow)",
+                            self.shown(pointee)
+                        ),
+                    );
+                    return Err(());
+                }
                 let covers_all = covers_every_value(self.res, self.store, &inner, pointee);
                 Ok(TPat::RefDeref { local, inner: Box::new(inner), covers_all })
             }
