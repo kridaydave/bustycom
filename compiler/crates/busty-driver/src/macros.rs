@@ -79,7 +79,19 @@ impl ProcMacros {
     /// dylib cannot be used: a build that cannot expand a derive must stop, not
     /// compile around it.
     pub fn open(inv: &Invocation, diags: &mut Diags) -> Option<ProcMacros> {
-        let externs = proc_macro_externs(inv);
+        Self::open_with(inv, &[], diags)
+    }
+
+    /// The same, with the proc-macro crates this compilation did not receive as
+    /// an `--extern`: a derive a dependency re-exported (`clap::Parser` is
+    /// `clap_derive::Parser`), opened from the dylib its image names beside it.
+    pub fn open_with(inv: &Invocation, reexported: &[(String, PathBuf)], diags: &mut Diags) -> Option<ProcMacros> {
+        let mut externs = proc_macro_externs(inv);
+        for (krate, path) in reexported {
+            if !externs.iter().any(|(name, _)| name == krate) {
+                externs.push((krate.clone(), path.clone()));
+            }
+        }
         if externs.is_empty() {
             return None;
         }

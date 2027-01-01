@@ -48,6 +48,11 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// Our image's magic, version included: a v1 image and a v2 image are different
 /// formats, and a reader that guessed would decode one as the other.
 ///
+/// `BUSTYMETA38` adds a `proc-macro-reexport` record: a derive or other macro a
+/// proc-macro crate declares and this crate's `pub use` gave a path to, with the
+/// dylib name the declaring crate linked it from, so a dependent that was handed
+/// only this crate can still expand it.
+///
 /// `BUSTYMETA37` records whether each type parameter of a generic function is a
 /// const parameter, so a dependent's `plain::<true>()` supplies a value rather
 /// than a type.
@@ -333,7 +338,7 @@ pub const RUSTC_META_VERSION: &str = "1.99.0";
 /// not what that image says. So a v3 image is refused by name ([`MetaError::Version`])
 /// and the driver turns that into "rebuild the dependency": the dependency is
 /// recompiled, and its new image carries the bodies.
-pub const MAGIC: &str = "BUSTYMETA37";
+pub const MAGIC: &str = "BUSTYMETA38";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MetaError {
@@ -1568,6 +1573,19 @@ pub struct MetaReexport {
 /// crate's re-export of its *own* `macro_rules!` is a different question — the
 /// arms would have to travel — and is not this record.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaProcMacroReexport {
+    /// The path inside this crate the `pub use` gave the macro: `Parser`.
+    pub path: String,
+    /// The proc-macro crate that declares it: `clap_derive`.
+    pub krate: String,
+    /// The macro name inside that crate: `Parser`.
+    pub name: String,
+    /// The dylib file name the declaring crate linked it from:
+    /// `libclap_derive-0a1b2c3d4e5f6a7b.so`.
+    pub dylib: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MetaMacroReexport {
     /// The path inside this crate the `pub use` gave the macro, with no crate
     /// name: `__private::format`, or `concat` at the crate root.
@@ -1683,6 +1701,11 @@ pub struct MetaIndex {
     /// `pub use` gave each: `pub use alloc::format;` makes `__private::format` a
     /// path a dependent expands.
     pub macro_reexports: Vec<MetaMacroReexport>,
+    /// The derives and other macros of a proc-macro crate that this crate
+    /// re-exported: `clap`'s `pub use clap_derive::Parser` makes `clap::Parser`
+    /// a derive a dependent may write, and a dependent handed only `clap` has no
+    /// `--extern clap_derive` of its own.
+    pub proc_macro_reexports: Vec<MetaProcMacroReexport>,
     /// The whole crate roots this crate re-exported, by the path the `pub use`
     /// gave each: `pub use quote;` makes `quote` a path in this crate's surface.
     pub reexport_crates: Vec<MetaReexportCrate>,
@@ -2299,6 +2322,17 @@ pub fn write_meta(index: &MetaIndex) -> Vec<u8> {
         out.push_str(&item.target);
         out.push('\n');
     }
+    for item in &index.proc_macro_reexports {
+        out.push_str("proc-macro-reexport\t");
+        out.push_str(&item.path);
+        out.push('\t');
+        out.push_str(&item.krate);
+        out.push('\t');
+        out.push_str(&item.name);
+        out.push('\t');
+        out.push_str(&item.dylib);
+        out.push('\n');
+    }
     for item in &index.macro_reexports {
         out.push_str("macro-reexport\t");
         out.push_str(&item.path);
@@ -2770,6 +2804,18 @@ pub fn read_meta(bytes: &[u8]) -> Result<MetaIndex, MetaError> {
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 let target = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
                 index.reexports.push(MetaReexport { path: path.to_owned(), target: target.to_owned() });
+            }
+            Some("proc-macro-reexport") => {
+                let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let krate = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let name = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                let dylib = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
+                index.proc_macro_reexports.push(MetaProcMacroReexport {
+                    path: path.to_owned(),
+                    krate: krate.to_owned(),
+                    name: name.to_owned(),
+                    dylib: dylib.to_owned(),
+                });
             }
             Some("macro-reexport") => {
                 let path = parts.next().ok_or_else(|| MetaError::Record(line.to_owned()))?;
@@ -6837,6 +6883,23 @@ return	copy	1
             assert_eq!(read.macros.len(), 1);
             assert_eq!(read.macros[0].body, body);
         }
+    }
+
+    /// A derive a dependency re-exported crosses as its path, the proc-macro
+    /// crate that declares it, the macro's name and the dylib file the declaring
+    /// crate linked it from.
+    #[test]
+    fn a_proc_macro_reexport_survives_a_round_trip() {
+        let mut index = MetaIndex { name: "clap".to_owned(), ..MetaIndex::default() };
+        index.proc_macro_reexports.push(MetaProcMacroReexport {
+            path: "Parser".to_owned(),
+            krate: "clap_derive".to_owned(),
+            name: "Parser".to_owned(),
+            dylib: "libclap_derive-0a1b2c3d4e5f6a7b.so".to_owned(),
+        });
+        let bytes = write_meta(&index);
+        let read = read_meta(&bytes).expect("the record round-trips");
+        assert_eq!(read.proc_macro_reexports, index.proc_macro_reexports);
     }
 
     /// the refusal a dependent gets quotes the shape, so an unknown one must not
