@@ -2171,10 +2171,10 @@ impl<'a> Parser<'a> {
             ""
         };
         let inner_base = if inner_start < inner_end { self.tokens[inner_start].lo } else { span.lo };
-        self.build_macro(path, leading_colon, inner_src, inner_base, span)
+        self.build_macro(path, leading_colon, inner_src, inner_base, span, matches!(delim, Delim::Brace))
     }
 
-    fn build_macro(&mut self, path: Vec<String>, leading_colon: bool, inner_src: &str, inner_base: u32, span: Span) -> Result<ExprTree, Refusal> {
+    fn build_macro(&mut self, path: Vec<String>, leading_colon: bool, inner_src: &str, inner_base: u32, span: Span, brace_delimited: bool) -> Result<ExprTree, Refusal> {
         use std::str::FromStr as _;
         let tokens = proc_macro2::TokenStream::from_str(inner_src).unwrap_or_default();
         // `cfg!(predicate)` is the `bool` it decides, in a body as in a constant's
@@ -2205,6 +2205,7 @@ impl<'a> Parser<'a> {
                         tokens,
                         arguments_error: None,
                         from_expansion: false,
+                        brace_delimited,
                     })),
                 })
             }
@@ -2219,6 +2220,7 @@ impl<'a> Parser<'a> {
                     tokens,
                     arguments_error: Some(e),
                     from_expansion: false,
+                    brace_delimited,
                 })),
             }),
         }
