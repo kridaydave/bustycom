@@ -58317,9 +58317,11 @@ self.function_item_of(segments)
                         // value. The `deref` call's reference names a field of the
                         // temporary, which lives until the enclosing statement ends
                         // — the window rustc's temporary-lifetime rule gives it.
-                        if let Some((call, Some(_))) = self.user_deref_place(value, pointed_ty, span, *mutable) {
-                            let ty = self.expect(span, call.ty, expected)?;
-                            return Ok(TExpr { ty, ..call });
+                        if !self.is_place(pointed) {
+                            if let Some((call, Some(_))) = self.user_deref_place(value, pointed_ty, span, *mutable) {
+                                let ty = self.expect(span, call.ty, expected)?;
+                                return Ok(TExpr { ty, ..call });
+                            }
                         }
                     }
                 }
