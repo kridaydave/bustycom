@@ -1304,6 +1304,13 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             let at = String::from_utf8(place.bytes.clone()).map_err(|_| "a panic place that is not text".to_owned())?;
             Ok(Some(busty_meta::BodyOp::Panic { to: ctx.at(to.0)?, at, message }))
         }
+        Rvalue::ArrayRepeat { value, len } => {
+            if *len > 64 {
+                return Err("an array repeat with more than 64 elements is not carried across a crate boundary".to_owned());
+            }
+            let item = carried_operand(value, ctx)?;
+            Ok(Some(busty_meta::BodyOp::ArrayLit { to: ctx.at(to.0)?, items: vec![item; *len as usize] }))
+        }
         other => Err(format!("an rvalue of shape {} (only a use of a value is carried)", rvalue_kind(other))),
     }
 }
