@@ -55437,7 +55437,7 @@ self.is_place(base)
             // dereference of a value, which this build does not have; `*it` on the
             // binding is a place.
             let held = "<the value this clone hands to the vector's own clone>";
-            let at = |depth: usize| {
+            let at = |depth: usize, borrow_deref: bool| {
                 let mut receiver = ExprTree {
                     span,
                     kind: ExprKind::Path(Box::new(PathExpr { segments: vec![held.to_owned()], span, type_args: Vec::new(), qualifier_type_args: Vec::new() })),
@@ -55445,20 +55445,46 @@ self.is_place(base)
                 for _ in 0..depth {
                     receiver = ExprTree { span, kind: ExprKind::Unary(UnOp::Deref, Box::new(receiver)) };
                 }
+                let mut stmts = vec![StmtTree {
+                    span,
+                    form: StmtForm::Let(Box::new(LetStmt {
+                        is_const: false,
+                        name: held.to_owned(),
+                        name_span: span,
+                        mutable: false,
+                        ty: None,
+                        init: Some(args[0].clone()),
+                    })),
+                }];
+                if borrow_deref {
+                    let borrowed = "<the deref-coerced borrow this clone reads>";
+                    let init = ExprTree {
+                        span,
+                        kind: ExprKind::Ref {
+                            mutable: false,
+                            inner: Box::new(ExprTree { span, kind: ExprKind::Unary(UnOp::Deref, Box::new(receiver)) }),
+                        },
+                    };
+                    stmts.push(StmtTree {
+                        span,
+                        form: StmtForm::Let(Box::new(LetStmt {
+                            is_const: false,
+                            name: borrowed.to_owned(),
+                            name_span: span,
+                            mutable: false,
+                            ty: None,
+                            init: Some(init),
+                        })),
+                    });
+                    receiver = ExprTree {
+                        span,
+                        kind: ExprKind::Path(Box::new(PathExpr { segments: vec![borrowed.to_owned()], span, type_args: Vec::new(), qualifier_type_args: Vec::new() })),
+                    };
+                }
                 ExprTree {
                     span,
                     kind: ExprKind::Block(Box::new(BodyTree::new(BodyInner {
-                        stmts: vec![StmtTree {
-                            span,
-                            form: StmtForm::Let(Box::new(LetStmt {
-    is_const: false,
-                                name: held.to_owned(),
-                                name_span: span,
-                                mutable: false,
-                                ty: None,
-                                init: Some(args[0].clone()),
-                            })),
-                        }],
+                        stmts,
                         tail: Some(Box::new(ExprTree {
                             span,
                             kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
@@ -55472,20 +55498,28 @@ self.is_place(base)
                     }))),
                 }
             };
+            // A place deref through a user `Deref` (`**held`) is not materialised
+            // here, but `&**held` is the `&Vec<T>` coercion rustc applies, so the
+            // same walk also tries the dereference as a borrow.
             let mut chosen: Option<ExprTree> = None;
             for depth in 0..=3 {
-                let candidate = at(depth);
-                let answer = self.probe_rolled_back(|checked| checked.check_expr(&candidate, expected));
-                if let Ok(call) = answer {
-                    if matches!(self.representative(call.ty), Ty::Vec { .. }) {
-                        chosen = Some(candidate);
-                        break;
+                for borrow_deref in [false, true] {
+                    let candidate = at(depth, borrow_deref);
+                    let answer = self.probe_rolled_back(|checked| checked.check_expr(&candidate, expected));
+                    if let Ok(call) = answer {
+                        if matches!(self.representative(call.ty), Ty::Vec { .. }) {
+                            chosen = Some(candidate);
+                            break;
+                        }
                     }
+                }
+                if chosen.is_some() {
+                    break;
                 }
             }
             // A call that reaches no vector is the plain method read on the argument,
             // so the diagnostic is the one the program's own spelling earns.
-            let chosen = chosen.unwrap_or_else(|| at(0));
+            let chosen = chosen.unwrap_or_else(|| at(0, false));
             return Some(self.check_expr(&chosen, expected));
         }
         let elem = match expected.map(|ty| self.representative(ty)) {
