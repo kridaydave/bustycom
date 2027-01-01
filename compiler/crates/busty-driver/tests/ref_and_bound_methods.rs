@@ -72,3 +72,65 @@ fn main() {
     );
     assert_eq!(out, "ok\n");
 }
+
+fn run_against_dep(name: &str, dep: &str, app: &str) -> String {
+    let dir = scratch(name);
+    std::fs::write(dir.join("dep.rs"), dep).expect("the dependency");
+    let built = Command::new(bustc())
+        .args(["--edition=2021", "--crate-name", "dep", "--crate-type", "lib", "--emit=metadata,link", "-o"])
+        .arg(dir.join("libdep.rlib"))
+        .arg(dir.join("dep.rs"))
+        .output()
+        .expect("the compiler runs");
+    assert!(built.status.success(), "{name}: {}\n{dep}", String::from_utf8_lossy(&built.stderr));
+    std::fs::write(dir.join("main.rs"), app).expect("the program");
+    let binary = dir.join("probe");
+    let built = Command::new(bustc())
+        .args(["--edition=2021", "--extern"])
+        .arg(format!("dep={}", dir.join("libdep.rlib").display()))
+        .arg("-L")
+        .arg(&dir)
+        .arg("-o")
+        .arg(&binary)
+        .arg(dir.join("main.rs"))
+        .output()
+        .expect("the compiler runs");
+    assert!(built.status.success(), "{name}: {}\n{app}", String::from_utf8_lossy(&built.stderr));
+    let ran = Command::new(&binary).output().expect("the program runs");
+    let _ = std::fs::remove_dir_all(&dir);
+    String::from_utf8_lossy(&ran.stdout).into_owned()
+}
+
+#[test]
+fn a_cross_crate_reference_impl_dispatches_on_the_written_self() {
+    let dep = r#"pub struct Base(pub u32);
+pub trait Describe { fn describe(&self) -> u32; }
+impl Describe for Base { fn describe(&self) -> u32 { self.0 } }
+impl<T: Describe + ?Sized> Describe for &T { fn describe(&self) -> u32 { 7 } }
+"#;
+    let app = r#"use dep::{Base, Describe};
+fn main() {
+    let b = Base(5);
+    let r = &b;
+    println!("{} {}", <&Base as Describe>::describe(&r), b.describe());
+}
+"#;
+    assert_eq!(run_against_dep("ref-dispatch", dep, app), "7 5\n");
+}
+
+#[test]
+fn a_cross_crate_reference_impl_delegates_through_its_bound() {
+    let dep = r#"pub struct Base(pub u32);
+pub trait Describe { fn describe(&self) -> u32; }
+impl Describe for Base { fn describe(&self) -> u32 { self.0 } }
+impl<T: Describe + ?Sized> Describe for &T { fn describe(&self) -> u32 { (**self).describe() + 1 } }
+"#;
+    let app = r#"use dep::{Base, Describe};
+fn main() {
+    let b = Base(5);
+    let r = &b;
+    println!("{} {}", <&Base as Describe>::describe(&r), b.describe());
+}
+"#;
+    assert_eq!(run_against_dep("ref-delegate", dep, app), "6 5\n");
+}

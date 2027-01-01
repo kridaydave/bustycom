@@ -24021,7 +24021,13 @@ self.is_place(base)
             );
             return Err(());
         }
+        let exact_subject = subject_override.is_some() && matches!(self.representative(subject), Ty::Ref { .. });
         let implemented = by_written.or_else(|| {
+            if exact_subject {
+                if let Some(found) = self.res.impl_method_in_fitting_exact(self.store, subject, trait_def, item) {
+                    return Some(found);
+                }
+            }
             by_operand.or_else(|| {
                 self.impl_at_subject(subject, trait_def, item).or_else(|| {
                     match self.applicable_method(subject, item, callee_span, true) {
@@ -24464,7 +24470,10 @@ self.is_place(base)
         // as its first argument, and one without is the associated function.
         if self.res.foreign_member_carried(trait_def, item) {
             if self.res.trait_member_receiver(self.store, trait_def, item).flatten().is_some() {
-                return self.check_trait_qualified_call(trait_def, item, callee_span, args, None, span, false, &[], None).map(Some);
+                let subject = self.ty_of(&payload.self_ty, callee_span);
+                return self
+                    .check_trait_qualified_call(trait_def, item, callee_span, args, None, span, false, &[], subject)
+                    .map(Some);
             }
             if let Some(self_ty) = self.ty_of(&payload.self_ty, callee_span) {
                 if let Some(call) = self.trait_item_call(self_ty, trait_def, item, args, span, callee_span)? {
@@ -24483,6 +24492,20 @@ self.is_place(base)
         // two calls, and the bare spelling of either is its E0034. So when the type
         // offers more than one item by this name, the call is the written trait's
         // own impl for the written type, and nothing has to be guessed.
+        // `<I as IntoIterator>::into_iter(i)`: the trait declares the member with a
+        // receiver, so this spelling is that method with the receiver written as its
+        // first argument — rustc's rule, and the shape `IntoIterator::into_iter(…)`
+        // already takes. The bare spelling below asks for an *associated function*
+        // of that name, which a method never is, and for a blanket impl
+        // (`impl<I: Iterator> IntoIterator for I`) there is no associated-function
+        // row to find at all. Asked before the multiple-owner branch below, which
+        // narrows associated functions and cannot select a receiver method.
+        if let Some(Some(_)) = self.res.trait_member_receiver(self.store, trait_def, item) {
+            let subject = self.ty_of(&payload.self_ty, callee_span);
+            return self
+                .check_trait_qualified_call(trait_def, item, callee_span, args, None, span, false, &[], subject)
+                .map(Some);
+        }
         if let Some(self_ty) = self.ty_of(&payload.self_ty, callee_span) {
             let mut owners: Vec<Option<DefId>> =
                 self.res.candidates(self_ty, item).iter().map(|method| method.trait_def).collect();
@@ -24491,19 +24514,6 @@ self.is_place(base)
             if owners.len() > 1 {
                 return self.trait_item_call(self_ty, trait_def, item, args, span, callee_span);
             }
-        }
-        // `<I as IntoIterator>::into_iter(i)`: the trait declares the member with a
-        // receiver, so this spelling is that method with the receiver written as its
-        // first argument — rustc's rule, and the shape `IntoIterator::into_iter(…)`
-        // already takes. The bare spelling below asks for an *associated function*
-        // of that name, which a method never is, and for a blanket impl
-        // (`impl<I: Iterator> IntoIterator for I`) there is no associated-function
-        // row to find at all.
-        if let Some(Some(_)) = self.res.trait_member_receiver(self.store, trait_def, item) {
-            let subject = self.ty_of(&payload.self_ty, callee_span);
-            return self
-                .check_trait_qualified_call(trait_def, item, callee_span, args, None, span, false, &[], subject)
-                .map(Some);
         }
         let Some(callee) = self.spell_type_path(&payload.self_ty, item) else { return Ok(None) };
         let call = self.check_call(&callee, callee_span, &[], args, None, span)?;
