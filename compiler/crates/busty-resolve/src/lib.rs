@@ -9282,6 +9282,29 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         self.scope_param_bounds = rows;
     }
 
+    /// The bounds a generic impl declared on its own parameters, merged into the
+    /// method body's scope: the method's parameter rows carry the count but not the
+    /// impl's predicates, so an abstract body check would otherwise lose `T:
+    /// IdentFragment` while checking a method of `impl<T: IdentFragment> ...`.
+    pub fn add_scope_impl_bounds(&mut self, method: DefId) {
+        let Some(row) = self.methods.iter().find(|m| m.def == method).cloned() else { return; };
+        let params = self.params(row.impl_def).to_vec();
+        let mut added: Vec<(u32, DefId, Vec<Ty>)> = Vec::new();
+        for (index, param) in params.iter().enumerate() {
+            for (bound, args) in Self::bounds_written(&param.bounds, &param.applied) {
+                if !self.scope_param_bounds.iter().any(|(at, declared, _)| *at == index as u32 && *declared == bound) {
+                    added.push((index as u32, bound, args.to_vec()));
+                }
+            }
+        }
+        for (at, bound, args) in added {
+            self.scope_param_bounds.push((at, bound, args));
+            self.scope_traits.push(bound);
+        }
+        self.scope_traits.sort_unstable();
+        self.scope_traits.dedup();
+    }
+
     /// Whether the item being checked declares `bound` on its parameter at `index`.
     /// A declared bound is the argument's own promise, so the question is answered
     /// without an impl: `fn f<T: Display>(v: T)` may format `v`.

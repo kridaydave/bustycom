@@ -6697,6 +6697,7 @@ impl<'a> Checker<'a> {
         // is checked: `fn f<T: Display>(v: T)` may format `v`, and the impl walk
         // cannot answer a bound about a `Ty::Param` because a parameter has no impl.
         res.set_scope_param_bounds(param_owner);
+        res.add_scope_impl_bounds(param_owner);
         Checker {
             store,
             res,
@@ -20497,6 +20498,7 @@ self.is_place(base)
             // `&Option<T>`, `&Vec<T>`, `&[T; N]`: the pointee row names a type that
             // is not an `Adt`, and the reference is one word to it.
             Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).map(|pointee| self.representative(pointee)),
+            Ty::ParamRef { index, .. } => Some(Ty::Param(index)),
             Ty::GenRef { var, .. } => self
                 .generic
                 .get(var as usize)
@@ -23591,6 +23593,7 @@ self.is_place(base)
             | Ty::AppRef { mutable, .. }
             | Ty::PrimRef { mutable, .. }
             | Ty::RefTo { mutable, .. }
+            | Ty::ParamRef { mutable, .. }
             | Ty::GenRef { mutable, .. } => Some(mutable),
             _ => None,
         }
@@ -24009,6 +24012,11 @@ self.is_place(base)
                 }
             },
         };
+        if subject_override.is_none() && self.bound_reaches_trait(subject, trait_def) {
+            if let Some(call) = self.declared_bound_call(receiver_expr.clone(), item, callee_span, rest, span, hint)? {
+                return Ok(call);
+            }
+        }
         // `Debug::fmt(error, f)` where `error: &(dyn Error + Send + Sync)`: the
         // trait written is a supertrait of the object's, and rustc calls it through
         // the object's own table — the vtable is flattened over the supertrait
@@ -25258,6 +25266,11 @@ self.is_place(base)
                 let Some(param) = self.res.params(self.param_owner).get(index as usize).cloned() else { return Ok(None) };
                 let mut bounds: Vec<(DefId, Vec<Ty>, Vec<(String, Ty)>)> =
                     self.res.param_bounds(&param).into_iter().map(|(bound, args)| (bound, args.to_vec(), Vec::new())).collect();
+                for (at, bound, args) in self.res.scope_param_bounds.iter() {
+                    if *at == index && !bounds.iter().any(|(seen, _, _)| *seen == *bound) {
+                        bounds.push((*bound, args.clone(), Vec::new()));
+                    }
+                }
                 if index == 0 && self.res.provided_bodies.contains_key(&self.owner) {
                     if let Some(trait_def) = self.owner_trait {
                         if !bounds.iter().any(|(bound, _, _)| *bound == trait_def) {
@@ -25272,6 +25285,11 @@ self.is_place(base)
                 let Some(param) = self.res.params(self.param_owner).get(index as usize).cloned() else { return Ok(None) };
                 let mut bounds: Vec<(DefId, Vec<Ty>, Vec<(String, Ty)>)> =
                     self.res.param_bounds(&param).into_iter().map(|(bound, args)| (bound, args.to_vec(), Vec::new())).collect();
+                for (at, bound, args) in self.res.scope_param_bounds.iter() {
+                    if *at == index && !bounds.iter().any(|(seen, _, _)| *seen == *bound) {
+                        bounds.push((*bound, args.clone(), Vec::new()));
+                    }
+                }
                 if index == 0 && self.res.provided_bodies.contains_key(&self.owner) {
                     if let Some(trait_def) = self.owner_trait {
                         if !bounds.iter().any(|(bound, _, _)| *bound == trait_def) {
