@@ -11118,8 +11118,18 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                         _ => def,
                     };
                     extern_sig(store, &mut *self, adts, &mut opaques, params, ret).and_then(|(params, ret)| {
-                        let self_ty = if type_params.is_empty() {
-                            receiver_self_ty(receiver, &params, store, self_ty)
+                        // Only a receiver that resolves to an application (a
+                        // const-generic argument or a container instance) carries a
+                        // self type the record did not: a plain adt from `params`
+                        // may name a different def of the same spelling (`TokenStream`
+                        // in the encoded proc-macro surface) and would duplicate the
+                        // impl row's methods.
+                        let derived = receiver_self_ty(receiver, &params, store, self_ty);
+                        let self_ty = if type_params.is_empty()
+                            && (matches!(derived, Ty::App(_) | Ty::AppRef { .. } | Ty::RefTo { .. })
+                                || matches!(derived, Ty::Adt(def) if self.instance(def).is_some()))
+                        {
+                            derived
                         } else {
                             self_ty
                         };
@@ -13809,8 +13819,16 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             // A function *item*'s registered signature is never unsafe: the def
             // row carries that bit, which is the same rule the `fn` record above
             // is registered under.
-            let self_ty = if method.type_params.is_empty() {
-                receiver_self_ty(receiver, &params, store, Ty::Adt(adt))
+            // As in the deferred path: a receiver only replaces the recorded self
+            // type when it carries an application (a const-generic argument or a
+            // container instance), never with a plain adt that merely shares a
+            // spelling with a ship/surface type.
+            let derived = receiver_self_ty(receiver, &params, store, Ty::Adt(adt));
+            let self_ty = if method.type_params.is_empty()
+                && (matches!(derived, Ty::App(_) | Ty::AppRef { .. } | Ty::RefTo { .. })
+                    || matches!(derived, Ty::Adt(def) if res.instance(def).is_some()))
+            {
+                derived
             } else {
                 Ty::Adt(adt)
             };
