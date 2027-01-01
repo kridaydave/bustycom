@@ -4257,7 +4257,7 @@ impl Builder<'_> {
             // the borrow — `ElementRef` computes it bounds-checked, and the
             // place is that address dereferenced, so an autoref borrows the
             // element itself rather than the copy an index read would make.
-            TExprKind::Index { base, index } => {
+            TExprKind::Index { base, index, member } => {
                 let at = Self::bracket_before(index.span);
                 let place = self.place(base);
                 let index = self.lower_expr(index)?;
@@ -4268,10 +4268,17 @@ impl Builder<'_> {
                     Some(elem) if !elem.is_open() => elem,
                     _ => return Err(()),
                 };
+                let (elem, projections) = match *member {
+                    Some((field, tuple_ty)) => (
+                        match tuple_ty { Ty::Tuple(row) => ElemTy::Tuple(row), _ => elem },
+                        vec![Projection::Deref, Projection::Field(field)],
+                    ),
+                    None => (elem, vec![Projection::Deref]),
+                };
                 let temp = self.temp(Ty::PrimRef { elem, mutable: false });
                 self.assign(temp, Rvalue::ElementRef { base: place, index });
                 self.panics_at(at);
-                Ok((Place { local: temp, projections: vec![Projection::Deref] }, None))
+                Ok((Place { local: temp, projections }, None))
             }
             // A field or a dereference of a value is still a place when the value
             // is materialised into a temporary: `cell.borrow_mut().files.len()`
@@ -4347,20 +4354,25 @@ impl Builder<'_> {
             }
             // An index read as a value (`buf[i]`): the place is the element itself,
             // which is the address the `ElementRef` computes, dereferenced.
-            TExprKind::Index { base, index } => {
+            TExprKind::Index { base, index, member } => {
                 let at = Self::bracket_before(index.span);
                 let place = self.place(base);
                 let index = self.lower_expr(index)?;
-                let temp = self.temp(Ty::PrimRef {
-                    elem: match self.elem_of(expr.ty) {
-                        Some(elem) if !elem.is_open() => elem,
-                        _ => return Ok(None),
-                    },
-                    mutable: false,
-                });
+                let elem = match self.elem_of(expr.ty) {
+                    Some(elem) if !elem.is_open() => elem,
+                    _ => return Ok(None),
+                };
+                let (elem, projections) = match *member {
+                    Some((field, tuple_ty)) => (
+                        match tuple_ty { Ty::Tuple(row) => ElemTy::Tuple(row), _ => elem },
+                        vec![Projection::Deref, Projection::Field(field)],
+                    ),
+                    None => (elem, vec![Projection::Deref]),
+                };
+                let temp = self.temp(Ty::PrimRef { elem, mutable: false });
                 self.assign(temp, Rvalue::ElementRef { base: place, index });
                 self.panics_at(at);
-                Ok(Some(Place { local: temp, projections: vec![Projection::Deref] }))
+                Ok(Some(Place { local: temp, projections }))
             }
             TExprKind::ReadField { base, deref, index } => {
                 let Some(mut place) = self.read_place(base)? else { return Ok(None) };
@@ -5519,13 +5531,23 @@ impl Builder<'_> {
                 self.assign(temp, Rvalue::ArrayRepeat { value, len: *len });
                 Ok(Operand::Copy(temp))
             }
-            TExprKind::Index { base, index } => {
+            TExprKind::Index { base, index, member } => {
                 let at = Self::bracket_before(index.span);
                 let index = self.lower_expr(index)?;
-                let temp = self.temp(expr.ty);
-                self.assign(temp, Rvalue::Index { base: self.place(base), index });
-                self.panics_at(at);
-                Ok(Operand::Copy(temp))
+                let place = self.place(base);
+                if let Some((field, tuple_ty)) = *member {
+                    let held = self.temp(tuple_ty);
+                    self.assign(held, Rvalue::Index { base: place, index });
+                    let dest = self.temp(expr.ty);
+                    self.assign(dest, Rvalue::Read(Place { local: held, projections: vec![Projection::Field(field)] }));
+                    self.panics_at(at);
+                    Ok(Operand::Copy(dest))
+                } else {
+                    let temp = self.temp(expr.ty);
+                    self.assign(temp, Rvalue::Index { base: place, index });
+                    self.panics_at(at);
+                    Ok(Operand::Copy(temp))
+                }
             }
             // `vec![1, 2][0]`: the base is a value, so it takes a temporary place for
             // the statement — the same slot `Len` materialises its receiver into — and

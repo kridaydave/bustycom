@@ -821,7 +821,7 @@ pub enum TExprKind {
     Repeat { value: Box<TExpr>, len: u64 },
     /// `base[index]`, bounds-checked at run time. `base` is a place and `index` an
     /// integer; the element type is this expression's own type.
-    Index { base: TPlace, index: Box<TExpr> },
+    Index { base: TPlace, index: Box<TExpr>, member: Option<(u32, Ty)> },
     /// `base[index]` where the base is a value the statement built — `vec![1, 2][0]`,
     /// `[1, 2][0]` — rather than a place. The value takes a temporary place for the
     /// length of the statement, which is the same slot `Len` materialises its
@@ -3549,7 +3549,7 @@ fn shift_expr(expr: &mut TExpr) {
             shift_expr(value);
             shift_expr(count);
         }
-        TExprKind::Index { base, index } => {
+        TExprKind::Index { base, index, .. } => {
             shift_place(base);
             shift_expr(index);
         }
@@ -16243,8 +16243,8 @@ self.is_place(base)
         stmts.push(TStmt::Let { local: result, init: Some(same_len) });
         let index = self.mint(usize_ty, false, span);
         let index_expr = || TExpr { ty: usize_ty, span, kind: TExprKind::Local(index) };
-        let left_item = TExpr { ty: left_elem_ty, span, kind: TExprKind::Index { base: left_place.clone(), index: Box::new(index_expr()) } };
-        let right_item = TExpr { ty: right_elem_ty, span, kind: TExprKind::Index { base: right_place.clone(), index: Box::new(index_expr()) } };
+        let left_item = TExpr { ty: left_elem_ty, span, kind: TExprKind::Index { base: left_place.clone(), index: Box::new(index_expr()), member: None } };
+        let right_item = TExpr { ty: right_elem_ty, span, kind: TExprKind::Index { base: right_place.clone(), index: Box::new(index_expr()), member: None } };
         let equal = match self.comparison_call(BinOp::Eq, ComparisonOperand::Value(left_item, left_elem_ty), ComparisonOperand::Value(right_item, right_elem_ty), span) {
             Some(Ok((_, kind))) => TExpr { ty: Ty::Bool, span, kind },
             _ => return None,
@@ -29416,7 +29416,7 @@ self.is_place(base)
                 let ty = self.expect(span, subslice.ty, expected)?;
                 return Ok(TExpr { ty, ..subslice });
             }
-            let (place, elem, _) = self.check_index_base(receiver, span)?;
+            let (place, elem, _, _) = self.check_index_base(receiver, span)?;
             let usize_ty = Ty::Int(IntTy::Usize);
             let index = self.check_expr(&args[0], Some(usize_ty))?;
             let index = self.coerce(span, usize_ty, index)?;
@@ -37022,7 +37022,7 @@ self.is_place(base)
     /// reports a `&mut` borrow of a frozen binding as `E0596`, which is the
     /// `writing: false` form of the check.
     fn indexed_write_base(&mut self, base: &ExprTree, index: &ExprTree, span: Span) -> Result<(TPlace, TExpr), ()> {
-        let (place, _, _) = self.check_index_base(base, span)?;
+        let (place, _, _, _) = self.check_index_base(base, span)?;
         self.check_place_can_write(&place, span, false)?;
         let index_ty = Ty::Int(IntTy::Usize);
         let index = self.check_expr(index, Some(index_ty))?;
@@ -37059,7 +37059,7 @@ self.is_place(base)
     }
 
     /// The place an index reads and the element type it produces.
-    fn check_index_base(&mut self, base: &ExprTree, span: Span) -> Result<(TPlace, ElemTy, Ty), ()> {
+    fn check_index_base(&mut self, base: &ExprTree, span: Span) -> Result<(TPlace, ElemTy, Ty, Option<(u32, Ty)>), ()> {
         if !self.is_place(base) {
             refusal(self.diags, span, "an index into a temporary value");
             return Err(());
@@ -37067,7 +37067,7 @@ self.is_place(base)
         let (mut place, ty) = self.read_through_reference(base)?;
         let sequence = self.representative(ty);
         match sequence {
-            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Ok((place, self.generic_elem(elem), sequence)),
+            Ty::Array { elem, .. } | Ty::Slice { elem, .. } | Ty::Vec { elem } => Ok((place, self.generic_elem(elem), sequence, None)),
             // `boxed[i]` where the box holds an array: the box's one word is the
             // allocation's address, so this is `(*boxed)[i]` — the star's own
             // dereference and no field in front of it.
@@ -37076,7 +37076,7 @@ self.is_place(base)
                 match target {
                     Some(inner @ (Ty::Array { elem, .. } | Ty::Slice { elem, .. })) => {
                         place.projections.push(TProjection::Deref);
-                        Ok((place, elem, inner))
+                        Ok((place, elem, inner, None))
                     }
                     _ => {
                         refusal(
@@ -37101,6 +37101,7 @@ self.is_place(base)
                     let field_ty = self.res.subst_shape(&mut *self.store, fields[at].ty, &args);
                     if let Ty::Vec { elem } = self.representative(field_ty) {
                         place.projections.push(TProjection::Field(at as u32));
+                        let tuple_ty = elem.ty(self.store);
                         match elem {
                             ElemTy::Tuple(tuple) => {
                                 let Some(member) = self.store.tuple_of(tuple).and_then(|members| members.first().copied()) else {
@@ -37111,10 +37112,9 @@ self.is_place(base)
                                     refusal(self.diags, span, "a `Punctuated` element this build cannot index");
                                     return Err(());
                                 };
-                                place.projections.push(TProjection::Field(0));
-                                return Ok((place, elem, member));
+                                return Ok((place, elem, member, Some((0, tuple_ty))));
                             }
-                            other => return Ok((place, other, other.ty(self.store))),
+                            other => return Ok((place, other, other.ty(self.store), None)),
                         }
                     }
                 }
@@ -37130,7 +37130,7 @@ self.is_place(base)
                     if let Some(elem) = sequence {
                         place.projections.push(TProjection::Field(word));
                         place.projections.push(TProjection::Deref);
-                        return Ok((place, elem, self.representative(target)));
+                        return Ok((place, elem, self.representative(target), None));
                     }
                 }
                 refusal(
@@ -37701,7 +37701,7 @@ self.is_place(base)
         let (payload, view_ty, len, sequence) = match text {
             Some(text) => (ElemTy::Str, Ty::Str, length_of(text.clone()), text),
             None => {
-                let (place, elem, sequence) = self.check_index_base(base, span)?;
+                let (place, elem, sequence, _) = self.check_index_base(base, span)?;
                 // The payload an `Option` of a slice view holds: the two words
                 // `strip_prefix` and `strip_suffix` already answer. A slice of any
                 // other element has no element type here, which is a refusal by name
@@ -58138,7 +58138,7 @@ self.function_item_of(segments)
                         // A crate's own `impl Index`: rustc's borrow of `base[index]`
                         // is the call's own `&Self::Output`, so there is no place to
                         // project to and nothing to re-borrow.
-                        let (place, elem, _) = match indexed {
+                        let (place, elem, _, _) = match indexed {
                             Some(found) => found,
                             None => {
                                 let refused = self.diags.take_since(mark);
@@ -59165,7 +59165,7 @@ self.function_item_of(segments)
                 // has no impl, so a program this build cannot index is told the
                 // same thing it was told before `Index` existed.
                 let mark = self.diags.checkpoint();
-                let (base, elem, sequence) = match self.check_index_base(base, span) {
+                let (base, elem, sequence, member) = match self.check_index_base(base, span) {
                     Ok(found) => found,
                     Err(()) => {
                         let refused = self.diags.take_since(mark);
@@ -59295,7 +59295,7 @@ self.function_item_of(segments)
                     }
                 }
                 let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
-                (elem.ty(self.store), TExprKind::Index { base, index: Box::new(index) })
+                (elem.ty(self.store), TExprKind::Index { base, index: Box::new(index), member })
             }
             ExprKind::For(payload) => {
                 let ForExpr { label, head, iter, body } = &**payload;
@@ -59328,7 +59328,7 @@ self.function_item_of(segments)
                     refusal(self.diags, span, "a slice assignment (a range on the left of `=`)");
                     return Err(());
                 }
-                let (base, elem, _) = self.check_index_base(base, span)?;
+                let (base, elem, _, _) = self.check_index_base(base, span)?;
                 self.check_place_can_write(&base, span, true)?;
                 self.check_write_through_shared_borrow(&base, span, false)?;
                 let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
@@ -63174,7 +63174,7 @@ impl Finalize<'_> {
                 }
             }
             TExprKind::Repeat { value, .. } => self.expr(value, false),
-            TExprKind::Index { base, index } => {
+            TExprKind::Index { base, index, .. } => {
                 self.read_of_a_dropped_temporary(base.local, expr.span);
                 self.expr(index, false)
             }
