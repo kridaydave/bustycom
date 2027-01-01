@@ -494,6 +494,25 @@ enum Terminal {
     /// `collect::<String>()`: the same loop, appending each `char` to a `String`
     /// rather than pushing it into a vector.
     CollectString { out: LocalId },
+    /// `collect::<Result<Vec<T>, E>>()`: each item is a `Result<T, E>`, an `Ok`
+    /// pushes its payload into the vector and the first `Err` leaves the loop
+    /// with that error, so `?` applies to the answer.
+    CollectResult {
+        out: LocalId,
+        result: LocalId,
+        failed: LocalId,
+        result_def: DefId,
+        result_inst: Vec<Ty>,
+        result_ty: Ty,
+        ok: u32,
+        err: u32,
+        ok_slot: u32,
+        err_slot: u32,
+        ok_tag: i128,
+        err_tag: i128,
+        item_ok_ty: Ty,
+        err_ty: Ty,
+    },
     Count { n: LocalId },
     Sum { acc: LocalId },
     /// `product`: the accumulator `sum` carries, multiplied into instead.
@@ -523,6 +542,25 @@ enum Terminal {
     Position { r: LocalId, f: LocalId, f_ty: Ty, count: LocalId, last: bool },
     /// `min_by_key`/`max_by_key`: the selected item, its key, and the closure.
     BestByKey { r: LocalId, best: LocalId, best_key: LocalId, seen: LocalId, f: LocalId, f_ty: Ty, key: Ty, later_wins: bool },
+}
+
+/// What a `collect::<Result<Vec<T>, E>>()` target and a chain of `Result<T, E>`
+/// items say the terminal needs: the result type it builds and the two variant
+/// slots it tests and reads.
+struct ResultCollectPlan {
+    def: DefId,
+    inst: Vec<Ty>,
+    ty: Ty,
+    ok: u32,
+    err: u32,
+    ok_slot: u32,
+    err_slot: u32,
+    ok_tag: i128,
+    err_tag: i128,
+    ok_elem: ElemTy,
+    vec_ty: Ty,
+    item_ok_ty: Ty,
+    err_ty: Ty,
 }
 
 /// What a loop walks: the chain's own source, or the vector `rev` materialised.
@@ -978,6 +1016,15 @@ impl<'a> Checker<'a> {
                         return Ok(None);
                     }
                     return Ok(Some(TExpr { ty: Ty::String, span, kind: receiver.kind }));
+                }
+                // `.collect()` on the `Result<Vec<T>, E>` a chain above lowered is
+                // that result handed on: the collection written at this call
+                // reached the chain under it as the expected type, so gathering
+                // again would be a second collection. A `Result` bound to a name
+                // keeps the missing method rustc reports.
+                Ty::App(_) | Ty::Adt(_) if name == "collect" && self.is_chain_result(&receiver) => {
+                    self.iter_no_args(args, span)?;
+                    return Ok(Some(receiver));
                 }
                 // `.collect()` on a vector value is that vector handed on, moved.
                 // The sequence was materialised by the adapter below it — an
@@ -2415,7 +2462,10 @@ match name.as_str() {
                         }
                     },
                     Some(Ty::PrimRef { elem, .. }) => elem,
-                    Some(Ty::RefTo { .. }) | None => match ElemTy::of(self.store, answered) {
+                    Some(Ty::RefTo { .. }) | None => match ElemTy::of(self.store, answered).or_else(|| {
+                        let (def, args) = self.res.decompose(answered)?;
+                        self.res.instantiate(self.store, def, &args).map(ElemTy::Adt)
+                    }) {
                         Some(elem) => elem,
                         None => {
                             refusal(
@@ -3634,6 +3684,87 @@ match name.as_str() {
         }
     }
 
+    /// Whether a value is the `Result<Vec<T>, E>` block a chain above lowered:
+    /// the outer `collect` that named the collection hands it on rather than
+    /// gathering it a second time.
+    fn is_chain_result(&self, value: &TExpr) -> bool {
+        if !matches!(value.kind, TExprKind::Block(_)) {
+            return false;
+        }
+        let Some(prelude) = self.store.prelude else { return false };
+        let Some((template, parts)) = self.res.decompose(self.representative(value.ty)) else { return false };
+        template == prelude.result
+            && parts.len() == 2
+            && matches!(self.representative(parts[0]), Ty::Vec { .. })
+    }
+
+    /// The plan a `collect::<Result<Vec<T>, E>>()` target and a chain of
+    /// `Result<T, E>` items make: the two variant slots the walk tests and the
+    /// `Result<Vec<T>, E>` it builds. `None` for every other target, which leaves
+    /// the collection to the vector and `String` paths.
+    fn result_collect_plan(&mut self, want: Ty, item: ElemTy, span: Span) -> Result<Option<ResultCollectPlan>, ()> {
+        let Some(prelude) = self.store.prelude else { return Ok(None) };
+        let want = self.representative(want);
+        let Some((template, args)) = self.res.decompose(want) else { return Ok(None) };
+        if template != prelude.result || args.len() != 2 {
+            return Ok(None);
+        }
+        let Ty::Vec { elem: want_elem } = self.representative(args[0]) else { return Ok(None) };
+        let item_ty = self.representative(item.ty(self.store));
+        let mismatch = |diags: &mut busty_diag::Diags, shown: String, item: String| {
+            diags.error(
+                Code::TRAIT_NOT_IMPLEMENTED,
+                span,
+                format!("a value of type `{shown}` cannot be built from an iterator over elements of type `{item}`"),
+            );
+        };
+        let Some((item_def, item_args)) = self.res.decompose(item_ty) else {
+            mismatch(self.diags, self.shown(want), self.shown(item_ty));
+            return Err(());
+        };
+        if item_def != prelude.result || item_args.len() != 2 {
+            mismatch(self.diags, self.shown(want), self.shown(item_ty));
+            return Err(());
+        }
+        let item_ok_ty = self.representative(item_args[0]);
+        let item_err_ty = self.representative(item_args[1]);
+        if self.unify(want_elem.ty(self.store), item_ok_ty).is_none() || self.unify(args[1], item_err_ty).is_none() {
+            mismatch(self.diags, self.shown(want), self.shown(item_ty));
+            return Err(());
+        }
+        let item_ok_ty = self.representative(item_ok_ty);
+        let item_err_ty = self.representative(item_err_ty);
+        let Some(ok_elem) = ElemTy::of(self.store, item_ok_ty) else {
+            mismatch(self.diags, self.shown(want), self.shown(item_ty));
+            return Err(());
+        };
+        let vec_ty = Ty::Vec { elem: ok_elem };
+        let inst = vec![vec_ty, item_err_ty];
+        let ty = self.res.app(prelude.result, inst.clone());
+        let layout = self.res.layout(prelude.result).ok_or(())?;
+        let slot_of = |variant: u32| -> Result<(u32, i128), ()> {
+            let row = layout.variants.get(variant as usize).ok_or(())?;
+            Ok((row.first, row.tag))
+        };
+        let (ok_slot, ok_tag) = slot_of(prelude.ok)?;
+        let (err_slot, err_tag) = slot_of(prelude.err)?;
+        Ok(Some(ResultCollectPlan {
+            def: prelude.result,
+            inst,
+            ty,
+            ok: prelude.ok,
+            err: prelude.err,
+            ok_slot,
+            err_slot,
+            ok_tag,
+            err_tag,
+            ok_elem,
+            vec_ty,
+            item_ok_ty,
+            err_ty: item_err_ty,
+        }))
+    }
+
     /// One chain lowered: the block that walks it and answers with the consumer's
     /// value.
     fn chain_block(&mut self, mut chain: Chain, ask: Ask, span: Span, expected: Option<Ty>) -> Result<TExpr, ()> {
@@ -3698,6 +3829,48 @@ match name.as_str() {
         let mut from_iter_target: Option<(Ty, busty_resolve::Method, Vec<Ty>)> = None;
         let (terminal, ty) = match ask {
             Ask::Collect => {
+                if let Some(want) = expected.map(|ty| self.representative(ty)) {
+                    if let Some(plan) = self.result_collect_plan(want, item, span)? {
+                        let out = self.mint(plan.vec_ty, true, span);
+                        block.push(TStmt::Let { local: out, init: Some(vec_new(plan.ok_elem, span)) });
+                        let failed = self.mint(Ty::Bool, true, span);
+                        block.push(TStmt::Let { local: failed, init: Some(flag(false, span)) });
+                        let result = self.mint(plan.ty, true, span);
+                        block.push(TStmt::Let { local: result, init: None });
+                        let terminal = Terminal::CollectResult {
+                            out,
+                            result,
+                            failed,
+                            result_def: plan.def,
+                            result_inst: plan.inst.clone(),
+                            result_ty: plan.ty,
+                            ok: plan.ok,
+                            err: plan.err,
+                            ok_slot: plan.ok_slot,
+                            err_slot: plan.err_slot,
+                            ok_tag: plan.ok_tag,
+                            err_tag: plan.err_tag,
+                            item_ok_ty: plan.item_ok_ty,
+                            err_ty: plan.err_ty,
+                        };
+                        self.run(Input::Source(chain.source), &prepared, &elems, item, &terminal, span, &mut block)?;
+                        let ok_value = TExpr {
+                            ty: plan.ty,
+                            span,
+                            kind: TExprKind::Struct {
+                                def: plan.def,
+                                inst: plan.inst.clone(),
+                                variant: Some(plan.ok),
+                                fields: vec![read(out, plan.vec_ty, span)],
+                            },
+                        };
+                        let done = TBlock { stmts: vec![assign(result, ok_value, span)], tail: None, ty: Ty::Unit, diverges: false };
+                        block.push(if_stmt(read(failed, Ty::Bool, span), done, true, span));
+                        self.locals[out as usize].moved = true;
+                        self.locals[result as usize].moved = true;
+                        return self.finish_chain(block, &terminal, plan.ty, span);
+                    }
+                }
                 // A chain hands the addresses of the slots its source holds, and a
                 // source that is a *temporary the chain's own block declares* —
                 // `vec![1, 2, 3].iter()`, an array literal — frees that buffer where
@@ -4086,6 +4259,7 @@ match name.as_str() {
             _ => {
                 let result = match terminal {
                     Terminal::Collect { out } | Terminal::CollectString { out } => *out,
+                    Terminal::CollectResult { result, .. } => *result,
                     Terminal::Count { n } => *n,
                     Terminal::Sum { acc } | Terminal::Product { acc } => *acc,
                     Terminal::Fold { acc, .. } => *acc,
@@ -4582,6 +4756,86 @@ match name.as_str() {
                     ty: Ty::Unit,
                     span,
                     kind: TExprKind::StringPushChar { base: place(*target), value: Box::new(scalar) },
+                }));
+            }
+            Terminal::CollectResult {
+                out,
+                result,
+                failed,
+                result_def,
+                result_inst,
+                result_ty,
+                ok,
+                err,
+                ok_slot,
+                err_slot,
+                ok_tag,
+                err_tag,
+                item_ok_ty,
+                err_ty,
+                ..
+            } => {
+                let tag = TExpr {
+                    ty: Ty::Int(IntTy::I32),
+                    span,
+                    kind: TExprKind::Discriminant { value: Box::new(read(cur, cur_ty, span)) },
+                };
+                let is_err = compare(BinOp::Eq, tag, int(*err as i128, Ty::Int(IntTy::I32), span), span);
+                let err_local = self.mint(*err_ty, false, span);
+                let err_value = TExpr {
+                    ty: *result_ty,
+                    span,
+                    kind: TExprKind::Struct {
+                        def: *result_def,
+                        inst: result_inst.clone(),
+                        variant: Some(*err),
+                        fields: vec![read(err_local, *err_ty, span)],
+                    },
+                };
+                let unreachable = || {
+                    diverging(
+                        TExprKind::Panic { message: "unreachable: a Result item is neither Ok nor Err".to_owned() },
+                        span,
+                    )
+                };
+                let err_block = TBlock {
+                    stmts: vec![
+                        TStmt::LetPat {
+                            pattern: TPat::Variant {
+                                variant: *err,
+                                bindings: vec![(*err_slot, err_local, false)],
+                                nested: Vec::new(),
+                                tagged: true,
+                                tag: *err_tag,
+                            },
+                            init: read(cur, cur_ty, span),
+                            otherwise: Some(unreachable()),
+                        },
+                        assign(*result, err_value, span),
+                        assign(*failed, flag(true, span), span),
+                        TStmt::Expr(diverging(TExprKind::Break { label: None }, span)),
+                    ],
+                    tail: None,
+                    ty: Ty::Unit,
+                    diverges: false,
+                };
+                body.push(if_stmt(is_err, err_block, false, span));
+                let ok_local = self.mint(*item_ok_ty, false, span);
+                body.push(TStmt::LetPat {
+                    pattern: TPat::Variant {
+                        variant: *ok,
+                        bindings: vec![(*ok_slot, ok_local, false)],
+                        nested: Vec::new(),
+                        tagged: true,
+                        tag: *ok_tag,
+                    },
+                    init: read(cur, cur_ty, span),
+                    otherwise: Some(unreachable()),
+                });
+                body.push(TStmt::Expr(TExpr {
+                    ty: Ty::Unit,
+                    span,
+                    kind: TExprKind::VecPush { base: place(*out), value: Box::new(read(ok_local, *item_ok_ty, span)) },
                 }));
             }
             Terminal::Count { n } => {
