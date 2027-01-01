@@ -35227,7 +35227,7 @@ self.is_place(base)
                 busty_syntax::ReceiverKind::Value
                     if matches!(
                         self.representative(method.self_ty),
-                        Ty::Ref { .. } | Ty::AppRef { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. }
+                        Ty::Ref { .. } | Ty::AppRef { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. } | Ty::ParamRef { .. } | Ty::GenRef { .. }
                     ) =>
                 {
                     (receiver_expr, None)
