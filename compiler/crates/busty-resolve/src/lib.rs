@@ -1604,6 +1604,8 @@ pub fn generic_container_name(store: &Store, ty: Ty) -> Option<String> {
         // ToTokens for &T`, whose bound makes `&X: ToTokens` follow from `X`.
         Ty::ParamRef { index, mutable: false } => Some(format!("&param:{index}")),
         Ty::ParamRef { index, mutable: true } => Some(format!("&mut param:{index}")),
+        Ty::Slice { elem: ElemTy::Param(index), .. } => Some(format!("[param:{index}]")),
+        Ty::Array { elem: ElemTy::Param(index), len } => Some(format!("[param:{index};@{len}]")),
         _ => None,
     }
 }

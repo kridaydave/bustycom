@@ -937,8 +937,11 @@ impl<'a> Checker<'a> {
             }
         }
         if name == "iter" && args.is_empty() && written.is_empty() {
-            if let Some(chain) = self.btreeset_iter_chain(receiver.clone(), span)? {
-                return self.apply_iter(name, chain, written, args, span, expected).map(Some);
+            let named_walk = expected.is_some_and(|ty| self.btree_walk_of(self.representative(ty)).is_some());
+            if !named_walk {
+                if let Some(chain) = self.btreeset_iter_chain(receiver.clone(), span)? {
+                    return self.apply_iter(name, chain, written, args, span, expected).map(Some);
+                }
             }
         }
         let sequence = matches!(
