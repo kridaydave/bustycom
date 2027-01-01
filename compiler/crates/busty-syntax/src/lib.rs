@@ -8311,10 +8311,22 @@ fn block_tree_at(block: &syn::Block, lines: &dyn SpanSource, file: FileId, depth
     // the kept one is gone in rustc too, so the kept block becomes the tail —
     // `{ #[cfg(all())] { true } #[cfg(any())] { false } }` is `true`, and taking
     // `block.stmts.last()` left the body with no value at all.
-    if let Some(syn::Stmt::Expr(expr, None)) = block.stmts.iter().rev().find(|s| stmt_keeps(lines, s)) {
-        let tree = expr_tree(expr, lines, file);
-        stmts.pop();
-        tail = Some(Box::new(tree));
+    if let Some(last) = block.stmts.iter().rev().find(|s| stmt_keeps(lines, s)) {
+        let tail_expr = match last {
+            syn::Stmt::Expr(expr, None) => Some(expr_tree(expr, lines, file)),
+            // A trailing macro invocation with no semicolon is the block's value,
+            // exactly as a trailing expression is; syn keeps it as `Stmt::Macro`
+            // rather than `Stmt::Expr`.
+            syn::Stmt::Macro(m) if m.semi_token.is_none() => Some(ExprTree {
+                span: lines.span_of(syn::spanned::Spanned::span(&m.mac), file),
+                kind: macro_expr(&m.mac, lines, file),
+            }),
+            _ => None,
+        };
+        if let Some(tree) = tail_expr {
+            stmts.pop();
+            tail = Some(Box::new(tree));
+        }
     }
     BodyTree::new(BodyInner { stmts, tail })
 }
@@ -12560,18 +12572,19 @@ impl BuiltinExpansion {
             None => None,
             Some(call @ ExprTree { kind: ExprKind::Macro(_), .. }) => {
                 let mut spliced = self.statement(call, diags, failed, depth);
-                match (spliced.len(), spliced.pop()) {
-                    (1, Some(only)) => match only.form {
-                        StmtForm::Expr(expr) => Some(Box::new(expr)),
+                match spliced.pop() {
+                    Some(last) => match last.form {
+                        StmtForm::Expr(expr) => {
+                            stmts.extend(spliced);
+                            Some(Box::new(expr))
+                        }
                         form => {
-                            stmts.push(StmtTree { span: only.span, form });
+                            stmts.extend(spliced);
+                            stmts.push(StmtTree { span: last.span, form });
                             None
                         }
                     },
-                    _ => {
-                        stmts.extend(spliced);
-                        None
-                    }
+                    None => None,
                 }
             }
             Some(tail) => Some(Box::new(self.expr(tail, diags, failed, depth))),
