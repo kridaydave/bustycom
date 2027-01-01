@@ -899,6 +899,11 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        if name == "iter" && args.is_empty() && written.is_empty() {
+            if let Some(chain) = self.btreeset_iter_chain(receiver.clone(), span)? {
+                return self.apply_iter(name, chain, written, args, span, expected).map(Some);
+            }
+        }
         let sequence = matches!(
             self.representative(receiver.ty),
             Ty::Slice { .. } | Ty::Array { .. } | Ty::Vec { .. }
@@ -1647,6 +1652,74 @@ match name.as_str() {
         }
         let value = self.check_expr(expr, None)?;
         self.sequence_source(prelude, value, by_move, mutable, span)
+    }
+
+    /// `set.iter()` over a `BTreeSet`: the set is walked in key order into a
+    /// materialised vector of the references the chain hands on. A set is not a
+    /// sequence this build indexes, so the same `ForBTreeSet` loop a `for` head
+    /// uses is the walk; the vector is the chain's own source afterwards.
+    fn btreeset_iter_chain(&mut self, receiver: TExpr, span: Span) -> Result<Option<Chain>, ()> {
+        let (place, def) = match &receiver.kind {
+            TExprKind::Local(local) => match self.representative(receiver.ty) {
+                Ty::Adt(def) => (TPlace { local: *local, projections: Vec::new() }, def),
+                Ty::Ref { def, .. } => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
+                _ => return Ok(None),
+            },
+            TExprKind::Read { place } => match self.representative(receiver.ty) {
+                Ty::Adt(def) => (place.clone(), def),
+                Ty::Ref { def, .. } => {
+                    let mut place = place.clone();
+                    place.projections.push(TProjection::Deref);
+                    (place, def)
+                }
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let Some((busty_store::BuiltinKind::BTreeSet, params)) = self.res.builtin_kind(def) else {
+            return Ok(None);
+        };
+        let Some(&elem) = params.first() else { return Ok(None) };
+        let var_ty = match self.representative(elem) {
+            Ty::Str | Ty::String => Ty::Str,
+            other => {
+                let Some(elem) = ElemTy::of(self.store, other) else { return Ok(None) };
+                self.borrow_of(elem, false)
+            }
+        };
+        let inner = match ElemTy::of(self.store, var_ty) {
+            Some(inner) => inner,
+            None => return Ok(None),
+        };
+        let mut prelude = Vec::new();
+        let flat = self.mint(Ty::Vec { elem: inner }, true, span);
+        prelude.push(TStmt::Let { local: flat, init: Some(vec_new(inner, span)) });
+        let var = self.mint(var_ty, false, span);
+        let push = TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::VecPush {
+                base: TPlace { local: flat, projections: Vec::new() },
+                value: Box::new(read(var, var_ty, span)),
+            },
+        };
+        prelude.push(TStmt::Expr(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::ForBTreeSet {
+                label: None,
+                var,
+                set: Box::new(TExpr {
+                    ty: Ty::Adt(def),
+                    span,
+                    kind: TExprKind::BTreeSetIter { set: place, set_ty: Ty::Adt(def) },
+                }),
+                body: TBlock { stmts: vec![TStmt::Expr(push)], tail: None, ty: Ty::Unit, diverges: false },
+            },
+        }));
+        let source = Source::Vec { value: read(flat, Ty::Vec { elem: inner }, span), elem: inner };
+        let item = self.item_of(&source, span)?;
+        Ok(Some(Chain { source, item, steps: Vec::new(), prelude, bound: None }))
     }
 
     /// The source a checked value stands for: a slice read where it is, an array
