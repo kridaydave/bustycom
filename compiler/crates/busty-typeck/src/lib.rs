@@ -54262,6 +54262,39 @@ self.is_place(base)
                     kind: TExprKind::BTreeSetRange { set: place, set_ty: Ty::Adt(def), from, to, inclusive: *inclusive },
                 }))
             }
+            "extend" => {
+                if !arity(1, self) {
+                    return Some(Err(()));
+                }
+                if let Err(()) = self.check_place_can_write(&place, span, false) {
+                    return Some(Err(()));
+                }
+                let item_name = "<the item this extend inserts>";
+                let at = |name: &str| ExprTree {
+                    span,
+                    kind: ExprKind::Path(Box::new(PathExpr { segments: vec![name.to_owned()], span, type_args: Vec::new(), qualifier_type_args: Vec::new() })),
+                };
+                let insert = ExprTree {
+                    span,
+                    kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                        receiver: Box::new(receiver.clone()),
+                        name: "insert".to_owned(),
+                        name_span: span,
+                        type_args: Vec::new(),
+                        args: vec![at(item_name)],
+                    })),
+                };
+                let walk = ExprTree {
+                    span,
+                    kind: ExprKind::For(Box::new(ForExpr {
+                        label: None,
+                        head: PatTree::Binding { name: item_name.to_owned(), mutable: false, by_ref: None, span },
+                        iter: Box::new(args[0].clone()),
+                        body: BodyTree::new(BodyInner { stmts: vec![StmtTree { span, form: StmtForm::Expr(insert) }], tail: None }),
+                    })),
+                };
+                Some(self.check_expr(&walk, Some(Ty::Unit)))
+            }
             "clone" => {
                 if !arity(0, self) {
                     return Some(Err(()));
