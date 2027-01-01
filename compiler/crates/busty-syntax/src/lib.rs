@@ -3010,6 +3010,12 @@ pub trait Expand {
     /// compiler cannot expand must not reach a later phase half-expanded.
     fn expand_body(&mut self, body: &BodyTree, diags: &mut Diags) -> Option<BodyTree>;
 
+    /// Expand the item-position macro invocations inside the `impl` blocks of
+    /// these items. The item walk does this for every item it reaches; an item
+    /// hoisted out of a body a macro wrote arrives after that walk, and its
+    /// block's invocations would otherwise reach lowering unexpanded.
+    fn expand_impl_items(&mut self, _items: &mut [ItemTree], _diags: &mut Diags) {}
+
     /// The same expansion, asked as a question rather than as the phase's own
     /// work: the driver reads a body it is about to hoist items out of, and the
     /// item pass still has to report a refusal in its own words, at the item that
@@ -13178,6 +13184,20 @@ impl Expand for BuiltinExpansion {
         // its own directory, so the two are the same here.
         self.expand_items(items, diags, 0, root.as_deref(), root.as_deref());
         self.root = root;
+    }
+
+    fn expand_impl_items(&mut self, items: &mut [ItemTree], diags: &mut Diags) {
+        for item in items.iter_mut() {
+            match &mut item.data {
+                ItemData::Impl(_) => self.expand_impl_macros(item, diags, 0),
+                ItemData::Mod(tree) => {
+                    if let Some(nested) = &mut tree.items {
+                        self.expand_impl_items(nested, diags);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
 
