@@ -54546,7 +54546,10 @@ self.is_place(base)
         } else {
             elem
         };
-        if self.btree_key_width(elem).is_none() {
+        // Walking a set and asking its length need no comparator or key width;
+        // a generic `BTreeSet<T>::iter` (`quote`'s `RepAsIteratorExt` body) is
+        // therefore checkable with `T` still a parameter.
+        if !matches!(name, "iter" | "len" | "is_empty") && self.btree_key_width(elem).is_none() {
             refusal(self.diags, span, &self.btree_key_refusal("a `BTreeSet` of ", elem));
             return Some(Err(()));
         }
