@@ -219,7 +219,7 @@ count and edits no line of the floor.
 | vec | 95 | 91 | 4 | 0 |
 | **total** | **3031** | **2951** | **80** | **0** |
 
-The corpus is `conformance/corpus` at sha256 `5d2c932aa050cfba`, 3031 cases — one file each, or a
+The corpus is `conformance/corpus` at sha256 `f5400dafd0ea4ada`, 3031 cases — one file each, or a
 directory of files for a crate with modules: a header naming the behaviour the case demands, then
 the source. This scoreboard was written with `bustc` (which answers `rustc 1.99.0 (busty compiler
 0.1.0)`) against `rustc 1.100.1 (20ddd0171 2026-11-25)`; the gate re-derives every case against
