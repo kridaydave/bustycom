@@ -25919,6 +25919,20 @@ self.is_place(base)
                 applies = by_value;
             }
         }
+        // A slice receiver's own impl wins over a blanket impl for `&T` reached by
+        // autoref, just as rustc's probe prefers the receiver as written.
+        if applies.len() > 1 {
+            if let Ty::Slice { .. } = self.representative(ty) {
+                let exact: Vec<busty_resolve::Method> = applies
+                    .iter()
+                    .filter(|method| matches!(self.representative(method.self_ty), Ty::Slice { .. } | Ty::Array { .. }))
+                    .cloned()
+                    .collect();
+                if exact.len() == 1 {
+                    applies = exact;
+                }
+            }
+        }
         // A raw pointer's own impl is chosen before the coercion: `impl<T> P for
         // *const T` and `impl<T> P for *mut T` both fit a `*mut` receiver, because a
         // `*mut` unifies with a `*const` — which is a coercion and not a match.
