@@ -3564,6 +3564,34 @@ fn spell_internal_roots(mut path: String) -> String {
                     }
                 }
             }
+            let mut names = Vec::new();
+            let mut cursor = Some(id as ModuleId);
+            while let Some(module_id) = cursor {
+                let row = &self.modules.modules[module_id as usize];
+                if !row.name.is_empty() {
+                    names.push(row.name.clone());
+                }
+                cursor = row.parent;
+            }
+            names.reverse();
+            let base = names.join("::");
+            for reexport in self.public_reexports(store, id as ModuleId) {
+                for def in reexport.defs {
+                    if self.params(def).is_empty()
+                        || store.defs.get(def as usize).map(|row| row.kind != busty_store::def_kind::FN).unwrap_or(true)
+                    {
+                        continue;
+                    }
+                    let path = if base.is_empty() {
+                        reexport.name.clone()
+                    } else {
+                        format!("{base}::{}", reexport.name)
+                    };
+                    if !out.iter().any(|(seen, at)| *seen == def && *at == path) {
+                        out.push((def, path));
+                    }
+                }
+            }
         }
         out
     }

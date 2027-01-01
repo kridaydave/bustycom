@@ -1713,6 +1713,10 @@ pub enum TFmtPart {
     /// `debug` word sends the same leaf to the quoted, escaped form rustc's
     /// `Debug for char` writes, and that form ignores every other flag.
     Char { expr: Box<TExpr>, spec: FmtSpec },
+    /// A format argument whose type was still an inference variable when the
+    /// macro was checked: the body's later uses settle it, so the part is
+    /// chosen when the body finalises.
+    Pending { expr: Box<TExpr>, debug: bool },
 }
 
 /// The integer methods this build lowers, named rather than carried as text so a
@@ -3475,7 +3479,7 @@ fn shift_expr(expr: &mut TExpr) {
                     | TFmtPart::BTreeMapDbg { expr, .. }
                     | TFmtPart::BTreeWalkDbg { expr, .. }
                     | TFmtPart::Call { expr, .. } | TFmtPart::Bound { expr, .. } | TFmtPart::Ptr(expr) => shift_expr(expr),
-                    TFmtPart::Char { expr, .. } => shift_expr(expr),
+                    TFmtPart::Char { expr, .. } | TFmtPart::Pending { expr, .. } => shift_expr(expr),
                     TFmtPart::Spec { inner, .. } => match &mut **inner {
                         TFmtPart::Int { expr, .. }
                         | TFmtPart::Bool(expr)
@@ -4598,6 +4602,11 @@ fn call_bound_failure(
                 ),
             ));
         }
+        let have = FnSig {
+            unsafety: have.unsafety,
+            params: have.params.iter().map(|ty| materialise_bound_ty(store, res, *ty)).collect(),
+            ret: materialise_bound_ty(store, res, have.ret),
+        };
         if have != want {
             // The bound reads as the call trait wrote it — `Fn(u32) -> bool` — so the
             // signature is spelled from its parts rather than wrapped around the
@@ -5661,6 +5670,9 @@ struct Checker<'a> {
     /// the arms are checked: a match that moves nothing is a read, and one that
     /// binds a non-`Copy` payload by value is the move rustc refuses with E0507.
     read_through_scrutinee: bool,
+    /// The sequence whose indexed element was read as a `match` scrutinee while
+    /// still owning a value: the read is allowed until an arm moves from it.
+    indexed_scrutinee: Option<String>,
     /// Set while the receiver of a method call is being checked. A field of a
     /// temporary is a *borrow* there whenever the method autorefs its receiver —
     /// `cell.borrow_mut().files.len()` reads the field through the guard and never
@@ -6697,6 +6709,7 @@ impl<'a> Checker<'a> {
             in_format_arg: false,
             match_scrutinee: false,
             read_through_scrutinee: false,
+            indexed_scrutinee: None,
             collect_receiver: false,
             assign_place: false,
             materialised_locals: Vec::new(),
@@ -16635,6 +16648,9 @@ self.is_place(base)
         let builtins = self.res.builtins.clone();
         let debug = matches!(kind, FmtKind::Debug);
         let mut out: Vec<TFmtPart> = Vec::new();
+        if matches!(self.representative(ty), Ty::GenVar(_)) {
+            return Ok(vec![TFmtPart::Pending { expr: Box::new(arg), debug }]);
+        }
     // An element read through an address that is text at the address: the view
     // reads the pointee's buffer and length, and nothing is copied out of a
     // sequence that still owns it.
@@ -29205,8 +29221,8 @@ self.is_place(base)
             // .push(x)` runs `deref_mut` first, exactly as `String` reaches `str`.
             let builtin_target = matches!(
                 self.deref_target(wrapper, false),
-                Some(Ty::Vec { .. } | Ty::String)
-            ) || matches!(self.deref_target(wrapper, true), Some(Ty::Vec { .. } | Ty::String));
+                Some(Ty::Vec { .. } | Ty::String | Ty::Option { .. })
+            ) || matches!(self.deref_target(wrapper, true), Some(Ty::Vec { .. } | Ty::String | Ty::Option { .. }));
             let derefs_to_builtin = name != "deref"
                 && name != "deref_mut"
                 && name != "len"
@@ -29232,12 +29248,13 @@ self.is_place(base)
                             | "push_str"
                             | "split_off"
                             | "replace_range"
+                            | "as_mut"
                     );
                 let call = self
                     .deref_call(receiver_expr.clone(), wrapper, span, mutable)
                     .or_else(|| (!mutable).then(|| self.deref_call(receiver_expr.clone(), wrapper, span, true)).flatten());
                 if let Some((call, target)) = call {
-                    if matches!(target, Ty::Vec { .. } | Ty::String) {
+                    if matches!(target, Ty::Vec { .. } | Ty::String | Ty::Option { .. }) {
                         receiver_expr = call;
                         receiver_local = None;
                     }
@@ -31862,6 +31879,30 @@ self.is_place(base)
                     kind: TExprKind::Block(TBlock { stmts, tail: Some(Box::new(classes)), ty: Ty::Bool, diverges: false }),
                 });
             }
+            Ty::Char if matches!(name, "to_ascii_lowercase" | "to_ascii_uppercase") && args.is_empty() => {
+                let lower = name == "to_ascii_lowercase";
+                let code_ty = Ty::Int(IntTy::U32);
+                let code = TExpr { ty: code_ty, span, kind: TExprKind::Cast { value: Box::new(receiver_expr), to: code_ty } };
+                let bound = |value: i128| TExpr { ty: code_ty, span, kind: TExprKind::Int(value) };
+                let (lo, hi, delta, op): (i128, i128, i128, BinOp) = match lower {
+                    true => (0x41, 0x5a, 0x20, BinOp::Add),
+                    false => (0x61, 0x7a, -0x20, BinOp::Sub),
+                };
+                let above = TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Ge, Box::new(code.clone()), Box::new(bound(lo))) };
+                let below = TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::Le, Box::new(code.clone()), Box::new(bound(hi))) };
+                let cond = TExpr { ty: Ty::Bool, span, kind: TExprKind::Binary(BinOp::And, Box::new(above), Box::new(below)) };
+                let shifted = TExpr { ty: code_ty, span, kind: TExprKind::Binary(op, Box::new(code.clone()), Box::new(bound(delta.abs()))) };
+                let selected = TExpr {
+                    ty: code_ty,
+                    span,
+                    kind: TExprKind::If {
+                        cond: Box::new(cond),
+                        then: TBlock { stmts: Vec::new(), tail: Some(Box::new(shifted)), ty: code_ty, diverges: false },
+                        otherwise: Some(Box::new(code)),
+                    },
+                };
+                return Ok(TExpr { ty: Ty::Char, span, kind: TExprKind::Cast { value: Box::new(selected), to: Ty::Char } });
+            }
             // `char::is_ascii`: a Unicode scalar value below 0x80 is ASCII.
             Ty::Char if name == "is_ascii" && args.is_empty() => {
                 let limit = TExpr { ty: Ty::Int(busty_store::IntTy::U32), span, kind: TExprKind::Int(0x7f) };
@@ -32607,6 +32648,29 @@ self.is_place(base)
                 // the place, so a `&Option<T>` receiver cannot hand out `&mut T`.
                 if let ("as_mut", 0) = (name, args.len()) {
                     let Some(place) = option_ref_place(&receiver_expr) else {
+                        if let Some((base, projections)) = self.reference_receiver(&receiver_expr) {
+                            return Ok(TExpr {
+                                ty: Ty::OptRef { elem, mutable: true, raw: false },
+                                span,
+                                kind: TExprKind::OptionAsRefThrough { base: Box::new(base), projections },
+                            });
+                        }
+                        if matches!(
+                            self.representative(receiver_expr.ty),
+                            Ty::Ref { mutable: true, .. }
+                                | Ty::AppRef { mutable: true, .. }
+                                | Ty::PrimRef { mutable: true, .. }
+                                | Ty::RefTo { mutable: true, .. }
+                        ) {
+                            return Ok(TExpr {
+                                ty: Ty::OptRef { elem, mutable: true, raw: false },
+                                span,
+                                kind: TExprKind::OptionAsRefThrough {
+                                    base: Box::new(receiver_expr),
+                                    projections: vec![TProjection::Deref],
+                                },
+                            });
+                        }
                         refusal(
                             self.diags,
                             span,
@@ -36758,19 +36822,23 @@ self.is_place(base)
             }
         };
         if self.owns_a_read_value(elem.ty(self.store)) {
-            match sequence {
-                Ty::Array { .. } => self.diags.error(
-                    Code::MOVE_OUT_OF_ARRAY,
-                    span,
-                    format!("cannot move out of type `{}`, a non-copy array", self.shown(sequence)),
-                ),
-                other => self.diags.error(
-                    Code::MOVE_OUT_OF_REF,
-                    span,
-                    format!("cannot move out of index of `{}`", self.shown(other)),
-                ),
+            if self.match_scrutinee {
+                self.indexed_scrutinee = Some(self.shown(sequence));
+            } else {
+                match sequence {
+                    Ty::Array { .. } => self.diags.error(
+                        Code::MOVE_OUT_OF_ARRAY,
+                        span,
+                        format!("cannot move out of type `{}`, a non-copy array", self.shown(sequence)),
+                    ),
+                    other => self.diags.error(
+                        Code::MOVE_OUT_OF_REF,
+                        span,
+                        format!("cannot move out of index of `{}`", self.shown(other)),
+                    ),
+                }
+                return Err(());
             }
-            return Err(());
         }
         let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
         Ok(TExpr {
@@ -43837,7 +43905,14 @@ self.is_place(base)
                         Ty::Adt(def) | Ty::Ref { def, .. } => Some((set.clone(), def)),
                         _ => None,
                     },
-                    _ => None,
+                    _ => match self.representative(slice.ty) {
+                        Ty::Ref { def, .. } if matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::BTreeSet, _))) => {
+                            let local = self.mint(slice.ty, false, span);
+                            pre_loop.push(TStmt::Let { local, init: Some(slice.clone()) });
+                            Some((TPlace { local, projections: vec![TProjection::Deref] }, def))
+                        }
+                        _ => None,
+                    },
                 }
                 .filter(|(_, def)| matches!(self.res.builtin_kind(*def), Some((busty_store::BuiltinKind::BTreeSet, _))));
                 // `for v in set` by value: rustc's `IntoIterator for BTreeSet<T>`
@@ -44951,6 +45026,7 @@ self.is_place(base)
             in_format_arg: false,
             match_scrutinee: false,
             read_through_scrutinee: false,
+            indexed_scrutinee: None,
             collect_receiver: false,
             assign_place: false,
             materialised_locals: Vec::new(),
@@ -48693,6 +48769,7 @@ self.is_place(base)
         // (`UnexpectedEndOfRow =>` in `csv`'s `Display` is the variant).
         let outer_scrutinee = std::mem::replace(&mut self.match_scrutinee, true);
         let outer_read_through = std::mem::replace(&mut self.read_through_scrutinee, false);
+        let outer_indexed = std::mem::replace(&mut self.indexed_scrutinee, None);
         // A `Some(_)` pattern names the scrutinee's type: an open generic call
         // under `?` (`while let semi @ Some(_) = input.parse()?`) settles from it.
         let pattern_hint = if matches!(scrutinee.kind, ExprKind::Try(_) | ExprKind::Call(_) | ExprKind::MethodCall(_))
@@ -48709,6 +48786,7 @@ self.is_place(base)
         let scrutinee = self.check_expr(scrutinee, pattern_hint);
         self.match_scrutinee = outer_scrutinee;
         let read_through = std::mem::replace(&mut self.read_through_scrutinee, outer_read_through);
+        let indexed_through = std::mem::replace(&mut self.indexed_scrutinee, outer_indexed);
         let scrutinee = scrutinee?;
         // A `match self` inside an `&self` method reads through the reference:
         // rustc's default binding mode derefs a reference scrutinee, so the
@@ -49000,6 +49078,16 @@ self.is_place(base)
         if read_through && moved_by_an_arm {
             refusal(self.diags, span, "a value read through a reference (a dereference read as a value)");
             return Err(());
+        }
+        if let Some(sequence) = indexed_through {
+            if moved_by_an_arm {
+                self.diags.error(
+                    Code::MOVE_OUT_OF_REF,
+                    span,
+                    format!("cannot move out of index of `{sequence}`"),
+                );
+                return Err(());
+            }
         }
         self.check_exhaustive(&covered, wildcard_arm, for_head, scrutinee_ty, span)?;
         // A `match` whose arms all diverge is `!`, like an `if` whose arms do.
@@ -49544,6 +49632,9 @@ self.is_place(base)
         if matches!(pattern, PatTree::Variant { .. } | PatTree::Binding { .. }) {
             return Some((self.representative(layer.ty), layer.mutable));
         }
+        if matches!(pattern, PatTree::Tuple { .. }) && matches!(self.representative(layer.ty), Ty::Tuple(_)) {
+            return Some((self.representative(layer.ty), layer.mutable));
+        }
         match self.representative(layers.last()?.ty) {
             Ty::Int(_) | Ty::Char | Ty::Bool => Some((self.representative(layer.ty), layer.mutable)),
             _ => None,
@@ -49803,8 +49894,10 @@ self.is_place(base)
                 // are not this refusal's: `for &state in NFA_STATES` binds a
                 // `Copy` enum value out of a table, and the copy is the read the
                 // `is_copy` step below already takes.
+                let tag_only = matches!(&**pattern, PatTree::Variant { args, .. } if args.is_empty());
                 if matches!(self.representative(pointee), Ty::Adt(_))
                     && !matches!(**pattern, PatTree::Binding { .. } | PatTree::Wild)
+                    && !tag_only
                 {
                     refusal(
                         self.diags,
@@ -49859,7 +49952,7 @@ self.is_place(base)
                     );
                     return Err(());
                 }
-                if !self.res.is_copy(self.store, self.representative(pointee)) {
+                if !tag_only && !self.res.is_copy(self.store, self.representative(pointee)) {
                     refusal(
                         self.diags,
                         *span,
@@ -59095,22 +59188,26 @@ self.function_item_of(segments)
                     }
                 }
                 if self.owns_a_read_value(elem.ty(self.store)) || open_element {
-                    match sequence {
-                        Ty::Array { .. } => self.diags.error(
-                            Code::MOVE_OUT_OF_ARRAY,
-                            span,
-                            format!("cannot move out of type `{}`, a non-copy array", self.shown(sequence)),
-                        ),
-                        // rustc names the sequence, not the reference to it:
-                        // `cannot move out of index of `Vec<T>``, and the pointee
-                        // is what a read through a `&Vec<T>` is indexing.
-                        other => self.diags.error(
-                            Code::MOVE_OUT_OF_REF,
-                            span,
-                            format!("cannot move out of index of `{}`", self.shown(self.fmt_subject(other))),
-                        ),
+                    if self.match_scrutinee {
+                        self.indexed_scrutinee = Some(self.shown(self.fmt_subject(sequence)));
+                    } else {
+                        match sequence {
+                            Ty::Array { .. } => self.diags.error(
+                                Code::MOVE_OUT_OF_ARRAY,
+                                span,
+                                format!("cannot move out of type `{}`, a non-copy array", self.shown(sequence)),
+                            ),
+                            // rustc names the sequence, not the reference to it:
+                            // `cannot move out of index of `Vec<T>``, and the pointee
+                            // is what a read through a `&Vec<T>` is indexing.
+                            other => self.diags.error(
+                                Code::MOVE_OUT_OF_REF,
+                                span,
+                                format!("cannot move out of index of `{}`", self.shown(self.fmt_subject(other))),
+                            ),
+                        }
+                        return Err(());
                     }
-                    return Err(());
                 }
                 let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
                 (elem.ty(self.store), TExprKind::Index { base, index: Box::new(index) })
@@ -63543,8 +63640,41 @@ impl Finalize<'_> {
                     TFmtTarget::WriteSink { writer, .. } => self.expr(writer, false),
                     TFmtTarget::Args { .. } | TFmtTarget::Sink { .. } => {}
                 }
-                for part in parts.iter_mut() {
-                    match part {
+                let old_parts = std::mem::take(parts);
+                let mut resolved_parts = Vec::with_capacity(old_parts.len());
+                for mut part in old_parts {
+                    if let TFmtPart::Pending { expr, debug } = part {
+                        let span = expr.span;
+                        let mut expr = *expr;
+                        self.expr(&mut expr, false);
+                        let ty = self.representative(expr.ty);
+                        let trait_name = if debug { "Debug" } else { "Display" };
+                        let made = match ty {
+                            Ty::Int(int) => TFmtPart::Int { expr: Box::new(expr), unsigned: !int.signed() },
+                            Ty::Bool => TFmtPart::Bool(Box::new(expr)),
+                            Ty::Float(_) => TFmtPart::Float { expr: Box::new(expr), debug },
+                            Ty::Char => TFmtPart::Char { expr: Box::new(expr), spec: FmtSpec { debug, ..FmtSpec::default() } },
+                            Ty::Unit => TFmtPart::Lit("()".to_owned()),
+                            Ty::Str => match debug {
+                                true => TFmtPart::StrDebug(Box::new(expr)),
+                                false => TFmtPart::Str(Box::new(expr)),
+                            },
+                            Ty::String => TFmtPart::OwnedStr { expr: Box::new(expr), debug },
+                            other => {
+                                let name = ty_text(self.store, self.res, other);
+                                self.diags.error(
+                                    Code::TRAIT_NOT_IMPLEMENTED,
+                                    span,
+                                    format!("formatting a `{name}` with `{trait_name}` (this build formats integers, `bool`, string slices and types that implement `{trait_name}`)"),
+                                );
+                                self.ok = false;
+                                continue;
+                            }
+                        };
+                        resolved_parts.push(made);
+                        continue;
+                    }
+                    match &mut part {
                         TFmtPart::Lit(_) | TFmtPart::SetAlt(_) | TFmtPart::TupleOpen => {}
                     TFmtPart::TupleField { .. } | TFmtPart::TupleClose { .. } => {}
                         TFmtPart::Int { expr, .. }
@@ -63603,8 +63733,11 @@ impl Finalize<'_> {
                             | TFmtPart::Float { expr, .. } => self.expr(expr, false),
                             _ => {}
                         },
+                        TFmtPart::Pending { .. } => {}
                     }
+                    resolved_parts.push(part);
                 }
+                *parts = resolved_parts;
             }
         }
     }

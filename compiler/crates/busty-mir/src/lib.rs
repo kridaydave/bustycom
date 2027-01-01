@@ -1639,6 +1639,7 @@ impl Builder<'_> {
     ) -> Result<(), ()> {
         for part in parts {
             match part {
+                TFmtPart::Pending { .. } => return Err(()),
                 TFmtPart::Spec { spec, inner } => {
                     self.lower_spec_part(formatter, spec, inner, pending)?;
                 }
