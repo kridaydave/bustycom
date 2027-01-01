@@ -34930,7 +34930,12 @@ self.is_place(base)
                 // the method takes the reference by value, and the call hands it
                 // over as it stands. Copying the referent out would compile a
                 // different call than the one the impl wrote.
-                busty_syntax::ReceiverKind::Value if matches!(base_ty, Ty::Ref { .. } | Ty::AppRef { .. } | Ty::PrimRef { .. }) => {
+                busty_syntax::ReceiverKind::Value
+                    if matches!(
+                        self.representative(method.self_ty),
+                        Ty::Ref { .. } | Ty::AppRef { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. }
+                    ) =>
+                {
                     (receiver_expr, None)
                 }
                 busty_syntax::ReceiverKind::Value => {
@@ -42173,15 +42178,27 @@ self.is_place(base)
         if self.borrowed_iterator_index(iter).is_some() {
             return Ok(None);
         }
-        let call = ExprTree {
-            span,
-            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
-                receiver: Box::new(iter.clone()),
-                name: "into_iter".to_owned(),
-                name_span: span,
-                type_args: Vec::new(),
-                args: Vec::new(),
-            })),
+        let call = if matches!(iter.kind, ExprKind::Ref { .. }) {
+            ExprTree {
+                span,
+                kind: ExprKind::Call(Box::new(CallExpr {
+                    callee: vec!["IntoIterator".to_owned(), "into_iter".to_owned()],
+                    callee_span: span,
+                    type_args: Vec::new(),
+                    args: vec![iter.clone()],
+                })),
+            }
+        } else {
+            ExprTree {
+                span,
+                kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                    receiver: Box::new(iter.clone()),
+                    name: "into_iter".to_owned(),
+                    name_span: span,
+                    type_args: Vec::new(),
+                    args: Vec::new(),
+                })),
+            }
         };
         // The calls are probed one at a time, each rolled back before the next: the
         // receiver read moves the container, and a probe that left that behind would
