@@ -2142,21 +2142,21 @@ fn a_reexport_out_of_a_private_module_carries_its_item() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A module a `pub use` reached through a private module is not a module the image
-/// publishes: refused by name, rather than left as a path that resolves to nothing.
+/// A module a `pub use` reached through a private module is published under the
+/// re-export's path: the declaration's own path is not one a dependent can write,
+/// so the re-export is the module's public path, and the items inside it are
+/// published under it.
 #[test]
-fn a_module_reexported_through_a_private_module_is_refused_by_name() {
+fn a_module_reexported_through_a_private_module_is_published() {
     let dir = scratch("module-private");
     compile_dependency(
         &dir,
         "mod internal {\n    pub mod sub {\n        pub fn deep() -> i64 { 17 }\n    }\n}\npub use internal::sub;\n",
     );
     let (code, stderr) = compile_dependent(&dir, "fn main() { println!(\"{}\", dep::sub::deep()); }\n");
-    assert_ne!(code, Some(0), "the module is not in the image:\n{stderr}");
-    assert!(
-        stderr.contains("`dep` exports `sub`, which is a module a `pub use` re-exported out of a private module"),
-        "the refusal names the module and the shape:\n{stderr}"
-    );
+    assert_eq!(code, Some(0), "the module is in the image at the re-export's path:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "17\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

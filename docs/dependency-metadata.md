@@ -374,13 +374,16 @@ and `struct Envelope { point: Point }` above `Point`, are both carried, because
 neither a module boundary nor a line number is a reason a type's field cannot be
 spelled.
 
-One shape is refused where rustc resolves it, and it is a truthful refusal rather
-than a silent one:
+One shape used to be refused where rustc resolves it, and is now published:
 
 - **A module a `pub use` reached through a private module** (`mod internal { pub
-  mod sub { … } } pub use internal::sub;`) — `withheld … module`. Publishing it
-  would mean publishing the private module's tree; the image publishes modules
-  where the declaration itself is public.
+  mod sub { … } } pub use internal::sub;`) — the declaration's own path is not one
+  a dependent can write, so the image publishes the module, and the public items
+  inside it, under the re-export's path. `serde_core` publishes its helper modules
+  that way (`pub mod __private { pub use crate::private::*; }` names
+  `__private::string`), and `serde` imports `__private230::string::from_utf8_lossy`
+  through it. A module that is only declared, never re-exported, stays out of the
+  image: a name inside a private module is not part of the surface.
 
 An item another crate declares and this crate re-exports (`pub use leaf::make;`)
 is carried as a `reexport` whose target starts with `::` and walks the owning

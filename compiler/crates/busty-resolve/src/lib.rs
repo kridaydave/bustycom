@@ -2062,6 +2062,12 @@ pub struct Resolution {
     /// proc-macro crate exposes no items, only macros, and the names answer the
     /// macro namespace of an import without an item row to bind.
     pub proc_macro_crates: Vec<(ModuleId, Vec<String>)>,
+    /// The builtin collection types a module re-exports from a shipped one:
+    /// `pub use std::vec::Vec;` in serde's `mod lib` makes `crate::lib::Vec` the
+    /// builtin `Vec`. There is no def to bind a builtin type to, so the module
+    /// and the name are recorded here and [`builtin_carried_by`] reads the pair
+    /// beside the shipped modules' own names.
+    pub builtin_reexports: HashMap<(ModuleId, String), &'static str>,
     /// The records an image wrote whose signature names the floor's `Result`, in
     /// the order the images were read: their signatures are settled once the
     /// floor's own declaration has parameters. See [`DeferredRecord`].
@@ -16611,6 +16617,7 @@ fn resolve_imports(store: &mut Store, res: &mut Resolution, diags: &mut Diags) {
         // written alone had no module to bind into on the first round and was refused
         // as an item `core::ops` does not build.
         let mut progress = materialise_imported_traits(store, res, &pending);
+        progress += materialise_builtin_reexports(store, res, &pending);
         let mut deferred: Vec<(ModuleId, Vis, UseLeaf)> = Vec::new();
         for (module, vis, leaf) in std::mem::take(&mut pending) {
             match resolve_leaf(res, store, module, &vis, &leaf) {
@@ -17059,6 +17066,12 @@ fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending:
         // `DerefMut` are not in the prelude, and only `core::ops`/`std::ops`
         // names them.
         let full = leaf.segments.join("::");
+        let Ok(module) = leaf_modules(res, store, *from, path, leaf.leading_colon) else { continue };
+        // The module the path walks to, by the name the compiler ships it under:
+        // serde reaches `Clone` through its own `mod lib`, whose `clone` is a
+        // re-export of `std::clone`, so the written qualifier is the crate's
+        // alias and only the module itself says which shipped module it is.
+        let shipped = res.module_name(module);
         // A trait the crate or the prelude *declares* (`core::fmt::Display`,
         // `core::error::Error`) is a real item in its module and reaches a `use`
         // through that module's own names and `pub use`s — it must not be bound
@@ -17071,7 +17084,7 @@ fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending:
             // `core::ops` carries, and the path's qualifier is the module alias.
             def
         } else if importable_builtin_trait(last)
-            && importable_trait_module(last, &qualifier)
+            && (importable_trait_module(last, &qualifier) || importable_trait_module(last, &shipped))
             // A trait of this name the crate or the floor *declares* is found in
             // its own module and must not be bound here. A row this build
             // synthesises is not a declaration: it is the row the import is for,
@@ -17084,7 +17097,6 @@ fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending:
         } else {
             continue;
         };
-        let Ok(module) = leaf_modules(res, store, *from, path, leaf.leading_colon) else { continue };
         if res.binding(store, module, last, Namespace::Type).is_none() {
             let name = store.intern_str(last);
             res.modules.modules[module as usize].types.push(Name { name, def, vis: Vis::Public, imported: true, owner: None });
@@ -17092,6 +17104,32 @@ fn materialise_imported_traits(store: &mut Store, res: &mut Resolution, pending:
         }
     }
     bound
+}
+
+/// Record the builtin collection type a module re-exports from a shipped one.
+///
+/// `pub use std::vec::Vec;` in serde's `mod lib` names the builtin `Vec` in `lib`,
+/// and `use crate::lib::Vec;` in a module below it is a path rustc resolves. The
+/// import binds nothing — a builtin type has no def — so the module and the name
+/// are recorded instead, and [`builtin_carried_by`] answers the path from them.
+fn materialise_builtin_reexports(
+    store: &mut Store,
+    res: &mut Resolution,
+    pending: &[(ModuleId, Vis, UseLeaf)],
+) -> usize {
+    let mut recorded = 0usize;
+    for (from, _, leaf) in pending {
+        let Some((last, path)) = leaf.segments.split_last() else { continue };
+        if path.is_empty() {
+            continue;
+        }
+        let Ok(module) = leaf_modules(res, store, *from, path, leaf.leading_colon) else { continue };
+        let Some(carried) = builtin_carried_by(res, module, last) else { continue };
+        if res.builtin_reexports.insert((*from, last.clone()), carried).is_none() {
+            recorded += 1;
+        }
+    }
+    recorded
 }
 
 /// The row a builtin trait gets when a crate mentions it: its name, and the
@@ -17430,6 +17468,40 @@ pub fn resolve_leaf(
                 return Ok((Target { module: Some(root), defs: Vec::new(), variants: Vec::new() }, name));
             }
             None => {
+                // `use path::Enum::{self, Variant}`: the name before the `self`
+                // names an item, not a module — `serde`'s
+                // `pub use crate::lib::option::Option::{self, None, Some}` — and the
+                // `self` leaf imports that item itself, under the same privacy and
+                // widening rules the written-out `use path::Enum;` answers to.
+                let defs = holders(res, store, parent, module_name);
+                if !defs.is_empty() {
+                    let name = leaf.alias.clone().unwrap_or_else(|| module_name.clone());
+                    for def in &defs {
+                        let Some(entry) = binding_of(res, store, parent, module_name, *def) else { continue };
+                        if !res.visible(&entry.vis, parent, from) {
+                            return Err(PathError {
+                                code: Code::PRIVATE_ITEM,
+                                message: format!("{} `{module_name}` is private", noun_of(res, store, entry.def)),
+                            });
+                        }
+                        if wider_than(res, vis, from, &entry.vis, parent) {
+                            if name_held_here(res, store, from, &name) {
+                                return Err(PathError {
+                                    code: Code::IMPORT_CONFLICT,
+                                    message: format!("the name `{name}` is defined multiple times"),
+                                });
+                            }
+                            return Err(widening_error(store, entry.def, module_name));
+                        }
+                        if !res.visible(&entry.vis, parent, scope) {
+                            return Err(PathError {
+                                code: Code::PRIVATE_ITEM,
+                                message: format!("{} `{module_name}` is private", noun_of(res, store, entry.def)),
+                            });
+                        }
+                    }
+                    return Ok((Target { module: None, defs, variants: Vec::new() }, name));
+                }
                 return Err(PathError {
                     code: Code::UNRESOLVED_IMPORT,
                     message: format!("unresolved import `{}`", segments.join("::")),
@@ -17737,6 +17809,12 @@ fn builtin_type_import(res: &Resolution, module: ModuleId, last: &str) -> bool {
 /// module of the same name is not a root this compiler ships, so it does not
 /// answer here and its `Vec` stays the crate's own type.
 fn builtin_carried_by(res: &Resolution, module: ModuleId, name: &str) -> Option<&'static str> {
+    // A module that re-exports one of them is the next best thing to the module
+    // that declares it: `pub use std::vec::Vec;` in serde's `mod lib` makes
+    // `crate::lib::Vec` the builtin `Vec`, and a crate writes that path.
+    if let Some(carried) = res.builtin_reexports.get(&(module, name.to_owned())) {
+        return Some(carried);
+    }
     let module_name = res.module_name(module);
     let Some((root, tail)) = module_name.split_once("::") else { return None };
     if root != "std" && root != "alloc" {
@@ -19141,6 +19219,7 @@ pub fn register(
         proc_macro_derives: Vec::new(),
         extern_images: Vec::new(),
         proc_macro_crates: Vec::new(),
+        builtin_reexports: HashMap::new(),
         deferred: Vec::new(),
         result_instances: HashMap::new(),
         floor_instances: HashMap::new(),
@@ -26633,6 +26712,28 @@ fn aliased_ops_trait(
     prelude_trait(store, res, &format!("core::ops::{name}"))
 }
 
+/// A builtin trait an `impl` names through a module alias to a shipped module:
+/// serde writes `impl crate::lib::clone::Clone for X` with `crate::lib::clone` a
+/// re-export of `std::clone`. The qualifier is the crate's own module, so the
+/// shipped module it resolves to — not the spelling — is what says whether the
+/// trait is one this build carries.
+fn aliased_shipped_trait(
+    store: &mut Store,
+    res: &mut Resolution,
+    module: ModuleId,
+    segments: &[String],
+) -> Option<DefId> {
+    let (name, qualifier) = segments.split_last()?;
+    if qualifier.is_empty() || !importable_builtin_trait(name) {
+        return None;
+    }
+    let at = leaf_modules(res, store, module, qualifier, false).ok()?;
+    if !res.is_floor(at) || !importable_trait_module(name, &res.module_name(at)) {
+        return None;
+    }
+    Some(ensure_builtin_trait(store, res, name))
+}
+
 fn prelude_trait(store: &mut Store, res: &mut Resolution, path: &str) -> Option<DefId> {
     let (prefix, name) = match path.rsplit_once("::") {
         Some((prefix, name)) => (Some(prefix), name),
@@ -27375,7 +27476,9 @@ fn register_impl(
                         // the one `impl core::ops::Deref` names. Read before the
                         // floor refusal below, which is about a name the shipped
                         // module does not carry.
-                        None => match aliased_ops_trait(store, res, module, &segments) {
+                        None => match aliased_ops_trait(store, res, module, &segments)
+                            .or_else(|| aliased_shipped_trait(store, res, module, &segments))
+                        {
                             Some(def) => Some(def),
                             None => {
                             // `impl core::ops::RangeBounds for T`: the qualifier is

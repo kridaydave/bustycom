@@ -243,6 +243,12 @@
       "reason": "capability landing naming its draw on branch `typeck/carry-collect-hashset`: the syn + serde_derive carry ladder (vtable slot remapping, opaque-return generic bodies, Option conversions, generic associated functions, private carried bodies and macro rvalue carry) measured +25,912 B against the base image on the memory lane, over the 4,096 B landing allowance while every 10x memory row still passed. This 32,768 B waiver applies to this branch alone; it is spent when the landing is squashed and the allowance stays 4,096.",
       "ref": "typeck/carry-collect-hashset",
       "repay": "none claimed; the next landing on the serde_derive carry ladder absorbs the draw"
+    },
+    {
+      "bytes": 2048,
+      "reason": "capability landing naming its draw on branch `capy/shipped-through-a-module-alias`: the shipped surface reached through a crate's own module alias (a builtin trait imported through an aliased shipped module, the `{self}` leaf of an import naming an enum, a builtin `Vec` re-exported, and a module a public `pub use` re-exports out of a private module) measured +5,584 B of the release image against the base built from origin/master on the memory lane, 1,488 B over the 4,096 B landing allowance, while every 10x memory row passed. This 2,048 B waiver applies to this branch alone; it is spent when the landing is squashed and the allowance stays 4,096.",
+      "ref": "capy/shipped-through-a-module-alias",
+      "repay": "none claimed; the next landing on the resolve/metadata ladder absorbs the draw"
     }
   ]
 }
