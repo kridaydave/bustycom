@@ -36956,18 +36956,29 @@ self.is_place(base)
                 // `syn`'s `Punctuated` indexes the vector it stores: its own
                 // `Index` impl forwards `self.inner[index]`, so the place is that
                 // field read through the same index lowering.
-                if let Ty::Adt(def) = other {
-                    let template = self.res.template_of(def);
-                    if self.res.adt_name(template) == Some("Punctuated") {
-                        let args = self.res.instance(def).map(|row| row.args.to_vec()).unwrap_or_default();
-                        if let Some(fields) = self.res.adt(template).and_then(|adt| adt.variants.first()).map(|variant| variant.fields.clone())
-                            && let Some(at) = fields.iter().position(|field| field.name.as_deref() == Some("inner"))
-                        {
-                            let field_ty = self.res.subst_shape(&mut *self.store, fields[at].ty, &args);
-                            if let Ty::Vec { elem } = self.representative(field_ty) {
-                                place.projections.push(TProjection::Field(at as u32));
-                                return Ok((place, elem, self.representative(field_ty)));
+                if let Ty::Adt(_) = other
+                    && let Some((template, args)) = self.res.decompose(other)
+                    && self.res.adt_name(template) == Some("Punctuated")
+                    && let Some(fields) = self.res.adt(template).and_then(|adt| adt.variants.first()).map(|variant| variant.fields.clone())
+                    && let Some(at) = fields.iter().position(|field| field.name.as_deref() == Some("inner"))
+                {
+                    let field_ty = self.res.subst_shape(&mut *self.store, fields[at].ty, &args);
+                    if let Ty::Vec { elem } = self.representative(field_ty) {
+                        place.projections.push(TProjection::Field(at as u32));
+                        match elem {
+                            ElemTy::Tuple(tuple) => {
+                                let Some(member) = self.store.tuple_of(tuple).and_then(|members| members.first().copied()) else {
+                                    refusal(self.diags, span, "a `Punctuated` inner tuple without an element");
+                                    return Err(());
+                                };
+                                let Some(elem) = ElemTy::of(self.store, member) else {
+                                    refusal(self.diags, span, "a `Punctuated` element this build cannot index");
+                                    return Err(());
+                                };
+                                place.projections.push(TProjection::Field(0));
+                                return Ok((place, elem, member));
                             }
+                            other => return Ok((place, other, other.ty(self.store))),
                         }
                     }
                 }
