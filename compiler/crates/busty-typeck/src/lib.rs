@@ -7893,6 +7893,14 @@ impl<'a> Checker<'a> {
         if sources.len() != 1 {
             return None;
         }
+        // An associated type is not injective: another impl of the trait — a
+        // generic one `assoc_sources` skipped, or one binding a different type —
+        // means the binding proves no self type. `Serialize::serialize`'s open
+        // serializer parameter was bound to `&mut Formatter` by the one concrete
+        // `Serializer` impl in serde_core instead of settling on the argument.
+        if self.res.impls_of(row.trait_def).count() != 1 {
+            return None;
+        }
         let source = sources.pop()?;
         self.generic.get_mut(var as usize)?.0 = Some(source);
         Some(self.projection(projection))
