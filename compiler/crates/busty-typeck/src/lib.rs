@@ -54549,8 +54549,11 @@ self.is_place(base)
         };
         // Walking a set and asking its length need no comparator or key width;
         // a generic `BTreeSet<T>::iter` (`quote`'s `RepAsIteratorExt` body) is
-        // therefore checkable with `T` still a parameter.
-        if !matches!(name, "iter" | "len" | "is_empty") && self.btree_key_width(elem).is_none() {
+        // therefore checkable with `T` still a parameter. An open element on a
+        // `BTreeSet::new()` binding is settled by the call under it (`insert`
+        // probes the argument, `extend` probes its iterator's item).
+        let open_elem = matches!(self.representative(elem), Ty::GenVar(_));
+        if !matches!(name, "iter" | "len" | "is_empty") && !open_elem && self.btree_key_width(elem).is_none() {
             refusal(self.diags, span, &self.btree_key_refusal("a `BTreeSet` of ", elem));
             return Some(Err(()));
         }
