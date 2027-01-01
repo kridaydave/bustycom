@@ -2747,3 +2747,34 @@ fn a_crate_reexports_its_own_enum_variants() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "4 0\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A generic impl whose self type is a scalar crosses the image: serde's
+/// `impl<'de, E> IntoDeserializer<'de, E> for u64` is what lets a dependent prove
+/// `<u64 as IntoDeserializer>::Deserializer: Deserializer`, and a generic impl
+/// published only for container self types left the obligation unanswered.
+#[test]
+fn a_generic_impl_on_a_scalar_crosses_the_image() {
+    let (code, stderr, app) = compile_pair(
+        "scalar-generic-impl",
+        "pub trait Conv<'de, E> {\n\
+             type Out: Copy;\n\
+             fn get(self) -> u8;\n\
+         }\n\
+         impl<'de, E> Conv<'de, E> for u64 {\n\
+             type Out = u32;\n\
+             fn get(self) -> u8 { 1 }\n\
+         }\n",
+        "trait Ident<'de, E> {\n\
+             type Out: Copy;\n\
+             fn from(self) -> Self::Out;\n\
+         }\n\
+         impl<'de, E> Ident<'de, E> for u64 {\n\
+             type Out = <u64 as dep::Conv<'de, E>>::Out;\n\
+             fn from(self) -> Self::Out { loop {} }\n\
+         }\n\
+         fn main() { println!(\"ok\"); }\n",
+    );
+    assert_eq!(code, Some(0), "the scalar's generic impl answers the projection's bound:\n{stderr}");
+    let output = Command::new(app).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n");
+}

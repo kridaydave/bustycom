@@ -5557,6 +5557,20 @@ fn metadata_image(
                             | Ty::SlicePointee { .. }
                             | Ty::Slice { .. }
                             | Ty::ArrayParam { .. }
+                            // A scalar's generic impl crosses like a type's:
+                            // serde_core's `impl<'de, E> IntoDeserializer<'de, E> for
+                            // u64` is what makes `<u64 as IntoDeserializer>::Deserializer`
+                            // an obligation a dependent can answer.
+                            | Ty::Bool
+                            | Ty::Char
+                            | Ty::Int(_)
+                            | Ty::Float(_)
+                            | Ty::Unit
+                            | Ty::Never
+                            | Ty::Str
+                            | Ty::StrPointee
+                            | Ty::Tuple(_)
+                            | Ty::Array { .. }
                     )
                     || phantom_over_param)
                 && !shipped_def(store, preludes, header.def)
@@ -10817,6 +10831,10 @@ fn hoist_expanded_items(s: &mut Session, items: &mut Vec<ItemTree>) {
             if !expand_bodies(&mut fresh, &mut *s.expansion, &mut s.diags) {
                 return;
             }
+            // An `impl` an expansion wrote — a body a macro wrote declares one, and
+            // the item walk that expands an `impl` block's own macro invocations has
+            // already run — carries those invocations here unexpanded.
+            s.expansion.expand_impl_items(&mut fresh, &mut s.diags);
             items.extend(fresh);
         }
     }
