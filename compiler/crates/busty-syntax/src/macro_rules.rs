@@ -2054,7 +2054,8 @@ impl Renamer {
                             )
                         });
                     }
-                    out.push(items[at].clone());
+                    let rewritten = self.rewrite(inside, scope, literal_body);
+                    out.push(Transcriber::Group { delim: Delimiter::Brace, items: rewritten });
                     at += 1;
                 }
                 Transcriber::Group { delim: Delimiter::Brace, items: inside } => {
