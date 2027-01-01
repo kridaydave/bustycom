@@ -7076,8 +7076,6 @@ impl<'a> Checker<'a> {
                         let _ = self.unify(pattern, *actual);
                     }
                 }
-                let ret = if inst.is_empty() { Ty::Adt(adt_def) } else { self.res.app(adt_def, inst.clone()) };
-                let _ = self.unify(ret, hint.ret);
                 inst = inst.into_iter().map(|ty| self.representative(ty)).collect();
             }
         }
@@ -9426,6 +9424,7 @@ impl<'a> Checker<'a> {
                     // to report and not this one's.
                     None if self.deref_site_checks(span, expected, ty) => Ok(self.representative(ty)),
                     None if self.carrying
+                        && self.open
                         && (self.unsettled_element(expected) || self.names_open_parameter(expected) || self.names_open_parameter(ty)) =>
                     {
                         Ok(self.representative(expected))
