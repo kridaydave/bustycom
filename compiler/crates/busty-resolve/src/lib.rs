@@ -7157,10 +7157,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             }
             match header.trait_args() {
                 [] => self.head(ty) == rhs,
-                [written] => {
-                    *written == wanted
-                        || (!matches!(written, Ty::App(_)) && !matches!(wanted, Ty::App(_)) && self.head(*written) == rhs)
-                }
+                [written] => self.head(*written) == rhs,
                 _ => false,
             }
         }) {
