@@ -42464,29 +42464,42 @@ self.is_place(base)
             span,
             kind: ExprKind::Path(Box::new(PathExpr { segments: vec![item.to_owned()], type_args: Vec::new(), span, qualifier_type_args: Vec::new() })),
         };
-        let pushed = ExprTree {
-            span,
-            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
-                receiver: Box::new(receiver.clone()),
-                name: method.to_owned(),
-                name_span: span,
-                type_args: Vec::new(),
-                args: vec![read_item],
-            })),
+        let desugared = |read: ExprTree| {
+            let pushed = ExprTree {
+                span,
+                kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                    receiver: Box::new(receiver.clone()),
+                    name: method.to_owned(),
+                    name_span: span,
+                    type_args: Vec::new(),
+                    args: vec![read],
+                })),
+            };
+            ExprTree {
+                span,
+                kind: ExprKind::For(Box::new(ForExpr {
+                    label: None,
+                    head: PatTree::Binding { name: item.to_owned(), mutable: false, by_ref: None, span },
+                    iter: Box::new(walk.clone()),
+                    body: BodyTree::new(BodyInner {
+                        stmts: vec![StmtTree { span, form: StmtForm::Expr(pushed) }],
+                        tail: None,
+                    }),
+                })),
+            }
         };
-        let desugared = ExprTree {
+        let direct = desugared(read_item.clone());
+        if self.probe_rolled_back(|checked| checked.check_expr(&direct, Some(Ty::Unit)).is_ok()) {
+            return self.check_expr(&direct, Some(Ty::Unit));
+        }
+        let copied = desugared(ExprTree {
             span,
-            kind: ExprKind::For(Box::new(ForExpr {
-                label: None,
-                head: PatTree::Binding { name: item.to_owned(), mutable: false, by_ref: None, span },
-                iter: Box::new(walk.clone()),
-                body: BodyTree::new(BodyInner {
-                    stmts: vec![StmtTree { span, form: StmtForm::Expr(pushed) }],
-                    tail: None,
-                }),
-            })),
-        };
-        self.check_expr(&desugared, Some(Ty::Unit))
+            kind: ExprKind::Unary(UnOp::Deref, Box::new(read_item)),
+        });
+        if self.probe_rolled_back(|checked| checked.check_expr(&copied, Some(Ty::Unit)).is_ok()) {
+            return self.check_expr(&copied, Some(Ty::Unit));
+        }
+        self.check_expr(&direct, Some(Ty::Unit))
     }
 
     /// One expression read and thrown away: the diagnostics, the locals, the move and
