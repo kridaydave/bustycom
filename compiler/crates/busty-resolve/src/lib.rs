@@ -3465,6 +3465,50 @@ fn spell_internal_roots(mut path: String) -> String {
         Some(segments.join("::"))
     }
 
+    /// The public path a `pub use` gave an item declared in a private module,
+    /// when one of this crate's public modules re-exports it.
+    pub fn public_reexport_path(&self, store: &Store, def: DefId) -> Option<String> {
+        for (id, _) in self.modules.modules.iter().enumerate() {
+            let Some(mut path) = self.public_module_path(store, id as ModuleId) else { continue };
+            for reexport in self.public_reexports(store, id as ModuleId) {
+                if reexport.defs.contains(&def) {
+                    path.push(reexport.name.clone());
+                    return Some(path.join("::"));
+                }
+            }
+        }
+        None
+    }
+
+    /// The path a trait is published under: its own public path, a public
+    /// re-export of a private declaration, or the braced dispatch path a
+    /// private trait is filed under for impls only.
+    pub fn public_trait_path(&self, store: &Store, def: DefId) -> Option<String> {
+        self.declared_path(store, def)
+            .or_else(|| self.public_reexport_path(store, def))
+            .or_else(|| self.publishable_path(store, def))
+    }
+
+    fn public_module_path(&self, store: &Store, mut id: ModuleId) -> Option<Vec<String>> {
+        let mut segments: Vec<String> = Vec::new();
+        while id != CRATE_ROOT {
+            let row = self.modules.modules.get(id as usize)?;
+            let parent = row.parent?;
+            let public = self.modules.modules.get(parent as usize).is_some_and(|parent_row| {
+                parent_row.children.iter().any(|child| {
+                    child.module == id && store.get_str(child.name) == Some(row.name.as_str()) && matches!(child.vis, busty_syntax::Vis::Public)
+                })
+            });
+            if !public {
+                return None;
+            }
+            segments.push(row.name.clone());
+            id = parent;
+        }
+        segments.reverse();
+        Some(segments)
+    }
+
     /// The path a **trait**'s impls and methods are filed under, which is not the same
     /// question as [`Resolution::declared_path`]: a *private* trait still needs an
     /// identity a dependent can dispatch through, and must still be unnameable in
@@ -7848,7 +7892,12 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 let Some(actual) = binds[index] else { continue };
                 let Some(call) = params[index].call.as_ref() else { continue };
                 let sig = match actual {
-                    Ty::FnItem(def) => self.sig(def).cloned(),
+                    // A token's constructor function item has no `sig` row in the
+                    // image: its return type is the ADT the constructor builds,
+                    // which is enough to settle a `FnOnce(..) -> T` slot.
+                    Ty::FnItem(def) => self.sig(def).cloned().or_else(|| {
+                        self.adt(def).map(|_| FnSig { unsafety: false, params: vec![Ty::Unit], ret: Ty::Adt(def) })
+                    }),
                     Ty::FnPtr(id) => store.fn_ptrs.get(id as usize).cloned(),
                     Ty::Closure(id) => store.closures.get(id as usize).map(|row| row.sig.clone()),
                     _ => None,
@@ -8119,6 +8168,12 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             1 => found.pop(),
             _ => None,
         }
+    }
+
+    pub fn settle_projection(&mut self, store: &mut Store, id: u32) -> Option<Ty> {
+        let row = self.projection_row(id)?;
+        let self_ty = row.self_ty;
+        self.normalise_assoc(store, row, self_ty)
     }
 
     /// Resolve one projection as far as this crate can: with a concrete self type
@@ -8845,7 +8900,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // `impl<F: Copy + FnOnce(TokenMarker) -> T, T: Token> Peek for F` asked of
         // the fn item `fn(TokenMarker) -> Pound` reads `T` from that signature.
         let closed = match arg {
-            Ty::FnItem(def) => self.sig(def).cloned(),
+            Ty::FnItem(def) => self.sig(def).cloned().or_else(|| {
+                self.adt(def).map(|_| FnSig { unsafety: false, params: vec![Ty::Unit], ret: Ty::Adt(def) })
+            }),
             Ty::FnPtr(row) => store.fn_ptrs.get(row as usize).cloned(),
             Ty::Closure(id) => store.closures.get(id as usize).map(|row| row.sig.clone()),
             Ty::Param(open) => own.get(open as usize).and_then(|mine| mine.call.as_ref()).map(|asker| asker.sig.clone()),
@@ -10642,7 +10699,22 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             return Some(ty);
         }
         match ty {
-            Ty::Param(index) => args.get(index as usize).copied(),
+            Ty::Param(index) => {
+                let arg = args.get(index as usize).copied()?;
+                Some(match arg {
+                    // An instantiation argument that is still a projection
+                    // settles once its own self type is concrete, before a
+                    // body local of that parameter is read.
+                    Ty::Assoc(id) => match self.projection_row(id) {
+                        Some(row) => {
+                            let self_ty = row.self_ty;
+                            self.normalise_assoc(store, row, self_ty).unwrap_or(arg)
+                        }
+                        None => arg,
+                    },
+                    other => other,
+                })
+            }
             // A const parameter's value is the argument at its slot, and an array
             // whose length is still a parameter becomes a concrete array once the
             // value arrives: this is the one place a length becomes a number.
