@@ -10256,14 +10256,14 @@ struct ImportedItem {
 /// macros expands each one a handful of times, and this is a bound on a
 /// pathological program rather than a budget ordinary code approaches.
 #[cfg(feature = "syn-frontend")]
-const EXPANSION_LIMIT: usize = 4096;
+const EXPANSION_LIMIT: usize = 1_048_576;
 
 /// The most tokens one crate's expansions may produce. A macro expansion writes a
 /// body's worth of tokens, not a page, and this is two orders of magnitude above
 /// what a file of macro-heavy code produces. It is a bound on a program that
 /// multiplies itself, not a budget ordinary code approaches.
 #[cfg(feature = "syn-frontend")]
-const EXPANDED_TOKENS_LIMIT: usize = 250_000;
+const EXPANDED_TOKENS_LIMIT: usize = 8_388_608;
 
 /// The most files one crate may `include!`. A file that includes itself, or two
 /// that include each other, would splice without end and each splice is a read and
