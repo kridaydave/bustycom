@@ -13763,7 +13763,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 busty_meta::MetaReceiver::None => None,
             };
             let def = push_extern_def(store, &method.name, def_kind::FN);
-            let generic_assoc = method.receiver.is_none()
+            let generic_assoc = receiver.is_none()
                 && !method.type_params.is_empty()
                 && res.params(adt).len() == method.type_params.len();
             let self_ty = if generic_assoc {
