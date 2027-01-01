@@ -14,6 +14,12 @@
   "text": 4508581,
   "waivers": [
     {
+      "bytes": 1024,
+      "reason": "capability landing naming its draw: the quote_into_iter ladder carries generic impls for reference/slice/array self types, imported associated-type bounds, and qself method subjects. The memory lane measured +4,944 B of .text against its base, 848 B over the 4,096 B allowance; this waiver raises the branch cap to 5,120 B for this landing only. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "wip/quote-iterator-wall",
+      "repay": "none claimed; the next landing on this ladder absorbs the draw"
+    },
+    {
       "bytes": 11360,
       "reason": "capability landing naming its draw: BUSTYBODY10 adds a `for` loop over a type parameter. Measured +15,264 B (+14,688 .text, +576 .rodata) against a base built from origin/master da5d66b2b at matched path length: the option records (Some/None/tag/payload), the `inert` move cut, the `assoc:` projection token, the bound `next` lowering (its receiver borrowed, not copied, and its `Option<Self::Item>` return settled), and the drop of an associated-type local. The same patch pushes `proc_macro2` past the for-loop wall: `{imp}::TokenStream::extend` now stops at the next shape (`discriminant`), and `fallback::TokenStream::extend` at its own. Named for this branch alone, so it is spent when the landing is squashed; the allowance stays 4,096.",
       "ref": "carry-for-loop",
