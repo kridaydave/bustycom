@@ -54017,11 +54017,12 @@ self.is_place(base)
         expected: Option<Ty>,
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
+        let receiver_ty = self.representative(receiver_expr.ty);
         let base_ty = match &receiver_expr.kind {
-            TExprKind::Local(local) => match receiver_expr.ty {
+            TExprKind::Local(local) => match receiver_ty {
                 Ty::Adt(def) => (TPlace { local: *local, projections: Vec::new() }, def),
                 Ty::Ref { def, .. } => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
-                Ty::Box(_) => match self.representative(receiver_expr.ty) {
+                Ty::Box(_) => match receiver_ty {
                     Ty::Adt(def) => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
                     _ => return None,
                 },
@@ -54029,13 +54030,13 @@ self.is_place(base)
                 // application: `self.map` in serde_json's `impl Map<String, Value>`
                 // is `BTreeMap<K, V>` at that impl's arguments, which is `Ty::App`
                 // and neither an `Adt` nor a reference.
-                Ty::App(_) => match self.applied_def(receiver_expr.ty) {
+                Ty::App(_) => match self.applied_def(receiver_ty) {
                     Some(def) => (TPlace { local: *local, projections: Vec::new() }, def),
                     None => return None,
                 },
                 _ => return None,
             },
-            TExprKind::Read { place } => match receiver_expr.ty {
+            TExprKind::Read { place } => match receiver_ty {
                 Ty::Adt(def) => (place.clone(), def),
                 Ty::Ref { def, .. } => {
                     let mut place = place.clone();
@@ -54043,7 +54044,7 @@ self.is_place(base)
                     (place, def)
                 }
                 // The same open application, reached through a field read.
-                Ty::App(_) => match self.applied_def(receiver_expr.ty) {
+                Ty::App(_) => match self.applied_def(receiver_ty) {
                     Some(def) => (place.clone(), def),
                     None => return None,
                 },
