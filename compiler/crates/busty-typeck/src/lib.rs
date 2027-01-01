@@ -58986,24 +58986,20 @@ self.function_item_of(segments)
                             }),
                             // `&[3, 9, 4]` where a `&[i64]` is wanted: the slot's
                             // view is the slice, exactly as `&arr` of a place is.
-                            // Only elements that own nothing — the slot is never
-                            // dropped — so `&[S { .. }]` and `&[(String, u8)]` keep
-                            // their refusal below. The question is the shared
-                            // predicate's, not this arm's, and a zero-length array
-                            // owns nothing whatever its element: `&[]` for a
-                            // `&[String]` is a slot holding no value to leak.
-                            Ty::Array { elem, len } => match len > 0 && self.owns_a_read_value(elem.ty(self.store)) {
-                                true => None,
+                            // The elements may own heap memory — `&[quote!(..)]` —
+                            // because the slot a temporary takes is released at the
+                            // end of its statement (or of its block, for the borrow
+                            // a `let` binding extends), so the array's own glue
+                            // runs over the elements the way it does for a named one.
+                            Ty::Array { elem, .. } => Some(match expected.map(|want| self.representative(want)) {
                                 // A position that names a slice gets the slice; any
                                 // other gets the array's own reference, which is the
                                 // shape `&a` of a place already produces and the one
                                 // `sequence_parts` reads a length and an element
                                 // through.
-                                false => Some(match expected.map(|want| self.representative(want)) {
-                                    Some(Ty::Slice { .. }) => Ty::Slice { elem, mutable: *mutable, raw: false },
-                                    _ => Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable: *mutable },
-                                }),
-                            },
+                                Some(Ty::Slice { .. }) => Ty::Slice { elem, mutable: *mutable, raw: false },
+                                _ => Ty::RefTo { pointee: self.store.intern_pointee(referent), mutable: *mutable },
+                            }),
                             // Every other temporary is the reference `referenced`
                             // names: a place whose own type is a reference (`&str`,
                             // `&[u8]`) is a thin pointer to that value, so `&&str` is
@@ -59030,20 +59026,6 @@ self.function_item_of(segments)
                             },
                         };
                         let Some(borrowed) = borrowed else {
-                            // The one array temporary this widening does not take,
-                            // named because the rule is a real line: `&[3, 9, 4]` is
-                            // the near-miss that works.
-                            if let Ty::Array { .. } = referent {
-                                refusal(
-                                    self.diags,
-                                    span,
-                                    &format!(
-                                        "a borrow of an array temporary whose elements own heap memory (`{}`): a temporary's slot is never dropped, so the elements would leak",
-                                        self.shown(referent)
-                                    ),
-                                );
-                                return Err(());
-                            }
                             refusal(
                                 self.diags,
                                 span,

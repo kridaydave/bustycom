@@ -1118,8 +1118,8 @@ fn a_body_inner_attribute_builds_and_any_other_place_is_still_refused() {
 
 /// `&[3, 9, 4]` where a `&[i64]` is wanted: rustc gives the literal a temporary, borrows
 /// it, and the view of that slot is the slice. The length is the observable, in each
-/// position the shape is written in — and an array of a struct is still refused, because
-/// the slot a temporary borrow takes is never dropped in this build.
+/// position the shape is written in — and an array whose elements own heap memory takes
+/// the same slot, released at the end of the statement that built it.
 #[test]
 fn an_array_literal_borrowed_where_a_slice_is_wanted() {
     let dir = scratch("array-slice");
@@ -1152,10 +1152,10 @@ fn an_array_literal_borrowed_where_a_slice_is_wanted() {
     let ran = Command::new(dir.join("inert")).output().expect("the produced binary runs");
     assert_eq!(String::from_utf8_lossy(&ran.stdout), "1\n");
 
-    // The array temporaries the widening does not take, named where they are written:
-    // the slot is never dropped, so a container of a heap value would leak instead of
-    // refuse — and the rows ask the container shapes, because a predicate that lists
-    // them is a predicate that misses the next one.
+    // The same slot for a container of a heap value: the slot is released at the end
+    // of the statement, so the container's own glue runs over the elements — the rows
+    // ask the container shapes, because a predicate that lists them is a predicate
+    // that misses the next one.
     for (name, source) in [
         (
             "owning_struct",
@@ -1171,8 +1171,9 @@ fn an_array_literal_borrowed_where_a_slice_is_wanted() {
         ),
     ] {
         let (code, text) = build(name, source);
-        assert_eq!(code, Some(1), "an array of owning elements is refused ({name}): {text}");
-        assert!(text.contains("BUSTY002"), "as an unimplemented shape ({name}): {text}");
+        assert_eq!(code, Some(0), "an array of owning elements builds ({name}): {text}");
+        let ran = Command::new(dir.join(name)).output().expect("the produced binary runs");
+        assert_eq!(String::from_utf8_lossy(&ran.stdout), "1\n");
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1266,8 +1267,10 @@ fn an_index_of_a_temporary_reads_the_element_and_releases_it() {
 
 /// A borrow of an array literal is a place: the literal takes a slot whether or not the
 /// position names a slice, so `(&[10, 20, 30])[1]` reads it inside the statement and a
-/// `let` binding keeps it for the block. The slot is never dropped, so an element that owns heap
-/// memory keeps the refusal it had — the gate is ownership, not depth.
+/// `let` binding keeps it for the block. The slot is released where rustc releases a
+/// temporary, so an element that owns heap memory is taken as well — the borrow keeps the
+/// slot it reads from, and the elements are released at the end of the statement that
+/// built them.
 #[test]
 fn a_borrow_of_an_array_temporary_is_a_place() {
     let dir = scratch("borrow-temp");
@@ -1291,13 +1294,15 @@ fn a_borrow_of_an_array_temporary_is_a_place() {
     let ran = Command::new(dir.join("places")).output().expect("the produced binary runs");
     assert_eq!(String::from_utf8_lossy(&ran.stdout), "20 20 30 20\n");
 
-    // The slot is never dropped, so the elements must own nothing.
+    // An element that owns heap memory takes the same slot: the binding extends it to
+    // the block, a call argument's dies where the call does.
     let (code, text) = build(
         "owning",
-        "fn main() {\n    let r = &[String::from(\"a\")];\n    println!(\"{}\", r.len());\n}\n",
+        "fn take(xs: &[String]) -> usize { xs.len() }\nfn main() {\n    let r = &[String::from(\"a\")];\n    println!(\"{} {}\", r.len(), take(&[String::from(\"bc\")]));\n}\n",
     );
-    assert_eq!(code, Some(1), "an owning element keeps the refusal: {text}");
-    assert!(text.contains("whose elements own heap memory"), "{text}");
+    assert_eq!(code, Some(0), "an owning array temporary is a place: {text}");
+    let ran = Command::new(dir.join("owning")).output().expect("the produced binary runs");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "1 1\n");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
