@@ -12191,19 +12191,32 @@ impl BuiltinExpansion {
             return vec![StmtTree { span: call.span, form: StmtForm::Expr(self.expr(call, diags, failed, depth)) }];
         };
         let MacroExpr { path, leading_colon, tokens, .. } = &**payload;
-        if !*leading_colon && path.len() == 1 {
-            if let Some(definition) = self.definition(&path[0], call.span).cloned() {
-                match self.expand_statements(&path[0], &definition, tokens.clone(), call.span, diags, depth) {
-                    Some(stmts) => return stmts,
-                    None => {
-                        *failed = true;
-                        return vec![StmtTree {
-                            span: call.span,
-                            form: StmtForm::Unsupported(kind_name(&call.kind)),
-                        }];
-                    }
+        let (path, leading_colon) = match path.first().map(String::as_str) {
+            Some("::") => (&path[1..], true),
+            _ => (path.as_slice(), *leading_colon),
+        };
+        let statement_macro: Option<(String, macro_rules::Definition)> = if !leading_colon && path.len() == 1 {
+            self.definition(&path[0], call.span).cloned().map(|def| (path[0].clone(), def))
+        } else if !leading_colon && path.len() == 2 && path[0] == "crate" {
+            self.definition_at_root(&path[1], call.span).cloned().map(|def| (path[1].clone(), def))
+        } else if path.len() == 2 {
+            self.exported_macro(&path[0], &path[1]).cloned().map(|def| (path[1].clone(), def))
+        } else {
+            None
+        };
+        if let Some((name, definition)) = statement_macro {
+            match self.expand_statements(&name, &definition, tokens.clone(), call.span, diags, depth) {
+                Some(stmts) => return stmts,
+                None => {
+                    *failed = true;
+                    return vec![StmtTree {
+                        span: call.span,
+                        form: StmtForm::Unsupported(kind_name(&call.kind)),
+                    }];
                 }
             }
+        }
+        if !leading_colon && path.len() == 1 {
             if !is_std_prelude_macro(&path[0]) && self.definitions.iter().any(|def| def.name == path[0]) {
                 self.no_definition(&path[0], call.span, diags, "statement");
                 *failed = true;
