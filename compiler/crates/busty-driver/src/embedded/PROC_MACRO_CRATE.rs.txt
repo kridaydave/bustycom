@@ -1,1103 +1,476 @@
-// The `proc_macro` crate surface a procedural-macro build gets.
-//
-// The module is written under the name `pm`. In the real splice it is named
-// `__busty_proc_macro_crate` (`crate::prelude::PROC_MACRO_CRATE_BUILD`, bound by
-// `extern crate proc_macro;`). Nothing in the body names the module, so the rename is
-// textual.
-//
-// This is a working surface, not a plate of panics: `TokenStream::from_str_checked`
-// really lexes Rust token text into trees, display renders them back, and the
-// `Literal` constructors answer rustc's spellings. Spans are opaque ids and every span
-// the lexer produces is the call site, because this build has no source map.
-//
-// Dialect facts this body is held to (each cost a probe): no `u8 as char`, no `String`
-// slicing, no borrow of a temporary, `Vec::new()` needs its type written, a `Vec` of
-// non-`Copy` elements cannot be cloned (clone element by element), `derive(Clone)` on a
-// type that recurses through a `Vec` produces a wrong impl (write `Clone` by hand), and
-// `Formatter::write_str` refuses `&String` (render to a `String`, hand it to `write!`).
 pub mod __busty_proc_macro_crate {
 use core::fmt;
-/// `proc_macro::is_available`: inside a procedural-macro build the API is usable.
-pub fn is_available() -> bool { false }
+/// Every member below that rustc answers from the bridge aborts here the
+/// same way, with rustc's own message: a program can only reach one from a
+/// crate that is not a procedural macro, and that is the case rustc panics
+/// in too. Nothing is fabricated, because a fabricated `TokenStream` would
+/// be a wrong value in a program that compiled, and a panic is what rustc
+/// does with the same program.
 fn outside_a_procedural_macro<T>() -> T {
 panic!("procedural macro API is used outside of a procedural macro")
 }
-const CALL_SITE_ID: u32 = 0;
-const MIXED_SITE_ID: u32 = 1;
+/// `proc_macro::is_available`: whether the procedural macro API can be used
+/// *here*. A `bustc` compilation unit is never a running expansion, so this
+/// is `false`, and it is the value `proc-macro2` gates its whole wrapper on.
+pub fn is_available() -> bool {
+false
+}
 /// `proc_macro::Delimiter`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy)]
 pub enum Delimiter {
 Parenthesis,
 Brace,
 Bracket,
 None,
 }
-/// `proc_macro::Spacing`: whether a punctuation character is glued to the one
-/// after it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// `proc_macro::Spacing`: whether a punctuation character is glued to the
+/// character after it, which is the whole of what a joint punct means.
+#[derive(Clone, Copy)]
 pub enum Spacing {
 Alone,
 Joint,
 }
-fn is_joint(spacing: Spacing) -> bool {
-match spacing {
-Spacing::Joint => true,
-Spacing::Alone => false,
+/// `proc_macro::TokenStream`: an empty stream, and the only stream a program
+/// can hold — every producer of a non-empty one crosses the bridge.
+pub struct TokenStream {
+_private: u8,
+}
+impl TokenStream {
+pub fn new() -> TokenStream {
+TokenStream { _private: 0 }
+}
+pub fn is_empty(&self) -> bool {
+true
+}
+/// rustc's `TokenStream::from_str_checked`: parse, reporting a lex error
+/// rather than panicking on bad input. Outside a procedural macro rustc
+/// does not get that far, and neither does this.
+pub fn from_str_checked(src: &str) -> core::result::Result<TokenStream, LexError> {
+let _ = src;
+outside_a_procedural_macro()
+}
+pub fn from_str_unchecked(src: &str) -> TokenStream {
+let _ = src;
+outside_a_procedural_macro()
 }
 }
-/// `proc_macro::Span`, as an opaque id.
-#[derive(Clone, Copy)]
-pub struct Span {
-id: u32,
+/// rustc's `Extend<TokenTree> for TokenStream` and `Extend<TokenStream> for
+/// TokenStream`, the appends `quote` leans on; appending to a stream outside a
+/// procedural macro is the same panic every producer of one is.
+impl core::iter::Extend<TokenTree> for TokenStream {
+fn extend<I: IntoIterator<Item = TokenTree>>(&mut self, trees: I) {
+let _ = trees;
+outside_a_procedural_macro()
 }
-impl Span {
-pub fn call_site() -> Span { Span { id: CALL_SITE_ID } }
-pub fn mixed_site() -> Span { Span { id: MIXED_SITE_ID } }
-pub fn resolved_at(&self, other: Span) -> Span {
-let _ = other;
-Span { id: self.id }
 }
-pub fn located_at(&self, other: Span) -> Span {
-let _ = other;
-Span { id: self.id }
+impl core::iter::Extend<TokenStream> for TokenStream {
+fn extend<I: IntoIterator<Item = TokenStream>>(&mut self, streams: I) {
+let _ = streams;
+outside_a_procedural_macro()
 }
-pub fn join(&self, other: Span) -> Option<Span> {
-let _ = other;
-Some(Span { id: self.id })
 }
-pub fn source_text(&self) -> Option<String> { None }
+impl Clone for TokenStream {
+fn clone(&self) -> TokenStream {
+TokenStream { _private: self._private }
 }
-impl fmt::Debug for Span {
-fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("bytes(0..0)") }
 }
-/// `proc_macro::TokenTree`.
+/// `impl From<TokenTree> for TokenStream`: rustc has it, and `proc-macro2`'s
+/// `wrapper` builds a stream out of one tree through it. Without the impl the
+/// call was ambiguous over the crate's own two `From<..> for TokenStream` impls,
+/// which is a different answer from rustc's.
+impl From<TokenTree> for TokenStream {
+fn from(tree: TokenTree) -> TokenStream {
+let _ = tree;
+outside_a_procedural_macro()
+}
+}
+impl Default for TokenStream {
+fn default() -> TokenStream {
+TokenStream::new()
+}
+}
+/// `impl FromIterator<TokenTree> for TokenStream` and the `TokenStream`
+/// iterator form: `proc-macro2`'s wrapper collects into this type, and the
+/// impl has to exist for that body to check even though reaching it outside a
+/// procedural macro is the same panic as the other producers.
+impl core::iter::FromIterator<TokenTree> for TokenStream {
+fn from_iter<I: IntoIterator<Item = TokenTree>>(trees: I) -> TokenStream {
+let _ = trees;
+outside_a_procedural_macro()
+}
+}
+impl core::iter::FromIterator<TokenStream> for TokenStream {
+fn from_iter<I: IntoIterator<Item = TokenStream>>(streams: I) -> TokenStream {
+let _ = streams;
+outside_a_procedural_macro()
+}
+}
+/// An empty stream prints as nothing, which is rustc's answer for it.
+impl fmt::Display for TokenStream {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("")
+}
+}
+/// rustc's `Debug` for a stream is its name and its trees in brackets, and an
+/// empty stream has none: `TokenStream []`.
+impl fmt::Debug for TokenStream {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("TokenStream []")
+}
+}
+/// `impl FromStr for TokenStream`: rustc has it on stable, so a bound that
+/// asks for it — `proc-macro2`'s `trait FromStr2: FromStr<Err = LexError>`
+/// — is provable here. Calling it goes through `from_str_checked`, which
+/// outside a procedural macro is the same panic rustc's own bridge gives:
+/// compiling and panicking, never a fabricated stream.
+impl core::str::FromStr for TokenStream {
+type Err = LexError;
+fn from_str(src: &str) -> core::result::Result<TokenStream, LexError> {
+TokenStream::from_str_checked(src)
+}
+}
+#[derive(Clone)]
 pub enum TokenTree {
 Group(Group),
 Ident(Ident),
 Punct(Punct),
 Literal(Literal),
 }
-impl Clone for TokenTree {
-fn clone(&self) -> TokenTree {
-match self {
-TokenTree::Group(g) => TokenTree::Group(g.clone()),
-TokenTree::Ident(i) => TokenTree::Ident(i.clone()),
-TokenTree::Punct(p) => TokenTree::Punct(p.clone()),
-TokenTree::Literal(l) => TokenTree::Literal(l.clone()),
-}
-}
-}
 impl TokenTree {
 pub fn span(&self) -> Span {
 match self {
-TokenTree::Group(g) => g.span(),
-TokenTree::Ident(i) => i.span(),
-TokenTree::Punct(p) => p.span(),
-TokenTree::Literal(l) => l.span(),
+TokenTree::Group(_) => outside_a_procedural_macro(),
+TokenTree::Ident(_) => outside_a_procedural_macro(),
+TokenTree::Punct(_) => outside_a_procedural_macro(),
+TokenTree::Literal(_) => outside_a_procedural_macro(),
 }
 }
 }
-/// `proc_macro::Group`: a delimited sub-stream.
 pub struct Group {
-delimiter: Delimiter,
-stream: TokenStream,
-span: Span,
-span_open: Span,
-span_close: Span,
-}
-impl Clone for Group {
-fn clone(&self) -> Group {
-Group {
-delimiter: self.delimiter,
-stream: self.stream.clone(),
-span: self.span,
-span_open: self.span_open,
-span_close: self.span_close,
-}
-}
+_private: u8,
 }
 impl Group {
 pub fn new(delimiter: Delimiter, stream: TokenStream) -> Group {
-let span = Span::call_site();
-Group {
-delimiter: delimiter,
-stream: stream,
-span: span,
-span_open: span,
-span_close: span,
+let _ = delimiter;
+let _ = stream;
+outside_a_procedural_macro()
+}
+pub fn delimiter(&self) -> Delimiter {
+outside_a_procedural_macro()
+}
+pub fn stream(&self) -> TokenStream {
+outside_a_procedural_macro()
+}
+pub fn span(&self) -> Span {
+outside_a_procedural_macro()
+}
+pub fn span_open(&self) -> Span {
+outside_a_procedural_macro()
+}
+pub fn span_close(&self) -> Span {
+outside_a_procedural_macro()
+}
+pub fn set_span(&mut self, span: Span) {
+let _ = span;
+outside_a_procedural_macro::<u8>();
 }
 }
-pub fn delimiter(&self) -> Delimiter { self.delimiter }
-pub fn stream(&self) -> TokenStream { self.stream.clone() }
-pub fn span(&self) -> Span { self.span }
-pub fn span_open(&self) -> Span { self.span_open }
-pub fn span_close(&self) -> Span { self.span_close }
-pub fn set_span(&mut self, span: Span) { self.span = span; }
-}
-/// `proc_macro::Ident`, holding the text as written: a raw identifier keeps its
-/// `r#` in the text, which is what it prints.
-#[derive(Clone)]
 pub struct Ident {
-text: String,
-span: Span,
+_private: u8,
 }
 impl Ident {
 pub fn new(string: &str, span: Span) -> Ident {
-if !is_available() { let _: u8 = crate::__busty_proc_macro_crate::outside_a_procedural_macro(); }
-Ident { text: String::from(string), span: span }
+let _ = string;
+let _ = span;
+outside_a_procedural_macro()
 }
 pub fn new_raw(string: &str, span: Span) -> Ident {
-if !is_available() { let _: u8 = crate::__busty_proc_macro_crate::outside_a_procedural_macro(); }
-Ident { text: String::from(string), span: span }
+let _ = string;
+let _ = span;
+outside_a_procedural_macro()
 }
-pub fn span(&self) -> Span { self.span }
-pub fn set_span(&mut self, span: Span) { self.span = span; }
+pub fn span(&self) -> Span {
+outside_a_procedural_macro()
 }
-/// `proc_macro::Punct`: one punctuation character and its spacing.
-#[derive(Clone, Copy)]
+pub fn set_span(&mut self, span: Span) {
+let _ = span;
+outside_a_procedural_macro::<u8>();
+}
+}
 pub struct Punct {
-ch: char,
-spacing: Spacing,
-span: Span,
+_private: u8,
 }
 impl Punct {
-pub fn new(ch: char, spacing: Spacing) -> Punct { Punct { ch: ch, spacing: spacing, span: Span::call_site() } }
-pub fn as_char(&self) -> char { self.ch }
-pub fn spacing(&self) -> Spacing { self.spacing }
-pub fn span(&self) -> Span { self.span }
-pub fn set_span(&mut self, span: Span) { self.span = span; }
+pub fn new(ch: char, spacing: Spacing) -> Punct {
+let _ = ch;
+let _ = spacing;
+outside_a_procedural_macro()
 }
-/// `proc_macro::Literal`, holding a literal's exact source spelling.
-#[derive(Clone)]
+pub fn as_char(&self) -> char {
+outside_a_procedural_macro()
+}
+pub fn spacing(&self) -> Spacing {
+outside_a_procedural_macro()
+}
+pub fn span(&self) -> Span {
+outside_a_procedural_macro()
+}
+pub fn set_span(&mut self, span: Span) {
+let _ = span;
+outside_a_procedural_macro::<u8>();
+}
+}
 pub struct Literal {
-text: String,
-span: Span,
+_private: u8,
 }
 impl Literal {
-fn spelled(text: String) -> Literal { Literal { text: text, span: Span::call_site() } }
 pub fn from_str_checked(repr: &str) -> core::result::Result<Literal, LexError> {
-match literal_text_is_valid(repr) {
-true => Ok(Literal::spelled(String::from(repr))),
-false => Err(bad_token()),
+let _ = repr;
+outside_a_procedural_macro()
 }
+pub unsafe fn from_str_unchecked(repr: &str) -> Literal {
+let _ = repr;
+outside_a_procedural_macro()
 }
-pub unsafe fn from_str_unchecked(repr: &str) -> Literal { Literal::spelled(String::from(repr)) }
 pub fn string(string: &str) -> Literal {
-let mut out = String::from("\"");
-push_escaped(&mut out, string, Quote::Str);
-out.push('"');
-                Literal::spelled(out)
-            }
-            pub fn character(ch: char) -> Literal {
-                let mut out = String::from("'");
-                push_char_escaped(&mut out, ch, Quote::Char);
-                out.push('\'');
-                Literal::spelled(out)
-            }
-            pub fn byte_character(byte: u8) -> Literal {
-                let mut out = String::from("b'");
-                push_byte(&mut out, byte, Quote::Char);
-                out.push('\'');
-                Literal::spelled(out)
-            }
-            pub fn c_string(string: &core::ffi::CStr) -> Literal { let _ = string; Literal::spelled(String::from("c\"\"")) }
-            pub fn byte_string(buf: &[u8]) -> Literal {
-                let mut out = String::from("b\"");
-for b in buf {
-push_byte(&mut out, *b, Quote::Str);
+let _ = string;
+outside_a_procedural_macro()
 }
-out.push('"');
-                Literal::spelled(out)
-            }
-            pub fn u8_suffixed(n: u8) -> Literal { Literal::spelled(format!("{}u8", n)) }
-            pub fn u16_suffixed(n: u16) -> Literal { Literal::spelled(format!("{}u16", n)) }
-            pub fn u32_suffixed(n: u32) -> Literal { Literal::spelled(format!("{}u32", n)) }
-            pub fn u64_suffixed(n: u64) -> Literal { Literal::spelled(format!("{}u64", n)) }
-            pub fn u128_suffixed(n: u128) -> Literal { Literal::spelled(format!("{}u128", n)) }
-            pub fn usize_suffixed(n: usize) -> Literal { Literal::spelled(format!("{}usize", n)) }
-            pub fn i8_suffixed(n: i8) -> Literal { Literal::spelled(format!("{}i8", n)) }
-            pub fn i16_suffixed(n: i16) -> Literal { Literal::spelled(format!("{}i16", n)) }
-            pub fn i32_suffixed(n: i32) -> Literal { Literal::spelled(format!("{}i32", n)) }
-            pub fn i64_suffixed(n: i64) -> Literal { Literal::spelled(format!("{}i64", n)) }
-            pub fn i128_suffixed(n: i128) -> Literal { Literal::spelled(format!("{}i128", n)) }
-            pub fn isize_suffixed(n: isize) -> Literal { Literal::spelled(format!("{}isize", n)) }
-            pub fn u8_unsuffixed(n: u8) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn u16_unsuffixed(n: u16) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn u32_unsuffixed(n: u32) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn u64_unsuffixed(n: u64) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn u128_unsuffixed(n: u128) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn usize_unsuffixed(n: usize) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn i8_unsuffixed(n: i8) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn i16_unsuffixed(n: i16) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn i32_unsuffixed(n: i32) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn i64_unsuffixed(n: i64) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn i128_unsuffixed(n: i128) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn isize_unsuffixed(n: isize) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn f32_suffixed(f: f32) -> Literal { Literal::spelled(format!("{}f32", float_text32(f))) }
-            pub fn f64_suffixed(f: f64) -> Literal { Literal::spelled(format!("{}f64", float_text64(f))) }
-            pub fn f32_unsuffixed(f: f32) -> Literal { Literal::spelled(float_text32(f)) }
-            pub fn f64_unsuffixed(f: f64) -> Literal { Literal::spelled(float_text64(f)) }
-            pub fn span(&self) -> Span { self.span }
-            pub fn set_span(&mut self, span: Span) { self.span = span; }
-        }
-
-        /// `proc_macro::LexError`: the text is not a token sequence (or a literal).
-        pub struct LexError {
-            _private: (),
-        }
-
-        impl fmt::Display for LexError { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("bad token") } }
-
-        impl fmt::Debug for LexError { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("LexError") } }
-
-        fn bad_token() -> LexError { LexError { _private: () } }
-
-        /// `proc_macro::TokenStream`: a sequence of token trees.
-        pub struct TokenStream {
-            trees: Vec<TokenTree>,
-        }
-
-        impl Clone for TokenStream {
-            fn clone(&self) -> TokenStream {
-                let mut trees: Vec<TokenTree> = Vec::new();
-                for tree in &self.trees { trees.push(tree.clone()); }
-                TokenStream { trees: trees }
-            }
-        }
-
-        impl TokenStream {
-            pub fn new() -> TokenStream { TokenStream { trees: Vec::new() } }
-            pub fn is_empty(&self) -> bool { self.trees.is_empty() }
-            pub fn from_str_checked(src: &str) -> core::result::Result<TokenStream, LexError> {
-                if !is_available() { let _: core::result::Result<TokenStream, LexError> = outside_a_procedural_macro(); }
-                let buf = src.as_bytes();
-                let mut pos: usize = 0;
-                let trees = lex_until(src, buf, &mut pos, false, 0)?;
-                Ok(TokenStream { trees: trees })
-            }
-            pub fn from_str_unchecked(src: &str) -> TokenStream {
-                let buf = src.as_bytes();
-                let mut pos: usize = 0;
-                match lex_until(src, buf, &mut pos, false, 0) {
-                    Ok(trees) => TokenStream { trees: trees },
-                    Err(_) => TokenStream::new(),
-                }
-            }
-            pub fn into_iter(self) -> self::token_stream::IntoIter { self::token_stream::IntoIter { items: self.trees, pos: 0 } }
-        }
-
-        /// rustc's two `Extend` impls for `TokenStream`: a stream absorbs any
-        /// `IntoIterator` of token trees or of streams, which is the append `quote`
-        /// leans on.
-        impl core::iter::Extend<TokenTree> for TokenStream {
-            fn extend<I: IntoIterator<Item = TokenTree>>(&mut self, trees: I) {
-                let mut walk = trees.into_iter();
-                loop {
-                    match walk.next() {
-                        Some(tree) => self.trees.push(tree),
-                        None => break,
-                    }
-                }
-            }
-        }
-
-        impl core::iter::Extend<TokenStream> for TokenStream {
-            fn extend<I: IntoIterator<Item = TokenStream>>(&mut self, streams: I) {
-                let mut walk = streams.into_iter();
-                loop {
-                    match walk.next() {
-                        Some(stream) => {
-                            let TokenStream { trees } = stream;
-                            let mut inner = trees.into_iter();
-                            loop {
-                                match inner.next() {
-                                    Some(tree) => self.trees.push(tree),
-                                    None => break,
-                                }
-                            }
-                        }
-                        None => break,
-                    }
-                }
-            }
-        }
-
-        impl Default for TokenStream { fn default() -> TokenStream { TokenStream::new() } }
-
-        /// `impl From<TokenTree> for TokenStream`: rustc has it, and a derive that
-        /// answers with one group or identifier writes `TokenStream::from(tree)`.
-        /// `FromIterator` is rustc's too, but nothing carried here collects through
-        /// it yet, so no impl is declared.
-        impl From<TokenTree> for TokenStream {
-            fn from(tree: TokenTree) -> TokenStream {
-                let mut trees: Vec<TokenTree> = Vec::new();
-                trees.push(tree);
-                TokenStream { trees: trees }
-            }
-        }
-
-        /// `impl FromIterator<TokenTree> for TokenStream`: the collection
-        /// `proc-macro2`'s wrapper reaches.
-        impl core::iter::FromIterator<TokenTree> for TokenStream {
-            fn from_iter<I: IntoIterator<Item = TokenTree>>(trees: I) -> TokenStream {
-                let mut out: Vec<TokenTree> = Vec::new();
-                let mut walk = trees.into_iter();
-                loop {
-                    match walk.next() {
-                        Some(tree) => out.push(tree),
-                        None => break,
-                    }
-                }
-                TokenStream { trees: out }
-            }
-        }
-
-        impl core::iter::FromIterator<TokenStream> for TokenStream {
-            fn from_iter<I: IntoIterator<Item = TokenStream>>(streams: I) -> TokenStream {
-                let mut trees: Vec<TokenTree> = Vec::new();
-                let mut walk = streams.into_iter();
-                loop {
-                    match walk.next() {
-                        Some(stream) => {
-                            let TokenStream { trees: inner } = stream;
-                            let mut inner = inner.into_iter();
-                            loop {
-                                match inner.next() {
-                                    Some(tree) => trees.push(tree),
-                                    None => break,
-                                }
-                            }
-                        }
-                        None => break,
-                    }
-                }
-                TokenStream { trees: trees }
-            }
-        }
-
-        impl fmt::Display for TokenStream {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                let s = render_stream(&self.trees);
-                write!(f, "{}", s)
-            }
-        }
-
-        impl fmt::Debug for TokenStream {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                let s = debug_stream(&self.trees);
-                write!(f, "{}", s)
-            }
-        }
-
-        impl core::str::FromStr for TokenStream {
-            type Err = LexError;
-            fn from_str(src: &str) -> core::result::Result<TokenStream, LexError> { TokenStream::from_str_checked(src) }
-        }
-
-        impl core::str::FromStr for Literal {
-            type Err = LexError;
-            fn from_str(src: &str) -> core::result::Result<Literal, LexError> { Literal::from_str_checked(src) }
-        }
-
-        impl core::iter::IntoIterator for TokenStream {
-            type Item = TokenTree;
-            type IntoIter = self::token_stream::IntoIter;
-            fn into_iter(self) -> self::token_stream::IntoIter { self::token_stream::IntoIter { items: self.trees, pos: 0 } }
-        }
-
-        pub mod token_stream {
-            /// The consuming iterator over a `TokenStream`'s trees.
-            pub struct IntoIter {
-                pub(crate) items: Vec<super::TokenTree>,
-                pub(crate) pos: usize,
-            }
-            impl IntoIter {
-                pub fn size_hint(&self) -> (usize, Option<usize>) {
-                    let remaining = self.items.len() - self.pos;
-                    (remaining, Some(remaining))
-                }
-                pub fn len(&self) -> usize { self.items.len() - self.pos }
-            }
-            impl Clone for IntoIter {
-                fn clone(&self) -> IntoIter {
-                    let mut items: Vec<super::TokenTree> = Vec::new();
-                    for item in &self.items { items.push(item.clone()); }
-                    IntoIter { items: items, pos: self.pos }
-                }
-            }
-            impl core::iter::Iterator for IntoIter {
-                type Item = super::TokenTree;
-                fn next(&mut self) -> Option<super::TokenTree> {
-                    if self.pos < self.items.len() {
-                        let item = self.items[self.pos].clone();
-                        self.pos += 1;
-                        Some(item)
-                    } else { None }
-                }
-            }
-        }
-
-        /// The driver's declaration-table reader calls this: the byte at `index`, or `0`
-        /// past the end (`pipeline::append_proc_macro_registration`).
-        pub fn table_byte(table: &[u8], index: usize) -> usize {
-            if index < table.len() {
-                table[index] as usize
-            } else { 0 }
-        }
-
-        // Rendering: trees back to text that lexes to the same trees.
-
-        fn render_stream(trees: &Vec<TokenTree>) -> String {
-            let mut out = String::new();
-            let mut first = true;
-            let mut prev_joint = false;
-            for tree in trees {
-                if !first && !prev_joint { out.push(' '); }
-                push_tree(&mut out, tree);
-                prev_joint = match tree {
-                    TokenTree::Punct(p) => is_joint(p.spacing()),
-                    _ => false,
-                };
-                first = false;
-            }
-            out
-        }
-
-        fn push_tree(out: &mut String, tree: &TokenTree) {
-            match tree {
-                TokenTree::Group(g) => push_group(out, g),
-                TokenTree::Ident(i) => out.push_str(&i.text),
-                TokenTree::Punct(p) => out.push(p.ch),
-                TokenTree::Literal(l) => out.push_str(&l.text),
-            }
-        }
-
-        fn push_group(out: &mut String, g: &Group) {
-            let inner = render_stream(&g.stream.trees);
-            match g.delimiter {
-                Delimiter::Parenthesis => { out.push('('); out.push_str(&inner); out.push(')'); }
-                Delimiter::Brace => { out.push('{'); out.push_str(&inner); out.push('}'); }
-                Delimiter::Bracket => { out.push('['); out.push_str(&inner); out.push(']'); }
-                Delimiter::None => out.push_str(&inner),
-            }
-        }
-
-        fn debug_stream(trees: &Vec<TokenTree>) -> String {
-            let mut out = String::from("TokenStream [");
-            let mut first = true;
-            for tree in trees {
-                if !first { out.push_str(", "); }
-                push_tree_debug(&mut out, tree);
-                first = false;
-            }
-            out.push(']');
-            out
-        }
-
-        fn push_group_debug(out: &mut String, g: &Group) {
-            out.push_str("Group { delimiter: ");
-            match g.delimiter {
-                Delimiter::Parenthesis => out.push_str("Parenthesis"),
-                Delimiter::Brace => out.push_str("Brace"),
-                Delimiter::Bracket => out.push_str("Bracket"),
-                Delimiter::None => out.push_str("None"),
-            }
-            out.push_str(", stream: ");
-            let inner = debug_stream(&g.stream.trees);
-            out.push_str(&inner);
-            out.push_str(" }");
-        }
-
-        fn push_tree_debug(out: &mut String, tree: &TokenTree) {
-            match tree {
-                TokenTree::Group(g) => push_group_debug(out, g),
-                TokenTree::Ident(i) => {
-                    out.push_str("Ident { sym: ");
-                    out.push_str(&i.text);
-                    out.push_str(" }");
-                }
-                TokenTree::Punct(p) => {
-                    out.push_str("Punct { ch: ");
-                    out.push(p.ch);
-                    out.push_str(", spacing: ");
-                    match p.spacing {
-                        Spacing::Alone => out.push_str("Alone"),
-                        Spacing::Joint => out.push_str("Joint"),
-                    }
-                    out.push_str(" }");
-                }
-                TokenTree::Literal(l) => {
-                    out.push_str("Literal { ");
-                    out.push_str(&l.text);
-                    out.push_str(" }");
-                }
-            }
-        }
-
-        impl fmt::Display for TokenTree {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                let mut s = String::new();
-                push_tree(&mut s, self);
-                write!(f, "{}", s)
-            }
-        }
-
-        impl fmt::Debug for TokenTree {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                let mut s = String::new();
-                push_tree_debug(&mut s, self);
-                write!(f, "{}", s)
-            }
-        }
-
-        impl fmt::Display for Group {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                let mut s = String::new();
-                push_group(&mut s, self);
-                write!(f, "{}", s)
-            }
-        }
-
-        impl fmt::Debug for Group {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                let mut s = String::new();
-                push_group_debug(&mut s, self);
-                write!(f, "{}", s)
-            }
-        }
-
-        impl fmt::Display for Ident { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "{}", self.text) } }
-
-        impl fmt::Debug for Ident {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                let mut s = String::from("Ident { sym: ");
-                s.push_str(&self.text);
-                s.push_str(" }");
-                write!(f, "{}", s)
-            }
-        }
-
-        impl fmt::Display for Punct { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "{}", self.ch) } }
-
-        impl fmt::Debug for Punct {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                let mut s = String::from("Punct { ch: ");
-                s.push(self.ch);
-                s.push_str(", spacing: ");
-                match self.spacing {
-                    Spacing::Alone => s.push_str("Alone"),
-                    Spacing::Joint => s.push_str("Joint"),
-                }
-                s.push_str(" }");
-                write!(f, "{}", s)
-            }
-        }
-
-        impl fmt::Display for Literal { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "{}", self.text) } }
-
-        impl fmt::Debug for Literal {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                let mut s = String::from("Literal { ");
-                s.push_str(&self.text);
-                s.push_str(" }");
-                write!(f, "{}", s)
-            }
-        }
-
-        // Literal spellings.
-
-        fn float_text32(f: f32) -> String {
-            let mut s = format!("{}", f);
-            finish_float(&mut s);
-            s
-        }
-
-        fn float_text64(f: f64) -> String {
-            let mut s = format!("{}", f);
-            finish_float(&mut s);
-            s
-        }
-
-        /// rustc writes `1.5`, `2.0` and `1e300`; `{}` writes `2` for `2.0`, so a text
-        /// with neither a point nor an exponent gets one appended.
-        fn finish_float(s: &mut String) {
-            let mut point = false;
-            for b in s.as_bytes() { if *b == b'.' || *b == b'e' || *b == b'E' { point = true; } }
-            if !point { s.push_str(".0"); }
-        }
-
-        #[derive(Clone, Copy)]
-        enum Quote {
-            Str,
-            Char,
-        }
-
-        /// Bytes `0x20` to `0x7e`, one character each. Index `0x23` is a placeholder: a
-        /// `#` in that slot would put a quote immediately before a hash, which ends the
-        /// raw string the prelude stores this module in, so `#` is answered before the
-        /// lookup.
-        const PRINTABLE: &str = " !\"~$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
-fn push_printable(out: &mut String, b: u8) {
-if b == b'#' {
-out.push('#');
-} else if b >= 0x20 && b <= 0x7e {
-let index = (b as usize) - 0x20;
-out.push_str(&PRINTABLE[index..index + 1]);
-} else {
-out.push_str("\\x");
-let hex = format!("{:02x}", b);
-out.push_str(&hex);
+pub fn character(ch: char) -> Literal {
+let _ = ch;
+outside_a_procedural_macro()
+}
+pub fn byte_character(byte: u8) -> Literal {
+let _ = byte;
+outside_a_procedural_macro()
+}
+pub fn byte_string(bytes: &[u8]) -> Literal {
+let _ = bytes;
+outside_a_procedural_macro()
+}
+pub fn c_string(string: &core::ffi::CStr) -> Literal {
+let _ = string;
+outside_a_procedural_macro()
+}
+pub fn f32_unsuffixed(f: f32) -> Literal {
+let _ = f;
+outside_a_procedural_macro()
+}
+pub fn f64_unsuffixed(f: f64) -> Literal {
+let _ = f;
+outside_a_procedural_macro()
+}
+pub fn u8_suffixed(n: u8) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn u16_suffixed(n: u16) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn u32_suffixed(n: u32) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn u64_suffixed(n: u64) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn u128_suffixed(n: u128) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn usize_suffixed(n: usize) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn i8_suffixed(n: i8) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn i16_suffixed(n: i16) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn i32_suffixed(n: i32) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn i64_suffixed(n: i64) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn i128_suffixed(n: i128) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn isize_suffixed(n: isize) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn f32_suffixed(f: f32) -> Literal { let _ = f; outside_a_procedural_macro() }
+pub fn f64_suffixed(f: f64) -> Literal { let _ = f; outside_a_procedural_macro() }
+pub fn u8_unsuffixed(n: u8) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn u16_unsuffixed(n: u16) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn u32_unsuffixed(n: u32) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn u64_unsuffixed(n: u64) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn u128_unsuffixed(n: u128) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn usize_unsuffixed(n: usize) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn i8_unsuffixed(n: i8) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn i16_unsuffixed(n: i16) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn i32_unsuffixed(n: i32) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn i64_unsuffixed(n: i64) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn i128_unsuffixed(n: i128) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn isize_unsuffixed(n: isize) -> Literal { let _ = n; outside_a_procedural_macro() }
+pub fn span(&self) -> Span {
+outside_a_procedural_macro()
+}
+pub fn set_span(&mut self, span: Span) {
+let _ = span;
+outside_a_procedural_macro::<u8>();
 }
 }
-/// A byte string's or a byte character's content. A byte at or above `0x80` is
-/// written `\xNN`, which is how rustc writes it.
-fn push_byte(out: &mut String, b: u8, quote: Quote) {
-if b == b'\\' {
-out.push_str("\\\\");
-} else if b == b'"' {
-                match quote {
-                    Quote::Str => out.push_str("\\\""),
-Quote::Char => out.push('"'),
-                }
-            } else if b == b'\'' {
-                match quote {
-                    Quote::Str => out.push('\''),
-                    Quote::Char => out.push_str("\\'"),
-                }
-            } else if b == b'\n' {
-                out.push_str("\\n");
-            } else if b == b'\r' {
-                out.push_str("\\r");
-            } else if b == b'\t' {
-                out.push_str("\\t");
-            } else if b == 0 {
-                out.push_str("\\0");
-            } else { push_printable(out, b); }
-        }
-
-        /// A string's or a byte string's content, byte by byte. A run of bytes at or
-        /// above `0x80` is one or more UTF-8 characters and is copied through whole: a
-        /// run begins and ends at a character boundary because every ASCII byte is a
-        /// character of its own.
-        fn push_escaped(out: &mut String, src: &str, quote: Quote) {
-            let buf = src.as_bytes();
-            let mut i: usize = 0;
-            while i < buf.len() {
-                let b = buf[i];
-                if b < 0x80 {
-                    push_byte(out, b, quote);
-                    i += 1;
-                } else {
-                    let start = i;
-                    while i < buf.len() && buf[i] >= 0x80 { i += 1; }
-                    out.push_str(&src[start..i]);
-                }
-            }
-        }
-
-        fn push_char_escaped(out: &mut String, ch: char, quote: Quote) {
-            if ch == '\\' {
-                out.push_str("\\\\");
-            } else if ch == '"' {
-match quote {
-Quote::Str => out.push_str("\\\""),
-Quote::Char => out.push('"'),
-                }
-            } else if ch == '\'' {
-                match quote {
-                    Quote::Str => out.push('\''),
-                    Quote::Char => out.push_str("\\'"),
-                }
-            } else if ch == '\n' {
-                out.push_str("\\n");
-            } else if ch == '\r' {
-                out.push_str("\\r");
-            } else if ch == '\t' {
-                out.push_str("\\t");
-            } else if ch == '\u{0}' {
-                out.push_str("\\0");
-            } else if ch < ' ' || ch == '\u{7f}' {
-                let code = ch as u32;
-                let hex = format!("{:x}", code);
-                out.push_str("\\u{");
-                out.push_str(&hex);
-                out.push('}');
-            } else { out.push(ch); }
-        }
-
-        // Literal validation for `from_str_checked`.
-
-        fn literal_text_is_valid(text: &str) -> bool {
-            let buf = text.as_bytes();
-            if buf.is_empty() { return false; }
-            let first = buf[0];
-            if is_digit(first) { return number_end(buf, 0) == buf.len(); }
-            match single_literal_end(buf, 0) {
-                Some(end) => end == buf.len(),
-                None => false,
-            }
-        }
-
-        /// The end of one literal starting at `start` (a quote or a `b`/`c`/`r` prefix),
-        /// or `None` when the text there is not a literal.
-        fn single_literal_end(buf: &[u8], start: usize) -> Option<usize> {
-            match buf[start] {
-                b'"' => match scan_quoted(buf, start) {
-Ok(end) => Some(end),
-Err(_) => None,
-},
-b'\'' => scan_char(buf, start),
-b'r' => match raw_literal_end(buf, start) {
-Ok(found) => found,
-Err(_) => None,
-},
-b'b' => prefixed_end(buf, start, true),
-b'c' => prefixed_end(buf, start, false),
-_ => None,
+/// `impl FromStr for Literal`, for the same reason as the stream's: rustc
+/// has it and `proc-macro2`'s `FromStr2` bound requires it. Reaching the
+/// parse outside a procedural macro is the panic every bridge member gives.
+impl core::str::FromStr for Literal {
+type Err = LexError;
+fn from_str(repr: &str) -> core::result::Result<Literal, LexError> {
+Literal::from_str_checked(repr)
 }
 }
-fn prefixed_end(buf: &[u8], start: usize, byte_char: bool) -> Option<usize> {
-if start + 1 >= buf.len() { return None; }
-match buf[start + 1] {
-b'"' => match scan_quoted(buf, start + 1) {
-                    Ok(end) => Some(end),
-                    Err(_) => None,
-                },
-                b'\'' => match byte_char {
-                    true => scan_char(buf, start + 1),
-                    false => None,
-                },
-                b'r' => match raw_literal_end(buf, start + 1) {
-                    Ok(found) => found,
-                    Err(_) => None,
-                },
-                _ => None,
-            }
-        }
-
-        // The lexer.
-
-        fn is_digit(b: u8) -> bool { b >= b'0' && b <= b'9' }
-
-        fn is_hex_letter(b: u8) -> bool { (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F') }
-
-        fn ident_start(b: u8) -> bool { b == b'_' || (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') }
-
-        fn ident_continue(b: u8) -> bool { ident_start(b) || is_digit(b) }
-
-        /// The one table every `Punct` character comes from: this build cannot cast a
-        /// byte to a `char`. `_` is an identifier, and a quote is punctuation here.
-        fn punct_char(b: u8) -> Option<char> {
-            match b {
-                b'+' => Some('+'),
-                b'-' => Some('-'),
-                b'*' => Some('*'),
-                b'/' => Some('/'),
-                b'%' => Some('%'),
-                b'^' => Some('^'),
-                b'!' => Some('!'),
-                b'&' => Some('&'),
-                b'|' => Some('|'),
-                b'=' => Some('='),
-                b'<' => Some('<'),
-                b'>' => Some('>'),
-                b'@' => Some('@'),
-                b'.' => Some('.'),
-                b',' => Some(','),
-                b';' => Some(';'),
-                b':' => Some(':'),
-                b'$' => Some('$'),
-                b'?' => Some('?'),
-                b'~' => Some('~'),
-                b'#' => Some('#'),
-                b'\'' => Some('\''),
-                _ => None,
-            }
-        }
-
-        /// Whitespace, `//…` and nested `/* … */`, skipped.
-        fn skip_trivia(buf: &[u8], pos: &mut usize) -> core::result::Result<(), LexError> {
-            loop {
-                if *pos >= buf.len() { return Ok(()); }
-                let b = buf[*pos];
-                if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 0x0b || b == 0x0c {
-                    *pos += 1;
-                } else if b == b'/' && *pos + 1 < buf.len() && buf[*pos + 1] == b'/' {
-                    while *pos < buf.len() && buf[*pos] != b'\n' { *pos += 1; }
-                } else if b == b'/' && *pos + 1 < buf.len() && buf[*pos + 1] == b'*' {
-                    *pos += 2;
-                    let mut depth: usize = 1;
-                    while *pos < buf.len() {
-                        if buf[*pos] == b'/' && *pos + 1 < buf.len() && buf[*pos + 1] == b'*' {
-                            depth += 1;
-                            *pos += 2;
-                        } else if buf[*pos] == b'*' && *pos + 1 < buf.len() && buf[*pos + 1] == b'/' {
-                            depth -= 1;
-                            *pos += 2;
-                            if depth == 0 { break; }
-                        } else { *pos += 1; }
-                    }
-                    if depth != 0 { return Err(bad_token()); }
-                } else { return Ok(()); }
-            }
-        }
-
-        fn lex_until(
-            src: &str,
-            buf: &[u8],
-            pos: &mut usize,
-            in_group: bool,
-            depth: usize,
-        ) -> core::result::Result<Vec<TokenTree>, LexError> {
-            if depth > 64 { return Err(bad_token()); }
-            let mut trees: Vec<TokenTree> = Vec::new();
-            loop {
-                skip_trivia(buf, pos)?;
-                if *pos >= buf.len() {
-                    if in_group { return Err(bad_token()); }
-                    return Ok(trees);
-                }
-                let b = buf[*pos];
-                if b == b')' || b == b']' || b == b'}' {
-                    if in_group { return Ok(trees); }
-                    return Err(bad_token());
-                }
-                lex_next(src, buf, pos, depth, &mut trees)?;
-            }
-        }
-
-        fn lex_next(
-            src: &str,
-            buf: &[u8],
-            pos: &mut usize,
-            depth: usize,
-            trees: &mut Vec<TokenTree>,
-        ) -> core::result::Result<(), LexError> {
-            let b = buf[*pos];
-            if b == b'(' || b == b'[' || b == b'{' {
-                let delimiter = if b == b'(' {
-                    Delimiter::Parenthesis
-                } else if b == b'[' {
-                    Delimiter::Bracket
-                } else {
-                    Delimiter::Brace
-                };
-                *pos += 1;
-                let inner = lex_until(src, buf, pos, true, depth + 1)?;
-                if *pos >= buf.len() { return Err(bad_token()); }
-                let c = buf[*pos];
-                let matched = if b == b'(' {
-                    c == b')'
-                } else if b == b'[' {
-                    c == b']'
-                } else {
-                    c == b'}'
-                };
-                if !matched { return Err(bad_token()); }
-                *pos += 1;
-                let span = Span::call_site();
-                let group = Group {
-                    delimiter: delimiter,
-                    stream: TokenStream { trees: inner },
-                    span: span,
-                    span_open: span,
-                    span_close: span,
-                };
-                trees.push(TokenTree::Group(group));
-                return Ok(());
-            }
-            if b == b'"' {
-let end = scan_quoted(buf, *pos)?;
-trees.push(TokenTree::Literal(Literal::spelled(String::from(&src[*pos..end]))));
-*pos = end;
-return Ok(());
+/// `proc_macro::Span`: an opaque token, and `Copy` so the spans of a stream
+/// can travel with the tokens they belong to.
+#[derive(Clone, Copy)]
+pub struct Span {
+_private: u8,
 }
-if b == b'\'' {
-match scan_char(buf, *pos) {
-Some(end) => {
-trees.push(TokenTree::Literal(Literal::spelled(String::from(&src[*pos..end]))));
-*pos = end;
-return Ok(());
+impl Span {
+pub fn call_site() -> Span {
+outside_a_procedural_macro()
 }
-None => {
-let mut i = *pos + 1;
-while i < buf.len() && ident_continue(buf[i]) { i += 1; }
-if i == *pos + 1 { return Err(bad_token()); }
-let name = String::from(&src[*pos + 1..i]);
-*pos = i;
-let tick = Punct { ch: '\'', spacing: Spacing::Joint, span: Span::call_site() };
-trees.push(TokenTree::Punct(tick));
-trees.push(TokenTree::Ident(Ident { text: name, span: Span::call_site() }));
-return Ok(());
+pub fn mixed_site() -> Span {
+outside_a_procedural_macro()
+}
+pub fn resolved_at(&self, other: Span) -> Span {
+let _ = other;
+outside_a_procedural_macro()
+}
+pub fn located_at(&self, other: Span) -> Span {
+let _ = other;
+outside_a_procedural_macro()
+}
+pub fn join(&self, other: Span) -> core::option::Option<Span> {
+let _ = other;
+outside_a_procedural_macro()
+}
+/// rustc's `Span::source_text`, stable since 1.66, which `proc-macro2` reads
+/// behind `#[cfg(not(no_source_text))]` on every toolchain new enough to have
+/// it. Outside a procedural macro there is no source to look at, and rustc's
+/// bridge does not get there either.
+pub fn source_text(&self) -> core::option::Option<String> {
+outside_a_procedural_macro()
+}
+}
+/// rustc's four token types are all `Clone`, and a program copies them out of
+/// the trees it matches on. A placeholder clones to itself.
+impl Clone for Group {
+fn clone(&self) -> Group {
+Group { _private: self._private }
+}
+}
+impl Clone for Ident {
+fn clone(&self) -> Ident {
+Ident { _private: self._private }
+}
+}
+impl Clone for Punct {
+fn clone(&self) -> Punct {
+Punct { _private: self._private }
+}
+}
+impl Clone for Literal {
+fn clone(&self) -> Literal {
+Literal { _private: self._private }
+}
+}
+/// rustc's `Debug` for the four token types writes their contents, and these
+/// values have none: the surface's `LexError` names itself for the same reason,
+/// and a program that formats one of these outside a procedural macro is
+/// formatting a placeholder.
+impl fmt::Debug for Group {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("Group")
+}
+}
+impl fmt::Debug for Ident {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("Ident")
+}
+}
+impl fmt::Debug for Punct {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("Punct")
+}
+}
+impl fmt::Debug for Literal {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("Literal")
+}
+}
+/// rustc's `Display` for the four token types: the tokens themselves. This
+/// surface's tokens are placeholders with no text — the only stream a program
+/// outside a procedural macro can hold is the empty one — so each prints
+/// nothing, which is what an empty stream prints.
+impl fmt::Display for Group {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("")
+}
+}
+impl fmt::Display for Ident {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("")
+}
+}
+impl fmt::Display for Punct {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("")
+}
+}
+impl fmt::Display for Literal {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("")
+}
+}
+/// rustc's `Debug for Span` prints the byte range it covers, and this build's
+/// spans carry none: every value this surface hands out is the placeholder, so
+/// the range is the empty one. `proc-macro2`'s `Span` Debug formats the
+/// compiler arm through this bound, and the arm's value can only come from the
+/// bridge, which this surface does not have.
+impl fmt::Debug for Span {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("bytes(0..0)")
+}
+}
+pub struct LexError {
+_private: u8,
+}
+impl fmt::Display for LexError {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("bad token")
+}
+}
+impl fmt::Debug for LexError {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+f.write_str("LexError")
+}
+}
+/// `proc_macro::token_stream`: the iterator a stream walks by. Empty, like
+/// the only stream a program can hold.
+pub mod token_stream {
+pub struct IntoIter {
+_private: u8,
+}
+impl core::iter::Iterator for IntoIter {
+type Item = super::TokenTree;
+fn next(&mut self) -> core::option::Option<super::TokenTree> {
+core::option::Option::None
+}
+}
+impl IntoIter {
+pub fn size_hint(&self) -> (usize, core::option::Option<usize>) {
+(0, Some(0))
+}
+/// The only iterator this build makes: the walk of an empty stream.
+/// `pub(crate)` so the `IntoIterator` below can build it without the
+/// representation becoming part of the surface — rustc's own
+/// `IntoIter` cannot be constructed by a program either.
+pub(crate) fn empty() -> IntoIter {
+IntoIter { _private: 0 }
+}
+}
+/// rustc's core has `impl<I: Iterator> IntoIterator for I`, so an iterator is
+/// its own `IntoIterator` and this walk answers by that row: a program that
+/// writes `stream.into_iter()` reaches it through the blanket impl, exactly as
+/// it does under rustc, where a second `impl IntoIterator for IntoIter` beside
+/// the blanket one is `E0119`.
+/// rustc's iterator is `Clone`, and `proc-macro2`'s `TokenTreeIter` derives
+/// `Clone` over whichever stream it wraps. The empty walk clones to itself.
+impl Clone for IntoIter {
+fn clone(&self) -> IntoIter {
+IntoIter { _private: self._private }
 }
 }
 }
-if is_digit(b) {
-let start = *pos;
-number_scan_end(buf, pos);
-trees.push(TokenTree::Literal(Literal::spelled(String::from(&src[start..*pos]))));
-return Ok(());
-}
-if ident_start(b) {
-match prefixed_literal_end(buf, *pos) {
-Ok(Some(end)) => {
-trees.push(TokenTree::Literal(Literal::spelled(String::from(&src[*pos..end]))));
-*pos = end;
-return Ok(());
-}
-Ok(None) => {}
-Err(e) => return Err(e),
-}
-let mut i = *pos;
-if b == b'r' && i + 2 < buf.len() && buf[i + 1] == b'#' && ident_start(buf[i + 2]) {
-i += 2;
-while i < buf.len() && ident_continue(buf[i]) { i += 1; }
-} else { while i < buf.len() && ident_continue(buf[i]) { i += 1; } }
-let text = String::from(&src[*pos..i]);
-*pos = i;
-trees.push(TokenTree::Ident(Ident { text: text, span: Span::call_site() }));
-return Ok(());
-}
-match punct_char(b) {
-Some(ch) => {
-let mut joint = false;
-if *pos + 1 < buf.len() {
-let next = buf[*pos + 1];
-let starts_comment = next == b'/'
-&& *pos + 2 < buf.len()
-&& (buf[*pos + 2] == b'/' || buf[*pos + 2] == b'*');
-match punct_char(next) {
-Some(_) => { if !starts_comment { joint = true; } }
-None => {}
+impl core::iter::IntoIterator for TokenStream {
+type Item = TokenTree;
+type IntoIter = token_stream::IntoIter;
+fn into_iter(self) -> token_stream::IntoIter {
+token_stream::IntoIter::empty()
 }
 }
-*pos += 1;
-let punct = Punct {
-ch: ch,
-spacing: if joint { Spacing::Joint } else { Spacing::Alone },
-span: Span::call_site(),
-};
-trees.push(TokenTree::Punct(punct));
-Ok(())
 }
-None => Err(bad_token()),
-}
-}
-/// A `b`/`c`/`r` prefixed literal — a byte or C string, a byte character, or a raw
-/// string with any number of hashes — ending at `end`; `None` when the text is an
-/// identifier.
-fn prefixed_literal_end(buf: &[u8], start: usize) -> core::result::Result<Option<usize>, LexError> {
-match buf[start] {
-b'r' => raw_literal_end(buf, start),
-b'b' => Ok(prefixed_end(buf, start, true)),
-b'c' => Ok(prefixed_end(buf, start, false)),
-_ => Ok(None),
-}
-}
-/// A raw string whose `r` is at `rpos`: `Ok(Some(end))`, or `Ok(None)` when the
-/// bytes after it are not a raw string (a raw identifier, a plain identifier).
-fn raw_literal_end(buf: &[u8], rpos: usize) -> core::result::Result<Option<usize>, LexError> {
-let mut i = rpos + 1;
-let mut hashes: usize = 0;
-while i < buf.len() && buf[i] == b'#' {
-hashes += 1;
-i += 1;
-}
-if i >= buf.len() || buf[i] != b'"' { return Ok(None); }
-            i += 1;
-            while i < buf.len() {
-                if buf[i] == b'"' {
-let mut k = i + 1;
-let mut seen: usize = 0;
-while seen < hashes && k < buf.len() && buf[k] == b'#' {
-seen += 1;
-k += 1;
-}
-if seen == hashes { return Ok(Some(k)); }
-}
-i += 1;
-}
-Err(bad_token())
-}
-/// The end of a `"…"` string starting at `start`, escapes respected.
-fn scan_quoted(buf: &[u8], start: usize) -> core::result::Result<usize, LexError> {
-let mut i = start + 1;
-while i < buf.len() {
-let b = buf[i];
-if b == b'\\' {
-i += 2;
-} else if b == b'"' {
-                    return Ok(i + 1);
-                } else { i += 1; }
-            }
-            Err(bad_token())
-        }
-
-        /// The end of a `'…'` char literal starting at `start`, or `None` when the
-        /// apostrophe begins a lifetime instead.
-        fn scan_char(buf: &[u8], start: usize) -> Option<usize> {
-            let mut i = start + 1;
-            if i >= buf.len() { return None; }
-            if buf[i] == b'\\' {
-                i += 1;
-                if i >= buf.len() { return None; }
-                if buf[i] == b'u' {
-                    i += 1;
-                    if i < buf.len() && buf[i] == b'{' {
-                        while i < buf.len() && buf[i] != b'}' { i += 1; }
-                        if i < buf.len() { i += 1; }
-                    }
-                } else if buf[i] == b'x' {
-                    i += 1;
-                    let mut seen: usize = 0;
-                    while seen < 2 && i < buf.len() && (is_hex_letter(buf[i]) || is_digit(buf[i])) {
-                        seen += 1;
-                        i += 1;
-                    }
-                } else { i += 1; }
-            } else {
-                i += 1;
-                while i < buf.len() && (buf[i] & 0xC0) == 0x80 { i += 1; }
-            }
-            if i < buf.len() && buf[i] == b'\'' {
-                Some(i + 1)
-            } else { None }
-        }
-
-        fn number_end(buf: &[u8], start: usize) -> usize {
-            let mut pos = start;
-            number_scan_end(buf, &mut pos);
-            pos
-        }
-
-        /// A numeric token to its end: a radix prefix and its digits, a fraction, an
-        /// exponent and any identifier-shaped suffix are one token.
-        fn number_scan_end(buf: &[u8], pos: &mut usize) {
-            let mut i = *pos;
-            if buf[i] == b'0' && i + 1 < buf.len() {
-                let n1 = buf[i + 1];
-                if n1 == b'x' || n1 == b'X' || n1 == b'o' || n1 == b'b' {
-                    i += 2;
-                    while i < buf.len() && (is_digit(buf[i]) || is_hex_letter(buf[i]) || buf[i] == b'_') { i += 1; }
-                    while i < buf.len() && ident_continue(buf[i]) { i += 1; }
-                    *pos = i;
-                    return;
-                }
-            }
-            while i < buf.len() && (is_digit(buf[i]) || buf[i] == b'_') { i += 1; }
-            if i < buf.len() && buf[i] == b'.' && !(i + 1 < buf.len() && buf[i + 1] == b'.') {
-                i += 1;
-                while i < buf.len() && (is_digit(buf[i]) || buf[i] == b'_') { i += 1; }
-            }
-            if i < buf.len() && (buf[i] == b'e' || buf[i] == b'E') {
-                let mut j = i + 1;
-                if j < buf.len() && (buf[j] == b'+' || buf[j] == b'-') { j += 1; }
-                if j < buf.len() && is_digit(buf[j]) {
-                    i = j;
-                    while i < buf.len() && (is_digit(buf[i]) || buf[i] == b'_') { i += 1; }
-                }
-            }
-            while i < buf.len() && ident_continue(buf[i]) { i += 1; }
-            *pos = i;
-        }
-    }
