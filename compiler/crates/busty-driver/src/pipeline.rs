@@ -1756,14 +1756,12 @@ pub fn select_backend(inv: &Invocation) -> Box<dyn Backend> {
     match selected_backend() {
         SelectedBackend::Llvm => Box::new(LlvmBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv))),
         SelectedBackend::Native => {
-            // A shared object reads the globals it does not define through the
-            // global offset table: the loader may place an imported symbol
-            // anywhere, and `ld` refuses a PC-relative reference to one.
-            let backend = NativeBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv));
-            match matches!(Artifact::of(inv), Artifact::Shared) {
-                true => Box::new(backend.shared()),
-                false => Box::new(backend),
-            }
+            // Every native object is position-independent. An `rlib` this build
+            // emits may be linked later into a proc-macro or another shared
+            // object, where a PC-relative reference to an imported global
+            // (`stderr`) is refused; reading every external global through the
+            // global offset table is valid in an executable as well.
+            Box::new(NativeBackend::new(inv.target.clone(), inv.codegen.opt_level, symbol_prefix(inv)).shared())
         }
     }
 }
