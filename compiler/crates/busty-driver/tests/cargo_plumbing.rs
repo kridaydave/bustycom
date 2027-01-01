@@ -2665,6 +2665,21 @@ fn a_const_generic_inherent_impl_method_is_callable() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n");
 }
 
+/// A turbofish on a dependency type's associated function resolves against the
+/// concrete application, not only the bare template.
+#[test]
+fn a_dependency_associated_function_accepts_a_type_turbofish() {
+    let (code, stderr, binary) = compile_pair(
+        "assoc-turbofish",
+        "pub struct P<T>(pub T);\n\
+         impl<T> P<T> { pub fn new(v: T) -> Self { P(v) } }\n",
+        "fn main() { let p = dep::P::<u32>::new(5); println!(\"{}\", p.0); }\n",
+    );
+    assert_eq!(code, Some(0), "an associated function turbofish crosses and runs:\n{stderr}");
+    let output = Command::new(&binary).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "5\n");
+}
+
 #[test]
 fn a_crate_reexports_its_own_enum_variants() {
     let dir = scratch("enum-variant-reexport");

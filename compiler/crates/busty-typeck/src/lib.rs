@@ -26711,7 +26711,7 @@ self.is_place(base)
     fn impl_shape_meets(&mut self, self_ty: Ty, receiver: Ty, vars: &mut [Ty], relaxed: bool) -> bool {
         if let Ty::Adt(self_def) = self_ty {
             let template = self.res.template_of(self_def);
-            if self.res.instance(self_def).is_none() && self.store.def_name(template) == Some("PhantomData") {
+            if self.res.instance(self_def).is_none() && !self.res.params(template).is_empty() {
                 let recv = match self.representative(receiver) {
                     Ty::Adt(def) => match self.res.instance(def) {
                         Some(row) => Some((row.template, row.args.to_vec())),
