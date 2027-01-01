@@ -11109,6 +11109,11 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                         _ => def,
                     };
                     extern_sig(store, &mut *self, adts, &mut opaques, params, ret).and_then(|(params, ret)| {
+                        let self_ty = if type_params.is_empty() {
+                            receiver_self_ty(receiver, &params, store, self_ty)
+                        } else {
+                            self_ty
+                        };
                         let sig = FnSig { unsafety: false, params, ret };
                         self.sigs.push(def, sig.clone());
                         self.push_method(Method {
@@ -13787,6 +13792,11 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             // A function *item*'s registered signature is never unsafe: the def
             // row carries that bit, which is the same rule the `fn` record above
             // is registered under.
+            let self_ty = if method.type_params.is_empty() {
+                receiver_self_ty(receiver, &params, store, Ty::Adt(adt))
+            } else {
+                Ty::Adt(adt)
+            };
             let sig = FnSig { unsafety: false, params, ret };
             let at = res.module_of(adt);
             res.sigs.push(def, sig.clone());
@@ -13806,7 +13816,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             }
             res.push_params(def, own.clone());
             res.push_method(Method {
-                self_ty: Ty::Adt(adt),
+                self_ty,
                 impl_def: def,
                 self_def: adt,
                 vis: Vis::Public,
@@ -14879,6 +14889,18 @@ fn carried_module(store: &Store, res: &Resolution, root: ModuleId, segments: &[S
         at = res.child(store, at, segment)?.module;
     }
     Some(at)
+}
+
+fn receiver_self_ty(receiver: Option<ReceiverKind>, params: &[Ty], store: &Store, fallback: Ty) -> Ty {
+    if receiver == Some(ReceiverKind::Value) {
+        return params.first().copied().unwrap_or(fallback);
+    }
+    match params.first().copied() {
+        Some(Ty::Ref { def, .. }) | Some(Ty::Adt(def)) => Ty::Adt(def),
+        Some(Ty::AppRef { app, .. }) | Some(Ty::App(app)) => Ty::App(app),
+        Some(Ty::RefTo { pointee, .. }) => store.pointee_of(pointee).unwrap_or(fallback),
+        _ => fallback,
+    }
 }
 
 /// Bind one dependency's public re-exports: `pub use crate::ser::Serialize` in
