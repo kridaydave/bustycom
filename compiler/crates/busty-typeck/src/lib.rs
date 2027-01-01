@@ -58300,6 +58300,15 @@ self.function_item_of(segments)
                             },
                         },
                     };
+                    if !self.field_reaches(base_ty, field) && self.has_user_deref(base_ty, false) {
+                        if let Some((call, Some(target))) = self.user_deref_place(base.clone(), base_ty, *field_span, false) {
+                            if let Ok((index, ty)) = self.field_of(self.representative(target), field, *field_span) {
+                                if !self.owns_a_read_value(ty) {
+                                    return Ok(TExpr { ty, span, kind: TExprKind::ReadField { base: Box::new(call), deref: true, index } });
+                                }
+                            }
+                        }
+                    }
                     let (index, ty) = self.field_of(base_ty, field, *field_span)?;
                     // The base is a temporary, so the copy is the same partial
                     // move the place case refuses: rustc's `W { n: N { .. } }.n`
