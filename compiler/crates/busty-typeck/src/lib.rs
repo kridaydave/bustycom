@@ -58290,6 +58290,15 @@ self.function_item_of(segments)
                             }
                             _ => {}
                         }
+                        // `&*value` through a user `Deref` whose target is sized:
+                        // `&*item.kind()` where `kind()` answers an `Sp<Kind>` by
+                        // value. The `deref` call's reference names a field of the
+                        // temporary, which lives until the enclosing statement ends
+                        // — the window rustc's temporary-lifetime rule gives it.
+                        if let Some((call, Some(_))) = self.user_deref_place(value, pointed_ty, span, *mutable) {
+                            let ty = self.expect(span, call.ty, expected)?;
+                            return Ok(TExpr { ty, ..call });
+                        }
                     }
                 }
                 // `&*c` where `c: Cow<str>`, and `&*w` / `&mut *w` through a user
