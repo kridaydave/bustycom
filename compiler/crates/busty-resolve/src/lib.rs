@@ -13763,10 +13763,13 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 busty_meta::MetaReceiver::None => None,
             };
             let def = push_extern_def(store, &method.name, def_kind::FN);
-            let self_ty = if method.type_params.is_empty() || res.params(adt).len() != method.type_params.len() {
-                Ty::Adt(adt)
-            } else {
+            let generic_assoc = method.receiver.is_none()
+                && !method.type_params.is_empty()
+                && res.params(adt).len() == method.type_params.len();
+            let self_ty = if generic_assoc {
                 res.app(adt, (0..method.type_params.len() as u32).map(Ty::Param).collect())
+            } else {
+                Ty::Adt(adt)
             };
             if names_a_result(&method.params, &method.ret)
                 || names_a_cow_str(&method.params, &method.ret)
@@ -13829,13 +13832,12 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 res.carried_sources.insert(def, (krate.name.clone(), carried_key(&display, &method.symbol), display));
             }
             res.push_params(def, own.clone());
-            let generic_impl = method.type_params.len() == res.params(adt).len() && !own.is_empty();
             res.push_method(Method {
                 self_ty,
                 impl_def: def,
                 self_def: adt,
                 vis: Vis::Public,
-                params: if generic_impl {
+                params: if generic_assoc {
                     boxed_method_params(own, Vec::new())
                 } else {
                     boxed_method_params(Vec::new(), own)
