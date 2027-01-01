@@ -4542,7 +4542,7 @@ match name.as_str() {
                     let right = TExpr {
                         ty: held.ty(self.store),
                         span,
-                        kind: TExprKind::Index { base: place(*vec), index: Box::new(read(*index, usize_ty(), span)) },
+                        kind: TExprKind::Index { base: place(*vec), index: Box::new(read(*index, usize_ty(), span)), member: None },
                     };
                     let pair = TExpr {
                         ty: next.ty(self.store),
@@ -5015,7 +5015,7 @@ match name.as_str() {
         let value = TExpr {
             ty: elem.ty(self.store),
             span,
-            kind: TExprKind::Index { base: place(from), index: Box::new(index) },
+            kind: TExprKind::Index { base: place(from), index: Box::new(index), member: None },
         };
         let push = TExpr {
             ty: Ty::Unit,
