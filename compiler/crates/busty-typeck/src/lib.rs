@@ -58916,7 +58916,7 @@ self.function_item_of(segments)
                             // predicate's, not this arm's, and a zero-length array
                             // owns nothing whatever its element: `&[]` for a
                             // `&[String]` is a slot holding no value to leak.
-                            Ty::Array { elem, len } => match len > 0 && self.owns_a_read_value(elem.ty(self.store)) {
+                            Ty::Array { elem, len } => match len > 0 && self.owns_a_read_value(elem.ty(self.store)) && !self.temp_ref_ok {
                                 true => None,
                                 // A position that names a slice gets the slice; any
                                 // other gets the array's own reference, which is the
