@@ -43017,9 +43017,13 @@ self.is_place(base)
         let probed = self.probe_rolled_back(|checker| checker.check_expr(iter, None));
         let Ok(probed) = probed else { return Ok(None) };
         let ty = self.representative(probed.ty);
+        // A borrowed slice hands its elements by reference, so a pair head over
+        // one is destructured by the general `for` head binder, whose pattern
+        // reads each field through that borrow. Binding the fields by value here
+        // copied a non-`Copy` payload out of the slice (clap_derive's
+        // `for (_field, item) in fields`).
         let elem = match ty {
             Ty::Vec { elem } => elem,
-            Ty::Slice { elem, mutable: false, raw: false } => elem,
             _ => return Ok(None),
         };
         let ElemTy::Tuple(row) = elem else { return Ok(None) };
@@ -43057,10 +43061,7 @@ self.is_place(base)
             TStmt::Let { local: second_var, init: Some(field(1, second_ty)) },
         ];
         let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
-        let kind = match ty {
-            Ty::Vec { .. } => TExprKind::ForVec { label: None, var: pair, vec: Box::new(value), body },
-            _ => TExprKind::ForSlice { label: None, var: pair, slice: Box::new(value), by_ref: false, body },
-        };
+        let kind = TExprKind::ForVec { label: None, var: pair, vec: Box::new(value), body };
         Ok(Some((kind, destructure)))
     }
 
