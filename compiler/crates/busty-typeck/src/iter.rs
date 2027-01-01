@@ -1317,28 +1317,19 @@ impl<'a> Checker<'a> {
     /// the one-item vector the option otherwise materialises into.
     pub(crate) fn option_into_iter_value(&mut self, receiver: &TExpr, expected: Option<Ty>, span: Span) -> Result<Option<TExpr>, ()> {
         let Some(def) = self.res.builtins.option_into_iter else { return Ok(None) };
-        let expected_ty = expected.map(|ty| self.representative(ty));
-        let want = expected_ty.and_then(|ty| {
+        let want = expected.map(|ty| self.representative(ty)).and_then(|ty| {
             let (template, args) = self.res.decompose(ty)?;
             (template == def && args.len() == 1).then(|| args[0])
         });
-        // A collection target other than a vector (`collect::<Punctuated>()`) is
-        // not a demand for the one-item vector: keep the declared walk so the
-        // collection's `FromIterator` sees an iterator.
-        let declared = want.is_some() || expected_ty.is_some_and(|ty| !matches!(ty, Ty::Vec { .. }));
-        if !declared {
-            return Ok(None);
-        }
+        let Some(want) = want else { return Ok(None) };
         let elem_ty = match self.representative(receiver.ty) {
             Ty::Option { elem } => elem.ty(self.store),
             Ty::OptRef { elem, mutable, raw } => Ty::optref_payload(elem, mutable, raw),
             _ => return Ok(None),
         };
-        if let Some(want) = want {
-            let want = self.representative(want);
-            if elem_ty != want && self.unify(elem_ty, want).is_none() {
-                return self.mismatch(span, want, elem_ty);
-            }
+        let want = self.representative(want);
+        if elem_ty != want && self.unify(elem_ty, want).is_none() {
+            return self.mismatch(span, want, elem_ty);
         }
         let Some(inst) = self.res.instantiate(&mut *self.store, def, &[elem_ty]) else {
             refusal(self.diags, span, "an `option::IntoIter` whose instantiation does not settle");
@@ -1938,6 +1929,9 @@ match name.as_str() {
                 | TExprKind::MethodCall { .. }
                 | TExprKind::CallValue { .. }
                 | TExprKind::OptionUnwrap { .. }
+                | TExprKind::OptionIntoIter { .. }
+                | TExprKind::VecDrain { .. }
+                | TExprKind::VecChain { .. }
                 | TExprKind::Move { .. } => {
                     let local = self.mint(Ty::Vec { elem }, false, span);
                     prelude.push(TStmt::Let { local, init: Some(value.clone()) });
