@@ -335,3 +335,37 @@ pub use inner::m;
     assert!(theirs.0, "rustc refused the inner dependency:\n{}", theirs.1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A statement-position macro path a transcriber wrote (`$crate::first!()`)
+/// expands to statements, exactly as a bare statement macro does — quote's
+/// `quote_each_token!` expansion is a sequence of these.
+#[test]
+fn a_statement_macro_reached_by_crate_path_splices_statements() {
+    agrees_with_rustc(
+        r#"#[macro_export]
+macro_rules! first { () => { let a = 40; }; }
+#[macro_export]
+macro_rules! second { () => { let b = 2; }; }
+#[macro_export]
+macro_rules! pair {
+    () => {
+        $crate::first!();
+        $crate::second!();
+    };
+}
+"#,
+        "fn main() {\n    dep::pair!();\n    println!(\"ok\");\n}\n",
+        "statement_macro_path",
+    );
+}
+
+/// A unit struct with a const parameter is a value through a qualified path
+/// just as through its bare name (`::quote::__private::HasIterator::<false>`).
+#[test]
+fn a_qualified_const_unit_struct_is_a_value() {
+    agrees_with_rustc(
+        "pub mod hidden {\n    pub struct Flag<const B: bool>;\n}\n",
+        "fn main() {\n    let _f = dep::hidden::Flag::<true>;\n    println!(\"ok\");\n}\n",
+        "qualified_const_unit_struct",
+    );
+}

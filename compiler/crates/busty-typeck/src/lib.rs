@@ -19245,6 +19245,19 @@ self.is_place(base)
             // wins over a trait one — with the element the receiver settles, which
             // `Vec`'s bare name cannot.
             if qualifier.len() == 1 {
+                // `Vec::from_iter(iter)` is the prelude's `FromIterator` for a
+                // vector: the same walk `iter.into_iter().collect()` lowers, with
+                // the vector the position expects as its collection.
+                if qualifier[0] == "Vec"
+                    && item == "from_iter"
+                    && self.lookup_local("Vec").is_none()
+                    && self.res.lookup_type(self.store, self.module, "Vec").is_none()
+                {
+                    if !type_args_ok(self, callee_span) {
+                        return Err(());
+                    }
+                    return self.check_vec_from_iter(args, hint, span);
+                }
                 if let Some(call) = self.container_path_call(&qualifier[0], item, args, callee_span, hint, span)? {
                     return Ok(call);
                 }
@@ -20193,16 +20206,14 @@ self.is_place(base)
         // rustc refuses before any value exists — a rule this build does not
         // implement, so accepting it there would be the one direction nothing can
         // see. Every other shape a path can name keeps the refusal below.
-        if segments.len() == 1 {
-            if let Some(def) = self.lookup_type(&name) {
-                let unit_struct = self.res.adt(def).is_some_and(|adt| {
-                    adt.kind == AdtKind::Struct
-                        && adt.variants.first().is_some_and(|variant| variant.fields.is_empty() && !variant.tuple)
-                });
-                let params = self.res.params(def);
-                if unit_struct && params.iter().all(|param| param.is_const) {
-                    return Ok(());
-                }
+        if let Some(def) = self.try_type_path(segments, span) {
+            let unit_struct = self.res.adt(def).is_some_and(|adt| {
+                adt.kind == AdtKind::Struct
+                    && adt.variants.first().is_some_and(|variant| variant.fields.is_empty() && !variant.tuple)
+            });
+            let params = self.res.params(def);
+            if unit_struct && params.iter().all(|param| param.is_const) {
+                return Ok(());
             }
         }
         refusal(
@@ -25665,6 +25676,31 @@ self.is_place(base)
                     None => true,
                 }
             });
+        }
+        // A receiver that is a value has its own by-value impl chosen before an
+        // impl reached by autoref: `IntoIterator for Punctuated` and for
+        // `&Punctuated` both fit a `Punctuated` receiver when its type argument is
+        // an unsettled projection, and rustc never autoderefs or autorefs to pick
+        // the latter over the former.
+        if applies.len() > 1
+            && !matches!(
+                self.representative(ty),
+                Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. } | Ty::GenRef { .. } | Ty::PrimRef { .. }
+            )
+        {
+            let by_value: Vec<busty_resolve::Method> = applies
+                .iter()
+                .filter(|method| {
+                    !matches!(
+                        self.representative(method.self_ty),
+                        Ty::Ref { .. } | Ty::AppRef { .. } | Ty::RefTo { .. } | Ty::GenRef { .. } | Ty::PrimRef { .. }
+                    )
+                })
+                .cloned()
+                .collect();
+            if by_value.len() == 1 {
+                applies = by_value;
+            }
         }
         // A raw pointer's own impl is chosen before the coercion: `impl<T> P for
         // *const T` and `impl<T> P for *mut T` both fit a `*mut` receiver, because a
@@ -55039,6 +55075,34 @@ self.is_place(base)
     /// rather than byte-copied into two owners of one buffer, and any other
     /// source is rustc's `E0277` — the trait bound `Vec<T>: From<S>` is not
     /// satisfied.
+    /// `Vec::from_iter(iter)`: the prelude's `FromIterator` for `Vec`, lowered to
+    /// the same `into_iter().collect()` chain the method spelling uses so the
+    /// walk, the item and the vector's element are one rule.
+    fn check_vec_from_iter(&mut self, args: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
+        if args.len() != 1 {
+            self.diags.error(
+                Code::WRONG_ARG_COUNT,
+                span,
+                format!("this function takes 1 argument but {} were supplied", args.len()),
+            );
+            return Err(());
+        }
+        let call = |on: ExprTree, name: &str| ExprTree {
+            span,
+            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                receiver: Box::new(on),
+                name: name.to_owned(),
+                name_span: span,
+                type_args: Vec::new(),
+                args: Vec::new(),
+            })),
+        };
+        let collected = call(call(args[0].clone(), "into_iter"), "collect");
+        let value = self.check_expr(&collected, expected)?;
+        let ty = self.expect(span, value.ty, expected)?;
+        Ok(TExpr { ty, ..value })
+    }
+
     fn check_vec_from(&mut self, args: &[ExprTree], expected: Option<Ty>, span: Span) -> Result<TExpr, ()> {
         if args.len() != 1 {
             self.diags.error(
@@ -56544,6 +56608,53 @@ self.function_item_of(segments)
                     }
                     if path_ty.is_none() {
                         let written = segments.join("::");
+                        // A unit struct reached by a qualified path is a value under
+                        // its type: `::quote::__private::HasIterator::<false>` is the
+                        // one value of a `struct HasIterator<const B: bool>;`, and
+                        // the type namespace is the one that carries it.
+                        if let Some(def) = self.try_type_path(segments, span) {
+                            if let Some(adt) = self.res.adt(def) {
+                                let unit = adt.kind == AdtKind::Struct
+                                    && adt.variants.first().is_some_and(|variant| variant.fields.is_empty() && !variant.tuple);
+                                if unit {
+                                    let params = self.res.params(def).to_vec();
+                                    let inst: Vec<Ty> = match type_args.is_empty() {
+                                        true => match expected.map(|ty| self.decompose(self.representative(ty))) {
+                                            Some(Some((want, args))) if want == def && args.len() == params.len() => args,
+                                            _ => (0..params.len()).map(|_| self.fresh_generic(span)).collect(),
+                                        },
+                                        false => {
+                                            if type_args.len() != params.len() {
+                                                self.diags.error(
+                                                    Code::GENERIC_ARGS,
+                                                    span,
+                                                    format!(
+                                                        "wrong number of type arguments for `{written}`: expected {}, found {}",
+                                                        params.len(),
+                                                        type_args.len()
+                                                    ),
+                                                );
+                                                return Err(());
+                                            }
+                                            let mut inst = Vec::with_capacity(params.len());
+                                            for (arg, slot) in type_args.iter().zip(params.iter()) {
+                                                match self.arg_of(arg, slot, &written, span) {
+                                                    Some(ty) => inst.push(ty),
+                                                    None => return Err(()),
+                                                }
+                                            }
+                                            inst
+                                        }
+                                    };
+                                    let ty = if inst.is_empty() {
+                                        Ty::Adt(def)
+                                    } else {
+                                        self.res.app(def, inst.clone())
+                                    };
+                                    return Ok(TExpr { ty, span, kind: TExprKind::Struct { def, variant: Some(0), inst, fields: Vec::new() } });
+                                }
+                            }
+                        }
                         if let Some(value) = self.try_value_path(segments, span) {
                             // A unit struct is a value under any spelling; a function
                             // item is a function pointer, which this build refuses by
