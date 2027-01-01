@@ -33156,6 +33156,17 @@ self.is_place(base)
                         kind: TExprKind::OptionGetOrInsert { place, option_ty: Ty::Option { elem }, value: Box::new(value), by_closure },
                     });
                 }
+                if name == "iter" && args.is_empty() {
+                    let view = self.check_method_call(receiver, "as_ref", span, &[], &[], span, None)?;
+                    let elem = match self.representative(view.ty) {
+                        Ty::Option { elem } => Some(elem),
+                        Ty::OptRef { elem, mutable, raw } => ElemTy::of(self.store, Ty::optref_payload(elem, mutable, raw)),
+                        _ => None,
+                    };
+                    if let Some(elem) = elem {
+                        return Ok(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::OptionIntoIter { option: Box::new(view) } });
+                    }
+                }
                 if UNIMPLEMENTED_OPTION_METHODS.contains(&name) {
                     refusal(self.diags, span, &format!("an `Option` method this build does not implement (`{name}`)"));
                     return Err(());
@@ -33595,6 +33606,17 @@ self.is_place(base)
                 // The names this build has but does not implement answer the same
                 // way on a niche'd `Option<&T>`: a method rustc has and this build
                 // does not is "not built yet", never "no such method".
+                if name == "iter" && args.is_empty() {
+                    let view = self.check_method_call(receiver, "as_ref", span, &[], &[], span, None)?;
+                    let elem = match self.representative(view.ty) {
+                        Ty::Option { elem } => Some(elem),
+                        Ty::OptRef { elem, mutable, raw } => ElemTy::of(self.store, Ty::optref_payload(elem, mutable, raw)),
+                        _ => None,
+                    };
+                    if let Some(elem) = elem {
+                        return Ok(TExpr { ty: Ty::Vec { elem }, span, kind: TExprKind::OptionIntoIter { option: Box::new(view) } });
+                    }
+                }
                 if UNIMPLEMENTED_OPTION_METHODS.contains(&name) {
                     refusal(self.diags, span, &format!("an `Option` method this build does not implement (`{name}`)"));
                     return Err(());
