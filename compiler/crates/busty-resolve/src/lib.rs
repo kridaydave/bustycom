@@ -13905,6 +13905,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // The bounds each associated type declares, resolved once every trait the
         // image carries has a def: `type SerializeSeq: SerializeSeq<...>` names a
         // trait that may come later in the same image.
+        let mut assoc_bound_rows: Vec<(DefId, String, Vec<SuperTrait>)> = Vec::new();
         for (def, groups) in pending_assoc_bounds {
             let mut resolved_groups: Vec<Vec<SuperTrait>> = groups
                 .iter()
@@ -13948,13 +13949,26 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     resolved
                 })
                 .collect();
+            let names: Vec<String> = res
+                .traits
+                .iter()
+                .find(|row| row.def == def)
+                .map(|row| row.assoc_types.iter().map(|assoc| assoc.name.clone()).collect())
+                .unwrap_or_default();
             if let Some(row) = res.traits.iter_mut().find(|row| row.def == def) {
                 for (index, bounds) in resolved_groups.drain(..).enumerate() {
                     if let Some(assoc) = row.assoc_types.get_mut(index) {
-                        assoc.bounds = bounds;
+                        assoc.bounds = bounds.clone();
+                    }
+                    if let Some(name) = names.get(index) {
+                        assoc_bound_rows.push((def, name.clone(), bounds));
                     }
                 }
             }
+        }
+        for (def, name, bounds) in assoc_bound_rows {
+            let id = store.intern_str(&name);
+            res.assoc_decl_bounds.push(((def, id), bounds));
         }
         // The supertraits, now that every trait this image carries has a def. This
         // is what holds a dependent's `impl DepTrait for Local` to `trait DepTrait:
