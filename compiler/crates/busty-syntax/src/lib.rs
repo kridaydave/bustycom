@@ -2459,6 +2459,10 @@ pub struct MacroExpr {
     /// caller's locals; this build has no contexts, so it refuses that shape
     /// instead of resolving a name rustc would not.
     pub from_expansion: bool,
+    /// Whether the invocation was written with braces. In a block tail a
+    /// brace-delimited macro is rustc's statement-position spelling and may
+    /// expand to items/statements ending in an expression.
+    pub brace_delimited: bool,
 }
 
 /// [`ExprKind::Fmt`]: a formatting macro after expansion, where it writes and the
@@ -8619,6 +8623,7 @@ fn macro_expr(mac: &syn::Macro, lines: &dyn SpanSource, file: FileId) -> ExprKin
                 arguments_error: Some(err.to_string()),
                 tokens: retained(mac.tokens.clone()),
                 from_expansion: EXPANSION_DEPTH.with(|open| open.get()) > 0,
+                brace_delimited: matches!(mac.delimiter, syn::MacroDelimiter::Brace(_)),
             }));
         }
     };
@@ -8646,6 +8651,7 @@ fn macro_expr(mac: &syn::Macro, lines: &dyn SpanSource, file: FileId) -> ExprKin
         arguments_error: None,
         tokens: retained(mac.tokens.clone()),
         from_expansion,
+        brace_delimited: matches!(mac.delimiter, syn::MacroDelimiter::Brace(_)),
     }))
 }
 
@@ -11668,7 +11674,7 @@ impl BuiltinExpansion {
         let keep = |kind: ExprKind| ExprTree { span: expr.span, kind };
         match &expr.kind {
             ExprKind::Macro(payload) => {
-                let MacroExpr { path, leading_colon, format, first, args, tokens, arguments_error, from_expansion } = &**payload;
+                let MacroExpr { path, leading_colon, format, first, args, tokens, arguments_error, from_expansion, .. } = &**payload;
                 // The body parser writes a leading `::` as a segment of its own so a
                 // reader that only takes the segments cannot lose the difference
                 // between `m!` and `::m!`. It is the path's absoluteness rather than a
@@ -12578,7 +12584,9 @@ impl BuiltinExpansion {
         // than dropped.
         let tail = match body.tail.as_deref() {
             None => None,
-            Some(call @ ExprTree { kind: ExprKind::Macro(_), .. }) if !self.expanding => {
+            Some(call @ ExprTree { kind: ExprKind::Macro(_), .. })
+                if !self.expanding && !matches!(&call.kind, ExprKind::Macro(payload) if payload.brace_delimited) =>
+            {
                 Some(Box::new(self.expr(call, diags, failed, depth)))
             }
             Some(call @ ExprTree { kind: ExprKind::Macro(_), .. }) => {
