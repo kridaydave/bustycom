@@ -36953,6 +36953,24 @@ self.is_place(base)
                 }
             }
             other => {
+                // `syn`'s `Punctuated` indexes the vector it stores: its own
+                // `Index` impl forwards `self.inner[index]`, so the place is that
+                // field read through the same index lowering.
+                if let Ty::Adt(def) = other {
+                    let template = self.res.template_of(def);
+                    if self.res.adt_name(template) == Some("Punctuated") {
+                        let args = self.res.instance(def).map(|row| row.args.to_vec()).unwrap_or_default();
+                        if let Some(fields) = self.res.adt(template).and_then(|adt| adt.variants.first()).map(|variant| variant.fields.clone())
+                            && let Some(at) = fields.iter().position(|field| field.name.as_deref() == Some("inner"))
+                        {
+                            let field_ty = self.res.subst_shape(&mut *self.store, fields[at].ty, &args);
+                            if let Ty::Vec { elem } = self.representative(field_ty) {
+                                place.projections.push(TProjection::Field(at as u32));
+                                return Ok((place, elem, self.representative(field_ty)));
+                            }
+                        }
+                    }
+                }
                 // A smart pointer's word holds its value, so indexing one reads
                 // its pointee's index: `arc[1]` is `(*arc)[1]`, the same two
                 // projections the written form builds.
