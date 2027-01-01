@@ -3874,6 +3874,7 @@ fn infer_method_shape(res: &busty_resolve::Resolution, shape: Ty, actual: Ty, ow
 /// the `RefTo` row holds. `None` for a shape whose reference this build cannot form.
 fn reference_to(store: &mut Store, ty: Ty, mutable: bool) -> Option<Ty> {
     match ty {
+        Ty::StrPointee => Some(if mutable { Ty::StrMut } else { Ty::Str }),
         Ty::Adt(def) | Ty::Ref { def, .. } => Some(Ty::Ref { def, mutable }),
         // A parameter's reference is the one the store already spells a written
         // `&T` with, and a parameter has no `pointee` row to read.
