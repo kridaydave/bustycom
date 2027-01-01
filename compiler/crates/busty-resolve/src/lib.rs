@@ -7157,7 +7157,10 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             }
             match header.trait_args() {
                 [] => self.head(ty) == rhs,
-                [written] => self.head(*written) == rhs,
+                [written] => {
+                    *written == wanted
+                        || (!matches!(written, Ty::App(_)) && !matches!(wanted, Ty::App(_)) && self.head(*written) == rhs)
+                }
                 _ => false,
             }
         }) {
@@ -15908,7 +15911,7 @@ fn resolve_meta_ty(
             for arg in args {
                 resolved.push(resolve_meta_ty(store, res, arg, adts, opaques)?);
             }
-            if res.params(def).is_empty() {
+            if res.params(def).is_empty() || resolved.iter().any(|arg| matches!(arg, Ty::Const(_))) {
                 return Some(res.app(def, resolved));
             }
             res.instantiate(store, def, &resolved).map(Ty::Adt)

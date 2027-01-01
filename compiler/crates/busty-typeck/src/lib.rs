@@ -24512,7 +24512,7 @@ self.is_place(base)
         // as its first argument, and one without is the associated function.
         if self.res.foreign_member_carried(trait_def, item) {
             if self.res.trait_member_receiver(self.store, trait_def, item).flatten().is_some() {
-                let subject = self.ty_of(&payload.self_ty, callee_span);
+                let subject = (!names_only_a_hole(&payload.self_ty)).then(|| self.ty_of(&payload.self_ty, callee_span)).flatten();
                 return self
                     .check_trait_qualified_call(trait_def, item, callee_span, args, None, span, false, &[], subject)
                     .map(Some);
@@ -24543,7 +24543,7 @@ self.is_place(base)
         // row to find at all. Asked before the multiple-owner branch below, which
         // narrows associated functions and cannot select a receiver method.
         if let Some(Some(_)) = self.res.trait_member_receiver(self.store, trait_def, item) {
-            let subject = self.ty_of(&payload.self_ty, callee_span);
+            let subject = (!names_only_a_hole(&payload.self_ty)).then(|| self.ty_of(&payload.self_ty, callee_span)).flatten();
             return self
                 .check_trait_qualified_call(trait_def, item, callee_span, args, None, span, false, &[], subject)
                 .map(Some);

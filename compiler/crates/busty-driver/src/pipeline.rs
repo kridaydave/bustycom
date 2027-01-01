@@ -7601,10 +7601,6 @@ fn carry_generic_bodies(
             Some(_) => busty_resolve::carried_key(&display, &busty_codegen::item_symbol(prefix, def)),
             None => display.clone(),
         };
-        if resolution.params(def).iter().any(|param| param.is_const) {
-            withhold(&mut file, "it declares a `const` parameter", &path);
-            continue;
-        }
         let Some(&body_id) = body_of.get(&def) else {
             withhold(&mut file, "it has no body this build lowered", &path);
             continue;
@@ -7627,7 +7623,15 @@ fn carry_generic_bodies(
         };
         // The declaration's own parameters stand in for the arguments: a body is
         // checked here once, against the abstract shape its library declared.
-        let args: Vec<Ty> = (0..resolution.params(def).len() as u32).map(Ty::Param).collect();
+        let args: Vec<Ty> = resolution
+            .params(def)
+            .iter()
+            .enumerate()
+            .map(|(index, param)| match param.is_const {
+                true => Ty::ConstParam(index as u32),
+                false => Ty::Param(index as u32),
+            })
+            .collect();
         let mut scratch = Diags::new();
         let checked = check_body(
             &mut s.store,
@@ -7812,7 +7816,15 @@ fn carry_generic_bodies(
             continue;
         };
         let Ok(ast) = generic_body_ast(s, body_id, deferred, scope, body_cache) else { continue };
-        let args: Vec<Ty> = (0..param_count).map(Ty::Param).collect();
+        let args: Vec<Ty> = resolution
+            .params(def)
+            .iter()
+            .enumerate()
+            .map(|(index, param)| match param.is_const {
+                true => Ty::ConstParam(index as u32),
+                false => Ty::Param(index as u32),
+            })
+            .collect();
         let mut scratch = Diags::new();
         let _ = check_body(
             &mut s.store,
