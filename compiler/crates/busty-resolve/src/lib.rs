@@ -15028,25 +15028,33 @@ fn extern_self_ty(
         "String" => Some(Ty::String),
         "bool" => Some(Ty::Bool),
         "char" => Some(Ty::Char),
-        token => match IntTy::from_name(token).map(Ty::Int).or_else(|| FloatTy::from_name(token).map(Ty::Float)) {
-            Some(ty) => Some(ty),
-            None => {
-                if let Some(busty_meta::MetaTy::App { path, args }) = busty_meta::MetaTy::decode(token) {
-                    if let Some(def) = extern_adt(store, res, &path, adts) {
-                        let mut resolved = Vec::with_capacity(args.len());
-                        for arg in &args {
-                            match arg {
-                                busty_meta::MetaTy::Const(value) => resolved.push(Ty::Const(*value)),
-                                busty_meta::MetaTy::Adt(path) => resolved.push(Ty::Adt(extern_adt(store, res, path, adts)?)),
-                                _ => return None,
-                            }
-                        }
-                        return Some(res.app(def, resolved));
-                    }
-                }
-                extern_adt(store, res, token, adts).map(Ty::Adt)
+        token => {
+            if let Some(rest) = token.strip_prefix("&mut ") {
+                return extern_adt(store, res, rest, adts).map(|def| Ty::Ref { def, mutable: true });
             }
-        },
+            if let Some(rest) = token.strip_prefix('&') {
+                return extern_adt(store, res, rest, adts).map(|def| Ty::Ref { def, mutable: false });
+            }
+            match IntTy::from_name(token).map(Ty::Int).or_else(|| FloatTy::from_name(token).map(Ty::Float)) {
+                Some(ty) => Some(ty),
+                None => {
+                    if let Some(busty_meta::MetaTy::App { path, args }) = busty_meta::MetaTy::decode(token) {
+                        if let Some(def) = extern_adt(store, res, &path, adts) {
+                            let mut resolved = Vec::with_capacity(args.len());
+                            for arg in &args {
+                                match arg {
+                                    busty_meta::MetaTy::Const(value) => resolved.push(Ty::Const(*value)),
+                                    busty_meta::MetaTy::Adt(path) => resolved.push(Ty::Adt(extern_adt(store, res, path, adts)?)),
+                                    _ => return None,
+                                }
+                            }
+                            return Some(res.app(def, resolved));
+                        }
+                    }
+                    extern_adt(store, res, token, adts).map(Ty::Adt)
+                }
+            }
+        }
     }
 }
 

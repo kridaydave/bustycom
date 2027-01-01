@@ -5402,6 +5402,10 @@ fn metadata_image(
                 .map(|ty| ty.encode())
                 .or_else(|| published_name(def)),
             Ty::App(_) => stored_ty_to_meta(res, store, ty, &published_name).map(|ty| ty.encode()),
+            Ty::Ref { def, mutable } => {
+                let path = published_name(def)?;
+                Some(format!("&{}{path}", if mutable { "mut " } else { "" }))
+            }
             _ => None,
         }
     };
