@@ -5920,7 +5920,12 @@ fn publish_reexports(
                 continue;
             }
             if !kind_first && !reexport.variants.is_empty() {
-                let target = format!("::{}", reexport.target_path.join("::"));
+                let shipped = reexport.variants.iter().any(|(variant_def, _)| shipped_def(store, preludes, *variant_def));
+                let target = if shipped {
+                    format!("::{}", reexport.target_path.join("::"))
+                } else {
+                    reexport.target_path.join("::")
+                };
                 index.reexports.push(busty_meta::MetaReexport { path: path.clone(), target });
             }
             for def in &reexport.defs {

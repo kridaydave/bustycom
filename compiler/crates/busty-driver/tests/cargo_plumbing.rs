@@ -2649,3 +2649,28 @@ fn a_generic_inherent_impl_method_is_callable() {
     let output = Command::new(&binary).output().expect("the program runs");
     assert_eq!(String::from_utf8_lossy(&output.stdout), "7\n");
 }
+
+#[test]
+fn a_crate_reexports_its_own_enum_variants() {
+    let dir = scratch("enum-variant-reexport");
+    compile_dependency(
+        &dir,
+        "pub enum Mine { A(i32), B }\n\
+         impl Mine {\n\
+             pub fn value(&self) -> i32 { match self { Mine::A(x) => *x, Mine::B => 0 } }\n\
+         }\n\
+         pub use Mine::{A, B};\n",
+    );
+    let (code, stderr) = compile_dependent(
+        &dir,
+        "fn main() {\n\
+             let a = dep::A(4);\n\
+             let b = dep::B;\n\
+             println!(\"{} {}\", a.value(), b.value());\n\
+         }\n",
+    );
+    assert_eq!(code, Some(0), "re-exported enum variants bind in a dependent:\n{stderr}");
+    let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "4 0\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}

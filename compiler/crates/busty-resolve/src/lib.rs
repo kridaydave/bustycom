@@ -14741,6 +14741,15 @@ fn bind_extern_reexports(store: &mut Store, res: &mut Resolution, root: ModuleId
                 continue;
             }
             let Some((source_path, source_name)) = split_item_path(&item.target) else { continue };
+            if let Ok(def) = res.item_path(store, root, &source_path, false, Namespace::Type, Span::DUMMY) {
+                if let Some(index) = res.adt(def).and_then(|adt| adt.variants.iter().position(|variant| variant.name == source_name)) {
+                    if !res.variant_imported(target, name) {
+                        res.variant_imports.push((target, name.to_owned(), def, index as u32));
+                        progress = true;
+                    }
+                    continue;
+                }
+            }
             let source = ensure_extern_modules(store, res, root, &source_path);
             // A module, a type or a value: whichever the crate itself put there.
             if let Some(child) = res.child(store, source, source_name) {
