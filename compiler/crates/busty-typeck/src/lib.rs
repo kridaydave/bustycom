@@ -59812,6 +59812,15 @@ self.function_item_of(segments)
                                 return Ok(TExpr { ty, ..call });
                             };
                             if !self.res.is_copy(self.store, self.representative(target)) {
+                                // A `match` that takes nothing out of its scrutinee reads
+                                // through the deref's reference, exactly as `match *self`
+                                // does over a borrowed place: return the reference and let
+                                // the pattern walk borrow its payload. An arm that moves
+                                // one is caught by `read_through_scrutinee`.
+                                if self.match_scrutinee {
+                                    self.read_through_scrutinee = true;
+                                    return Ok(call);
+                                }
                                 // rustc's E0507: the `deref` call lends the pointee, so a
                                 // read of it by value copies an owner the borrower still
                                 // holds — a `String` target freed the text twice.
