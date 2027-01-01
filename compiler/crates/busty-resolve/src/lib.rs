@@ -13554,6 +13554,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 }),
             }
         }
+        let mut pending_generic: Vec<busty_meta::MetaFn> = Vec::new();
         for function in &krate.fns {
             let Some((module_path, name)) = split_item_path(&function.path) else {
                 diags.error(
@@ -13627,7 +13628,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                     })
                     .collect::<Vec<GenericParam>>();
                 let Ok((params_ty, ret_ty)) = extern_sig(store, res, &adts, &mut opaques, &function.params, &function.ret) else {
-                    withhold_unspellable(diags, &mut unspellable, &krate.name, function.path.clone(), function.ret.encode());
+                    pending_generic.push(function.clone());
                     continue;
                 };
                 let module = ensure_extern_modules(store, res, root, &module_path);
@@ -14118,6 +14119,49 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             if let Some(row) = res.traits.iter_mut().find(|row| row.def == def) {
                 row.supertraits = resolved;
             }
+        }
+        for function in pending_generic {
+            let Some((module_path, name)) = split_item_path(&function.path) else { continue };
+            let params = function
+                .type_params
+                .iter()
+                .enumerate()
+                .map(|(at, default)| GenericParam {
+                    name: format!("P{at}"),
+                    bounds: Vec::new(),
+                    markers: Vec::new(),
+                    call: None,
+                    assoc: Vec::new(),
+                    applied: Vec::new(),
+                    higher_ranked: Vec::new(),
+                    subject: Vec::new(),
+                    is_const: false,
+                    const_ty: None,
+                    default: default.as_ref().and_then(|ty| resolve_meta_ty(store, res, ty, &adts, &mut opaques)),
+                    span: Span::DUMMY,
+                })
+                .collect::<Vec<GenericParam>>();
+            let Ok((params_ty, ret_ty)) = extern_sig(store, res, &adts, &mut opaques, &function.params, &function.ret) else {
+                withhold_unspellable(diags, &mut unspellable, &krate.name, function.path.clone(), function.ret.encode());
+                continue;
+            };
+            let module = ensure_extern_modules(store, res, root, &module_path);
+            let name: &str = name;
+            let def = push_extern_def(store, name, def_kind::FN);
+            res.places.push((def, module));
+            res.modules.modules[module as usize].values.push(Name {
+                name: store.intern_str(name),
+                def,
+                vis: Vis::Public,
+                imported: false,
+                owner: None,
+            });
+            res.push_params(def, params);
+            res.sigs.push(def, FnSig { unsafety: false, params: params_ty, ret: ret_ty });
+            if function.unsafety {
+                store.defs[def as usize].sig |= busty_store::def_sig::UNSAFE;
+            }
+            res.carried_sources.insert(def, (krate.name.clone(), function.path.clone(), function.path.clone()));
         }
         // A carried trait impl's methods: `impl ToKebabCase for str` in a
         // dependency is the body `"FooBar".to_kebab_case()` runs, and the image
