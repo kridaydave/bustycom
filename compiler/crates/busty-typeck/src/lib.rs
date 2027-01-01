@@ -5751,6 +5751,10 @@ struct Checker<'a> {
     /// type was known would otherwise lay its environment field out at the wrong
     /// width.
     created_closures: Vec<u32>,
+    /// Parameters of closures created in this body whose unannotated type was
+    /// still open after the closure body was checked. A later call settles them;
+    /// at the end of the body any still open is the E0282 the source wrote.
+    pending_closure_params: Vec<(u32, Vec<(usize, Span, Option<String>)>)>,
     /// While set, a whole-value read does not move what it reads. A call through a
     /// `Fn`/`FnMut` closure borrows the closure, and reading it as a value first
     /// would have consumed it.
@@ -6295,6 +6299,24 @@ pub fn check_body(
     // the one `&&mut m` reached — the borrow of the place sits under a borrow of a
     // reference value, and only the pair check sees the two loans together.
     checker.conflicting_mutable_borrows();
+    let pending_closure_params = std::mem::take(&mut checker.pending_closure_params);
+    for (id, entries) in pending_closure_params {
+        let Some(row) = checker.store.closures.get(id as usize).cloned() else { continue };
+        for (index, span, name) in entries {
+            let Some(ty) = row.sig.params.get(index).copied() else { continue };
+            if matches!(checker.representative(ty), Ty::GenVar(_)) {
+                let what = match name {
+                    Some(name) => format!("the parameter `{name}` of this closure"),
+                    None => "a parameter of this closure".to_owned(),
+                };
+                checker.diags.error(
+                    Code::TYPE_ANNOTATION_NEEDED,
+                    span,
+                    format!("type annotations needed: {what} has no type"),
+                );
+            }
+        }
+    }
     if checker.diags.has_errors() {
         return None;
     }
@@ -6738,6 +6760,7 @@ impl<'a> Checker<'a> {
             suppress_borrow_note: false,
             guard_bindings: Vec::new(),
             created_closures: Vec::new(),
+            pending_closure_params: Vec::new(),
             expanding_consts: Vec::new(),
             expanding_assoc_consts: Vec::new(),
             const_locals: Vec::new(),
@@ -45169,6 +45192,7 @@ self.is_place(base)
             fn_item_hint: None,
             param_reads: self.param_reads.clone(),
             created_closures: Vec::new(),
+            pending_closure_params: Vec::new(),
             expanding_consts: Vec::new(),
             expanding_assoc_consts: Vec::new(),
             const_locals: Vec::new(),
@@ -45341,33 +45365,26 @@ self.is_place(base)
         // body (`refresh_captures`), not here. A parameter the body never touched at
         // all is a different answer: nothing can settle it, and rustc reports the
         // missing annotation the source wrote.
-        let mut unsettled: Option<(Span, Option<String>)> = None;
+        let mut unsettled: Vec<(usize, Span, Option<String>)> = Vec::new();
         for &index in &open_params {
             let settled = sub.representative(sig.params[index]);
             match settled {
                 Ty::GenVar(_) => {
-                    if unsettled.is_none() {
-                        // A pattern parameter has no name to quote: `|(a, b)| a * b`
-                        // that nothing calls settles nothing, and the sentence names
-                        // the parameter itself rather than a binding that would be
-                        // one of several.
-                        let name = match &params[index].pattern {
-                            PatTree::Binding { name, .. } => Some(name.clone()),
-                            _ => None,
-                        };
-                        unsettled = Some((params[index].span, name));
-                    }
+                    // A pattern parameter has no name to quote: `|(a, b)| a * b`
+                    // that nothing calls settles nothing, and the sentence names
+                    // the parameter itself rather than a binding that would be
+                    // one of several.
+                    let name = match &params[index].pattern {
+                        PatTree::Binding { name, .. } => Some(name.clone()),
+                        _ => None,
+                    };
+                    unsettled.push((index, params[index].span, name));
                 }
                 other => sig.params[index] = other,
             }
         }
-        if let Some((span, name)) = unsettled {
-            let what = match name {
-                Some(name) => format!("the parameter `{name}` of this closure"),
-                None => "a parameter of this closure".to_owned(),
-            };
-            sub.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, format!("type annotations needed: {what} has no type"));
-            return Err(());
+        if !unsettled.is_empty() {
+            self.pending_closure_params.push((id, unsettled));
         }
         // The `?` uses that could not see the return type when they were checked:
         // the tail has settled the slot now, so each one is either an `Option` the
@@ -45418,6 +45435,7 @@ self.is_place(base)
         }
         let inner = std::mem::take(&mut sub.inner_closures);
         let sub_created = std::mem::take(&mut sub.created_closures);
+        self.pending_closure_params.extend(std::mem::take(&mut sub.pending_closure_params));
         let vars = sub.vars.clone();
         let generic = std::mem::take(&mut sub.generic);
         // A `None` the closure's body opened is one the creating body finalises:
