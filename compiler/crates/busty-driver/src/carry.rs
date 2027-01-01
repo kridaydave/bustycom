@@ -1222,6 +1222,10 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             let (from, deref, field) = place_shape(place)?;
             Ok(Some(busty_meta::BodyOp::Len { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
         }
+        Rvalue::BTreeWalkNew { map } => {
+            let (from, deref, field) = place_shape(map)?;
+            Ok(Some(busty_meta::BodyOp::BTreeWalkNew { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
+        }
         Rvalue::Index { base, index } => {
             let (base_local, deref, field) = place_shape(base)?;
             Ok(Some(busty_meta::BodyOp::Index {
@@ -2955,6 +2959,12 @@ fn instantiate_body(
                     Rvalue::Len(carried_place(*from, *deref, *field)),
                 ));
             }
+            busty_resolve::ImportedOp::BTreeWalkNew { to, from, deref, field } => {
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::BTreeWalkNew { map: carried_place(*from, *deref, *field) },
+                ));
+            }
             busty_resolve::ImportedOp::Index { to, base, deref, field, index } => {
                 let index = match index {
                     busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
@@ -3693,7 +3703,7 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
                     give(&mut held, *local);
                 }
             }
-            busty_resolve::ImportedOp::Len { to, .. } => took(&mut held, *to),
+            busty_resolve::ImportedOp::Len { to, .. } | busty_resolve::ImportedOp::BTreeWalkNew { to, .. } => took(&mut held, *to),
             busty_resolve::ImportedOp::Index { to, .. } => took(&mut held, *to),
             busty_resolve::ImportedOp::Store { value, .. } | busty_resolve::ImportedOp::StorePath { value, .. } => {
                 if let busty_resolve::ImportedOperand::Local(local) = value {

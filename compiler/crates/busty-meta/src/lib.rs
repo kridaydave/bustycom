@@ -3085,7 +3085,7 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// spelling.
 /// `BUSTYBODY32` adds `heap` and `optionasref`, and carries a trait object's
 /// arguments and ownership flags on the `dyn:` token.
-pub const BODY_MAGIC: &str = "BUSTYBODY37";
+pub const BODY_MAGIC: &str = "BUSTYBODY38";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -3451,6 +3451,9 @@ pub enum BodyOp {
     /// `to = Vec::new()` at the element type the vector holds: the empty buffer a
     /// body that builds a collection starts from.
     VecNew { to: u32, elem: MetaTy },
+    /// `to = <BTreeMap/BTreeSet>::iter()`: a walk value built from the table's
+    /// block and length. `from`, `deref` and `field` name the table's place.
+    BTreeWalkNew { to: u32, from: u32, deref: bool, field: Option<u32> },
     /// `to = Vec::with_capacity(cap)` at the element type and capacity operand.
     VecWithCapacity { to: u32, elem: MetaTy, cap: MetaOperand },
     /// `push <base>, <value>`: one item appended to a vector local.
@@ -4312,6 +4315,15 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&place_text(*deref, *field));
                     out.push('\n');
                 }
+                BodyOp::BTreeWalkNew { to, from, deref, field } => {
+                    out.push_str("btreewalknew\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&from.to_string());
+                    out.push('\t');
+                    out.push_str(&place_text(*deref, *field));
+                    out.push('\n');
+                }
                 BodyOp::Index { to, base, deref, field, index } => {
                     out.push_str("index\t");
                     out.push_str(&to.to_string());
@@ -4482,6 +4494,7 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::Inert { .. }
                 | BodyOp::InertPath { .. }
                 | BodyOp::Len { .. }
+                | BodyOp::BTreeWalkNew { .. }
                 | BodyOp::Index { .. }
                 | BodyOp::Store { .. }
                 | BodyOp::StorePath { .. }
@@ -4565,6 +4578,7 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::Inert { .. }
                 | BodyOp::InertPath { .. }
         | BodyOp::Len { .. }
+                | BodyOp::BTreeWalkNew { .. }
         | BodyOp::Index { .. }
         | BodyOp::Store { .. }
         | BodyOp::StorePath { .. }
@@ -4656,6 +4670,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::Inert { .. }
                 | BodyOp::InertPath { .. }
                 | BodyOp::Len { .. }
+                | BodyOp::BTreeWalkNew { .. }
                 | BodyOp::Index { .. }
                 | BodyOp::Store { .. }
                 | BodyOp::StorePath { .. }
@@ -5088,6 +5103,16 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let (deref, field) = read_place(parts.next().unwrap_or("-")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::Len { to, from, deref, field });
+            }
+            Some("btreewalknew") => {
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let to = number(&mut parts)?;
+                let from = number(&mut parts)?;
+                let (deref, field) = read_place(parts.next().unwrap_or("-")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::BTreeWalkNew { to, from, deref, field });
             }
             Some("index") => {
                 let number = |parts: &mut std::str::Split<'_, char>| {

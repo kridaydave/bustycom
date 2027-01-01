@@ -1125,6 +1125,7 @@ pub enum ImportedOp {
     Inert { from: u32, deref: bool, field: Option<u32> },
     InertPath { from: u32, place: String },
     Len { to: u32, from: u32, deref: bool, field: Option<u32> },
+    BTreeWalkNew { to: u32, from: u32, deref: bool, field: Option<u32> },
     Index { to: u32, base: u32, deref: bool, field: Option<u32>, index: ImportedOperand },
     Store { into: u32, deref: bool, field: Option<u32>, value: ImportedOperand },
     StorePath { into: u32, place: String, value: ImportedOperand },
@@ -3068,6 +3069,9 @@ fn install_body(
                 busty_meta::BodyOp::Len { to, from, deref, field } => {
                     ops.push(ImportedOp::Len { to: *to, from: *from, deref: *deref, field: *field })
                 }
+                busty_meta::BodyOp::BTreeWalkNew { to, from, deref, field } => {
+                    ops.push(ImportedOp::BTreeWalkNew { to: *to, from: *from, deref: *deref, field: *field })
+                }
                 busty_meta::BodyOp::Index { to, base, deref, field, index } => {
                     let index = match index {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
@@ -3357,6 +3361,7 @@ fn install_body(
                 | busty_meta::BodyOp::Inert { .. }
                 | busty_meta::BodyOp::InertPath { .. }
                 | busty_meta::BodyOp::Len { .. }
+                | busty_meta::BodyOp::BTreeWalkNew { .. }
                 | busty_meta::BodyOp::Index { .. }
                 | busty_meta::BodyOp::Store { .. }
                 | busty_meta::BodyOp::StorePath { .. }
