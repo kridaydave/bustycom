@@ -307,7 +307,11 @@ names an item the **compiler ships**: the image cannot carry that declaration, b
 every crate this build compiles is spliced with the same surface, so the record
 carries the absolute path and the dependent walks it in its own tree. That is what
 makes a dependency's `pub use std::result::Result` nameable through the crate that
-re-exported it — serde_core's `__private::Result` is exactly that spelling.
+re-exported it — serde_core's `__private::Result` is exactly that spelling. It is
+also the record for a builtin collection type a `pub use` names: `pub use
+std::vec::Vec;` binds no def, so the image writes `lib::Vec` with target
+`::std::vec::Vec`, and a dependent's `dep::lib::Vec<u32>` and `use dep::lib::Vec;`
+answer the same builtin the exporting crate's own path answered.
 
 A `reexport-crate` record is the same shape one rung up: `pub use quote;` gives a
 **whole crate root** a path in this crate's surface (`syn` writes it inside

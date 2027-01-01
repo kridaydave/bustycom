@@ -2160,6 +2160,25 @@ fn a_module_reexported_through_a_private_module_is_published() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A builtin collection type a dependency re-exports out of a module alias —
+/// `pub mod lib { pub use std::vec::Vec; }` — is the same path a dependent spells:
+/// `dep::lib::Vec<u32>` and `use dep::lib::Vec;` are both the builtin `Vec`.
+#[test]
+fn a_builtin_reexported_through_a_module_alias_crosses_the_image() {
+    let dir = scratch("builtin-module-alias");
+    compile_dependency(&dir, "pub mod lib {\n    pub use std::vec::Vec;\n}\n");
+    for source in [
+        "fn main() {\n    let mut v: dep::lib::Vec<u32> = dep::lib::Vec::new();\n    v.push(3);\n    println!(\"{}\", v.len());\n}\n",
+        "use dep::lib::Vec;\nfn main() {\n    let mut v: Vec<u32> = Vec::new();\n    v.push(4);\n    println!(\"{}\", v.len());\n}\n",
+    ] {
+        let (code, stderr) = compile_dependent(&dir, source);
+        assert_eq!(code, Some(0), "the re-export is the builtin `Vec`:\n{stderr}");
+        let output = Command::new(dir.join("out").join("app")).output().expect("the program runs");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A `u128` in a public signature is one the reader resolves: it was written by the
 /// writer and refused by the reader, and that refusal failed the **whole image**, so
 /// one unrelated item made the crate unusable.
