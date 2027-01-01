@@ -3476,6 +3476,44 @@ fn possibly_held_at_exit(imported: &ImportedBody, store: &Store, res: &busty_res
                     }
                 }
             }
+            // A `Result` match on its discriminant: on the branch selecting a
+            // variant with no owning payload, the temporary holds nothing to drop.
+            if *then_bb as usize == target {
+                let discriminant = block.ops.iter().find_map(|op| match op {
+                    busty_resolve::ImportedOp::Binary { to, op, left, right }
+                        if to == cond
+                            && op == "=="
+                            && matches!(right, busty_resolve::ImportedOperand::Int { value: 0, .. }) =>
+                    {
+                        match left {
+                            busty_resolve::ImportedOperand::Local(disc) => Some(*disc),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                });
+                if let Some(disc) = discriminant {
+                    if let Some(busty_resolve::ImportedOp::Disc { from, .. }) = block
+                        .ops
+                        .iter()
+                        .find(|op| matches!(op, busty_resolve::ImportedOp::Disc { to, .. } if *to == disc))
+                    {
+                        let empty_variant = match imported.locals.get(*from as usize).copied() {
+                            Some(Ty::Adt(def)) => res.adt(def).is_some_and(|adt| {
+                                adt.variants
+                                    .first()
+                                    .is_some_and(|variant| variant.fields.iter().all(|field| !may_own(store, res, field.ty)))
+                            }),
+                            _ => false,
+                        };
+                        if empty_variant {
+                            if let Some(slot) = out.get_mut(*from as usize) {
+                                *slot = false;
+                            }
+                        }
+                    }
+                }
+            }
         }
         out
     };

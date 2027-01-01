@@ -39150,13 +39150,25 @@ self.is_place(base)
         }
         let receiver_expr = self.check_expr(receiver, None)?;
         let recv_ty = self.representative(receiver_expr.ty);
-        let target = if matches!(target, Ty::Option { elem: ElemTy::GenVar(_) }) && matches!(recv_ty, Ty::Option { .. }) {
+        let target = if let Some(bound_target) = self.param_into_target(recv_ty, "Into") {
+            self.unify(target, bound_target).unwrap_or(target)
+        } else if matches!(target, Ty::Option { elem: ElemTy::GenVar(_) }) && matches!(recv_ty, Ty::Option { .. }) {
             self.unify(target, recv_ty).unwrap_or(target)
+        } else if matches!(target, Ty::Option { elem: ElemTy::GenVar(_) }) {
+            match ElemTy::of(self.store, recv_ty) {
+                Some(elem) => self.unify(target, Ty::Option { elem }).unwrap_or(target),
+                None => target,
+            }
         } else {
             target
         };
         if recv_ty == target {
             return Ok(Some(receiver_expr));
+        }
+        if let Ty::Option { elem } = target
+            && self.representative(elem.ty(self.store)) == recv_ty
+        {
+            return Ok(Some(TExpr { ty: target, span, kind: TExprKind::Some(Box::new(receiver_expr)) }));
         }
         if target == Ty::String && recv_ty == Ty::Str {
             return Ok(Some(TExpr { ty: Ty::String, span, kind: TExprKind::StrToString(Box::new(receiver_expr)) }));
@@ -39343,6 +39355,27 @@ self.is_place(base)
     /// question has no answer rather than a guessed one.
     fn into_bound_target(&mut self, receiver: &busty_syntax::ExprTree, span: Span) -> Result<Option<Ty>, ()> {
         self.conversion_bound_target(receiver, span, "Into")
+    }
+
+    fn param_into_target(&self, ty: Ty, trait_name: &str) -> Option<Ty> {
+        let into_def = self.res.builtin_trait_def(trait_name)?;
+        let Ty::Param(index) = self.representative(ty) else { return None };
+        let param = self.res.params(self.param_owner).get(index as usize)?;
+        let mut targets: Vec<Ty> = Vec::new();
+        for (def, args) in &param.applied {
+            if *def == into_def {
+                if let [target] = args.as_slice()
+                    && !matches!(target, Ty::Unit | Ty::Param(_))
+                    && !targets.iter().any(|seen| self.representative(*seen) == self.representative(*target))
+                {
+                    targets.push(*target);
+                }
+            }
+        }
+        match targets.as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        }
     }
 
     /// The same question for `TryInto`: `fn twice<T: TryInto<i64>>(v: T)` makes
@@ -57252,6 +57285,9 @@ self.function_item_of(segments)
                         // the settled type's impl declares, whose first
                         // parameter is the receiver.
                         if let Some(item) = self.method_item_value(current, item_trait, name, &written, span)? {
+                            return self.item_value_at(item, span, expected);
+                        }
+                        if let Some(item) = self.declared_bound_fn_item(current, name, span) {
                             return self.item_value_at(item, span, expected);
                         }
                         // A name that is a function of the type is rustc's
