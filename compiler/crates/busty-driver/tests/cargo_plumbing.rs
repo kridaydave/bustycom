@@ -1914,7 +1914,7 @@ fn a_generic_free_function_of_a_dependency_is_refused_by_name() {
     // is that acceptance, and its program prints rustc's bytes. The fixture used to
     // be `let _at: u8 = 0;`, a literal assigned to a local, until the format learned
     // to carry a constant.
-    compile_dependency(&dir, "fn helper() {}\npub fn id<T>(x: T) -> T { let _f: fn() = helper; x }\npub fn three() -> u8 { 3 }\n");
+    compile_dependency(&dir, "pub fn id<T>(x: T) -> T { let _p: *const T = &x; x }\npub fn three() -> u8 { 3 }\n");
     let (code, stderr) = compile_dependent(&dir, "fn main() { println!(\"{}\", dep::id(3u8)); }\n");
     assert_ne!(code, Some(0), "an uninstantiated generic has no body to link:\n{stderr}");
     assert!(stderr.contains("error[BUSTY002]"), "it is a named refusal:\n{stderr}");
