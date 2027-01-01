@@ -5976,6 +5976,13 @@ fn publish_reexports(
                 if !kind_first {
                     if let Some(name) = shipped_macro(res, &reexport.target_path) {
                         index.macro_reexports.push(busty_meta::MetaMacroReexport { path, name });
+                    } else if let Some(target) = reexport.builtin.and_then(busty_resolve::builtin_canonical_path) {
+                        // A builtin collection type re-exported out of a shipped
+                        // module binds no def (`pub use std::vec::Vec;`): the image
+                        // records the re-export path and the builtin it names, and
+                        // a dependent reads it as the same path its own resolver
+                        // answers through the shipped module.
+                        index.reexports.push(busty_meta::MetaReexport { path, target: format!("::{target}") });
                     }
                 }
                 continue;

@@ -1976,6 +1976,11 @@ pub struct Reexport {
     /// a macro is the re-export a metadata image records as `macro-reexport`
     /// rather than as an item.
     pub target_path: Vec<String>,
+    /// The builtin collection type a `pub use` of one names — `Vec` for
+    /// `pub use std::vec::Vec;` — when it binds no def because a builtin has none.
+    /// The image publishes the re-export path and the builtin it names, so a
+    /// dependent's `dep::lib::Vec` resolves the way the crate's own did.
+    pub builtin: Option<&'static str>,
 }
 
 /// The parameter list a generic item's declaration wrote, recorded when its item
@@ -3884,6 +3889,7 @@ fn spell_internal_roots(mut path: String) -> String {
                 defs: target.defs,
                 variants: target.variants,
                 target_path: import.leaf.segments.clone(),
+                builtin: self.builtin_reexports.get(&(module, last.clone())).copied(),
             });
         }
         // A public glob re-exports a *set*, not one name: `pub use inner::*` over a
@@ -3929,6 +3935,7 @@ fn spell_internal_roots(mut path: String) -> String {
                         defs: entry.defs,
                         variants: Vec::new(),
                         target_path: vec![entry.name],
+                        builtin: None,
                     });
                 }
             }
@@ -15285,6 +15292,16 @@ fn bind_extern_reexports(store: &mut Store, res: &mut Resolution, root: ModuleId
             // here rather than through the image, and the name binds to this
             // crate's own row for the item.
             if item.target.starts_with("::") {
+                // A builtin collection type re-exported out of a shipped module
+                // has no item row to bind, so the path is recorded on the module
+                // the re-export names — `dep::lib::Vec` answers from here the way
+                // the exporting crate's own `lib::Vec` does.
+                if let Some(carried) = builtin_of_shipped_path(&item.target) {
+                    if res.builtin_reexports.insert((target, name.to_owned()), carried).is_none() {
+                        progress = true;
+                    }
+                    continue;
+                }
                 let segments = app_name_segments(&item.target);
                 let type_def = res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Type, Span::DUMMY).ok();
                 let value_def = res.item_path(store, CRATE_ROOT, &segments, false, Namespace::Value, Span::DUMMY).ok();
@@ -17792,6 +17809,31 @@ pub fn builtin_path_name(name: &str) -> Option<&'static str> {
     match name {
         "std::boxed::Box" | "alloc::boxed::Box" | "__busty_alloc_crate::boxed::Box" => Some("Box"),
         "std::vec::Vec" | "alloc::vec::Vec" | "__busty_alloc_crate::vec::Vec" => Some("Vec"),
+        _ => None,
+    }
+}
+
+/// The shipped path a builtin collection type is named by, so a metadata image
+/// writes one canonical target for the re-export it publishes.
+pub fn builtin_canonical_path(name: &str) -> Option<&'static str> {
+    match name {
+        "Vec" => Some("std::vec::Vec"),
+        "Box" => Some("std::boxed::Box"),
+        "String" => Some("std::string::String"),
+        _ => None,
+    }
+}
+
+/// The builtin collection type an image's absolute re-export target names:
+/// `::std::vec::Vec` is `Vec`, the same shape the writer wrote from
+/// [`builtin_canonical_path`]. `String` is included beside `builtin_path_name`'s
+/// pair because this is a re-export record, not a written type path.
+fn builtin_of_shipped_path(path: &str) -> Option<&'static str> {
+    let path = path.strip_prefix("::").unwrap_or(path);
+    match path {
+        "std::vec::Vec" | "alloc::vec::Vec" | "__busty_alloc_crate::vec::Vec" => Some("Vec"),
+        "std::boxed::Box" | "alloc::boxed::Box" | "__busty_alloc_crate::boxed::Box" => Some("Box"),
+        "std::string::String" | "alloc::string::String" | "__busty_alloc_crate::string::String" => Some("String"),
         _ => None,
     }
 }
