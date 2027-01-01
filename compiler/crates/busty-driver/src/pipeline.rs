@@ -3957,7 +3957,29 @@ fn open_projection_in(res: &busty_resolve::Resolution, store: &busty_store::Stor
                 drop(keeping);
                 linked
             }
-            Artifact::Shared => s.linker.link_shared(&object_views(&s.written), &out, inv),
+            Artifact::Shared => {
+                // A shared object carries the same C runtimes a binary does: a
+                // proc-macro dylib expands code that calls them (`syn` reaches
+                // `busty_str_test` through `str::starts_with`), and the loader
+                // resolves every undefined symbol before running an expansion.
+                let mut objects = object_views(&s.written);
+                let mut keeping = Vec::new();
+                for stem in ["hashmap_runtime", "std_runtime"] {
+                    match runtime_object(stem) {
+                        Ok(runtime) => {
+                            objects.push(runtime.object);
+                            keeping.push(runtime.scratch);
+                        }
+                        Err(message) => {
+                            s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
+                            return finish(s, inv, input_path.as_deref());
+                        }
+                    }
+                }
+                let linked = s.linker.link_shared(&objects, &out, inv);
+                drop(keeping);
+                linked
+            }
             Artifact::Archive | Artifact::StaticArchive => match s.pack.take() {
                 Some(pack) => s.linker.archive_packed(pack, &out),
                 None => s.linker.archive(&object_views(&s.written), &out),
