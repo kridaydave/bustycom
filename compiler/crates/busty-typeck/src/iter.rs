@@ -54,8 +54,8 @@ use crate::{refusal, Checker, LocalDecl, LocalId, Lookup, TBlock, TExpr, TExprKi
 /// The calls that name a sequence: the sources.
 const SOURCES: [&str; 2] = ["iter", "into_iter"];
 /// The calls that transform a sequence into another one.
-const ADAPTERS: [&str; 14] = [
-    "map", "flat_map", "filter_map", "filter", "take", "skip", "rev", "enumerate", "zip", "cloned", "copied", "fuse",
+const ADAPTERS: [&str; 15] = [
+    "map", "flat_map", "filter_map", "filter", "take", "skip", "skip_while", "rev", "enumerate", "zip", "cloned", "copied", "fuse",
     "flatten", "peekable",
 ];
 /// The calls that end a sequence with a value.
@@ -184,6 +184,8 @@ enum Step {
     /// refuses it, instead of quietly receiving the value.
     Map { f: TExpr, to: ElemTy, by_ref: Option<Ty> },
     Filter { f: TExpr },
+    /// `skip_while`: skip items while the predicate answers `true`, then keep the rest.
+    SkipWhile { f: TExpr },
     /// `filter_map`: the closure answers an `Option`, and the item the step hands
     /// is its payload — a `None` is dropped and the sequence is shorter than its
     /// source. `to` is that payload's element, which is the element the rest of
@@ -468,6 +470,8 @@ enum Prepared {
     /// reference itself answers `None` and needs no dereference.
     Map { f: LocalId, f_ty: Ty, by_ref: Option<Ty> },
     Filter { f: LocalId, f_ty: Ty },
+    /// `skip_while`: the predicate and the flag that says it has stopped skipping.
+    SkipWhile { f: LocalId, f_ty: Ty, stopped: LocalId },
     /// `filter_map`: the closure and the element its `Some` payload hands on.
     FilterMap { f: LocalId, f_ty: Ty, to: ElemTy },
     Take { n: LocalId, count: LocalId },
@@ -2568,6 +2572,14 @@ match name.as_str() {
                 chain.steps.push(Step::Filter { f });
                 Ok(())
             }
+            "skip_while" => {
+                let item = chain.elem();
+                let param = reference_to(self.store, item, false);
+                let want = FnSig { unsafety: false, params: vec![param], ret: Ty::Bool };
+                let (f, _) = self.iter_closure(&args[0], &want, None, span)?;
+                chain.steps.push(Step::SkipWhile { f });
+                Ok(())
+            }
             "take" | "skip" => {
                 let n = self.check_expr(&args[0], Some(usize_ty()))?;
                 let n = self.coerce(span, usize_ty(), n)?;
@@ -3093,6 +3105,7 @@ match name.as_str() {
                 // location, which is the only part of the name a reader needs.
                 Step::Map { .. } => format!("Map<{spelled}, {{closure@...}}>"),
                 Step::Filter { .. } => format!("Filter<{spelled}, {{closure@...}}>"),
+                Step::SkipWhile { .. } => format!("SkipWhile<{spelled}, {{closure@...}}>"),
                 Step::FilterMap { .. } => format!("FilterMap<{spelled}, {{closure@...}}>"),
                 Step::Take(_) => format!("Take<{spelled}>"),
                 Step::Skip(_) => format!("Skip<{spelled}>"),
@@ -4406,6 +4419,13 @@ match name.as_str() {
                     block.push(TStmt::Let { local, init: Some(f.clone()) });
                     Prepared::Filter { f: local, f_ty: f.ty }
                 }
+                Step::SkipWhile { f } => {
+                    let local = self.mint(f.ty, true, span);
+                    block.push(TStmt::Let { local, init: Some(f.clone()) });
+                    let stopped = self.mint(Ty::Bool, true, span);
+                    block.push(TStmt::Let { local: stopped, init: Some(flag(false, span)) });
+                    Prepared::SkipWhile { f: local, f_ty: f.ty, stopped }
+                }
                 Step::FilterMap { f, to } => {
                     let local = self.mint(f.ty, true, span);
                     block.push(TStmt::Let { local, init: Some(f.clone()) });
@@ -4695,6 +4715,30 @@ match name.as_str() {
                     body.push(TStmt::Let { local: y, init: Some(called) });
                     cur = y;
                     cur_ty = next.ty(self.store);
+                }
+                Prepared::SkipWhile { f, f_ty, stopped } => {
+                    let arg = self.closure_item(*f_ty, cur, cur_ty, span);
+                    let cond = call(read(*f, *f_ty, span), arg, Ty::Bool, span);
+                    let inner = TBlock {
+                        stmts: vec![
+                            if_stmt(
+                                cond,
+                                TBlock {
+                                    stmts: vec![TStmt::Expr(diverging(TExprKind::Continue { label: None }, span))],
+                                    tail: None,
+                                    ty: Ty::Unit,
+                                    diverges: true,
+                                },
+                                false,
+                                span,
+                            ),
+                            assign(*stopped, flag(true, span), span),
+                        ],
+                        tail: None,
+                        ty: Ty::Unit,
+                        diverges: false,
+                    };
+                    body.push(if_stmt(read(*stopped, Ty::Bool, span), inner, true, span));
                 }
                 Prepared::Filter { f, f_ty } => {
                     // `if !f(x) { continue; }` — written as an `if` whose *else*
