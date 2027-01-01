@@ -52165,6 +52165,34 @@ self.is_place(base)
         }
     }
 
+    /// A type whose generated hash/equality is defined over its `Display` text —
+    /// `proc_macro2::Ident` is the one in this build's surface. Its table key is
+    /// stored as the `String` the value prints as, at the runtime's text kind.
+    fn text_hash_key(&self, key: Ty) -> bool {
+        match self.representative(key) {
+            Ty::Adt(def) => self.res.text_eq_types.contains(&def),
+            _ => false,
+        }
+    }
+
+    /// A value of a text-hash key type as the `String` the table stores.
+    fn display_key_string(&mut self, value: TExpr, span: Span) -> Result<TExpr, ()> {
+        let Some(formatter) = self.res.builtins.formatter else {
+            refusal(self.diags, span, "a text hash key without the formatting floor");
+            return Err(());
+        };
+        let ty = self.representative(value.ty);
+        let parts = self.fmt_parts(value, ty, FmtKind::Display, span)?;
+        Ok(TExpr {
+            ty: Ty::String,
+            span,
+            kind: TExprKind::Fmt {
+                target: TFmtTarget::Sink { kind: 0, formatter: Ty::Adt(formatter), panic: false },
+                parts,
+            },
+        })
+    }
+
     /// The size of a type whose bytes are its value — the one shape of user type
     /// the hash table can compare by `memcmp` and still answer the derived `Eq`.
     ///
@@ -53196,12 +53224,12 @@ self.is_place(base)
             self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
             return Some(Err(()));
         };
-        if self.map_key_width(elem).is_none() {
+        if self.map_key_width(elem).is_none() && !self.text_hash_key(elem) {
             refusal(
                 self.diags,
                 span,
                 &format!(
-                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct that derives `Hash` and `Eq`, with no padding, no pointer and no tag; a key with padding, or one whose equality was written by hand, is refused because the table compares bytes and that is only the derived equality when the layout has no byte the fields did not name)",
+                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String`, a type whose bytes are its value, or a text-equality type whose Display text is its key; a struct with padding, a pointer or a tag, or a hand-written equality that is not text-based, is refused)",
                     self.shown(elem)
                 ),
             );
@@ -54818,12 +54846,12 @@ self.is_place(base)
             refusal(self.diags, span, "a `HashSet` instantiation with no element");
             return Some(Err(()));
         };
-        if self.map_key_width(elem).is_none() {
+        if self.map_key_width(elem).is_none() && !self.text_hash_key(elem) {
             refusal(
                 self.diags,
                 span,
                 &format!(
-                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct that derives `Hash` and `Eq`, with no padding, no pointer and no tag; a key with padding, or one whose equality was written by hand, is refused because the table compares bytes and that is only the derived equality when the layout has no byte the fields did not name)",
+                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String`, a type whose bytes are its value, or a text-equality type whose Display text is its key; a struct with padding, a pointer or a tag, or a hand-written equality that is not text-based, is refused)",
                     self.shown(elem)
                 ),
             );
@@ -54852,6 +54880,14 @@ self.is_place(base)
                     Ok(elem_expr) => elem_expr,
                     Err(()) => return Some(Err(())),
                 };
+                let elem_expr = if self.text_hash_key(elem) {
+                    match self.display_key_string(elem_expr, span) {
+                        Ok(text) => text,
+                        Err(()) => return Some(Err(())),
+                    }
+                } else {
+                    elem_expr
+                };
                 Some(Ok(TExpr {
                     ty: Ty::Bool,
                     span,
@@ -54874,13 +54910,24 @@ self.is_place(base)
                     refusal(self.diags, span, &format!("a set lookup by `{}`", self.shown(elem)));
                     return Some(Err(()));
                 };
-                let checked = match self.check_expr_temp_ok(&args[0], Some(arg_ty)) {
-                    Ok(checked) => checked,
-                    Err(()) => return Some(Err(())),
-                };
-                let elem_expr = match self.coerce(span, arg_ty, checked) {
-                    Ok(elem_expr) => elem_expr,
-                    Err(()) => return Some(Err(())),
+                let elem_expr = if self.text_hash_key(elem) {
+                    match self.to_string_call(&args[0], span) {
+                        Ok(Some(text)) => text,
+                        Ok(None) => {
+                            refusal(self.diags, span, "a set lookup whose key has no Display text");
+                            return Some(Err(()));
+                        }
+                        Err(()) => return Some(Err(())),
+                    }
+                } else {
+                    let checked = match self.check_expr_temp_ok(&args[0], Some(arg_ty)) {
+                        Ok(checked) => checked,
+                        Err(()) => return Some(Err(())),
+                    };
+                    match self.coerce(span, arg_ty, checked) {
+                        Ok(elem_expr) => elem_expr,
+                        Err(()) => return Some(Err(())),
+                    }
                 };
                 let kind = match name {
                     "contains" => TExprKind::HashSetContains { set: place, set_ty: Ty::Adt(def), elem: Box::new(elem_expr) },

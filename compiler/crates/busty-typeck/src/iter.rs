@@ -502,6 +502,9 @@ enum Terminal {
     /// `collect::<String>()`: the same loop, appending each `char` to a `String`
     /// rather than pushing it into a vector.
     CollectString { out: LocalId },
+    /// `collect::<HashSet<T>>()`: insert each item into the set rather than
+    /// pushing into a vector.
+    CollectSet { out: LocalId },
     /// `collect::<Result<Vec<T>, E>>()`: each item is a `Result<T, E>`, an `Ok`
     /// pushes its payload into the vector and the first `Err` leaves the loop
     /// with that error, so `?` applies to the answer.
@@ -3809,6 +3812,17 @@ match name.as_str() {
 
     /// One chain lowered: the block that walks it and answers with the consumer's
     /// value.
+    /// The element of a `HashSet` target that a chain can collect into.
+    fn hashset_collect_elem(&self, ty: Ty) -> Option<Ty> {
+        let Ty::Adt(def) = self.representative(ty) else { return None };
+        let (kind, params) = self.res.builtin_kind(def)?;
+        if !matches!(kind, busty_store::BuiltinKind::HashSet) {
+            return None;
+        }
+        let &elem = params.first()?;
+        (self.map_key_width(elem).is_some() || self.text_hash_key(elem)).then_some(elem)
+    }
+
     fn chain_block(&mut self, mut chain: Chain, ask: Ask, span: Span, expected: Option<Ty>) -> Result<TExpr, ()> {
         // The type the position asks for is what settles an item nothing else did:
         // `let v: Vec<i64> = xs.iter().map(|x| x * 2).collect();` reads the `Vec<i64>`
@@ -3871,6 +3885,19 @@ match name.as_str() {
         let mut from_iter_target: Option<(Ty, busty_resolve::Method, Vec<Ty>)> = None;
         let (terminal, ty) = match ask {
             Ask::Collect => {
+                if let Some(set_ty) = expected.map(|ty| self.representative(ty)) {
+                    if let Some(elem) = self.hashset_collect_elem(set_ty) {
+                        let out = self.mint(set_ty, true, span);
+                        block.push(TStmt::Let {
+                            local: out,
+                            init: Some(TExpr { ty: set_ty, span, kind: TExprKind::HashSetNew { elem } }),
+                        });
+                        self.locals[out as usize].moved = true;
+                        let terminal = Terminal::CollectSet { out };
+                        self.run(Input::Source(chain.source), &prepared, &elems, item, &terminal, span, &mut block)?;
+                        return self.finish_chain(block, &terminal, set_ty, span);
+                    }
+                }
                 if let Some(want) = expected.map(|ty| self.representative(ty)) {
                     if let Some(plan) = self.result_collect_plan(want, item, span)? {
                         let out = self.mint(plan.vec_ty, true, span);
@@ -4344,7 +4371,7 @@ match name.as_str() {
         // A collection this build builds for a chain is the chain's own type under
         // another name, and the only record of that is here: a `let` over one
         // marks the binding, an assignment into one is not a demand.
-        if matches!(terminal, Terminal::Collect { .. }) {
+        if matches!(terminal, Terminal::Collect { .. } | Terminal::CollectSet { .. }) {
             self.materialised = Some(span);
         }
         let tail = match ty {
@@ -4362,7 +4389,7 @@ match name.as_str() {
                     }))
                 } else {
                     let result = match terminal {
-                        Terminal::Collect { out } | Terminal::CollectString { out } => *out,
+                        Terminal::Collect { out } | Terminal::CollectString { out } | Terminal::CollectSet { out } => *out,
                         Terminal::CollectResult { result, .. } => *result,
                         Terminal::Count { n } => *n,
                         Terminal::Sum { acc } | Terminal::Product { acc } => *acc,
@@ -4881,6 +4908,19 @@ match name.as_str() {
                     ty: Ty::Unit,
                     span,
                     kind: TExprKind::VecPush { base: place(*target), value: Box::new(value) },
+                }));
+            }
+            Terminal::CollectSet { out: target } => {
+                let set_ty = self.locals[*target as usize].ty;
+                let Some(elem) = self.hashset_collect_elem(set_ty) else {
+                    refusal(self.diags, span, "a HashSet collect with no element");
+                    return Err(());
+                };
+                let value = if self.text_hash_key(elem) { self.display_key_string(value, span)? } else { value };
+                body.push(TStmt::Expr(TExpr {
+                    ty: Ty::Bool,
+                    span,
+                    kind: TExprKind::HashSetInsert { set: place(*target), set_ty, elem: Box::new(value) },
                 }));
             }
             // `collect::<String>()` appends the scalar: the same buffer growth a
