@@ -62,10 +62,19 @@ fn set_elem(item: &CodegenItem<'_>, ty: Ty) -> Result<Ty, String> {
     row.args.first().copied().ok_or_else(|| "a set instantiation with no element".to_owned())
 }
 
-/// Whether the table owns the buffer an element's words point at: of the
-/// elements the checker admits, only a `String` owns one.
-fn elem_is_owned(elem: Ty) -> bool {
-    elem == Ty::String
+/// A text-equality ADT key (`proc_macro2::Ident`) is stored as the `String`
+/// its Display text names, at the runtime's text kind.
+fn is_text_hash_key(item: &CodegenItem<'_>, key: Ty) -> bool {
+    match key {
+        Ty::Adt(def) => item.type_names.get(def).is_some_and(|path| path == "Ident" || path.ends_with("::Ident")),
+        _ => false,
+    }
+}
+
+/// Whether the table owns the buffer an element's words point at: a `String`
+/// does, and so does a text-hash ADT key stored as one.
+fn elem_is_owned(item: &CodegenItem<'_>, elem: Ty) -> bool {
+    elem == Ty::String || is_text_hash_key(item, elem)
 }
 
 /// The key's and the value's types behind a `HashMap<K, V>`.
@@ -104,6 +113,10 @@ fn key_shape(item: &CodegenItem<'_>, key: Ty) -> Result<(u64, u64), String> {
         // layout, and the width the runtime hashes and compares is the same
         // number — the checker admitted it only for a shape with no padding and
         // no field a pointer, where byte equality is the derived `Eq`.
+        Ty::Adt(def) if is_text_hash_key(item, key) => {
+            let _ = def;
+            Ok((24, 0))
+        }
         Ty::Adt(_) => {
             let width = size_of(item, key);
             Ok((width, width))
@@ -377,7 +390,7 @@ pub fn emit(
             // A `String` element's buffer is the table's, given back when the
             // element is replaced, removed, cleared or freed; a `&str` element
             // borrows what someone else owns and a scalar holds nothing.
-            let owned = i32::from(elem_is_owned(elem));
+            let owned = i32::from(elem_is_owned(item, elem));
             let called = temps.next();
             { crate::text::w(format_args!("  %{} = call ptr @busty_map_new(i64 noundef {}, i64 noundef 0, i64 noundef {}, i32 noundef {})\n", called, ksize, kind, owned), ir); };
             let held = temps.next();

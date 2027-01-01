@@ -142,6 +142,15 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
     /// nothing can see. Every body that carried before the braced arm existed
     /// spelled its types by the first, so its bytes are unchanged.
     fn spell(&self, ty: Ty) -> Option<busty_meta::MetaTy> {
+        // A function item local (`tokens.into_iter().map(into_compiler_token)`)
+        // crosses as its pointer signature: a dependent calls it through a
+        // function pointer, never by its crate-local item identity.
+        if let Ty::FnItem(def) = ty {
+            let sig = self.res.sig(def)?;
+            let params = sig.params.iter().map(|ty| self.spell(*ty)).collect::<Option<Vec<_>>>()?;
+            let ret = self.spell(sig.ret)?;
+            return Some(busty_meta::MetaTy::FnPtr { params, ret: Box::new(ret), unsafety: sig.unsafety });
+        }
         // A closure value is the body's own: its spelling is the body of the
         // closure, and a dependent resolving it against the body's own table finds
         // the row an instantiation mints for the shim.
@@ -613,12 +622,24 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             }
             let mut type_args = params;
             type_args.push(ret);
-            Ok(Some(busty_meta::BodyOp::Call {
-                to: ctx.at(to.0)?,
-                path: format!("vtable:{slot}:{}", if signature.unsafety { "1" } else { "0" }),
-                type_args,
-                args: carried,
-            }))
+            let receiver = match args.first() {
+                Some(Operand::Copy(local)) => ctx.local_tys.get(local.0 as usize).copied(),
+                _ => None,
+            };
+            let method_name = match receiver {
+                Some(Ty::Dyn { def, .. }) => ctx
+                    .res
+                    .vtable_methods(def)
+                    .get(*slot as usize)
+                    .and_then(|(declaring, index)| ctx.res.trait_method(*declaring, *index))
+                    .map(|method| method.name.clone()),
+                _ => None,
+            };
+            let path = match method_name {
+                Some(name) => format!("vtable:{slot}:{}:{name}", if signature.unsafety { "1" } else { "0" }),
+                None => format!("vtable:{slot}:{}", if signature.unsafety { "1" } else { "0" }),
+            };
+            Ok(Some(busty_meta::BodyOp::Call { to: ctx.at(to.0)?, path, type_args, args: carried }))
         }
         Rvalue::Call { callee: Callee::Func(def), args } => {
             // A call whose callee declares type parameters of its own is checked
@@ -955,6 +976,13 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             value: i128::from(*value),
             ty: busty_meta::MetaTy::Bool,
         })),
+        Rvalue::Use(Operand::FnAddr(def)) => {
+            ctx.named_fns.borrow_mut().push(*def);
+            let Some(path) = ctx.res.body_path(ctx.store, *def) else {
+                return Err("a function address whose path the image cannot spell".to_owned());
+            };
+            Ok(Some(busty_meta::BodyOp::FnAddr { to: ctx.at(to.0)?, path }))
+        }
         Rvalue::Use(operand) => {
             let from = whole_local(operand).ok_or_else(|| "an operand that is not a value read out of a local".to_owned())?;
             // An owning local's `Use(Copy)` is a move: the value changes hands, so
@@ -1206,6 +1234,10 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             let (from, deref, field) = place_shape(place)?;
             Ok(Some(busty_meta::BodyOp::Len { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
         }
+        Rvalue::BTreeWalkNew { map } => {
+            let (from, deref, field) = place_shape(map)?;
+            Ok(Some(busty_meta::BodyOp::BTreeWalkNew { to: ctx.at(to.0)?, from: ctx.at(from)?, deref, field }))
+        }
         Rvalue::Index { base, index } => {
             let (base_local, deref, field) = place_shape(base)?;
             Ok(Some(busty_meta::BodyOp::Index {
@@ -1271,6 +1303,13 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             };
             let at = String::from_utf8(place.bytes.clone()).map_err(|_| "a panic place that is not text".to_owned())?;
             Ok(Some(busty_meta::BodyOp::Panic { to: ctx.at(to.0)?, at, message }))
+        }
+        Rvalue::ArrayRepeat { value, len } => {
+            if *len > 64 {
+                return Err("an array repeat with more than 64 elements is not carried across a crate boundary".to_owned());
+            }
+            let item = carried_operand(value, ctx)?;
+            Ok(Some(busty_meta::BodyOp::ArrayLit { to: ctx.at(to.0)?, items: vec![item; *len as usize] }))
         }
         other => Err(format!("an rvalue of shape {} (only a use of a value is carried)", rvalue_kind(other))),
     }
@@ -1714,6 +1753,17 @@ fn build_vtable_for(
     if matches!(concrete, Ty::Param(_) | Ty::ParamRef { .. } | Ty::GenVar(_) | Ty::GenRef { .. }) {
         return Err("a trait object over an open type has no table".to_owned());
     }
+    // A transparent wrapper around the implementing type (`syn`'s `NoDrop<T>`
+    // around its private iterator) is not the vtable's concrete type; the type it
+    // wraps is what carries the trait methods.
+    let mut concrete = concrete;
+    while let Some((template, args)) = res.decompose(concrete) {
+        if args.len() == 1 && matches!(res.adt_name(template), Some("NoDrop" | "ManuallyDrop")) {
+            concrete = args[0];
+        } else {
+            break;
+        }
+    }
     let mut methods = Vec::new();
     for (declaring, index) in res.vtable_methods(trait_def) {
         let Some(method) = res.trait_method(declaring, index).cloned() else { continue };
@@ -2033,6 +2083,9 @@ fn instantiate_body(
                 let callee = if inst.is_empty() { callee } else { res.instantiate(store, callee, &inst).unwrap_or(callee) };
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::FnAddr(callee))));
             }
+            busty_resolve::ImportedOp::FnAddr { to, def } => {
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::FnAddr(*def))));
+            }
             busty_resolve::ImportedOp::FnPtrCall { to, callee, args } => {
                 let mut operands = Vec::with_capacity(args.len());
                 let callee = match callee {
@@ -2119,6 +2172,9 @@ fn instantiate_body(
                         .copied()
                         .ok_or_else(|| "a trait-object coercion whose value is not a local".to_owned())?;
                     let concrete = match source {
+                        Ty::Box(id) => store
+                            .pointee_of(id)
+                            .ok_or_else(|| "a trait-object coercion over an unknown boxed pointee".to_owned())?,
                         Ty::Ref { def, .. } => Ty::Adt(def),
                         Ty::AppRef { app, .. } => Ty::App(app),
                         Ty::RefTo { pointee, .. } => store
@@ -2272,8 +2328,20 @@ fn instantiate_body(
                 let Some(self_ty) = subst_with_closures(res, store, *self_ty, args_types, closure_map) else {
                     return Err(format!("a call's dispatch type `{}` does not settle at this instantiation", self_ty.name()));
                 };
+                // `<I as IntoIterator>::IntoIter` at a concrete builtin sequence is
+                // that sequence in this compiler's model (`Vec`'s walk is the vector
+                // itself). The projection's impl row is absent for those builtins,
+                // so un-project it here before `next` dispatches.
+                let self_ty = match self_ty {
+                    Ty::Assoc(id) if res.projection_row(id).is_some_and(|row| {
+                        res.trait_name(store, row.trait_def) == "IntoIterator"
+                            && store.get_str(row.name) == Some("IntoIter")
+                            && matches!(row.self_ty, Ty::Vec { .. } | Ty::Slice { .. } | Ty::Array { .. })
+                    }) => res.projection_row(id).map(|row| row.self_ty).unwrap_or(self_ty),
+                    other => other,
+                };
                 let inferred;
-                let type_args: &[Ty] = if type_args.is_empty() {
+                let raw_type_args: &[Ty] = if type_args.is_empty() {
                     let result = locals.get(*to as usize).copied();
                     let declared = res.trait_of(*trait_def).and_then(|decl| {
                         decl.methods.iter().chain(decl.declared_methods.iter()).find(|row| row.name == *method).map(|row| row.params.len())
@@ -2287,6 +2355,18 @@ fn instantiate_body(
                     &inferred
                 } else {
                     type_args.as_slice()
+                };
+                // A written argument list from a carried body names the whole
+                // method parameter list (impl parameters first), while the
+                // call's instantiation below appends only the method's own
+                // parameters after the impl's `inst`: take that tail.
+                let own_count = res.trait_of(*trait_def).and_then(|decl| {
+                    decl.methods.iter().chain(decl.declared_methods.iter()).find(|row| row.name == *method).map(|row| row.own_params.len())
+                }).unwrap_or(0);
+                let type_args: &[Ty] = if own_count > 0 && raw_type_args.len() > own_count {
+                    &raw_type_args[raw_type_args.len() - own_count..]
+                } else {
+                    raw_type_args
                 };
                 if method == "next" && matches!(self_ty, Ty::Vec { .. }) && type_args.is_empty() {
                     let mut place = busty_mir::Place { local: Local(self_local), projections: Vec::new() };
@@ -2912,6 +2992,12 @@ fn instantiate_body(
                     Rvalue::Len(carried_place(*from, *deref, *field)),
                 ));
             }
+            busty_resolve::ImportedOp::BTreeWalkNew { to, from, deref, field } => {
+                block.statements.push(Statement::Assign(
+                    Local(*to),
+                    Rvalue::BTreeWalkNew { map: carried_place(*from, *deref, *field) },
+                ));
+            }
             busty_resolve::ImportedOp::Index { to, base, deref, field, index } => {
                 let index = match index {
                     busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
@@ -3390,6 +3476,44 @@ fn possibly_held_at_exit(imported: &ImportedBody, store: &Store, res: &busty_res
                     }
                 }
             }
+            // A `Result` match on its discriminant: on the branch selecting a
+            // variant with no owning payload, the temporary holds nothing to drop.
+            if *then_bb as usize == target {
+                let discriminant = block.ops.iter().find_map(|op| match op {
+                    busty_resolve::ImportedOp::Binary { to, op, left, right }
+                        if to == cond
+                            && op == "=="
+                            && matches!(right, busty_resolve::ImportedOperand::Int { value: 0, .. }) =>
+                    {
+                        match left {
+                            busty_resolve::ImportedOperand::Local(disc) => Some(*disc),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                });
+                if let Some(disc) = discriminant {
+                    if let Some(busty_resolve::ImportedOp::Disc { from, .. }) = block
+                        .ops
+                        .iter()
+                        .find(|op| matches!(op, busty_resolve::ImportedOp::Disc { to, .. } if *to == disc))
+                    {
+                        let empty_variant = match imported.locals.get(*from as usize).copied() {
+                            Some(Ty::Adt(def)) => res.adt(def).is_some_and(|adt| {
+                                adt.variants
+                                    .first()
+                                    .is_some_and(|variant| variant.fields.iter().all(|field| !may_own(store, res, field.ty)))
+                            }),
+                            _ => false,
+                        };
+                        if empty_variant {
+                            if let Some(slot) = out.get_mut(*from as usize) {
+                                *slot = false;
+                            }
+                        }
+                    }
+                }
+            }
         }
         out
     };
@@ -3461,7 +3585,14 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
     let mut deref_copies = vec![false; held.len()];
     for op in &imported.blocks[at].ops {
         match op {
+            busty_resolve::ImportedOp::Cast { to, value, .. } => {
+                took(&mut held, *to);
+                if let busty_resolve::ImportedOperand::Local(local) = value {
+                    give(&mut held, *local);
+                }
+            }
             busty_resolve::ImportedOp::Copy { to, .. }
+            | busty_resolve::ImportedOp::FnAddr { to, .. }
             | busty_resolve::ImportedOp::Borrow { to, .. }
             | busty_resolve::ImportedOp::Disc { to, .. }
             | busty_resolve::ImportedOp::Const { to, .. }
@@ -3649,7 +3780,7 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
                     give(&mut held, *local);
                 }
             }
-            busty_resolve::ImportedOp::Len { to, .. } => took(&mut held, *to),
+            busty_resolve::ImportedOp::Len { to, .. } | busty_resolve::ImportedOp::BTreeWalkNew { to, .. } => took(&mut held, *to),
             busty_resolve::ImportedOp::Index { to, .. } => took(&mut held, *to),
             busty_resolve::ImportedOp::Store { value, .. } | busty_resolve::ImportedOp::StorePath { value, .. } => {
                 if let busty_resolve::ImportedOperand::Local(local) = value {

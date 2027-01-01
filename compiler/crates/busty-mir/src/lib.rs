@@ -5801,6 +5801,22 @@ impl Builder<'_> {
                         return Ok(Operand::Copy(made));
                     }
                 }
+                if let (Ty::Slice { elem, .. }, Ty::Vec { .. }) = (expr.ty, inner_ty) {
+                    if matches!(shape, busty_typeck::TempShape::Whole) {
+                        let usize_ty = Ty::Int(IntTy::Usize);
+                        let len = self.temp(usize_ty);
+                        self.assign(len, Rvalue::Len(place.clone()));
+                        let made = self.temp(expr.ty);
+                        self.assign(made, Rvalue::SliceRange {
+                            base: place,
+                            start: Operand::Int(0, usize_ty),
+                            end: Operand::Copy(len),
+                            inclusive: false,
+                        });
+                        let _ = elem;
+                        return Ok(Operand::Copy(made));
+                    }
+                }
                 let temp = self.temp(expr.ty);
                 let borrowed = match shape {
                     busty_typeck::TempShape::Whole => Rvalue::Borrow(place),
@@ -10341,13 +10357,21 @@ impl Builder<'_> {
                 // names one layer of it: the read is one dereference, whether the
                 // scrutinee arrived unpeeled (a written `&` is never read through
                 // by the binding mode, see `scrutinee_derefs`) or is a reference
-                // inside a value — a `Some(&b)` payload, a tuple element.
+                // inside a value — a `Some(&b)` payload, a tuple element. A
+                // pointee with drop glue is matched where it lives: copying the
+                // whole value out of the borrow would give its owning fields two
+                // owners, and the pattern only takes the fields it names.
                 let mut projections = place.projections.clone();
                 projections.push(Projection::Deref);
                 let pointee_place = Place { local: place.local, projections };
-                self.assign(Local(*local), Rvalue::Read(pointee_place));
-                let held = Place { local: Local(*local), projections: Vec::new() };
-                self.lower_pattern(inner, &held, on_match, on_fail)?;
+                let held_ty = self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit);
+                if releases_on_drop(self.store, held_ty) {
+                    self.lower_pattern(inner, &pointee_place, on_match, on_fail)?;
+                } else {
+                    self.assign(Local(*local), Rvalue::Read(pointee_place));
+                    let held = Place { local: Local(*local), projections: Vec::new() };
+                    self.lower_pattern(inner, &held, on_match, on_fail)?;
+                }
                 Ok(())
             }
             // `x @ P`: `P`'s tests are what decide whether the value matches — the
@@ -10598,11 +10622,17 @@ impl Builder<'_> {
                 let mut projections = place.projections.clone();
                 projections.push(Projection::Deref);
                 let pointee = Place { local: place.local, projections };
-                let held = self.temp(self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit));
-                self.assign(held, Rvalue::Read(pointee));
-                let held_place = Place { local: held, projections: Vec::new() };
-                let extra = self.pattern_tests_deep(inner, &held_place);
-                cond = self.both_tests(cond, extra);
+                let held_ty = self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit);
+                if releases_on_drop(self.store, held_ty) {
+                    let extra = self.pattern_tests_deep(inner, &pointee);
+                    cond = self.both_tests(cond, extra);
+                } else {
+                    let held = self.temp(held_ty);
+                    self.assign(held, Rvalue::Read(pointee));
+                    let held_place = Place { local: held, projections: Vec::new() };
+                    let extra = self.pattern_tests_deep(inner, &held_place);
+                    cond = self.both_tests(cond, extra);
+                }
             }
             // `x @ P`: the bound name adds no test of its own, so every test is
             // `P`'s, made against the value itself.
@@ -10967,7 +10997,13 @@ impl Builder<'_> {
         };
         match pattern {
             TPat::Bind(local) => {
-                bind(self, Local(*local), Rvalue::Use(Operand::Copy(scrutinee_local)));
+                let same_as_scrutinee = self.mir.locals.get(*local as usize).copied()
+                    == self.mir.locals.get(scrutinee_local.0 as usize).copied();
+                let value = match through.is_empty() || same_as_scrutinee {
+                    true => Rvalue::Use(Operand::Copy(scrutinee_local)),
+                    false => Rvalue::Read(place.clone()),
+                };
+                bind(self, Local(*local), value);
                 let ty = self.mir.locals.get(*local as usize).copied().unwrap_or(Ty::Unit);
                 self.empty_moved_place(place, ty);
             }

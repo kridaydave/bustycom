@@ -3071,6 +3071,11 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// `BUSTYBODY28` adds `constlit`: a constant value carried with its type and data.
 /// `BUSTYBODY29` adds `arraylit`: a fixed array literal carried with its operands.
 /// `BUSTYBODY30` adds `makeslice`: a slice view over a carried array place.
+/// `BUSTYBODY38` adds `btreewalknew`: a BTreeMap or BTreeSet walk value built
+/// from the table's block and length, so a generic impl's `iter()` method can
+/// cross a crate boundary.
+/// `BUSTYBODY37` adds the `fnaddr` record: a function item address stored into a
+/// local, which a carried body hands to a call taking a closure.
 /// `BUSTYBODY36` adds the `f<path>` operand: a function item handed to a call.
 ///
 /// `BUSTYBODY35` adds `panicframe` and `panicnote`, the frame and backtrace
@@ -3083,7 +3088,7 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// spelling.
 /// `BUSTYBODY32` adds `heap` and `optionasref`, and carries a trait object's
 /// arguments and ownership flags on the `dyn:` token.
-pub const BODY_MAGIC: &str = "BUSTYBODY36";
+pub const BODY_MAGIC: &str = "BUSTYBODY38";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -3111,8 +3116,9 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 29] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 30] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY36", BodyVersion::Reads),
     ("BUSTYBODY35", BodyVersion::Reads),
     ("BUSTYBODY29", BodyVersion::Reads),
     ("BUSTYBODY28", BodyVersion::Reads),
@@ -3448,6 +3454,9 @@ pub enum BodyOp {
     /// `to = Vec::new()` at the element type the vector holds: the empty buffer a
     /// body that builds a collection starts from.
     VecNew { to: u32, elem: MetaTy },
+    /// `to = <BTreeMap/BTreeSet>::iter()`: a walk value built from the table's
+    /// block and length. `from`, `deref` and `field` name the table's place.
+    BTreeWalkNew { to: u32, from: u32, deref: bool, field: Option<u32> },
     /// `to = Vec::with_capacity(cap)` at the element type and capacity operand.
     VecWithCapacity { to: u32, elem: MetaTy, cap: MetaOperand },
     /// `push <base>, <value>`: one item appended to a vector local.
@@ -3511,6 +3520,9 @@ pub enum BodyOp {
     /// `to = <callee>(args…)`: a call through a closure value the body holds in a
     /// local, whose type is that of the closure entry `id`.
     ClosureCall { to: u32, callee: u32, args: Vec<MetaOperand> },
+    /// `to = <path>`: the address of a function item, a local the body passes
+    /// where a closure value is expected.
+    FnAddr { to: u32, path: String },
     /// `to = (*callee)(args)`: a call through a function pointer local.
     FnPtrCall { to: u32, callee: MetaOperand, args: Vec<MetaOperand> },
     /// `to = <Self as Trait>::name` as a function pointer: the address of a
@@ -3986,6 +3998,13 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&listed.join(","));
                     out.push('\n');
                 }
+                BodyOp::FnAddr { to, path } => {
+                    out.push_str("fnaddr\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(path);
+                    out.push('\n');
+                }
                 BodyOp::FnPtrCall { to, callee, args } => {
                     out.push_str("fnptrcall\t");
                     out.push_str(&to.to_string());
@@ -4299,6 +4318,15 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&place_text(*deref, *field));
                     out.push('\n');
                 }
+                BodyOp::BTreeWalkNew { to, from, deref, field } => {
+                    out.push_str("btreewalknew\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(&from.to_string());
+                    out.push('\t');
+                    out.push_str(&place_text(*deref, *field));
+                    out.push('\n');
+                }
                 BodyOp::Index { to, base, deref, field, index } => {
                     out.push_str("index\t");
                     out.push_str(&to.to_string());
@@ -4436,6 +4464,7 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::PanicNote { .. }
                 | BodyOp::Closure { .. }
                 | BodyOp::ClosureCall { .. }
+                | BodyOp::FnAddr { .. }
                 | BodyOp::AssocCall { .. }
                 | BodyOp::TraitAssocCall { .. }
                 | BodyOp::AssocConst { .. }
@@ -4468,6 +4497,7 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 | BodyOp::Inert { .. }
                 | BodyOp::InertPath { .. }
                 | BodyOp::Len { .. }
+                | BodyOp::BTreeWalkNew { .. }
                 | BodyOp::Index { .. }
                 | BodyOp::Store { .. }
                 | BodyOp::StorePath { .. }
@@ -4520,6 +4550,7 @@ fn op_from(op: &BodyOp) -> u32 {
                 | BodyOp::PanicNote { .. }
         | BodyOp::Closure { .. }
         | BodyOp::ClosureCall { .. }
+        | BodyOp::FnAddr { .. }
         | BodyOp::AssocCall { .. }
         | BodyOp::TraitAssocCall { .. }
         | BodyOp::AssocConst { .. }
@@ -4550,6 +4581,7 @@ fn op_from(op: &BodyOp) -> u32 {
         | BodyOp::Inert { .. }
                 | BodyOp::InertPath { .. }
         | BodyOp::Len { .. }
+                | BodyOp::BTreeWalkNew { .. }
         | BodyOp::Index { .. }
         | BodyOp::Store { .. }
         | BodyOp::StorePath { .. }
@@ -4608,6 +4640,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::PanicNote { .. }
                 | BodyOp::Closure { .. }
                 | BodyOp::ClosureCall { .. }
+                | BodyOp::FnAddr { .. }
                 | BodyOp::AssocCall { .. }
                 | BodyOp::TraitAssocCall { .. }
                 | BodyOp::AssocConst { .. }
@@ -4640,6 +4673,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 | BodyOp::Inert { .. }
                 | BodyOp::InertPath { .. }
                 | BodyOp::Len { .. }
+                | BodyOp::BTreeWalkNew { .. }
                 | BodyOp::Index { .. }
                 | BodyOp::Store { .. }
                 | BodyOp::StorePath { .. }
@@ -5073,6 +5107,16 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::Len { to, from, deref, field });
             }
+            Some("btreewalknew") => {
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let to = number(&mut parts)?;
+                let from = number(&mut parts)?;
+                let (deref, field) = read_place(parts.next().unwrap_or("-")).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::BTreeWalkNew { to, from, deref, field });
+            }
             Some("index") => {
                 let number = |parts: &mut std::str::Split<'_, char>| {
                     parts.next().and_then(|t| t.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
@@ -5239,6 +5283,15 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                 }
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::TraitAssocCall { to, trait_path, method, self_ty, type_args, args });
+            }
+            Some("fnaddr") => {
+                let to = parts
+                    .next()
+                    .and_then(|text| text.parse::<u32>().ok())
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let path = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::FnAddr { to, path });
             }
             Some("fnptrcall") => {
                 let number = |parts: &mut std::str::Split<'_, char>| {
@@ -5654,7 +5707,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY36\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY38\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());

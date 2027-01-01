@@ -312,7 +312,11 @@ impl Chain {
         // holds for the address-typed items too: a `map` that answers `&x.key`
         // over such a walk projects out of the pointer it was handed, not out of
         // the sequence's own slots.
-        if self.source.elem().is_reference() {
+        // A source whose elements themselves carry an address already holds
+        // values copied out of somebody else's storage: a `Vec<(usize, &T)>`
+        // materialised from a chain whose `&T` points at the original sequence.
+        // Taking its slot's address does not make that reference the slot's own.
+        if self.item_carries_an_address(store, self.source.elem(), 0) {
             return false;
         }
         // Over a sequence whose slots hold values, every reference the chain hands
@@ -502,6 +506,9 @@ enum Terminal {
     /// `collect::<String>()`: the same loop, appending each `char` to a `String`
     /// rather than pushing it into a vector.
     CollectString { out: LocalId },
+    /// `collect::<HashSet<T>>()`: insert each item into the set rather than
+    /// pushing into a vector.
+    CollectSet { out: LocalId },
     /// `collect::<Result<Vec<T>, E>>()`: each item is a `Result<T, E>`, an `Ok`
     /// pushes its payload into the vector and the first `Err` leaves the loop
     /// with that error, so `?` applies to the answer.
@@ -603,9 +610,46 @@ impl<'a> Checker<'a> {
         span: Span,
         expected: Option<Ty>,
     ) -> Result<Option<TExpr>, ()> {
-        let ExprKind::Range { .. } = &receiver.kind else { return Ok(None) };
+        let ExprKind::Range { start, end, inclusive } = &receiver.kind else { return Ok(None) };
         if !is_iter_name(name) {
             return Ok(None);
+        }
+        // `(0usize..).map(f)` is an unbounded walk consumed one item at a time
+        // (`quote`'s repetition interpolation): keep it lazy as `core::iter::RangeMap`
+        // rather than trying to materialise an endless vector.
+        if name == "map" && args.len() == 1 && written.is_empty() && start.is_some() && end.is_none() {
+            let start_expr = start.as_ref().expect("checked start");
+            let mut counter = self.check_expr(start_expr, None)?;
+            let var_ty = self.representative(counter.ty);
+            if !matches!(var_ty, Ty::Int(_) | Ty::IntVar(_)) {
+                refusal(self.diags, span, &format!("an iterator over a range of `{}`", self.shown(var_ty)));
+                return Err(());
+            }
+            let width = match var_ty {
+                Ty::IntVar(_) => {
+                    let _ = self.unify(var_ty, Ty::Int(IntTy::I32));
+                    Ty::Int(IntTy::I32)
+                }
+                other => other,
+            };
+            counter = self.coerce(span, width, counter)?;
+            let _ = inclusive;
+            let want = FnSig { unsafety: false, params: vec![width], ret: self.fresh_generic(span) };
+            let (f, _ret) = self.iter_closure(&args[0], &want, None, span)?;
+            let f_ty = f.ty;
+            let Some(template) = self.iteration_trait("RangeMap") else {
+                refusal(self.diags, span, "the shipped `core::iter::RangeMap` is missing");
+                return Err(());
+            };
+            let Some(def) = self.res.instantiate(self.store, template, &[f_ty]) else {
+                refusal(self.diags, span, "a `RangeMap` whose closure type did not settle");
+                return Err(());
+            };
+            return Ok(Some(TExpr {
+                ty: Ty::Adt(def),
+                span,
+                kind: TExprKind::Struct { def, inst: vec![f_ty], variant: None, fields: vec![counter, f] },
+            }));
         }
         let Some(mut source) = self.range_source(receiver, span)? else {
             return Ok(None);
@@ -892,6 +936,14 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        if name == "iter" && args.is_empty() && written.is_empty() {
+            let named_walk = expected.is_some_and(|ty| self.btree_walk_of(self.representative(ty)).is_some());
+            if !named_walk {
+                if let Some(chain) = self.btreeset_iter_chain(receiver.clone(), span)? {
+                    return self.apply_iter(name, chain, written, args, span, expected).map(Some);
+                }
+            }
+        }
         let sequence = matches!(
             self.representative(receiver.ty),
             Ty::Slice { .. } | Ty::Array { .. } | Ty::Vec { .. }
@@ -1056,6 +1108,7 @@ impl<'a> Checker<'a> {
                 // .into_iter().collect()` has always had.
                 Ty::Vec { elem }
                     if name == "collect"
+                        && matches!(expected.map(|ty| self.representative(ty)), None | Some(Ty::Vec { .. }))
                         && (self.copy_is_a_second_owner(elem.ty(self.store), 0)
                             // A vector a value *built* — `Some(4).into_iter()`, the block
                             // a chain above lowered — is nobody else's either, and handing
@@ -1641,6 +1694,86 @@ match name.as_str() {
         self.sequence_source(prelude, value, by_move, mutable, span)
     }
 
+    /// `set.iter()` over a `BTreeSet`: the set is walked in key order into a
+    /// materialised vector of the references the chain hands on. A set is not a
+    /// sequence this build indexes, so the same `ForBTreeSet` loop a `for` head
+    /// uses is the walk; the vector is the chain's own source afterwards.
+    fn btreeset_iter_chain(&mut self, receiver: TExpr, span: Span) -> Result<Option<Chain>, ()> {
+        let mut prelude = Vec::new();
+        let (place, def) = match &receiver.kind {
+            TExprKind::Local(local) => match self.representative(receiver.ty) {
+                Ty::Adt(def) => (TPlace { local: *local, projections: Vec::new() }, def),
+                Ty::Ref { def, .. } => (TPlace { local: *local, projections: vec![TProjection::Deref] }, def),
+                _ => return Ok(None),
+            },
+            TExprKind::Read { place } => match self.representative(receiver.ty) {
+                Ty::Adt(def) => (place.clone(), def),
+                Ty::Ref { def, .. } => {
+                    let mut place = place.clone();
+                    place.projections.push(TProjection::Deref);
+                    (place, def)
+                }
+                _ => return Ok(None),
+            },
+            _ => match self.representative(receiver.ty) {
+                Ty::Ref { def, .. } => {
+                    let local = self.mint(receiver.ty, false, span);
+                    prelude.push(TStmt::Let { local, init: Some(receiver.clone()) });
+                    (TPlace { local, projections: vec![TProjection::Deref] }, def)
+                }
+                Ty::Adt(def) => {
+                    let local = self.mint(receiver.ty, false, span);
+                    prelude.push(TStmt::Let { local, init: Some(receiver.clone()) });
+                    (TPlace { local, projections: Vec::new() }, def)
+                }
+                _ => return Ok(None),
+            },
+        };
+        let Some((busty_store::BuiltinKind::BTreeSet, params)) = self.res.builtin_kind(def) else {
+            return Ok(None);
+        };
+        let Some(&elem) = params.first() else { return Ok(None) };
+        let var_ty = match self.representative(elem) {
+            Ty::Str | Ty::String => Ty::Str,
+            other => {
+                let Some(elem) = ElemTy::of(self.store, other) else { return Ok(None) };
+                self.borrow_of(elem, false)
+            }
+        };
+        let inner = match ElemTy::of(self.store, var_ty) {
+            Some(inner) => inner,
+            None => return Ok(None),
+        };
+        let flat = self.mint(Ty::Vec { elem: inner }, true, span);
+        prelude.push(TStmt::Let { local: flat, init: Some(vec_new(inner, span)) });
+        let var = self.mint(var_ty, false, span);
+        let push = TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::VecPush {
+                base: TPlace { local: flat, projections: Vec::new() },
+                value: Box::new(read(var, var_ty, span)),
+            },
+        };
+        prelude.push(TStmt::Expr(TExpr {
+            ty: Ty::Unit,
+            span,
+            kind: TExprKind::ForBTreeSet {
+                label: None,
+                var,
+                set: Box::new(TExpr {
+                    ty: Ty::Adt(def),
+                    span,
+                    kind: TExprKind::BTreeSetIter { set: place, set_ty: Ty::Adt(def) },
+                }),
+                body: TBlock { stmts: vec![TStmt::Expr(push)], tail: None, ty: Ty::Unit, diverges: false },
+            },
+        }));
+        let source = Source::Vec { value: read(flat, Ty::Vec { elem: inner }, span), elem: inner };
+        let item = self.item_of(&source, span)?;
+        Ok(Some(Chain { source, item, steps: Vec::new(), prelude, bound: None }))
+    }
+
     /// The source a checked value stands for: a slice read where it is, an array
     /// read through a made slice, a vector borrowed through one — or, for
     /// `into_iter` on a name, the vector itself, moved into the loop.
@@ -1925,6 +2058,9 @@ match name.as_str() {
                 | TExprKind::MethodCall { .. }
                 | TExprKind::CallValue { .. }
                 | TExprKind::OptionUnwrap { .. }
+                | TExprKind::OptionIntoIter { .. }
+                | TExprKind::VecDrain { .. }
+                | TExprKind::VecChain { .. }
                 | TExprKind::Move { .. } => {
                     let local = self.mint(Ty::Vec { elem }, false, span);
                     prelude.push(TStmt::Let { local, init: Some(value.clone()) });
@@ -3128,6 +3264,20 @@ match name.as_str() {
     fn sequence_elem(&mut self, ty: Ty) -> Option<ElemTy> {
         match self.representative(ty) {
             Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } => Some(elem),
+            Ty::Ref { def, .. } => {
+                let Some((busty_store::BuiltinKind::BTreeSet, params)) = self.res.builtin_kind(def) else {
+                    return None;
+                };
+                let elem = *params.first()?;
+                let var_ty = match self.representative(elem) {
+                    Ty::Str | Ty::String => Ty::Str,
+                    other => {
+                        let elem = ElemTy::of(self.store, other)?;
+                        self.borrow_of(elem, false)
+                    }
+                };
+                ElemTy::of(self.store, var_ty)
+            }
             _ => None,
         }
     }
@@ -3809,6 +3959,17 @@ match name.as_str() {
 
     /// One chain lowered: the block that walks it and answers with the consumer's
     /// value.
+    /// The element of a `HashSet` target that a chain can collect into.
+    fn hashset_collect_elem(&self, ty: Ty) -> Option<Ty> {
+        let Ty::Adt(def) = self.representative(ty) else { return None };
+        let (kind, params) = self.res.builtin_kind(def)?;
+        if !matches!(kind, busty_store::BuiltinKind::HashSet) {
+            return None;
+        }
+        let &elem = params.first()?;
+        (self.map_key_width(elem).is_some() || self.text_hash_key(elem)).then_some(elem)
+    }
+
     fn chain_block(&mut self, mut chain: Chain, ask: Ask, span: Span, expected: Option<Ty>) -> Result<TExpr, ()> {
         // The type the position asks for is what settles an item nothing else did:
         // `let v: Vec<i64> = xs.iter().map(|x| x * 2).collect();` reads the `Vec<i64>`
@@ -3871,6 +4032,19 @@ match name.as_str() {
         let mut from_iter_target: Option<(Ty, busty_resolve::Method, Vec<Ty>)> = None;
         let (terminal, ty) = match ask {
             Ask::Collect => {
+                if let Some(set_ty) = expected.map(|ty| self.representative(ty)) {
+                    if let Some(elem) = self.hashset_collect_elem(set_ty) {
+                        let out = self.mint(set_ty, true, span);
+                        block.push(TStmt::Let {
+                            local: out,
+                            init: Some(TExpr { ty: set_ty, span, kind: TExprKind::HashSetNew { elem } }),
+                        });
+                        self.locals[out as usize].moved = true;
+                        let terminal = Terminal::CollectSet { out };
+                        self.run(Input::Source(chain.source), &prepared, &elems, item, &terminal, span, &mut block)?;
+                        return self.finish_chain(block, &terminal, set_ty, span);
+                    }
+                }
                 if let Some(want) = expected.map(|ty| self.representative(ty)) {
                     if let Some(plan) = self.result_collect_plan(want, item, span)? {
                         let out = self.mint(plan.vec_ty, true, span);
@@ -4333,7 +4507,8 @@ match name.as_str() {
         if !self.res.implements_args(self.store, target, trait_def, &[item_ty], &[], &[]) {
             return None;
         }
-        let (method, inst) = self.conversion_method(target, trait_def, &[item_ty], "from_iter", span)?;
+        let found = self.conversion_method(target, trait_def, &[item_ty], "from_iter", span);
+        let (method, inst) = found?;
         Some((target, method, inst))
     }
 
@@ -4344,7 +4519,7 @@ match name.as_str() {
         // A collection this build builds for a chain is the chain's own type under
         // another name, and the only record of that is here: a `let` over one
         // marks the binding, an assignment into one is not a demand.
-        if matches!(terminal, Terminal::Collect { .. }) {
+        if matches!(terminal, Terminal::Collect { .. } | Terminal::CollectSet { .. }) {
             self.materialised = Some(span);
         }
         let tail = match ty {
@@ -4362,7 +4537,7 @@ match name.as_str() {
                     }))
                 } else {
                     let result = match terminal {
-                        Terminal::Collect { out } | Terminal::CollectString { out } => *out,
+                        Terminal::Collect { out } | Terminal::CollectString { out } | Terminal::CollectSet { out } => *out,
                         Terminal::CollectResult { result, .. } => *result,
                         Terminal::Count { n } => *n,
                         Terminal::Sum { acc } | Terminal::Product { acc } => *acc,
@@ -4553,16 +4728,65 @@ match name.as_str() {
                     out.push(TStmt::Let { local: flat, init: Some(vec_new(*inner, span)) });
                     let var = self.mint(here.ty(self.store), false, span);
                     let arg = self.closure_item(*f_ty, var, here.ty(self.store), span);
-                    let called = call(read(*f, *f_ty, span), arg, Ty::Vec { elem: *inner }, span);
-                    let body = TBlock {
-                        stmts: vec![TStmt::Expr(TExpr {
+                    let answer_ty = self
+                        .callable_sig(*f_ty)
+                        .map(|sig| sig.ret)
+                        .unwrap_or(Ty::Vec { elem: *inner });
+                    let called = call(read(*f, *f_ty, span), arg, answer_ty, span);
+                    let borrowed_set = match self.representative(answer_ty) {
+                        Ty::Ref { def, .. }
+                            if matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::BTreeSet, _))) =>
+                        {
+                            Some(def)
+                        }
+                        _ => None,
+                    };
+                    let body = if let Some(def) = borrowed_set {
+                        let set_local = self.mint(answer_ty, false, span);
+                        let elem_ty = inner.ty(self.store);
+                        let elem_var = self.mint(elem_ty, false, span);
+                        let push = TExpr {
                             ty: Ty::Unit,
                             span,
-                            kind: TExprKind::VecExtend { base: TPlace { local: flat, projections: Vec::new() }, other: Box::new(called) },
-                        })],
-                        tail: None,
-                        ty: Ty::Unit,
-                        diverges: false,
+                            kind: TExprKind::VecPush {
+                                base: TPlace { local: flat, projections: Vec::new() },
+                                value: Box::new(read(elem_var, elem_ty, span)),
+                            },
+                        };
+                        let walk = TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::ForBTreeSet {
+                                label: None,
+                                var: elem_var,
+                                set: Box::new(TExpr {
+                                    ty: Ty::Adt(def),
+                                    span,
+                                    kind: TExprKind::BTreeSetIter {
+                                        set: TPlace { local: set_local, projections: vec![TProjection::Deref] },
+                                        set_ty: Ty::Adt(def),
+                                    },
+                                }),
+                                body: TBlock { stmts: vec![TStmt::Expr(push)], tail: None, ty: Ty::Unit, diverges: false },
+                            },
+                        };
+                        TBlock {
+                            stmts: vec![TStmt::Let { local: set_local, init: Some(called) }, TStmt::Expr(walk)],
+                            tail: None,
+                            ty: Ty::Unit,
+                            diverges: false,
+                        }
+                    } else {
+                        TBlock {
+                            stmts: vec![TStmt::Expr(TExpr {
+                                ty: Ty::Unit,
+                                span,
+                                kind: TExprKind::VecExtend { base: TPlace { local: flat, projections: Vec::new() }, other: Box::new(called) },
+                            })],
+                            tail: None,
+                            ty: Ty::Unit,
+                            diverges: false,
+                        }
                     };
                     out.push(TStmt::Expr(TExpr {
                         ty: Ty::Unit,
@@ -4881,6 +5105,19 @@ match name.as_str() {
                     ty: Ty::Unit,
                     span,
                     kind: TExprKind::VecPush { base: place(*target), value: Box::new(value) },
+                }));
+            }
+            Terminal::CollectSet { out: target } => {
+                let set_ty = self.locals[*target as usize].ty;
+                let Some(elem) = self.hashset_collect_elem(set_ty) else {
+                    refusal(self.diags, span, "a HashSet collect with no element");
+                    return Err(());
+                };
+                let value = if self.text_hash_key(elem) { self.display_key_string(value, span)? } else { value };
+                body.push(TStmt::Expr(TExpr {
+                    ty: Ty::Bool,
+                    span,
+                    kind: TExprKind::HashSetInsert { set: place(*target), set_ty, elem: Box::new(value) },
                 }));
             }
             // `collect::<String>()` appends the scalar: the same buffer growth a

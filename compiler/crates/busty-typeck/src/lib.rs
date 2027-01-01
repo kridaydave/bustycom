@@ -5298,6 +5298,10 @@ enum DeferredKind {
     /// later `push`, argument or annotation names. The binding holds `Vec<var>`,
     /// which is also how rustc's `E0282` reads it — `Vec<_>`, not `_`.
     EmptyVec,
+    /// An unannotated `let x = iter.collect();`: the collection is a later use's
+    /// to name, as in serde_derive's `let all_type_params = ...collect();` whose
+    /// field is a `HashSet<Ident>`.
+    Collect,
 }
 
 /// Whether an initialiser is the empty `vec![]`, the literal whose element type
@@ -5307,6 +5311,15 @@ enum DeferredKind {
 fn deferrable_empty_vec(init: &ExprTree) -> Option<Span> {
     match &init.kind {
         ExprKind::VecLit { elements, repeat: None } if elements.is_empty() => Some(init.span),
+        _ => None,
+    }
+}
+
+/// Whether an initialiser is a bare `collect()` with no written collection: its
+/// type is whatever later use the binding reaches.
+fn deferrable_collect(init: &ExprTree) -> Option<Span> {
+    match &init.kind {
+        ExprKind::MethodCall(call) if call.name == "collect" && call.type_args.is_empty() && call.args.is_empty() => Some(init.span),
         _ => None,
     }
 }
@@ -6684,6 +6697,7 @@ impl<'a> Checker<'a> {
         // is checked: `fn f<T: Display>(v: T)` may format `v`, and the impl walk
         // cannot answer a bound about a `Ty::Param` because a parameter has no impl.
         res.set_scope_param_bounds(param_owner);
+        res.add_scope_impl_bounds(param_owner);
         Checker {
             store,
             res,
@@ -8529,13 +8543,6 @@ impl<'a> Checker<'a> {
                 // there. An application is the second kind of unsettled for the
                 // same reason an inference variable is the first: nothing has
                 // materialised it yet.
-                let unsettled = left_args
-                    .iter()
-                    .chain(right_args.iter())
-                    .any(|arg| mentions_open(*arg, store, 0) || mentions_application(*arg, store, res, 0));
-                if !unsettled {
-                    return None;
-                }
                 let mut joined = Vec::with_capacity(left_args.len());
                 for (one, other) in left_args.iter().zip(right_args.iter()) {
                     joined.push(self.unify(*one, *other)?);
@@ -8647,6 +8654,21 @@ impl<'a> Checker<'a> {
             }
             (Ty::OptRef { elem: a, mutable: m, raw: r }, Ty::OptRef { elem: b, mutable: n, raw: s }) if m == n && r == s => {
                 self.unify_elem(a, b).map(|elem| Ty::OptRef { elem, mutable: m, raw: r })
+            }
+            // A reference to a generic parameter has two spellings here: `&T`
+            // written in a signature is `ParamRef`, while the `&T` a slice
+            // pattern downloads from `&(T, P)` is `RefTo` over the parameter
+            // itself. They are one reference, and refusing them made syn's
+            // `Pairs::next` fail its open check with `expected Option<Pair>`,
+            // `found Option<Pair>`.
+            (Ty::ParamRef { index, mutable: m }, Ty::RefTo { pointee, mutable: n })
+            | (Ty::RefTo { pointee, mutable: n }, Ty::ParamRef { index, mutable: m })
+                if m == n =>
+            {
+                match self.store.pointee_of(pointee)? {
+                    Ty::Param(target) if target == index => Some(Ty::ParamRef { index, mutable: m }),
+                    _ => None,
+                }
             }
             // `Option<T>` against `Option<u32>` settles `T`: that is what makes
             // `fn f() -> Option<u32> { …parse().ok() }` type, where the payload was
@@ -9216,6 +9238,26 @@ impl<'a> Checker<'a> {
                 // iterator — and unifying them refused `expected Vec<&str>, found
                 // StringRecordIter` on a program rustc compiles.
                 if self.collect_receiver && self.is_declared_iterator(self.representative(ty)) {
+                    return Ok(self.representative(ty));
+                }
+                // An `Option<T>::into_iter()` is lowered to its one-item vector;
+                // a `collect` over it still decides the collection at the call
+                // (its `FromIterator`), so the receiver's materialised Vec is not
+                // a demand of its own.
+                if self.collect_receiver && matches!(self.representative(ty), Ty::Vec { .. } | Ty::String) {
+                    return Ok(self.representative(ty));
+                }
+                // The same for the iterator a generic `I: IntoIterator` names:
+                // `<I as IntoIterator>::IntoIter` is a projection rather than a
+                // declared type, so it fell past the exception above and the
+                // collection's target was demanded of the receiver itself
+                // (`expected TokenStream, found <I as IntoIterator>::IntoIter`).
+                if self.collect_receiver
+                    && let Ty::Assoc(id) = self.representative(ty)
+                    && self.res.projection_row(id).is_some_and(|row| {
+                        matches!(self.res.trait_name(&self.store, row.trait_def).as_str(), "IntoIterator" | "Iterator")
+                    })
+                {
                     return Ok(self.representative(ty));
                 }
                 // A diverging expression keeps `!` where the position has no type of
@@ -11192,6 +11234,19 @@ impl<'a> Checker<'a> {
     fn assoc_type_on(&mut self, self_ty: Ty, name: &str, span: Span) -> Option<Ty> {
         let self_ty = self.projection(self_ty);
         if !self.res.is_closed(self_ty) {
+            if let Ty::Param(index) = self.representative(self_ty) {
+                let bounds: Vec<DefId> = self
+                    .res
+                    .params(self.param_owner)
+                    .get(index as usize)
+                    .map(|param| param.bounds.clone())
+                    .unwrap_or_default();
+                for bound in bounds {
+                    if let Some(trait_def) = self.res.assoc_declaring(bound, name) {
+                        return Some(self.res.projection(&mut self.store, self_ty, trait_def, name));
+                    }
+                }
+            }
             refusal(
                 self.diags,
                 span,
@@ -11974,7 +12029,32 @@ self.is_place(base)
             }
         }
         // `&make()` / `&mut make()`: the whole value in the slot.
-        let value = self.check_expr(inner, None)?;
+        let slice_expected = if !*mutable {
+            expected.map(|ty| self.representative(ty)).and_then(|ty| match ty {
+                Ty::Slice { elem, mutable: false, raw: false } => Some((elem, ty)),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        let value = match slice_expected {
+            Some((elem, _)) => self.check_expr(inner, Some(Ty::Vec { elem }))?,
+            None => self.check_expr(inner, None)?,
+        };
+        // `let xs: &[_] = &match .. { .. => vec![..] }`: the temporary is a
+        // vector and the binding borrows its elements as a slice.
+        if let Some((elem, slice)) = slice_expected {
+            if let Ty::Vec { elem: got } = self.representative(value.ty) {
+                let _ = elem;
+                let actual = Ty::Slice { elem: got, mutable: false, raw: false };
+                let ty = self.expect(span, actual, Some(slice))?;
+                return Ok(Some(TExpr {
+                    ty,
+                    span,
+                    kind: TExprKind::TempExtRef { value: Box::new(value), shape: TempShape::Whole, mutable: false },
+                }));
+            }
+        }
         let Some(borrowed) = self.extension_reference(&value, value.ty, *mutable) else {
             self.diags.rewind(mark);
             return Ok(None);
@@ -12598,12 +12678,14 @@ self.is_place(base)
                 if declared.is_none() {
                     let deferred = match self.deferrable_self_call(init_expr) {
                         Some((callee, callee_span)) => Some((DeferredKind::SelfCall, callee, callee_span)),
-                        None => deferrable_empty_vec(init_expr).map(|span| (DeferredKind::EmptyVec, String::new(), span)),
+                        None => deferrable_empty_vec(init_expr)
+                            .map(|span| (DeferredKind::EmptyVec, String::new(), span))
+                            .or_else(|| deferrable_collect(init_expr).map(|span| (DeferredKind::Collect, "collect".to_owned(), span))),
                     };
                     if let Some((kind, callee, deferred_span)) = deferred {
                         let Ty::GenVar(var) = self.fresh_generic(deferred_span) else { unreachable!() };
                         let ty = match kind {
-                            DeferredKind::SelfCall => Ty::GenVar(var),
+                            DeferredKind::SelfCall | DeferredKind::Collect => Ty::GenVar(var),
                             DeferredKind::EmptyVec => Ty::Vec { elem: ElemTy::GenVar(var) },
                         };
                         let local = self.locals.len() as LocalId;
@@ -20454,6 +20536,7 @@ self.is_place(base)
             // `&Option<T>`, `&Vec<T>`, `&[T; N]`: the pointee row names a type that
             // is not an `Adt`, and the reference is one word to it.
             Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee).map(|pointee| self.representative(pointee)),
+            Ty::ParamRef { index, .. } => Some(Ty::Param(index)),
             Ty::GenRef { var, .. } => self
                 .generic
                 .get(var as usize)
@@ -21367,12 +21450,20 @@ self.is_place(base)
                 );
                 return false;
             }
+            if deferred.kind == DeferredKind::Collect && matches!(self.representative(Ty::GenVar(deferred.var)), Ty::GenVar(_)) {
+                self.diags.error(
+                    Code::TYPE_ANNOTATION_NEEDED,
+                    deferred.span,
+                    "type annotations needed: this `collect` takes its collection type from the place it is used".to_owned(),
+                );
+                return false;
+            }
             // An empty `vec![]` nothing settled is `E0282` at the literal, the same
             // refusal the statement's own check gives a `vec![]` whose position
             // names no element: no binding carries the variable here, so there is
             // nothing left for it to be settled by.
             let settled = match deferred.kind {
-                DeferredKind::SelfCall => settled,
+                DeferredKind::SelfCall | DeferredKind::Collect => settled,
                 DeferredKind::EmptyVec => {
                     if matches!(self.representative(Ty::GenVar(deferred.var)), Ty::GenVar(_)) {
                         self.diags.error(
@@ -23540,6 +23631,7 @@ self.is_place(base)
             | Ty::AppRef { mutable, .. }
             | Ty::PrimRef { mutable, .. }
             | Ty::RefTo { mutable, .. }
+            | Ty::ParamRef { mutable, .. }
             | Ty::GenRef { mutable, .. } => Some(mutable),
             _ => None,
         }
@@ -23958,6 +24050,11 @@ self.is_place(base)
                 }
             },
         };
+        if subject_override.is_none() && self.bound_reaches_trait(subject, trait_def) {
+            if let Some(call) = self.declared_bound_call(receiver_expr.clone(), item, callee_span, rest, span, hint)? {
+                return Ok(call);
+            }
+        }
         // `Debug::fmt(error, f)` where `error: &(dyn Error + Send + Sync)`: the
         // trait written is a supertrait of the object's, and rustc calls it through
         // the object's own table — the vtable is flattened over the supertrait
@@ -25207,6 +25304,11 @@ self.is_place(base)
                 let Some(param) = self.res.params(self.param_owner).get(index as usize).cloned() else { return Ok(None) };
                 let mut bounds: Vec<(DefId, Vec<Ty>, Vec<(String, Ty)>)> =
                     self.res.param_bounds(&param).into_iter().map(|(bound, args)| (bound, args.to_vec(), Vec::new())).collect();
+                for (at, bound, args) in self.res.scope_param_bounds.iter() {
+                    if *at == index && !bounds.iter().any(|(seen, _, _)| *seen == *bound) {
+                        bounds.push((*bound, args.clone(), Vec::new()));
+                    }
+                }
                 if index == 0 && self.res.provided_bodies.contains_key(&self.owner) {
                     if let Some(trait_def) = self.owner_trait {
                         if !bounds.iter().any(|(bound, _, _)| *bound == trait_def) {
@@ -25221,6 +25323,11 @@ self.is_place(base)
                 let Some(param) = self.res.params(self.param_owner).get(index as usize).cloned() else { return Ok(None) };
                 let mut bounds: Vec<(DefId, Vec<Ty>, Vec<(String, Ty)>)> =
                     self.res.param_bounds(&param).into_iter().map(|(bound, args)| (bound, args.to_vec(), Vec::new())).collect();
+                for (at, bound, args) in self.res.scope_param_bounds.iter() {
+                    if *at == index && !bounds.iter().any(|(seen, _, _)| *seen == *bound) {
+                        bounds.push((*bound, args.clone(), Vec::new()));
+                    }
+                }
                 if index == 0 && self.res.provided_bodies.contains_key(&self.owner) {
                     if let Some(trait_def) = self.owner_trait {
                         if !bounds.iter().any(|(bound, _, _)| *bound == trait_def) {
@@ -25706,6 +25813,10 @@ self.is_place(base)
                         // `Iterator` is in rustc's prelude: an `impl Iterator` and a
                         // `.next()` beside it need no import.
                         || self.prelude_iterator(trait_def)
+                        // The language's own dereference calls its trait without
+                        // `use core::ops::Deref`: a field or method reached through
+                        // a wrapper's `Deref` is not a user call of that name.
+                        || self.deref_trait(trait_def)
                         // `x[i]` names `Index` without writing it: rustc's lowering
                         // is the operator's, so an index expression reaches the trait
                         // out of scope. Only that lookup admits it (`lowering_index`),
@@ -25823,6 +25934,20 @@ self.is_place(base)
                 .collect();
             if by_value.len() == 1 {
                 applies = by_value;
+            }
+        }
+        // A slice receiver's own impl wins over a blanket impl for `&T` reached by
+        // autoref, just as rustc's probe prefers the receiver as written.
+        if applies.len() > 1 {
+            if let Ty::Slice { .. } = self.representative(ty) {
+                let exact: Vec<busty_resolve::Method> = applies
+                    .iter()
+                    .filter(|method| matches!(self.representative(method.self_ty), Ty::Slice { .. } | Ty::Array { .. }))
+                    .cloned()
+                    .collect();
+                if exact.len() == 1 {
+                    applies = exact;
+                }
             }
         }
         // A raw pointer's own impl is chosen before the coercion: `impl<T> P for
@@ -30217,26 +30342,63 @@ self.is_place(base)
                 // a third, so the method consumes both — and a temporary needs no
                 // place, which is what lets `x.into_iter().chain(y)` read.
                 if name == "chain" && args.len() == 1 {
-                    let other = self.check_expr(&args[0], None)?;
-                    // rustc's `chain` takes any `IntoIterator`, and the one this
-                    // build's callers pass beside a vector is an `Option` — whose
-                    // materialised answer is the vector of nought or one it becomes.
-                    let second = match self.representative(other.ty) {
-                        Ty::Option { elem: held } if held == elem => TExpr {
-                            ty: Ty::Vec { elem },
-                            span: other.span,
-                            kind: TExprKind::OptionIntoIter { option: Box::new(other) },
-                        },
-                        // The rest of rustc's `IntoIterator` here is a walk this
-                        // build materialises: `iter::once(x)` and a crate's own
-                        // `impl Iterator` are gathered at the collection the step's
-                        // item names, exactly as an adapter above one walks them.
-                        // A shape `collect` cannot gather falls to the coercion,
-                        // which reports the mismatch rustc would.
-                        _ => match self.iter_value_call(other.clone(), "collect", &[], &[], span, Some(receiver_expr.ty))? {
-                            Some(gathered) => gathered,
-                            None => self.coerce(span, receiver_expr.ty, other)?,
-                        },
+                    // A `Punctuated` argument has its own `IntoIterator`; it is
+                    // gathered by the real `into_iter().collect()` path rather than
+                    // being coerced to a vector. Probe its type first so the check
+                    // is not run twice and its move happens once.
+                    let punctuated = self
+                        .probe_rolled_back(|checker| {
+                            checker.check_expr(&args[0], None).ok().map(|expr| checker.representative(expr.ty))
+                        })
+                        .is_some_and(|ty| {
+                            self.res.decompose(ty).is_some_and(|(template, _)| {
+                                self.res.adt_name(template).is_some_and(|name| name == "Punctuated")
+                            })
+                        });
+                    let second = if punctuated {
+                        let iter_call = ExprTree {
+                            span,
+                            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                                receiver: Box::new(args[0].clone()),
+                                name: "into_iter".to_owned(),
+                                name_span: span,
+                                type_args: Vec::new(),
+                                args: Vec::new(),
+                            })),
+                        };
+                        let collect_call = ExprTree {
+                            span,
+                            kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                                receiver: Box::new(iter_call),
+                                name: "collect".to_owned(),
+                                name_span: span,
+                                type_args: Vec::new(),
+                                args: Vec::new(),
+                            })),
+                        };
+                        self.check_expr(&collect_call, Some(receiver_expr.ty))?
+                    } else {
+                        let other = self.check_expr(&args[0], None)?;
+                        // rustc's `chain` takes any `IntoIterator`, and the one this
+                        // build's callers pass beside a vector is an `Option` — whose
+                        // materialised answer is the vector of nought or one it becomes.
+                        match self.representative(other.ty) {
+                            Ty::Option { elem: held } if held == elem => TExpr {
+                                ty: Ty::Vec { elem },
+                                span: other.span,
+                                kind: TExprKind::OptionIntoIter { option: Box::new(other) },
+                            },
+                            // The rest of rustc's `IntoIterator` here is a walk this
+                            // build materialises: `iter::once(x)` and a crate's own
+                            // `impl Iterator` are gathered at the collection the step's
+                            // item names, exactly as an adapter above one walks them.
+                            // A shape `collect` cannot gather falls to the coercion,
+                            // which reports the mismatch rustc would.
+                            _ => match self.iter_value_call(other.clone(), "collect", &[], &[], span, Some(receiver_expr.ty))? {
+                                Some(gathered) => gathered,
+                                None => self.coerce(span, receiver_expr.ty, other)?,
+                            },
+                        }
                     };
                     if self.representative(second.ty) != self.representative(receiver_expr.ty) {
                         self.diags.error(
@@ -35078,7 +35240,7 @@ self.is_place(base)
                 busty_syntax::ReceiverKind::Value
                     if matches!(
                         self.representative(method.self_ty),
-                        Ty::Ref { .. } | Ty::AppRef { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. }
+                        Ty::Ref { .. } | Ty::AppRef { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. } | Ty::ParamRef { .. } | Ty::GenRef { .. }
                     ) =>
                 {
                     (receiver_expr, None)
@@ -38988,8 +39150,25 @@ self.is_place(base)
         }
         let receiver_expr = self.check_expr(receiver, None)?;
         let recv_ty = self.representative(receiver_expr.ty);
+        let target = if let Some(bound_target) = self.param_into_target(recv_ty, "Into") {
+            self.unify(target, bound_target).unwrap_or(target)
+        } else if matches!(target, Ty::Option { elem: ElemTy::GenVar(_) }) && matches!(recv_ty, Ty::Option { .. }) {
+            self.unify(target, recv_ty).unwrap_or(target)
+        } else if matches!(target, Ty::Option { elem: ElemTy::GenVar(_) }) {
+            match ElemTy::of(self.store, recv_ty) {
+                Some(elem) => self.unify(target, Ty::Option { elem }).unwrap_or(target),
+                None => target,
+            }
+        } else {
+            target
+        };
         if recv_ty == target {
             return Ok(Some(receiver_expr));
+        }
+        if let Ty::Option { elem } = target
+            && self.representative(elem.ty(self.store)) == recv_ty
+        {
+            return Ok(Some(TExpr { ty: target, span, kind: TExprKind::Some(Box::new(receiver_expr)) }));
         }
         if target == Ty::String && recv_ty == Ty::Str {
             return Ok(Some(TExpr { ty: Ty::String, span, kind: TExprKind::StrToString(Box::new(receiver_expr)) }));
@@ -39176,6 +39355,27 @@ self.is_place(base)
     /// question has no answer rather than a guessed one.
     fn into_bound_target(&mut self, receiver: &busty_syntax::ExprTree, span: Span) -> Result<Option<Ty>, ()> {
         self.conversion_bound_target(receiver, span, "Into")
+    }
+
+    fn param_into_target(&self, ty: Ty, trait_name: &str) -> Option<Ty> {
+        let into_def = self.res.builtin_trait_def(trait_name)?;
+        let Ty::Param(index) = self.representative(ty) else { return None };
+        let param = self.res.params(self.param_owner).get(index as usize)?;
+        let mut targets: Vec<Ty> = Vec::new();
+        for (def, args) in &param.applied {
+            if *def == into_def {
+                if let [target] = args.as_slice()
+                    && !matches!(target, Ty::Unit | Ty::Param(_))
+                    && !targets.iter().any(|seen| self.representative(*seen) == self.representative(*target))
+                {
+                    targets.push(*target);
+                }
+            }
+        }
+        match targets.as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        }
     }
 
     /// The same question for `TryInto`: `fn twice<T: TryInto<i64>>(v: T)` makes
@@ -41806,6 +42006,13 @@ self.is_place(base)
     fn iteration_trait(&self, name: &str) -> Option<DefId> {
         let path = ["core".to_owned(), "iter".to_owned(), name.to_owned()];
         self.res.item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, busty_resolve::Namespace::Type, Span::DUMMY).ok()
+    }
+
+    /// Whether `trait_def` is the language's `core::ops::Deref` or `DerefMut`.
+    fn deref_trait(&self, trait_def: DefId) -> bool {
+        self.res
+            .trait_of(trait_def)
+            .is_some_and(|declared| matches!(declared.name.as_str(), "Deref" | "DerefMut"))
     }
 
     /// Whether `trait_def` is the shipped `DoubleEndedIterator`.
@@ -46531,9 +46738,18 @@ self.is_place(base)
     /// differ in one direction only — a safe function coerces into an `unsafe fn`
     /// pointer and not back — which is the coercion a `#[target_feature]` body and
     /// `memchr`'s `unsafe_ifunc!` both rely on.
-    fn fn_item_is_the_pointer(&self, def: DefId, id: u32) -> bool {
-        let (Some(item), Some(ptr)) = (self.res.sig(def), self.store.fn_ptrs.get(id as usize)) else { return false };
-        if item.params != ptr.params || item.ret != ptr.ret {
+    fn fn_item_is_the_pointer(&mut self, def: DefId, id: u32) -> bool {
+        let Some(item) = self.res.sig(def).cloned() else { return false };
+        let Some(ptr) = self.store.fn_ptrs.get(id as usize).cloned() else { return false };
+        if item.params.len() != ptr.params.len() {
+            return false;
+        }
+        for (left, right) in item.params.iter().zip(ptr.params.iter()) {
+            if left != right && self.unify(*left, *right).is_none() {
+                return false;
+            }
+        }
+        if item.ret != ptr.ret && self.unify(item.ret, ptr.ret).is_none() {
             return false;
         }
         let item_unsafe = self.store.defs.get(def as usize).is_some_and(|row| row.sig & busty_store::def_sig::UNSAFE != 0);
@@ -49013,14 +49229,16 @@ self.is_place(base)
         let outer_indexed = std::mem::replace(&mut self.indexed_scrutinee, None);
         // A `Some(_)` pattern names the scrutinee's type: an open generic call
         // under `?` (`while let semi @ Some(_) = input.parse()?`) settles from it.
-        let pattern_hint = if matches!(scrutinee.kind, ExprKind::Try(_) | ExprKind::Call(_) | ExprKind::MethodCall(_))
-            && self.probe_rolled_back(|c| {
-                c.check_expr(scrutinee, None)
-                    .ok()
-                    .is_some_and(|e| matches!(c.representative(e.ty), Ty::GenVar(_) | Ty::Param(_) | Ty::IntVar(_) | Ty::FloatVar(_)))
-            })
-        {
-            arms.first().and_then(|arm| self.pattern_some_hint(&arm.pattern, span))
+        let pattern_hint = if matches!(scrutinee.kind, ExprKind::Try(_) | ExprKind::Call(_) | ExprKind::MethodCall(_)) {
+            let needs_hint = self.probe_rolled_back(|c| match c.check_expr(scrutinee, None) {
+                Ok(e) => Some(matches!(c.representative(e.ty), Ty::GenVar(_) | Ty::Param(_) | Ty::IntVar(_) | Ty::FloatVar(_))),
+                Err(()) => Some(true),
+            });
+            if needs_hint.unwrap_or(false) {
+                arms.first().and_then(|arm| self.pattern_some_hint(&arm.pattern, span))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -49870,7 +50088,7 @@ self.is_place(base)
         // A variant pattern, and a bare name that names an item (every other
         // `Binding` returned above), reads through the layer to a structure: the
         // inner pattern is matched where the reference points.
-        if matches!(pattern, PatTree::Variant { .. } | PatTree::Binding { .. }) {
+        if matches!(pattern, PatTree::Variant { .. } | PatTree::Struct { .. } | PatTree::Binding { .. }) {
             return Some((self.representative(layer.ty), layer.mutable));
         }
         if matches!(pattern, PatTree::Tuple { .. }) && matches!(self.representative(layer.ty), Ty::Tuple(_)) {
@@ -50193,17 +50411,7 @@ self.is_place(base)
                     );
                     return Err(());
                 }
-                if !tag_only && !self.res.is_copy(self.store, self.representative(pointee)) {
-                    refusal(
-                        self.diags,
-                        *span,
-                        &format!(
-                            "a reference pattern whose pointee `{}` is not `Copy` (matching it by value would move out of a borrow)",
-                            self.shown(pointee)
-                        ),
-                    );
-                    return Err(());
-                }
+                let copyable = self.res.is_copy(self.store, self.representative(pointee));
                 self.locals.push(LocalDecl {
                     name: String::new(),
                     ty: pointee,
@@ -50219,6 +50427,17 @@ self.is_place(base)
                 });
                 let local = (self.locals.len() - 1) as LocalId;
                 let inner = self.check_pattern(pattern, pointee, pointee, local, BindMode::Value, None)?;
+                if !tag_only && !copyable && self.pattern_moves(&inner) {
+                    refusal(
+                        self.diags,
+                        *span,
+                        &format!(
+                            "a reference pattern whose pointee `{}` is not `Copy` (matching it by value would move out of a borrow)",
+                            self.shown(pointee)
+                        ),
+                    );
+                    return Err(());
+                }
                 let covers_all = covers_every_value(self.res, self.store, &inner, pointee);
                 Ok(TPat::RefDeref { local, inner: Box::new(inner), covers_all })
             }
@@ -52121,6 +52340,34 @@ self.is_place(base)
         }
     }
 
+    /// A type whose generated hash/equality is defined over its `Display` text —
+    /// `proc_macro2::Ident` is the one in this build's surface. Its table key is
+    /// stored as the `String` the value prints as, at the runtime's text kind.
+    fn text_hash_key(&self, key: Ty) -> bool {
+        match self.representative(key) {
+            Ty::Adt(def) => self.res.text_eq_types.contains(&def),
+            _ => false,
+        }
+    }
+
+    /// A value of a text-hash key type as the `String` the table stores.
+    fn display_key_string(&mut self, value: TExpr, span: Span) -> Result<TExpr, ()> {
+        let Some(formatter) = self.res.builtins.formatter else {
+            refusal(self.diags, span, "a text hash key without the formatting floor");
+            return Err(());
+        };
+        let ty = self.representative(value.ty);
+        let parts = self.fmt_parts(value, ty, FmtKind::Display, span)?;
+        Ok(TExpr {
+            ty: Ty::String,
+            span,
+            kind: TExprKind::Fmt {
+                target: TFmtTarget::Sink { kind: 0, formatter: Ty::Adt(formatter), panic: false },
+                parts,
+            },
+        })
+    }
+
     /// The size of a type whose bytes are its value — the one shape of user type
     /// the hash table can compare by `memcmp` and still answer the derived `Eq`.
     ///
@@ -53152,12 +53399,12 @@ self.is_place(base)
             self.diags.error(Code::TYPE_ANNOTATION_NEEDED, span, "type annotations needed".to_owned());
             return Some(Err(()));
         };
-        if self.map_key_width(elem).is_none() {
+        if self.map_key_width(elem).is_none() && !self.text_hash_key(elem) {
             refusal(
                 self.diags,
                 span,
                 &format!(
-                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct that derives `Hash` and `Eq`, with no padding, no pointer and no tag; a key with padding, or one whose equality was written by hand, is refused because the table compares bytes and that is only the derived equality when the layout has no byte the fields did not name)",
+                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String`, a type whose bytes are its value, or a text-equality type whose Display text is its key; a struct with padding, a pointer or a tag, or a hand-written equality that is not text-based, is refused)",
                     self.shown(elem)
                 ),
             );
@@ -54467,7 +54714,13 @@ self.is_place(base)
         } else {
             elem
         };
-        if self.btree_key_width(elem).is_none() {
+        // Walking a set and asking its length need no comparator or key width;
+        // a generic `BTreeSet<T>::iter` (`quote`'s `RepAsIteratorExt` body) is
+        // therefore checkable with `T` still a parameter. An open element on a
+        // `BTreeSet::new()` binding is settled by the call under it (`insert`
+        // probes the argument, `extend` probes its iterator's item).
+        let open_elem = matches!(self.representative(elem), Ty::GenVar(_));
+        if !matches!(name, "iter" | "len" | "is_empty") && !open_elem && self.btree_key_width(elem).is_none() {
             refusal(self.diags, span, &self.btree_key_refusal("a `BTreeSet` of ", elem));
             return Some(Err(()));
         }
@@ -54704,10 +54957,7 @@ self.is_place(base)
                 };
                 Some(self.check_expr(&block, Some(Ty::Adt(def))))
             }
-            other => {
-                refusal(self.diags, span, &format!("a `BTreeSet` method this build does not implement (`{other}`)"));
-                Some(Err(()))
-            }
+            _ => None,
         }
     }
 
@@ -54774,12 +55024,12 @@ self.is_place(base)
             refusal(self.diags, span, "a `HashSet` instantiation with no element");
             return Some(Err(()));
         };
-        if self.map_key_width(elem).is_none() {
+        if self.map_key_width(elem).is_none() && !self.text_hash_key(elem) {
             refusal(
                 self.diags,
                 span,
                 &format!(
-                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String` and a type whose bytes are its value — a struct that derives `Hash` and `Eq`, with no padding, no pointer and no tag; a key with padding, or one whose equality was written by hand, is refused because the table compares bytes and that is only the derived equality when the layout has no byte the fields did not name)",
+                    "a `HashSet` of `{}` (this build hashes an integer, a `bool`, a `char`, a `&str`, a `String`, a type whose bytes are its value, or a text-equality type whose Display text is its key; a struct with padding, a pointer or a tag, or a hand-written equality that is not text-based, is refused)",
                     self.shown(elem)
                 ),
             );
@@ -54808,6 +55058,14 @@ self.is_place(base)
                     Ok(elem_expr) => elem_expr,
                     Err(()) => return Some(Err(())),
                 };
+                let elem_expr = if self.text_hash_key(elem) {
+                    match self.display_key_string(elem_expr, span) {
+                        Ok(text) => text,
+                        Err(()) => return Some(Err(())),
+                    }
+                } else {
+                    elem_expr
+                };
                 Some(Ok(TExpr {
                     ty: Ty::Bool,
                     span,
@@ -54830,13 +55088,24 @@ self.is_place(base)
                     refusal(self.diags, span, &format!("a set lookup by `{}`", self.shown(elem)));
                     return Some(Err(()));
                 };
-                let checked = match self.check_expr_temp_ok(&args[0], Some(arg_ty)) {
-                    Ok(checked) => checked,
-                    Err(()) => return Some(Err(())),
-                };
-                let elem_expr = match self.coerce(span, arg_ty, checked) {
-                    Ok(elem_expr) => elem_expr,
-                    Err(()) => return Some(Err(())),
+                let elem_expr = if self.text_hash_key(elem) {
+                    match self.to_string_call(&args[0], span) {
+                        Ok(Some(text)) => text,
+                        Ok(None) => {
+                            refusal(self.diags, span, "a set lookup whose key has no Display text");
+                            return Some(Err(()));
+                        }
+                        Err(()) => return Some(Err(())),
+                    }
+                } else {
+                    let checked = match self.check_expr_temp_ok(&args[0], Some(arg_ty)) {
+                        Ok(checked) => checked,
+                        Err(()) => return Some(Err(())),
+                    };
+                    match self.coerce(span, arg_ty, checked) {
+                        Ok(elem_expr) => elem_expr,
+                        Err(()) => return Some(Err(())),
+                    }
                 };
                 let kind = match name {
                     "contains" => TExprKind::HashSetContains { set: place, set_ty: Ty::Adt(def), elem: Box::new(elem_expr) },
@@ -57018,6 +57287,9 @@ self.function_item_of(segments)
                         if let Some(item) = self.method_item_value(current, item_trait, name, &written, span)? {
                             return self.item_value_at(item, span, expected);
                         }
+                        if let Some(item) = self.declared_bound_fn_item(current, name, span) {
+                            return self.item_value_at(item, span, expected);
+                        }
                         // A name that is a function of the type is rustc's
                         // function item, which this build has no value for
                         // through a trait: it is refused by name rather than
@@ -58095,6 +58367,15 @@ self.function_item_of(segments)
                             },
                         },
                     };
+                    if !self.field_reaches(base_ty, field) && self.has_user_deref(base_ty, false) {
+                        if let Some((call, Some(target))) = self.user_deref_place(base.clone(), base_ty, *field_span, false) {
+                            if let Ok((index, ty)) = self.field_of(self.representative(target), field, *field_span) {
+                                if !self.owns_a_read_value(ty) {
+                                    return Ok(TExpr { ty, span, kind: TExprKind::ReadField { base: Box::new(call), deref: true, index } });
+                                }
+                            }
+                        }
+                    }
                     let (index, ty) = self.field_of(base_ty, field, *field_span)?;
                     // The base is a temporary, so the copy is the same partial
                     // move the place case refuses: rustc's `W { n: N { .. } }.n`

@@ -1463,6 +1463,21 @@ fn const_data_ir(
             if members.is_empty() {
                 return Err("a static of an aggregate with no member".to_owned());
             }
+            let field_types = layout.members(item.layouts, item.tuples, item.pointees);
+            let natural = field_types
+                .iter()
+                .map(|ty| busty_store::align_of(*ty, item.layouts, item.tuples, item.pointees).max(1))
+                .max()
+                .unwrap_or(1);
+            if layout.align > natural {
+                let element = match layout.align {
+                    2 => "i16",
+                    4 => "i32",
+                    8 => "i64",
+                    _ => "i128",
+                };
+                members.push(format!("[0 x {element}] zeroinitializer"));
+            }
             Ok((ty_text, format!("{{ {} }}", members.join(", "))))
         }
         (Ty::Tuple(row), ConstData::Agg(elements)) => {
@@ -1754,13 +1769,33 @@ impl LlvmBackend {
             ir.push_str("%adt");
             irwrite::dec(&mut ir, def as u64);
             ir.push_str(" = type { ");
+            let members = layout.members(item.layouts, item.tuples, item.pointees);
+            let natural = members
+                .iter()
+                .map(|ty| busty_store::align_of(*ty, item.layouts, item.tuples, item.pointees).max(1))
+                .max()
+                .unwrap_or(1);
             let mut first = true;
-            for ty in layout.members(item.layouts, item.tuples, item.pointees) {
+            for ty in &members {
                 if !first {
                     ir.push_str(", ");
                 }
                 first = false;
-                irwrite::value_ty(&mut ir, item, ty);
+                irwrite::value_ty(&mut ir, item, *ty);
+            }
+            // A layout's explicit alignment (a `#[repr(align(N))]` struct, or
+            // an imported opaque placeholder) is a floor on the whole type: an
+            // LLVM struct has no separate alignment, so a trailing zero-length
+            // array of an aligned element carries it without adding a byte.
+            if layout.align > natural {
+                ir.push_str(", [0 x ");
+                ir.push_str(match layout.align {
+                    2 => "i16",
+                    4 => "i32",
+                    8 => "i64",
+                    _ => "i128",
+                });
+                ir.push(']');
             }
             ir.push_str(" }\n");
         }
@@ -3442,12 +3477,31 @@ impl LlvmBackend {
                                     return Err(format!("no slot for field {index} of variant {variant_index}"));
                                 };
                                 let temp = temps.next();
-                                let member = member_llvm(item, ty);
+                                let declared = layout
+                                    .variants
+                                    .get(variant_index as usize)
+                                    .and_then(|v| v.fields.get(index))
+                                    .copied()
+                                    .unwrap_or(ty);
+                                let member = member_llvm(item, declared);
                                 // A unit payload has no value of its own: the byte
                                 // the layout reserves for it is written as zero.
                                 let value = match member.as_str() == "void" { true => "0".to_owned(), false => value };
                                 let member = match member.as_str() { "void" => "i8".to_owned(), other => other.to_owned() };
-                                { crate::text::w(format_args!("  %{} = insertvalue {} {}, {} {}, {}\n", temp, adt_ty, current, member, value, slot), ir); };
+                                let value_ty = if member == "i8" && irwrite::is_void(item, ty) {
+                                    "i8".to_owned()
+                                } else {
+                                    item.value_llvm(ty)
+                                };
+                                if member != value_ty {
+                                    { crate::text::w(format_args!("  store {} {}, ptr %l{}\n", adt_ty, current, dest.0), ir); };
+                                    let ptr = temps.next();
+                                    { crate::text::w(format_args!("  %{} = getelementptr inbounds {}, ptr %l{}, i32 0, i32 {}\n", ptr, adt_ty, dest.0, slot), ir); };
+                                    { crate::text::w(format_args!("  store {} {}, ptr %{}\n", value_ty, value, ptr), ir); };
+                                    { crate::text::w(format_args!("  %{} = load {}, ptr %l{}\n", temp, adt_ty, dest.0), ir); };
+                                } else {
+                                    { crate::text::w(format_args!("  %{} = insertvalue {} {}, {} {}, {}\n", temp, adt_ty, current, member, value, slot), ir); };
+                                }
                                 current = irwrite::ssa(&temp);
                             }
                             { crate::text::w(format_args!("  store {} {}, ptr %l{}\n", adt_ty, current, dest.0), ir); };
@@ -17411,6 +17465,36 @@ mod tests {
         let item = CodegenItem { def: 0, def_name: "test", symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], dyn_args: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
         let text = backend.module_text(&item).expect("a module");
         assert!(text.contains("%adt0 = type { i32, i32, i1 }"), "{text}");
+        assert!(text.contains("%l0 = alloca %adt0"), "{text}");
+    }
+
+    #[test]
+    fn an_adt_layout_alignment_is_carried_into_its_llvm_type() {
+        use busty_store::{AdtLayout, ElemTy, IntTy, VariantLayout};
+        let backend = backend();
+        let layouts: busty_resolve::Table<AdtLayout> = [(
+            0u32,
+            AdtLayout {
+                has_tag: false,
+                union: false,
+                variants: vec![VariantLayout {
+                    first: 0,
+                    fields: vec![Ty::Array { elem: ElemTy::Int(IntTy::U8), len: 24 }],
+                    tag: 0,
+                }],
+                reorder: false,
+                align: 8,
+                no_size: false,
+            },
+        )].into_iter().collect();
+        let mut mir = hello_mir();
+        mir.locals = vec![Ty::Adt(0)];
+        mir.literals.clear();
+        mir.blocks[0].statements.clear();
+        mir.blocks[0].terminator = Some(Terminator::Return(None));
+        let item = CodegenItem { def: 0, def_name: "test", symbol: "main", mir: &mir, instances: &[], sigs: empty_sigs(), layouts: &layouts, closures: &[], pointees: &[], fn_ptrs: &[], vtables: &[], dyn_args: &[], globals: &[], tuples: &[], prefix: "busty_", intrinsics: empty_strings(), builtin: empty_builtins(), drops: empty_drops(), externs: empty_strings(), c_abi: empty_c_abi(), instance_args: empty_instance_args(), type_names: empty_type_names() };
+        let text = backend.module_text(&item).expect("a module");
+        assert!(text.contains("%adt0 = type { [24 x i8], [0 x i64] }"), "{text}");
         assert!(text.contains("%l0 = alloca %adt0"), "{text}");
     }
 

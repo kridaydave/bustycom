@@ -1090,6 +1090,7 @@ pub enum ImportedOp {
     /// `to = <callee>(args…)`: a call through a closure value held in a local.
     ClosureCall { to: u32, callee: u32, args: Vec<ImportedOperand> },
     FnPtrCall { to: u32, callee: ImportedOperand, args: Vec<ImportedOperand> },
+    FnAddr { to: u32, def: DefId },
     AssocFn { to: u32, trait_def: DefId, name: String, self_ty: Ty, ty: Ty },
     OptionSome { to: u32, value: ImportedOperand },
     Heap { to: u32, value: ImportedOperand },
@@ -1131,6 +1132,7 @@ pub enum ImportedOp {
     Inert { from: u32, deref: bool, field: Option<u32> },
     InertPath { from: u32, place: String },
     Len { to: u32, from: u32, deref: bool, field: Option<u32> },
+    BTreeWalkNew { to: u32, from: u32, deref: bool, field: Option<u32> },
     Index { to: u32, base: u32, deref: bool, field: Option<u32>, index: ImportedOperand },
     Store { into: u32, deref: bool, field: Option<u32>, value: ImportedOperand },
     StorePath { into: u32, place: String, value: ImportedOperand },
@@ -1609,6 +1611,8 @@ pub fn generic_container_name(store: &Store, ty: Ty) -> Option<String> {
         // ToTokens for &T`, whose bound makes `&X: ToTokens` follow from `X`.
         Ty::ParamRef { index, mutable: false } => Some(format!("&param:{index}")),
         Ty::ParamRef { index, mutable: true } => Some(format!("&mut param:{index}")),
+        Ty::Slice { elem: ElemTy::Param(index), .. } => Some(format!("[param:{index}]")),
+        Ty::Array { elem: ElemTy::Param(index), len } => Some(format!("[param:{index};@{len}]")),
         _ => None,
     }
 }
@@ -2713,8 +2717,19 @@ fn install_body(
                     }
                     if let Some(rest) = path.strip_prefix("vtable:") {
                         let mut fields = rest.split(':');
-                        let slot = fields.next().and_then(|text| text.parse::<u32>().ok())?;
+                        let encoded = fields.next().and_then(|text| text.parse::<u32>().ok())?;
                         let unsafety = fields.next()? == "1";
+                        let method_name = fields.next();
+                        let slot = match (method_name, carried.first()) {
+                            (Some(name), Some(ImportedOperand::Local(at))) => match locals.get(*at as usize) {
+                                Some(Ty::Dyn { def, .. }) => res
+                                    .vtable_slot(*def, name)
+                                    .map(|(slot, _, _)| slot)
+                                    .unwrap_or(encoded),
+                                _ => encoded,
+                            },
+                            _ => encoded,
+                        };
                         let ret = typed.pop()?;
                         ops.push(ImportedOp::VtableCall { to: *to, slot, unsafety, params: typed, ret, args: carried });
                         continue;
@@ -2805,6 +2820,11 @@ fn install_body(
                     ops.push(ImportedOp::Call { to: *to, def: declared, type_args: typed, args: carried })
                 }
                 busty_meta::BodyOp::Closure { to, id } => ops.push(ImportedOp::Closure { to: *to, id: *id }),
+                busty_meta::BodyOp::FnAddr { to, path } => {
+                    let caller_root = base.unwrap_or(CRATE_ROOT);
+                    let Some(def) = extern_fn_def(store, res, caller_root, path) else { return None };
+                    ops.push(ImportedOp::FnAddr { to: *to, def });
+                }
                 busty_meta::BodyOp::TraitAssocCall { to, trait_path, method, self_ty, type_args, args } => {
                     let Some((_, trait_def)) = extern_trait_def(store, res, base.unwrap_or(CRATE_ROOT), trait_path) else {
                         return None;
@@ -3074,6 +3094,9 @@ fn install_body(
                 busty_meta::BodyOp::Len { to, from, deref, field } => {
                     ops.push(ImportedOp::Len { to: *to, from: *from, deref: *deref, field: *field })
                 }
+                busty_meta::BodyOp::BTreeWalkNew { to, from, deref, field } => {
+                    ops.push(ImportedOp::BTreeWalkNew { to: *to, from: *from, deref: *deref, field: *field })
+                }
                 busty_meta::BodyOp::Index { to, base, deref, field, index } => {
                     let index = match index {
                         busty_meta::MetaOperand::Local(at) => ImportedOperand::Local(*at),
@@ -3332,6 +3355,7 @@ fn install_body(
                 | busty_meta::BodyOp::PanicNote { .. }
                 | busty_meta::BodyOp::Closure { .. }
                 | busty_meta::BodyOp::ClosureCall { .. }
+                | busty_meta::BodyOp::FnAddr { .. }
                 | busty_meta::BodyOp::FnPtrCall { .. }
                 | busty_meta::BodyOp::AssocFn { .. }
                 | busty_meta::BodyOp::AssocCall { .. }
@@ -3362,6 +3386,7 @@ fn install_body(
                 | busty_meta::BodyOp::Inert { .. }
                 | busty_meta::BodyOp::InertPath { .. }
                 | busty_meta::BodyOp::Len { .. }
+                | busty_meta::BodyOp::BTreeWalkNew { .. }
                 | busty_meta::BodyOp::Index { .. }
                 | busty_meta::BodyOp::Store { .. }
                 | busty_meta::BodyOp::StorePath { .. }
@@ -9294,6 +9319,29 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         self.scope_param_bounds = rows;
     }
 
+    /// The bounds a generic impl declared on its own parameters, merged into the
+    /// method body's scope: the method's parameter rows carry the count but not the
+    /// impl's predicates, so an abstract body check would otherwise lose `T:
+    /// IdentFragment` while checking a method of `impl<T: IdentFragment> ...`.
+    pub fn add_scope_impl_bounds(&mut self, method: DefId) {
+        let Some(row) = self.methods.iter().find(|m| m.def == method).cloned() else { return; };
+        let params = self.params(row.impl_def).to_vec();
+        let mut added: Vec<(u32, DefId, Vec<Ty>)> = Vec::new();
+        for (index, param) in params.iter().enumerate() {
+            for (bound, args) in Self::bounds_written(&param.bounds, &param.applied) {
+                if !self.scope_param_bounds.iter().any(|(at, declared, _)| *at == index as u32 && *declared == bound) {
+                    added.push((index as u32, bound, args.to_vec()));
+                }
+            }
+        }
+        for (at, bound, args) in added {
+            self.scope_param_bounds.push((at, bound, args));
+            self.scope_traits.push(bound);
+        }
+        self.scope_traits.sort_unstable();
+        self.scope_traits.dedup();
+    }
+
     /// Whether the item being checked declares `bound` on its parameter at `index`.
     /// A declared bound is the argument's own promise, so the question is answered
     /// without an impl: `fn f<T: Display>(v: T)` may format `v`.
@@ -13025,6 +13073,7 @@ fn extern_receiver_ty(store: &mut Store, self_ty: Ty, kind: ReceiverKind) -> Opt
         (Ty::DynPointee { def, row: packed }, _) => Some(Ty::Dyn { def, row: packed.of_like(packed.args(), mutable, false, packed.markers()) }),
         (Ty::StrPointee, ReceiverKind::Ref) => Some(Ty::Str),
         (Ty::StrPointee, _) => Some(Ty::StrMut),
+        (Ty::Slice { elem, raw: false, .. }, _) => Some(Ty::Slice { elem, mutable, raw: false }),
         // A generic impl keyed on a container — `impl<T> Trait for Option<T>`
         // or `for Box<T>` — borrows its receiver the way a local one does: the
         // `RefTo` row a written `&Option<T>` resolves to.
@@ -13559,6 +13608,7 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 adts.insert(path, def);
             }
         }
+        let mut struct_defs_by_symbol: HashMap<String, DefId> = HashMap::new();
         for structure in &krate.structs {
             let Some((module_path, name)) = split_item_path(&structure.path) else {
                 diags.error(
@@ -13570,13 +13620,53 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             };
             let module = ensure_extern_modules(store, res, root, &module_path);
             let name: &str = name;
-            let kind = match structure.kind {
-                busty_meta::MetaKind::Struct => def_kind::STRUCT,
-                busty_meta::MetaKind::Enum => def_kind::ENUM,
-                busty_meta::MetaKind::Union => def_kind::UNION,
+            let existing = if structure.symbol.is_empty() {
+                None
+            } else {
+                struct_defs_by_symbol.get(&structure.symbol).copied()
             };
-            let def = push_extern_def(store, name, kind);
-            res.places.push((def, module));
+            let def = match existing {
+                Some(def) => def,
+                None => {
+                    let kind = match structure.kind {
+                        busty_meta::MetaKind::Struct => def_kind::STRUCT,
+                        busty_meta::MetaKind::Enum => def_kind::ENUM,
+                        busty_meta::MetaKind::Union => def_kind::UNION,
+                    };
+                    let def = push_extern_def(store, name, kind);
+                    res.places.push((def, module));
+                    if !structure.symbol.is_empty() {
+                        struct_defs_by_symbol.insert(structure.symbol.clone(), def);
+                        res.extern_symbols.push((def, structure.symbol.clone()));
+                    }
+                    // The layout attributes the declaring crate wrote, carried by the
+                    // record: a dependent's `layout_of` reads exactly these three, so an
+                    // imported type is placed as its own crate placed it. Before v13 they
+                    // were false/0/false here and a `#[repr(align(N))]` type was dropped
+                    // by the writer instead of crossing.
+                    let repr = structure.repr;
+                    res.adts.push(
+                        def,
+                        AdtDef {
+                            name: name.to_owned(),
+                            kind: match structure.kind {
+                                busty_meta::MetaKind::Struct => AdtKind::Struct,
+                                busty_meta::MetaKind::Enum => AdtKind::Enum,
+                                busty_meta::MetaKind::Union => AdtKind::Union,
+                            },
+                            variants: Vec::new(),
+                            transparent: repr.transparent,
+                            align: repr.align,
+                            c_order: repr.c_order,
+                            // The declaring crate's `#[non_exhaustive]`, which is the whole
+                            // of what it promises a dependent: the attribute decides
+                            // nothing inside the crate that wrote it.
+                            non_exhaustive: structure.non_exhaustive,
+                        },
+                    );
+                    def
+                }
+            };
             res.modules.modules[module as usize].types.push(Name {
                 name: store.intern_str(name),
                 def,
@@ -13585,38 +13675,6 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 owner: None,
             });
             adts.insert(structure.path.clone(), def);
-            // The type's own symbol, which the image carries for the same reason a
-            // `fn` record carries one: a def id is this compilation's, so a
-            // dependent that has to name the type's identity — `TypeId`'s fold —
-            // cannot derive it. A type is never called, so nothing links it.
-            if !structure.symbol.is_empty() {
-                res.extern_symbols.push((def, structure.symbol.clone()));
-            }
-            // The layout attributes the declaring crate wrote, carried by the
-            // record: a dependent's `layout_of` reads exactly these three, so an
-            // imported type is placed as its own crate placed it. Before v13 they
-            // were false/0/false here and a `#[repr(align(N))]` type was dropped
-            // by the writer instead of crossing.
-            let repr = structure.repr;
-            res.adts.push(
-                def,
-                AdtDef {
-                    name: name.to_owned(),
-                    kind: match structure.kind {
-                        busty_meta::MetaKind::Struct => AdtKind::Struct,
-                        busty_meta::MetaKind::Enum => AdtKind::Enum,
-                        busty_meta::MetaKind::Union => AdtKind::Union,
-                    },
-                    variants: Vec::new(),
-                    transparent: repr.transparent,
-                    align: repr.align,
-                    c_order: repr.c_order,
-                    // The declaring crate's `#[non_exhaustive]`, which is the whole
-                    // of what it promises a dependent: the attribute decides
-                    // nothing inside the crate that wrote it.
-                    non_exhaustive: structure.non_exhaustive,
-                },
-            );
         }
         // A private field whose type the image could not name arrives as its
         // layout; the defs those make are registered once these loops are done,
@@ -13628,8 +13686,12 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
         // never names the item is a program rustc compiles. `quote` stopped at its
         // import line on five such names in `proc-macro2` alone.
         let mut unspellable: Vec<(String, busty_meta::MetaShape)> = Vec::new();
+        let mut filled_structs: std::collections::HashSet<DefId> = std::collections::HashSet::new();
         for structure in &krate.structs {
             let Some(def) = adts.get(&structure.path).copied() else { continue };
+            if !filled_structs.insert(def) {
+                continue;
+            }
             if structure.variants.iter().any(|variant| variant.fields.iter().any(|field| names_an_app_in(&field.ty))) {
                 res.deferred.push(DeferredRecord::Struct {
                     krate: krate.name.clone(),
@@ -14488,6 +14550,8 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             }
             let def = push_extern_def(store, &format!("{}#{}#{at}", item.trait_path, item.self_ty), def_kind::IMPL);
             carried.push((trait_def, self_ty, trait_args.clone(), assoc.clone(), def));
+            let trait_name = res.trait_name(store, trait_def);
+            let deref_target = assoc.iter().find(|(name, _)| name == "Target").map(|(_, ty)| *ty);
             res.push_impl(ImplHeader {
                 def,
                 trait_def: Some(trait_def),
@@ -14498,6 +14562,13 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 lists: impl_lists(Vec::new(), trait_args, assoc, Vec::new()),
                 derived: false,
             });
+            if trait_name == "Deref" {
+                if let Some(target) = deref_target {
+                    res.derefs.push(DerefImpl { self_ty, target, method: def, mutable: false });
+                }
+            } else if trait_name == "DerefMut" {
+                res.derefs.push(DerefImpl { self_ty, target: Ty::Unit, method: def, mutable: true });
+            }
             impl_defs.push(Some(def));
             // An impl record with no method row hanging off it: this crate answers
             // the obligation from it and answers no call through it, because the row

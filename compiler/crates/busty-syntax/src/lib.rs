@@ -13941,6 +13941,7 @@ fn format_pieces(
         positional.push(arg.clone());
     }
     let mut used_named: Vec<String> = Vec::new();
+    let mut used_explicit: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let chars: Vec<char> = format.chars().collect();
     let mut index = 0usize;
     while index < chars.len() {
@@ -14000,6 +14001,25 @@ fn format_pieces(
                     },
                 };
                 let expr = match named {
+                    Some(name) if !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) => {
+                        let Some(slot) = name.parse::<usize>().ok() else {
+                            refuse(diags, format!("`{macro_name}!` has an invalid positional index `{{{name}}}`"));
+                            return None;
+                        };
+                        let Some(expr) = positional.get(slot) else {
+                            refuse(
+                                diags,
+                                format!(
+                                    "`{macro_name}!` names positional argument `{{{slot}}}`, but only {} argument{} supplied",
+                                    positional.len(),
+                                    if positional.len() == 1 { " was" } else { "s were" }
+                                ),
+                            );
+                            return None;
+                        };
+                        used_explicit.insert(slot);
+                        expr.clone()
+                    }
                     Some(name) if named_args.iter().any(|(arg_name, _)| arg_name == name) => {
                         used_named.push(name.to_owned());
                         named_args
@@ -14010,18 +14030,15 @@ fn format_pieces(
                     }
                     Some(name) => {
                         // The spec is classified first, so a shape this build does
-                        // not read at all (`{0}`, `{a.b}`) is answered as that,
-                        // whichever side wrote the string.
+                        // not read at all (`{a.b}`) is answered as that, whichever
+                        // side wrote the string.
                         if !is_inline_arg(name) {
-                            let message = match name.chars().all(|c| c.is_ascii_digit()) {
-                                true => format!(
-                                    "`{macro_name}!` with the explicit argument index `{{{name}}}` is not implemented in this build: its placeholders are `{{}}`, `{{:?}}`, `{{name}}` and `{{name:?}}`"
-                                ),
-                                false => format!(
+                            refuse(
+                                diags,
+                                format!(
                                     "`{macro_name}!` with the placeholder `{{{name}}}`: a format string here has `{{}}`, `{{:?}}`, `{{name}}` and `{{name:?}}`, where a name is one identifier"
                                 ),
-                            };
-                            refuse(diags, message);
+                            );
                             return None;
                         }
                         if from_expansion {
@@ -14081,7 +14098,12 @@ fn format_pieces(
     if !text.is_empty() {
         pieces.push(FmtPiece::Lit(text));
     }
-    if used != positional.len() {
+    let all_positional_used = if used_explicit.is_empty() {
+        used == positional.len()
+    } else {
+        (0..positional.len()).all(|slot| slot < used || used_explicit.contains(&slot))
+    };
+    if !all_positional_used {
         // Only positional placeholders take a slot; an inline `{name}` takes none,
         // so the count is named as positional rather than as every placeholder.
         refuse(

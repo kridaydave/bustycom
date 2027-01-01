@@ -89,6 +89,22 @@ fn default() -> TokenStream {
 TokenStream::new()
 }
 }
+/// `impl FromIterator<TokenTree> for TokenStream` and the `TokenStream`
+/// iterator form: `proc-macro2`'s wrapper collects into this type, and the
+/// impl has to exist for that body to check even though reaching it outside a
+/// procedural macro is the same panic as the other producers.
+impl core::iter::FromIterator<TokenTree> for TokenStream {
+fn from_iter<I: IntoIterator<Item = TokenTree>>(trees: I) -> TokenStream {
+let _ = trees;
+outside_a_procedural_macro()
+}
+}
+impl core::iter::FromIterator<TokenStream> for TokenStream {
+fn from_iter<I: IntoIterator<Item = TokenStream>>(streams: I) -> TokenStream {
+let _ = streams;
+outside_a_procedural_macro()
+}
+}
 /// An empty stream prints as nothing, which is rustc's answer for it.
 impl fmt::Display for TokenStream {
 fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {

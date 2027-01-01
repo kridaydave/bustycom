@@ -209,7 +209,7 @@ pub struct Wall(pub u64);
 
 impl core::iter::Extend<u8> for Wall {
     fn extend<I: IntoIterator<Item = u8>>(&mut self, items: I) {
-        for item in items { let _arr = [0u8; 4]; self.0 += item as u64; }
+        for item in items { self.0 += (item as u64) / (item as u64); }
     }
 }
 ";
@@ -305,7 +305,7 @@ fn the_side_body_file_carries_what_the_image_withholds() {
     let side = out.join("libdep.bmeta");
     assert!(side.exists(), "the side body file is written beside the image: {}", side.display());
     let text = std::fs::read_to_string(&side).expect("readable");
-    assert!(text.starts_with("BUSTYBODY36\n"), "the file names its own format and version: {text}");
+    assert!(text.starts_with("BUSTYBODY38\n"), "the file names its own format and version: {text}");
     assert!(text.contains("body\tident\t1\tparam:0"), "a carried body, with its parameter list: {text}");
     assert!(text.contains("body\ttake\t2\tparam:0"), "and one with two value parameters: {text}");
     assert!(text.contains("block\t0\n"), "every body is blocks, in index order: {text}");
@@ -745,7 +745,7 @@ fn a_generic_methods_body_that_cannot_carry_is_withheld_by_name() {
         "the refusal names the item, the crate and the layer:\n{stderr}"
     );
     assert!(
-        stderr.contains("an rvalue of shape an rvalue this build names elsewhere"),
+        stderr.contains("a division or remainder, whose zero divisor this build cannot report across a crate boundary"),
         "and the statement of the body that stopped it:\n{stderr}"
     );
 }
@@ -894,7 +894,7 @@ fn a_borrow_of_a_field_passed_to_a_call_crosses() {
     let dir = scratch("field-borrow");
     let out = dependency(&dir);
     let bodies = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side body file");
-    assert!(bodies.starts_with("BUSTYBODY36\n"), "the file names the format that spells a place: {bodies}");
+    assert!(bodies.starts_with("BUSTYBODY38\n"), "the file names the format that spells a place: {bodies}");
     assert!(bodies.contains("borrow\t"), "the borrow is a carried statement: {bodies}");
     assert!(bodies.contains("\td.f0\n"), "and its place is one dereference and one field: {bodies}");
     assert!(!bodies.contains("withheld\tMachine::keep_and_bump"), "the body is carried, not withheld: {bodies}");
@@ -1315,7 +1315,7 @@ impl<'a, T> Iterator for Iter<'a, T> {
     );
     let text = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
     assert!(text.contains("body\tIter<param:0>::next#"), "the generic iterator body is carried: {text}");
-    assert!(text.contains("\tvtable:0:0\t"), "its trait-object call is a vtable slot: {text}");
+    assert!(text.contains("\tvtable:0:0:next\t"), "its trait-object call is a vtable slot: {text}");
 }
 
 /// A method from a dependency takes an `impl FnMut(..) -> Result<..>` argument:

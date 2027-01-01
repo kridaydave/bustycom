@@ -108,6 +108,23 @@ fn next(&mut self) -> Option<T> {
 (self.f)()
 }
 }
+/// `RangeFrom::map`: the lazy walk an unbounded `start..` produces. It counts
+/// upward and calls the mapping closure on each step; only what is consumed is
+/// ever produced.
+pub struct RangeMap<F> {
+next: usize,
+f: F,
+}
+impl<F, T> Iterator for RangeMap<F>
+where F: FnMut(usize) -> T
+{
+type Item = T;
+fn next(&mut self) -> Option<T> {
+let i = self.next;
+self.next = i + 1;
+Some((self.f)(i))
+}
+}
 }
 // `core::array::IntoIter`: rustc's owned walk over an array. An array taken by
 // value yields its elements in order, and its iterator type is this one — named
