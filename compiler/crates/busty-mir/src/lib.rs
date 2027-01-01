@@ -5801,6 +5801,22 @@ impl Builder<'_> {
                         return Ok(Operand::Copy(made));
                     }
                 }
+                if let (Ty::Slice { elem, .. }, Ty::Vec { .. }) = (expr.ty, inner_ty) {
+                    if matches!(shape, busty_typeck::TempShape::Whole) {
+                        let usize_ty = Ty::Int(IntTy::Usize);
+                        let len = self.temp(usize_ty);
+                        self.assign(len, Rvalue::Len(place.clone()));
+                        let made = self.temp(expr.ty);
+                        self.assign(made, Rvalue::SliceRange {
+                            base: place,
+                            start: Operand::Int(0, usize_ty),
+                            end: Operand::Copy(len),
+                            inclusive: false,
+                        });
+                        let _ = elem;
+                        return Ok(Operand::Copy(made));
+                    }
+                }
                 let temp = self.temp(expr.ty);
                 let borrowed = match shape {
                     busty_typeck::TempShape::Whole => Rvalue::Borrow(place),

@@ -12017,6 +12017,21 @@ self.is_place(base)
         }
         // `&make()` / `&mut make()`: the whole value in the slot.
         let value = self.check_expr(inner, None)?;
+        // `let xs: &[_] = &match .. { .. => vec![..] }`: the temporary is a
+        // vector and the binding borrows its elements as a slice.
+        if !*mutable {
+            if let Some(Ty::Slice { mutable: false, raw: false, .. }) = expected.map(|ty| self.representative(ty)) {
+                if let Ty::Vec { elem } = self.representative(value.ty) {
+                    let slice = Ty::Slice { elem, mutable: false, raw: false };
+                    let ty = self.expect(span, slice, expected)?;
+                    return Ok(Some(TExpr {
+                        ty,
+                        span,
+                        kind: TExprKind::TempExtRef { value: Box::new(value), shape: TempShape::Whole, mutable: false },
+                    }));
+                }
+            }
+        }
         let Some(borrowed) = self.extension_reference(&value, value.ty, *mutable) else {
             self.diags.rewind(mark);
             return Ok(None);
