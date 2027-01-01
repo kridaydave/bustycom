@@ -5298,6 +5298,10 @@ enum DeferredKind {
     /// later `push`, argument or annotation names. The binding holds `Vec<var>`,
     /// which is also how rustc's `E0282` reads it — `Vec<_>`, not `_`.
     EmptyVec,
+    /// An unannotated `let x = iter.collect();`: the collection is a later use's
+    /// to name, as in serde_derive's `let all_type_params = ...collect();` whose
+    /// field is a `HashSet<Ident>`.
+    Collect,
 }
 
 /// Whether an initialiser is the empty `vec![]`, the literal whose element type
@@ -5307,6 +5311,15 @@ enum DeferredKind {
 fn deferrable_empty_vec(init: &ExprTree) -> Option<Span> {
     match &init.kind {
         ExprKind::VecLit { elements, repeat: None } if elements.is_empty() => Some(init.span),
+        _ => None,
+    }
+}
+
+/// Whether an initialiser is a bare `collect()` with no written collection: its
+/// type is whatever later use the binding reaches.
+fn deferrable_collect(init: &ExprTree) -> Option<Span> {
+    match &init.kind {
+        ExprKind::MethodCall(call) if call.name == "collect" && call.type_args.is_empty() && call.args.is_empty() => Some(init.span),
         _ => None,
     }
 }
@@ -8529,13 +8542,6 @@ impl<'a> Checker<'a> {
                 // there. An application is the second kind of unsettled for the
                 // same reason an inference variable is the first: nothing has
                 // materialised it yet.
-                let unsettled = left_args
-                    .iter()
-                    .chain(right_args.iter())
-                    .any(|arg| mentions_open(*arg, store, 0) || mentions_application(*arg, store, res, 0));
-                if !unsettled {
-                    return None;
-                }
                 let mut joined = Vec::with_capacity(left_args.len());
                 for (one, other) in left_args.iter().zip(right_args.iter()) {
                     joined.push(self.unify(*one, *other)?);
@@ -8647,6 +8653,21 @@ impl<'a> Checker<'a> {
             }
             (Ty::OptRef { elem: a, mutable: m, raw: r }, Ty::OptRef { elem: b, mutable: n, raw: s }) if m == n && r == s => {
                 self.unify_elem(a, b).map(|elem| Ty::OptRef { elem, mutable: m, raw: r })
+            }
+            // A reference to a generic parameter has two spellings here: `&T`
+            // written in a signature is `ParamRef`, while the `&T` a slice
+            // pattern downloads from `&(T, P)` is `RefTo` over the parameter
+            // itself. They are one reference, and refusing them made syn's
+            // `Pairs::next` fail its open check with `expected Option<Pair>`,
+            // `found Option<Pair>`.
+            (Ty::ParamRef { index, mutable: m }, Ty::RefTo { pointee, mutable: n })
+            | (Ty::RefTo { pointee, mutable: n }, Ty::ParamRef { index, mutable: m })
+                if m == n =>
+            {
+                match self.store.pointee_of(pointee)? {
+                    Ty::Param(target) if target == index => Some(Ty::ParamRef { index, mutable: m }),
+                    _ => None,
+                }
             }
             // `Option<T>` against `Option<u32>` settles `T`: that is what makes
             // `fn f() -> Option<u32> { …parse().ok() }` type, where the payload was
@@ -9216,6 +9237,19 @@ impl<'a> Checker<'a> {
                 // iterator — and unifying them refused `expected Vec<&str>, found
                 // StringRecordIter` on a program rustc compiles.
                 if self.collect_receiver && self.is_declared_iterator(self.representative(ty)) {
+                    return Ok(self.representative(ty));
+                }
+                // The same for the iterator a generic `I: IntoIterator` names:
+                // `<I as IntoIterator>::IntoIter` is a projection rather than a
+                // declared type, so it fell past the exception above and the
+                // collection's target was demanded of the receiver itself
+                // (`expected TokenStream, found <I as IntoIterator>::IntoIter`).
+                if self.collect_receiver
+                    && let Ty::Assoc(id) = self.representative(ty)
+                    && self.res.projection_row(id).is_some_and(|row| {
+                        matches!(self.res.trait_name(&self.store, row.trait_def).as_str(), "IntoIterator" | "Iterator")
+                    })
+                {
                     return Ok(self.representative(ty));
                 }
                 // A diverging expression keeps `!` where the position has no type of
@@ -12598,12 +12632,14 @@ self.is_place(base)
                 if declared.is_none() {
                     let deferred = match self.deferrable_self_call(init_expr) {
                         Some((callee, callee_span)) => Some((DeferredKind::SelfCall, callee, callee_span)),
-                        None => deferrable_empty_vec(init_expr).map(|span| (DeferredKind::EmptyVec, String::new(), span)),
+                        None => deferrable_empty_vec(init_expr)
+                            .map(|span| (DeferredKind::EmptyVec, String::new(), span))
+                            .or_else(|| deferrable_collect(init_expr).map(|span| (DeferredKind::Collect, "collect".to_owned(), span))),
                     };
                     if let Some((kind, callee, deferred_span)) = deferred {
                         let Ty::GenVar(var) = self.fresh_generic(deferred_span) else { unreachable!() };
                         let ty = match kind {
-                            DeferredKind::SelfCall => Ty::GenVar(var),
+                            DeferredKind::SelfCall | DeferredKind::Collect => Ty::GenVar(var),
                             DeferredKind::EmptyVec => Ty::Vec { elem: ElemTy::GenVar(var) },
                         };
                         let local = self.locals.len() as LocalId;
@@ -21367,12 +21403,20 @@ self.is_place(base)
                 );
                 return false;
             }
+            if deferred.kind == DeferredKind::Collect && matches!(self.representative(Ty::GenVar(deferred.var)), Ty::GenVar(_)) {
+                self.diags.error(
+                    Code::TYPE_ANNOTATION_NEEDED,
+                    deferred.span,
+                    "type annotations needed: this `collect` takes its collection type from the place it is used".to_owned(),
+                );
+                return false;
+            }
             // An empty `vec![]` nothing settled is `E0282` at the literal, the same
             // refusal the statement's own check gives a `vec![]` whose position
             // names no element: no binding carries the variable here, so there is
             // nothing left for it to be settled by.
             let settled = match deferred.kind {
-                DeferredKind::SelfCall => settled,
+                DeferredKind::SelfCall | DeferredKind::Collect => settled,
                 DeferredKind::EmptyVec => {
                     if matches!(self.representative(Ty::GenVar(deferred.var)), Ty::GenVar(_)) {
                         self.diags.error(

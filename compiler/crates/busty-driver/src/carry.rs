@@ -142,6 +142,15 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
     /// nothing can see. Every body that carried before the braced arm existed
     /// spelled its types by the first, so its bytes are unchanged.
     fn spell(&self, ty: Ty) -> Option<busty_meta::MetaTy> {
+        // A function item local (`tokens.into_iter().map(into_compiler_token)`)
+        // crosses as its pointer signature: a dependent calls it through a
+        // function pointer, never by its crate-local item identity.
+        if let Ty::FnItem(def) = ty {
+            let sig = self.res.sig(def)?;
+            let params = sig.params.iter().map(|ty| self.spell(*ty)).collect::<Option<Vec<_>>>()?;
+            let ret = self.spell(sig.ret)?;
+            return Some(busty_meta::MetaTy::FnPtr { params, ret: Box::new(ret), unsafety: sig.unsafety });
+        }
         // A closure value is the body's own: its spelling is the body of the
         // closure, and a dependent resolving it against the body's own table finds
         // the row an instantiation mints for the shim.
@@ -955,6 +964,13 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             value: i128::from(*value),
             ty: busty_meta::MetaTy::Bool,
         })),
+        Rvalue::Use(Operand::FnAddr(def)) => {
+            ctx.named_fns.borrow_mut().push(*def);
+            let Some(path) = ctx.res.body_path(ctx.store, *def) else {
+                return Err("a function address whose path the image cannot spell".to_owned());
+            };
+            Ok(Some(busty_meta::BodyOp::FnAddr { to: ctx.at(to.0)?, path }))
+        }
         Rvalue::Use(operand) => {
             let from = whole_local(operand).ok_or_else(|| "an operand that is not a value read out of a local".to_owned())?;
             // An owning local's `Use(Copy)` is a move: the value changes hands, so
@@ -2032,6 +2048,9 @@ fn instantiate_body(
                 };
                 let callee = if inst.is_empty() { callee } else { res.instantiate(store, callee, &inst).unwrap_or(callee) };
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::FnAddr(callee))));
+            }
+            busty_resolve::ImportedOp::FnAddr { to, def } => {
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::FnAddr(*def))));
             }
             busty_resolve::ImportedOp::FnPtrCall { to, callee, args } => {
                 let mut operands = Vec::with_capacity(args.len());
@@ -3462,6 +3481,7 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
     for op in &imported.blocks[at].ops {
         match op {
             busty_resolve::ImportedOp::Copy { to, .. }
+            | busty_resolve::ImportedOp::FnAddr { to, .. }
             | busty_resolve::ImportedOp::Borrow { to, .. }
             | busty_resolve::ImportedOp::Disc { to, .. }
             | busty_resolve::ImportedOp::Const { to, .. }

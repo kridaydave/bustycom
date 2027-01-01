@@ -1083,6 +1083,7 @@ pub enum ImportedOp {
     /// `to = <callee>(args…)`: a call through a closure value held in a local.
     ClosureCall { to: u32, callee: u32, args: Vec<ImportedOperand> },
     FnPtrCall { to: u32, callee: ImportedOperand, args: Vec<ImportedOperand> },
+    FnAddr { to: u32, def: DefId },
     AssocFn { to: u32, trait_def: DefId, name: String, self_ty: Ty, ty: Ty },
     OptionSome { to: u32, value: ImportedOperand },
     Heap { to: u32, value: ImportedOperand },
@@ -2793,6 +2794,11 @@ fn install_body(
                     ops.push(ImportedOp::Call { to: *to, def: declared, type_args: typed, args: carried })
                 }
                 busty_meta::BodyOp::Closure { to, id } => ops.push(ImportedOp::Closure { to: *to, id: *id }),
+                busty_meta::BodyOp::FnAddr { to, path } => {
+                    let caller_root = base.unwrap_or(CRATE_ROOT);
+                    let Some(def) = extern_fn_def(store, res, caller_root, path) else { return None };
+                    ops.push(ImportedOp::FnAddr { to: *to, def });
+                }
                 busty_meta::BodyOp::TraitAssocCall { to, trait_path, method, self_ty, type_args, args } => {
                     let Some((_, trait_def)) = extern_trait_def(store, res, base.unwrap_or(CRATE_ROOT), trait_path) else {
                         return None;
@@ -3320,6 +3326,7 @@ fn install_body(
                 | busty_meta::BodyOp::PanicNote { .. }
                 | busty_meta::BodyOp::Closure { .. }
                 | busty_meta::BodyOp::ClosureCall { .. }
+                | busty_meta::BodyOp::FnAddr { .. }
                 | busty_meta::BodyOp::FnPtrCall { .. }
                 | busty_meta::BodyOp::AssocFn { .. }
                 | busty_meta::BodyOp::AssocCall { .. }
