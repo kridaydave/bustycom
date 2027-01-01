@@ -787,6 +787,7 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                         }
                     }));
                 }
+                ctx.named_methods.borrow_mut().push(row.def);
                 let mut carried = Vec::with_capacity(args.len().saturating_sub(1));
                 for arg in &args[1..] {
                     carried.push(carried_operand(arg, ctx)?);
@@ -1970,7 +1971,7 @@ fn instantiate_body(
     // refused.
     let leaving = returned_local(imported);
     let released: std::collections::HashSet<u32> = imported.releases.iter().map(|release| release.local).collect();
-    let held = possibly_held_at_exit(imported, store, res);
+    let held = possibly_held_at_exit(imported, store, res, &locals);
     for (at, ty) in locals.iter().enumerate() {
         let ends_here = Some(at as u32) == leaving
             || released.contains(&(at as u32))
@@ -3312,7 +3313,7 @@ fn returned_local(imported: &ImportedBody) -> Option<u32> {
 /// it in, and one that gives it away takes it out — a move, a by-value argument, a
 /// by-value receiver, or a release of the whole local. A local not held at any
 /// return is a local this frame owes no release, whatever the paths did inside it.
-fn possibly_held_at_exit(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resolution) -> Vec<bool> {
+fn possibly_held_at_exit(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resolution, locals: &[Ty]) -> Vec<bool> {
     let count = imported.locals.len();
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); imported.blocks.len()];
     for (at, block) in imported.blocks.iter().enumerate() {
@@ -3345,6 +3346,47 @@ fn possibly_held_at_exit(imported: &ImportedBody, store: &Store, res: &busty_res
                             }
                         }
                         break;
+                    }
+                }
+                if let busty_resolve::ImportedOp::Binary { to, op, left, right } = op {
+                    if to != cond || (op != "==" && op != "!=") {
+                        continue;
+                    }
+                    let pair = match (left, right) {
+                        (busty_resolve::ImportedOperand::Local(local), busty_resolve::ImportedOperand::Int { value, .. }) => Some((*local, *value)),
+                        (busty_resolve::ImportedOperand::Int { value, .. }, busty_resolve::ImportedOperand::Local(local)) => Some((*local, *value)),
+                        _ => None,
+                    };
+                    let Some((disc_local, variant)) = pair else { continue };
+                    let Some(from) = block.ops.iter().rev().find_map(|op| match op {
+                        busty_resolve::ImportedOp::Disc { to, from, deref: false, field: None } if *to == disc_local => Some(*from),
+                        _ => None,
+                    }) else {
+                        continue;
+                    };
+                    let takes_equal = (*op == "==" && target == *then_bb as usize)
+                        || (*op == "!=" && target == *else_bb as usize);
+                    if !takes_equal || variant < 0 {
+                        continue;
+                    }
+                    let actual = locals.get(from as usize).copied().unwrap_or(Ty::Unit);
+                    let Some((def, args)) = res.decompose(actual) else { continue };
+                    let owns = res
+                        .adt(def)
+                        .and_then(|adt| adt.variants.get(variant as usize))
+                        .is_some_and(|v| {
+                            v.fields.iter().any(|field| {
+                                let field_ty = match field.ty {
+                                    Ty::Param(index) => args.get(index as usize).copied().unwrap_or(field.ty),
+                                    other => other,
+                                };
+                                may_own(store, res, field_ty)
+                            })
+                        });
+                    if !owns {
+                        if let Some(slot) = out.get_mut(from as usize) {
+                            *slot = false;
+                        }
                     }
                 }
             }
