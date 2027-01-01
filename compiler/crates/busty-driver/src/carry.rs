@@ -233,7 +233,7 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
                 .published_traits
                 .get(&def)
                 .cloned()
-                .or_else(|| self.res.publishable_path(self.store, def))?;
+                .or_else(|| self.res.public_trait_path(self.store, def))?;
             let flags = format!("{}{}", if row.owned() { "o" } else { "" }, if row.wrapped() { "w" } else { "" });
             let mut spelled = format!("dyn:{path}|{flags}");
             for arg in self.store.dyn_args_of(row.args()) {
@@ -338,7 +338,7 @@ impl<N: Fn(DefId) -> Option<String>> Encoding<'_, N> {
             .published_traits
             .get(&row.trait_def)
             .cloned()
-            .or_else(|| self.res.publishable_path(self.store, row.trait_def))?;
+            .or_else(|| self.res.public_trait_path(self.store, row.trait_def))?;
         let name = self.store.get_str(row.name)?.to_owned();
         let base = self.spell(row.self_ty)?;
         Some(busty_meta::MetaTy::Assoc { self_ty: Box::new(base), trait_path, name })
@@ -644,7 +644,7 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                         .published_traits
                         .get(&trait_def)
                         .cloned()
-                        .or_else(|| ctx.res.publishable_path(ctx.store, trait_def))
+                        .or_else(|| ctx.res.public_trait_path(ctx.store, trait_def))
                     else {
                         return Err("a call through a trait this image has no path for".to_owned());
                     };
@@ -741,7 +741,7 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                         .published_traits
                         .get(&trait_def)
                         .cloned()
-                        .or_else(|| ctx.res.publishable_path(ctx.store, trait_def))
+                        .or_else(|| ctx.res.public_trait_path(ctx.store, trait_def))
                     else {
                         return Err("a bound call through a trait this image has no path for".to_owned());
                     };
@@ -912,7 +912,7 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 .published_traits
                 .get(trait_def)
                 .cloned()
-                .or_else(|| ctx.res.publishable_path(ctx.store, *trait_def))
+                .or_else(|| ctx.res.public_trait_path(ctx.store, *trait_def))
             else {
                 return Err("an associated constant through a trait this image has no path for".to_owned());
             };
@@ -931,7 +931,7 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
             }))
         }
         Rvalue::AssocFn { trait_def, name, self_ty, ty } => {
-            let Some(trait_path) = ctx.res.published_traits.get(trait_def).cloned().or_else(|| ctx.res.publishable_path(ctx.store, *trait_def)) else {
+            let Some(trait_path) = ctx.res.published_traits.get(trait_def).cloned().or_else(|| ctx.res.public_trait_path(ctx.store, *trait_def)) else {
                 return Err("an associated function through a trait this image has no path for".to_owned());
             };
             let Some(self_ty) = ctx.spell(*self_ty) else {
@@ -1029,7 +1029,7 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 .published_traits
                 .get(trait_def)
                 .cloned()
-                .or_else(|| ctx.res.publishable_path(ctx.store, *trait_def))
+                .or_else(|| ctx.res.public_trait_path(ctx.store, *trait_def))
             else {
                 return Err("a bound call through a trait this image has no path for".to_owned());
             };

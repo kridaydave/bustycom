@@ -3562,6 +3562,10 @@ legal with BUSTY_STOP_AFTER=parse, and it is refused rather than compiling empty
 /// answer substituted after the fact) has no layout name codegen can emit.
 fn settle_closed_app(res: &mut busty_resolve::Resolution, store: &mut busty_store::Store, ty: busty_store::Ty) -> busty_store::Ty {
     match ty {
+        busty_store::Ty::Assoc(id) => match res.settle_projection(store, id) {
+            Some(settled) if settled != ty => settle_closed_app(res, store, settled),
+            _ => ty,
+        },
         busty_store::Ty::App(_) => {
             let Some((def, args)) = res.decompose(ty) else { return ty };
             if args.is_empty() {
@@ -6699,7 +6703,7 @@ fn declaration_ty(
     if let Ty::Assoc(id) = ty {
         let row = res.projection_row(id)?;
         let name = store.get_str(row.name)?.to_owned();
-        let trait_path = res.publishable_path(store, row.trait_def)?;
+        let trait_path = res.public_trait_path(store, row.trait_def)?;
         let self_ty = declaration_ty(res, store, row.self_ty, adt_name, depth + 1)?;
         return Some(busty_meta::MetaTy::Assoc { self_ty: Box::new(self_ty), trait_path, name });
     }
@@ -6836,7 +6840,7 @@ fn stored_ty_to_meta(
             Ty::Assoc(id) => {
                 let row = res.projection_row(id)?;
                 let name = store.get_str(row.name)?.to_owned();
-                let trait_path = res.publishable_path(store, row.trait_def)?;
+                let trait_path = res.public_trait_path(store, row.trait_def)?;
                 let self_ty = stored_ty_to_meta(res, store, row.self_ty, adt_name)?;
                 Some(busty_meta::MetaTy::Assoc { self_ty: Box::new(self_ty), trait_path, name })
             }
@@ -6933,7 +6937,7 @@ fn spell_signature_ty(
                 _ => {
                     // An unbound projection — `D::Error` for a method's own `D:
                     // Deserializer<'de>` — crosses as the projection itself.
-                    let trait_path = res.publishable_path(store, row.trait_def)?;
+                    let trait_path = res.public_trait_path(store, row.trait_def)?;
                     let self_ty = spell_signature_ty(res, store, row.self_ty, adt_name, depth + 1)?;
                     Some(busty_meta::MetaTy::Assoc { self_ty: Box::new(self_ty), trait_path, name })
                 }
