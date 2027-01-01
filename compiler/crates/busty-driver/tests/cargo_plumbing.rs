@@ -2650,6 +2650,21 @@ fn a_generic_inherent_impl_method_is_callable() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "7\n");
 }
 
+/// An inherent method on a const-generic application in a dependency resolves
+/// on the matching instance.
+#[test]
+fn a_const_generic_inherent_impl_method_is_callable() {
+    let (code, stderr, binary) = compile_pair(
+        "const-generic-inherent",
+        "pub struct HasIterator<const B: bool>(pub ());\n\
+         impl HasIterator<true> { pub fn yes(&self) -> u32 { 1 } }\n",
+        "fn main() { let h = dep::HasIterator::<true>(()); println!(\"{}\", h.yes()); }\n",
+    );
+    assert_eq!(code, Some(0), "a const-generic inherent method crosses and runs:\n{stderr}");
+    let output = Command::new(&binary).output().expect("the program runs");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n");
+}
+
 #[test]
 fn a_crate_reexports_its_own_enum_variants() {
     let dir = scratch("enum-variant-reexport");
