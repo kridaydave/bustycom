@@ -6539,7 +6539,12 @@ impl Builder<'_> {
                 let value = self.lower_expr(option)?;
                 let held = self.temp(option.ty);
                 self.assign(held, Rvalue::Use(value));
-                let Ty::Option { elem } = option.ty else { return Err(()) };
+                let payload_ty = match option.ty {
+                    Ty::Option { elem } => elem.ty(self.store),
+                    Ty::OptRef { elem, mutable, raw } => Ty::optref_payload(elem, mutable, raw),
+                    _ => return Err(()),
+                };
+                let Ty::Vec { elem } = expr.ty else { return Err(()) };
                 let dest = self.temp(expr.ty);
                 self.assign(dest, Rvalue::VecNew { elem });
                 let some_bb = self.new_block();
@@ -6548,7 +6553,7 @@ impl Builder<'_> {
                 self.assign(tag, Rvalue::OptionTag { value: Place::of(held), negated: false });
                 self.terminate(Terminator::Switch { cond: Operand::Copy(tag), then_bb: some_bb, else_bb: join });
                 self.switch_to(some_bb);
-                let payload = self.temp(elem.ty(self.store));
+                let payload = self.temp(payload_ty);
                 self.assign(payload, Rvalue::OptionPayload(Place::of(held)));
                 self.emit(Statement::Push { base: Place { local: dest, projections: Vec::new() }, value: Operand::Copy(payload) });
                 self.terminate(Terminator::Goto(join));
