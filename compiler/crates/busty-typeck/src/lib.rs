@@ -38416,6 +38416,13 @@ self.is_place(base)
         }
         let (value_ty, error_ty) = (args[0], args[1]);
         let ret = self.representative(self.ret);
+        if open_return(ret) {
+            self.open_try_slots.push((self.ret, span));
+            let ok = self.variant_index(template, "Ok").unwrap_or(0);
+            let err = self.variant_index(template, "Err").unwrap_or(1);
+            let kind = TExprKind::Try { operand: Box::new(operand), ok, err, convert: None };
+            return Ok(TExpr { ty: value_ty, span, kind });
+        }
         let Some((ret_template, ret_args)) = self.res.decompose(ret) else {
             self.diags.error(
                 Code::TRAIT_NOT_IMPLEMENTED,
@@ -45331,8 +45338,10 @@ self.is_place(base)
         // — a closure whose return the program never named, which rustc answers
         // with a missing annotation rather than by picking a type.
         for (slot, try_span) in std::mem::take(&mut sub.open_try_slots) {
+            let result = sub.store.prelude.map(|prelude| prelude.result);
             match sub.representative(slot) {
                 Ty::Option { .. } | Ty::OptRef { .. } => {}
+                ty if result.is_some_and(|result| sub.res.decompose(ty).is_some_and(|(template, _)| template == result)) => {}
                 open @ (Ty::GenVar(_) | Ty::IntVar(_) | Ty::FloatVar(_)) => {
                     let shown = sub.shown(open);
                     sub.diags.error(
