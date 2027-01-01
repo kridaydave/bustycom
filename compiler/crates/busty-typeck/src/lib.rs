@@ -12016,20 +12016,30 @@ self.is_place(base)
             }
         }
         // `&make()` / `&mut make()`: the whole value in the slot.
-        let value = self.check_expr(inner, None)?;
+        let slice_expected = if !*mutable {
+            expected.map(|ty| self.representative(ty)).and_then(|ty| match ty {
+                Ty::Slice { elem, mutable: false, raw: false } => Some((elem, ty)),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        let value = match slice_expected {
+            Some((elem, _)) => self.check_expr(inner, Some(Ty::Vec { elem }))?,
+            None => self.check_expr(inner, None)?,
+        };
         // `let xs: &[_] = &match .. { .. => vec![..] }`: the temporary is a
         // vector and the binding borrows its elements as a slice.
-        if !*mutable {
-            if let Some(Ty::Slice { mutable: false, raw: false, .. }) = expected.map(|ty| self.representative(ty)) {
-                if let Ty::Vec { elem } = self.representative(value.ty) {
-                    let slice = Ty::Slice { elem, mutable: false, raw: false };
-                    let ty = self.expect(span, slice, expected)?;
-                    return Ok(Some(TExpr {
-                        ty,
-                        span,
-                        kind: TExprKind::TempExtRef { value: Box::new(value), shape: TempShape::Whole, mutable: false },
-                    }));
-                }
+        if let Some((elem, slice)) = slice_expected {
+            if let Ty::Vec { elem: got } = self.representative(value.ty) {
+                let _ = elem;
+                let actual = Ty::Slice { elem: got, mutable: false, raw: false };
+                let ty = self.expect(span, actual, Some(slice))?;
+                return Ok(Some(TExpr {
+                    ty,
+                    span,
+                    kind: TExprKind::TempExtRef { value: Box::new(value), shape: TempShape::Whole, mutable: false },
+                }));
             }
         }
         let Some(borrowed) = self.extension_reference(&value, value.ty, *mutable) else {
