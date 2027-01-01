@@ -38736,7 +38736,9 @@ self.is_place(base)
                 return Some((method, inst));
             }
         }
-        if let Some((method, mut inst)) = self.res.method_at_trait_args(self.store, self_ty, trait_def, name, trait_args) {
+        if trait_args.iter().all(|arg| self.res.is_closed(*arg))
+            && let Some((method, mut inst)) = self.res.method_at_trait_args(self.store, self_ty, trait_def, name, trait_args)
+        {
             inst.extend((0..method.own_params().len()).map(|_| self.fresh_generic(span)));
             return Some((method, inst));
         }
