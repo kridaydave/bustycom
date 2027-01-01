@@ -312,7 +312,11 @@ impl Chain {
         // holds for the address-typed items too: a `map` that answers `&x.key`
         // over such a walk projects out of the pointer it was handed, not out of
         // the sequence's own slots.
-        if self.source.elem().is_reference() {
+        // A source whose elements themselves carry an address already holds
+        // values copied out of somebody else's storage: a `Vec<(usize, &T)>`
+        // materialised from a chain whose `&T` points at the original sequence.
+        // Taking its slot's address does not make that reference the slot's own.
+        if self.item_carries_an_address(store, self.source.elem(), 0) {
             return false;
         }
         // Over a sequence whose slots hold values, every reference the chain hands
@@ -3135,6 +3139,20 @@ match name.as_str() {
     fn sequence_elem(&mut self, ty: Ty) -> Option<ElemTy> {
         match self.representative(ty) {
             Ty::Vec { elem } | Ty::Slice { elem, .. } | Ty::Array { elem, .. } => Some(elem),
+            Ty::Ref { def, .. } => {
+                let Some((busty_store::BuiltinKind::BTreeSet, params)) = self.res.builtin_kind(def) else {
+                    return None;
+                };
+                let elem = *params.first()?;
+                let var_ty = match self.representative(elem) {
+                    Ty::Str | Ty::String => Ty::Str,
+                    other => {
+                        let elem = ElemTy::of(self.store, other)?;
+                        self.borrow_of(elem, false)
+                    }
+                };
+                ElemTy::of(self.store, var_ty)
+            }
             _ => None,
         }
     }
@@ -4585,16 +4603,65 @@ match name.as_str() {
                     out.push(TStmt::Let { local: flat, init: Some(vec_new(*inner, span)) });
                     let var = self.mint(here.ty(self.store), false, span);
                     let arg = self.closure_item(*f_ty, var, here.ty(self.store), span);
-                    let called = call(read(*f, *f_ty, span), arg, Ty::Vec { elem: *inner }, span);
-                    let body = TBlock {
-                        stmts: vec![TStmt::Expr(TExpr {
+                    let answer_ty = self
+                        .callable_sig(*f_ty)
+                        .map(|sig| sig.ret)
+                        .unwrap_or(Ty::Vec { elem: *inner });
+                    let called = call(read(*f, *f_ty, span), arg, answer_ty, span);
+                    let borrowed_set = match self.representative(answer_ty) {
+                        Ty::Ref { def, .. }
+                            if matches!(self.res.builtin_kind(def), Some((busty_store::BuiltinKind::BTreeSet, _))) =>
+                        {
+                            Some(def)
+                        }
+                        _ => None,
+                    };
+                    let body = if let Some(def) = borrowed_set {
+                        let set_local = self.mint(answer_ty, false, span);
+                        let elem_ty = inner.ty(self.store);
+                        let elem_var = self.mint(elem_ty, false, span);
+                        let push = TExpr {
                             ty: Ty::Unit,
                             span,
-                            kind: TExprKind::VecExtend { base: TPlace { local: flat, projections: Vec::new() }, other: Box::new(called) },
-                        })],
-                        tail: None,
-                        ty: Ty::Unit,
-                        diverges: false,
+                            kind: TExprKind::VecPush {
+                                base: TPlace { local: flat, projections: Vec::new() },
+                                value: Box::new(read(elem_var, elem_ty, span)),
+                            },
+                        };
+                        let walk = TExpr {
+                            ty: Ty::Unit,
+                            span,
+                            kind: TExprKind::ForBTreeSet {
+                                label: None,
+                                var: elem_var,
+                                set: Box::new(TExpr {
+                                    ty: Ty::Adt(def),
+                                    span,
+                                    kind: TExprKind::BTreeSetIter {
+                                        set: TPlace { local: set_local, projections: vec![TProjection::Deref] },
+                                        set_ty: Ty::Adt(def),
+                                    },
+                                }),
+                                body: TBlock { stmts: vec![TStmt::Expr(push)], tail: None, ty: Ty::Unit, diverges: false },
+                            },
+                        };
+                        TBlock {
+                            stmts: vec![TStmt::Let { local: set_local, init: Some(called) }, TStmt::Expr(walk)],
+                            tail: None,
+                            ty: Ty::Unit,
+                            diverges: false,
+                        }
+                    } else {
+                        TBlock {
+                            stmts: vec![TStmt::Expr(TExpr {
+                                ty: Ty::Unit,
+                                span,
+                                kind: TExprKind::VecExtend { base: TPlace { local: flat, projections: Vec::new() }, other: Box::new(called) },
+                            })],
+                            tail: None,
+                            ty: Ty::Unit,
+                            diverges: false,
+                        }
                     };
                     out.push(TStmt::Expr(TExpr {
                         ty: Ty::Unit,
