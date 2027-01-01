@@ -55097,7 +55097,7 @@ self.is_place(base)
         span: Span,
     ) -> Option<Result<TExpr, ()>> {
         let [head, item] = callee else { return None };
-        if head != "Vec" || !matches!(item.as_str(), "new" | "with_capacity" | "from" | "clone") {
+        if head != "Vec" || !matches!(item.as_str(), "new" | "with_capacity" | "from" | "clone" | "from_iter") {
             return None;
         }
         // A crate's own `Vec` — a type or a binding — shadows the built-in one,
@@ -55107,6 +55107,33 @@ self.is_place(base)
         }
         if item == "from" {
             return Some(self.check_vec_from(args, expected, span));
+        }
+        if item == "from_iter" {
+            if args.len() != 1 {
+                self.diags.error(Code::WRONG_ARG_COUNT, span, format!("this function takes 1 argument but {} were supplied", args.len()));
+                return Some(Err(()));
+            }
+            let into_iter = ExprTree {
+                span,
+                kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                    receiver: Box::new(args[0].clone()),
+                    name: "into_iter".to_owned(),
+                    name_span: span,
+                    type_args: Vec::new(),
+                    args: Vec::new(),
+                })),
+            };
+            let collect = ExprTree {
+                span,
+                kind: ExprKind::MethodCall(Box::new(MethodCallExpr {
+                    receiver: Box::new(into_iter),
+                    name: "collect".to_owned(),
+                    name_span: span,
+                    type_args: Vec::new(),
+                    args: Vec::new(),
+                })),
+            };
+            return Some(self.check_expr(&collect, expected));
         }
         // `Vec::clone(&v)`: the trait's method written with its receiver as an
         // argument — `proc-macro2`'s `RcVec::make_owned` spells it that way, and
