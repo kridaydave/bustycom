@@ -237,6 +237,12 @@
       "reason": "capability landing naming its draw: the Result-collecting chain terminal (CollectResult) lets `collect::<Result<Vec<T>, E>>()` short-circuit on the first Err so `?` applies. Measured +5,808 B of .text and +128 B of .rodata against a base built from origin/master 77df4add2 at matched path length; this waiver raises the branch cap to 6,144 B for this landing only. The terminal, its collected plan and the variant-slot lowering are one mechanism, and the allowance stays 4,096.",
       "ref": "fix/collect-result-terminal",
       "repay": "none claimed; the next landing on the typeck ladder absorbs the draw"
+    },
+    {
+      "bytes": 32768,
+      "reason": "capability landing naming its draw on branch `typeck/carry-collect-hashset`: the syn + serde_derive carry ladder (vtable slot remapping, opaque-return generic bodies, Option conversions, generic associated functions, private carried bodies and macro rvalue carry) measured +25,912 B against the base image on the memory lane, over the 4,096 B landing allowance while every 10x memory row still passed. This 32,768 B waiver applies to this branch alone; it is spent when the landing is squashed and the allowance stays 4,096.",
+      "ref": "typeck/carry-collect-hashset",
+      "repay": "none claimed; the next landing on the serde_derive carry ladder absorbs the draw"
     }
   ]
 }
