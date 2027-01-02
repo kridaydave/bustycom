@@ -10891,11 +10891,10 @@ impl Builder<'_> {
                 self.assign(empty, Rvalue::VecNew { elem: busty_store::ElemTy::Int(IntTy::U8) });
                 self.emit(Statement::Store { place: place.clone(), value: Operand::Copy(empty) });
             }
-            // A box moved out of an option, tuple or struct payload leaves the
-            // source's words behind; zeroing them makes its drop a null-pointer
-            // release that frees nothing. A boxed str/slice is the pair whose
-            // address word is the allocation, and the same zero covers both.
-            Ty::Box(_) | Ty::BoxUnsized(_) | Ty::BoxSlice { .. } | Ty::BoxStr => {
+            // A boxed str moved out of an option, tuple or struct payload leaves
+            // the source's address word behind; zeroing it makes the source's drop
+            // a null-pointer release that frees nothing.
+            Ty::BoxStr => {
                 self.emit(Statement::Inert(place.clone()));
             }
             Ty::Tuple(index) => {
