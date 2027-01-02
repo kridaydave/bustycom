@@ -19,6 +19,7 @@ pub mod __busty_proc_macro_crate {
 use core::fmt;
 /// `proc_macro::is_available`: inside a procedural-macro build the API is usable.
 pub fn is_available() -> bool { true }
+fn outside_a_procedural_macro<T>() -> T { panic!("procedural macro API is used outside of a procedural macro") }
 const CALL_SITE_ID: u32 = 0;
 const MIXED_SITE_ID: u32 = 1;
 /// `proc_macro::Delimiter`.
@@ -139,8 +140,14 @@ text: String,
 span: Span,
 }
 impl Ident {
-pub fn new(string: &str, span: Span) -> Ident { Ident { text: String::from(string), span: span } }
-pub fn new_raw(string: &str, span: Span) -> Ident { Ident { text: String::from(string), span: span } }
+pub fn new(string: &str, span: Span) -> Ident {
+if !is_available() { let _: Ident = outside_a_procedural_macro(); }
+Ident { text: String::from(string), span: span }
+}
+pub fn new_raw(string: &str, span: Span) -> Ident {
+if !is_available() { let _: Ident = outside_a_procedural_macro(); }
+Ident { text: String::from(string), span: span }
+}
 pub fn span(&self) -> Span { self.span }
 pub fn set_span(&mut self, span: Span) { self.span = span; }
 }
@@ -260,14 +267,17 @@ out.push('"');
             pub fn new() -> TokenStream { TokenStream { trees: Vec::new() } }
             pub fn is_empty(&self) -> bool { self.trees.is_empty() }
             pub fn from_str_checked(src: &str) -> core::result::Result<TokenStream, LexError> {
+                if !is_available() { let _: core::result::Result<TokenStream, LexError> = outside_a_procedural_macro(); }
                 let buf = src.as_bytes();
                 let mut pos: usize = 0;
                 let trees = lex_until(src, buf, &mut pos, false, 0)?;
                 Ok(TokenStream { trees: trees })
             }
             pub fn from_str_unchecked(src: &str) -> TokenStream {
-                match TokenStream::from_str_checked(src) {
-                    Ok(ts) => ts,
+                let buf = src.as_bytes();
+                let mut pos: usize = 0;
+                match lex_until(src, buf, &mut pos, false, 0) {
+                    Ok(trees) => TokenStream { trees: trees },
                     Err(_) => TokenStream::new(),
                 }
             }
