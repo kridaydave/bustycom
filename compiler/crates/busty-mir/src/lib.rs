@@ -4989,21 +4989,12 @@ impl Builder<'_> {
                 // dereference in, not at the pointer's own first word.
                 let address = matches!(value.ty, Ty::PrimRef { .. } | Ty::RawPtr { .. } | Ty::Ref { .. });
                 let local = self.materialise(lowered, value.ty);
-                // The view points into the value's buffer. A value the statement
-                // built is released at the end of the enclosing statement, and a
+                // A `format!` value's buffer is the statement's to release, and a
                 // nested block the statement was lowered through does not end it:
-                // the synthesized `trim_start_matches` block hands the view out.
-                // A read of storage is not the statement's to release — its owner
-                // still frees it.
-                let from_storage = matches!(
-                    value.kind,
-                    TExprKind::Local(_)
-                        | TExprKind::Read { .. }
-                        | TExprKind::ReadField { .. }
-                        | TExprKind::DerefRead { .. }
-                        | TExprKind::BoxTake { .. }
-                );
-                if !from_storage && releases_on_drop(self.store, value.ty) {
+                // the synthesized `trim_start_matches` block binds the view in a
+                // `let` and hands it out, so the release lands at the enclosing
+                // statement's end rather than the block statement's.
+                if matches!(value.kind, TExprKind::Fmt { .. }) {
                     self.defer_statement_temp(local);
                 }
                 let mut place = Place { local, projections: Vec::new() };
