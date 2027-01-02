@@ -4938,6 +4938,9 @@ impl Builder<'_> {
                 // dereference in, not at the pointer's own first word.
                 let address = matches!(value.ty, Ty::PrimRef { .. } | Ty::RawPtr { .. } | Ty::Ref { .. });
                 let local = self.materialise(lowered, value.ty);
+                if matches!(value.kind, TExprKind::Fmt { .. }) {
+                    self.defer_temp_drop(local);
+                }
                 let mut place = Place { local, projections: Vec::new() };
                 if address {
                     place.projections.push(Projection::Deref);

@@ -7340,7 +7340,7 @@ fn ty_to_meta(
         Ty::Char => Some(MetaTy::Char),
         Ty::Int(int) => Some(MetaTy::Primitive(int.name().to_owned())),
         Ty::Float(float) => Some(MetaTy::Primitive(float.name().to_owned())),
-        Ty::Str => Some(MetaTy::Str),
+        Ty::Str | Ty::StrPointee => Some(MetaTy::Str),
         Ty::String => Some(MetaTy::String),
         Ty::Adt(def) => adt_name(def).map(MetaTy::Adt),
         Ty::Ref { def, mutable } => adt_name(def).map(|path| MetaTy::Ref { path, mutable }),

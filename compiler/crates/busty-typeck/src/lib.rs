@@ -14502,6 +14502,44 @@ self.is_place(base)
     /// An equality/ordering whose left side is a concrete type named in a
     /// subject bound (`where Ident: PartialEq<I>`): lower it as a bound call the
     /// dependent resolves when the method body is instantiated.
+    /// A comparison between a foreign text-equality type and an open parameter
+    /// (`where Ident: PartialEq<I>`): the crate's promise is that `Ident` compares
+    /// with every `T: AsRef<str>`, so the pair is the value's Display text against
+    /// the parameter's `AsRef<str>`. The impl body itself cannot be carried — a
+    /// proc-macro2 blanket impl is withheld — so the comparison is lowered to the
+    /// bytes the promise describes.
+    fn text_eq_bound_comparison(
+        &mut self,
+        op: BinOp,
+        left: &TExpr,
+        right: &TExpr,
+        span: Span,
+    ) -> Result<Option<(Ty, TExprKind)>, ()> {
+        if !matches!(op, BinOp::Eq | BinOp::Ne) {
+            return Ok(None);
+        }
+        let right_is_open_reference = matches!(self.representative(right.ty), Ty::ParamRef { .. } | Ty::RefTo { .. });
+        if !self.is_text_eq_ty(left.ty) || !right_is_open_reference {
+            return Ok(None);
+        }
+        let Some(as_ref) = self.res.builtin_trait_def("AsRef") else { return Ok(None) };
+        if self.subject_bound_comparison_trait(left.ty, right.ty).is_none() {
+            return Ok(None);
+        }
+        let busty_resolve::NearestDeclared::One(_, slot, _) = self.res.nearest_declared_method(&[as_ref], "as_ref") else {
+            return Ok(None);
+        };
+        let string = self.display_key_string(left.clone(), span)?;
+        let Some(left_view) = self.text_view(span, string) else { return Ok(None) };
+        let sig = self.store.intern_fn_ptr(busty_store::FnSig { unsafety: false, params: Vec::new(), ret: Ty::Str });
+        let right_view = TExpr {
+            ty: Ty::Str,
+            span: right.span,
+            kind: TExprKind::BoundCall { receiver: Box::new(right.clone()), trait_def: as_ref, slot, sig, args: Vec::new() },
+        };
+        Ok(Some(self.text_comparison(op, left_view, right_view, span)))
+    }
+
     fn subject_bound_comparison_call(
         &mut self,
         op: BinOp,
@@ -18132,6 +18170,9 @@ self.is_place(base)
         }
         let right_ty = self.representative(right.ty);
         if op.is_comparison() {
+            if let Some(made) = self.text_eq_bound_comparison(op, &left, &right, span)? {
+                return Ok(made);
+            }
             if let Some(call) = self.subject_bound_comparison_call(op, &left, &right, span)? {
                 return Ok((call.ty, call.kind));
             }
@@ -18143,8 +18184,16 @@ self.is_place(base)
         // is an `i32`. One impl is not this question — its own parameter settles the
         // literal (`Add<u8>` alone makes `2` a `u8`, which rustc accepts) — so the
         // fallback is asked only where the operand decides.
+        let literal_operand = matches!(right_ty, Ty::IntVar(_)) && by_operand;
         let operand_ty = match right_ty {
             Ty::IntVar(_) if by_operand => Ty::Int(IntTy::I32),
+            other if op.is_comparison() && by_operand => {
+                let mut ty = other;
+                while let Some(inner) = self.referent_of(ty, false) {
+                    ty = inner;
+                }
+                ty
+            }
             other => other,
         };
         // The operand is known now, so the impl is: `m + 2i64` on a type with an
@@ -18155,7 +18204,7 @@ self.is_place(base)
                 Some(found) => Some(found),
                 // The fallback named a right-hand type the crate does not implement:
                 // rustc's `E0277` on a program it refuses, never a picked impl.
-                None if operand_ty != right_ty => {
+                None if literal_operand && operand_ty != right_ty => {
                     let (trait_name, _) = Self::operator_trait_of(op).unwrap_or(("", ""));
                     self.diags.error(
                         Code::BAD_OPERATOR_OPERAND,

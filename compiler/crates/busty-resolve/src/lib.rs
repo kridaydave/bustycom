@@ -7383,9 +7383,10 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
         // exact pass, so a header that named one type still wins over one that
         // named none, and the slot is filled here because `header_binds` reads the
         // subject alone.
+        let matched = ty_matched(self, ty);
         for header in self.impls_of(trait_def) {
             let [Ty::Param(index)] = header.trait_args() else { continue };
-            let Some(mut binds) = self.header_binds(header, ty) else { continue };
+            let Some(mut binds) = self.header_binds(header, matched) else { continue };
             match binds.get_mut(*index as usize) {
                 Some(slot) if slot.is_none() => *slot = Some(wanted),
                 _ => continue,

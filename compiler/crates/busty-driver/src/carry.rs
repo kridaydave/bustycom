@@ -2357,6 +2357,37 @@ fn instantiate_body(
                 let Some(self_ty) = subst_with_closures(res, store, *self_ty, args_types, closure_map) else {
                     return Err(format!("a call's dispatch type `{}` does not settle at this instantiation", self_ty.name()));
                 };
+                if method == "as_ref"
+                    && res.trait_of(*trait_def).is_some_and(|decl| decl.name == "AsRef")
+                    && matches!(self_ty, Ty::Str | Ty::StrPointee | Ty::String)
+                {
+                    let recv_ty = locals.get(self_local as usize).copied();
+                    if let Some(recv_ty) = recv_ty {
+                        if matches!(self_ty, Ty::Str | Ty::StrPointee) {
+                            block.statements.push(Statement::Assign(Local(*to), Rvalue::Use(Operand::Copy(Local(self_local)))));
+                            continue;
+                        }
+                        let mut projections = Vec::new();
+                        let mut ty = recv_ty;
+                        while let Some(inner) = match ty {
+                            Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+                            Ty::RefTo { pointee, .. } => store.pointee_of(pointee),
+                            Ty::PrimRef { elem, .. } => Some(elem.ty(store)),
+                            _ => None,
+                        } {
+                            projections.push(busty_mir::Projection::Deref);
+                            ty = inner;
+                            if matches!(ty, Ty::String) {
+                                break;
+                            }
+                        }
+                        if matches!(ty, Ty::String) {
+                            let place = busty_mir::Place { local: Local(self_local), projections };
+                            block.statements.push(Statement::Assign(Local(*to), Rvalue::StringView(place)));
+                            continue;
+                        }
+                    }
+                }
                 // `<I as IntoIterator>::IntoIter` at a concrete builtin sequence is
                 // that sequence in this compiler's model (`Vec`'s walk is the vector
                 // itself). The projection's impl row is absent for those builtins,
@@ -2455,7 +2486,43 @@ fn instantiate_body(
                         continue;
                     }
                 }
-                let (callee, inst) = match res.impl_method_in_exact(store, self_ty, *trait_def, method) {
+                // An operator comparison is `PartialEq<Rhs>::eq` / `PartialOrd<Rhs>`:
+                // the impl is chosen by the operand's own type, not by the receiver
+                // alone. `Ident` has both `PartialEq` and the blanket
+                // `PartialEq<T> where T: AsRef<str>`, and taking the first by name
+                // called `eq(&Ident, &Ident)` with a `&str`.
+                let comparison_arg = res.trait_of(*trait_def).and_then(|decl| {
+                    if !matches!(decl.name.as_str(), "PartialEq" | "PartialOrd") {
+                        return None;
+                    }
+                    let operand = written.first()?;
+                    let ty = match operand {
+                        busty_resolve::ImportedOperand::Local(at) => locals.get(*at as usize).copied()?,
+                        _ => return None,
+                    };
+                    let mut ty = ty;
+                    while let Some(inner) = match ty {
+                        Ty::RefTo { pointee, .. } => store.pointee_of(pointee),
+                        Ty::PrimRef { elem, .. } => Some(elem.ty(store)),
+                        Ty::Ref { def, .. } => Some(Ty::Adt(def)),
+                        Ty::AppRef { app, .. } => Some(Ty::App(app)),
+                        Ty::ParamRef { index, .. } => Some(Ty::Param(index)),
+                        Ty::Str | Ty::StrMut => Some(Ty::Str),
+                        _ => None,
+                    } {
+                        if inner == ty || matches!(inner, Ty::Str | Ty::StrMut) {
+                            ty = inner;
+                            break;
+                        }
+                        ty = inner;
+                    }
+                    Some(ty)
+                });
+                let comparison_found = comparison_arg
+                    .and_then(|arg| res.impl_method_in_at(store, self_ty, *trait_def, Some(&[arg]), method));
+                let (callee, inst) = match comparison_found
+                    .or_else(|| res.impl_method_in_exact(store, self_ty, *trait_def, method))
+                {
                     Some(found) => found,
                     None => {
                         // `U: Into<T>` is rustc's blanket over `From`: the impl to
