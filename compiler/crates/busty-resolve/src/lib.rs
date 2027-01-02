@@ -1082,6 +1082,8 @@ pub enum ImportedOp {
     /// reader that does not know one refuses the instantiation rather than
     /// substituting the nearest operator it does.
     Binary { to: u32, op: String, left: ImportedOperand, right: ImportedOperand },
+    /// `to = <value>.<op>([arg[, arg2]])`: a width's own integer method, kept as
+    /// the name it was written with so the reader resolves it against its width.
     IntMethod { to: u32, op: String, value: ImportedOperand, arg: Option<ImportedOperand>, arg2: Option<ImportedOperand> },
     /// `to = panic!(<message>)`, with the place the declaring crate's driver
     /// resolved for the statement: `<file>:<line>:<col>`, which the frame prints.
@@ -3297,18 +3299,16 @@ fn install_body(
                         }
                     };
                     let Some(value) = operand(value, opaques) else { return None };
-                    let mut arg = arg;
                     let arg = match arg {
-                        Some(item) => match operand(item, opaques) {
-                            Some(found) => Some(found),
+                        Some(arg) => match operand(arg, opaques) {
+                            Some(arg) => Some(arg),
                             None => return None,
                         },
                         None => None,
                     };
-                    let mut arg2 = arg2;
                     let arg2 = match arg2 {
-                        Some(item) => match operand(item, opaques) {
-                            Some(found) => Some(found),
+                        Some(arg2) => match operand(arg2, opaques) {
+                            Some(arg2) => Some(arg2),
                             None => return None,
                         },
                         None => None,
@@ -15658,6 +15658,15 @@ fn walk_op_paths(op: &busty_meta::BodyOp, walk: &mut impl FnMut(&busty_meta::Met
         busty_meta::BodyOp::Binary { left, right, .. } => {
             operand(left, walk);
             operand(right, walk);
+        }
+        busty_meta::BodyOp::IntMethod { value, arg, arg2, .. } => {
+            operand(value, walk);
+            if let Some(arg) = arg {
+                operand(arg, walk);
+            }
+            if let Some(arg2) = arg2 {
+                operand(arg2, walk);
+            }
         }
         _ => {}
     }

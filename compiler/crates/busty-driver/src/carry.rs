@@ -1199,6 +1199,19 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 index: carried_operand(index, ctx)?,
             }))
         }
+        Rvalue::IntMethod { op, value, arg, arg2 } => Ok(Some(busty_meta::BodyOp::IntMethod {
+            to: ctx.at(to.0)?,
+            op: op.name().to_owned(),
+            value: carried_operand(value, ctx)?,
+            arg: match arg {
+                Some(arg) => Some(carried_operand(arg, ctx)?),
+                None => None,
+            },
+            arg2: match arg2 {
+                Some(arg2) => Some(carried_operand(arg2, ctx)?),
+                None => None,
+            },
+        })),
         Rvalue::Unary(op, value) => Ok(Some(busty_meta::BodyOp::Unary {
             to: ctx.at(to.0)?,
             op: op.symbol().to_owned(),
@@ -2807,6 +2820,34 @@ fn instantiate_body(
                 }
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::ArrayLiteral(operands)));
             }
+            busty_resolve::ImportedOp::IntMethod { to, op, value, arg, arg2 } => {
+                let Some(method) = busty_mir::IntMethod::of(op) else {
+                    return Err(format!("an integer method `{op}` this format does not know"));
+                };
+                let mut convert = |operand: &busty_resolve::ImportedOperand| -> Result<Operand, String> {
+                    Ok(match operand {
+                        busty_resolve::ImportedOperand::Local(at) => Operand::Copy(Local(*at)),
+                        busty_resolve::ImportedOperand::Int { value, ty } => {
+                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                                return Err(format!("an integer method operand's type `{}` does not settle at this instantiation", ty.name()));
+                            };
+                            Operand::Int(*value, ty)
+                        }
+                        busty_resolve::ImportedOperand::FnAddr(def) => Operand::FnAddr(*def),
+                        busty_resolve::ImportedOperand::Unit => Operand::Unit,
+                    })
+                };
+                let value = convert(value)?;
+                let arg = match arg {
+                    Some(arg) => Some(convert(arg)?),
+                    None => None,
+                };
+                let arg2 = match arg2 {
+                    Some(arg2) => Some(convert(arg2)?),
+                    None => None,
+                };
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::IntMethod { op: method, value, arg, arg2 }));
+            }
             busty_resolve::ImportedOp::Unary { to, op, value } => {
                 let op = match op.as_str() {
                     "-" => busty_syntax::UnOp::Neg,
@@ -3636,6 +3677,7 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
                     give(&mut held, *local);
                 }
             }
+            busty_resolve::ImportedOp::IntMethod { to, .. } => took(&mut held, *to),
             busty_resolve::ImportedOp::Copy { to, .. }
             | busty_resolve::ImportedOp::FnAddr { to, .. }
             | busty_resolve::ImportedOp::Borrow { to, .. }
