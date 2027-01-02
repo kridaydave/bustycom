@@ -574,6 +574,86 @@ other => other,
 self.inner.seek(asked)
 }
 }
+/// `std::io::BufWriter<W>`: rustc's buffered writer over a `Write`, holding the
+/// inner writer and a fixed buffer whose filled prefix `write` appends to.
+/// `flush` hands the buffered bytes to the inner writer through `write` until
+/// they are gone, and `Drop` is not provided: every caller that needs the bytes
+/// out calls `flush` (rustc's `BufWriter` flushes in its destructor as well).
+pub struct BufWriter<W> {
+inner: W,
+buf: Vec<u8>,
+filled: usize,
+}
+impl<W: Write> BufWriter<W> {
+pub fn new(inner: W) -> BufWriter<W> {
+BufWriter::with_capacity(8192, inner)
+}
+pub fn with_capacity(capacity: usize, inner: W) -> BufWriter<W> {
+let mut buf: Vec<u8> = Vec::new();
+let mut i = 0;
+while i < capacity {
+buf.push(0u8);
+i += 1;
+}
+BufWriter { inner, buf, filled: 0 }
+}
+pub fn get_ref(&self) -> &W {
+&self.inner
+}
+pub fn get_mut(&mut self) -> &mut W {
+&mut self.inner
+}
+pub fn into_inner(self) -> W {
+self.inner
+}
+pub fn capacity(&self) -> usize {
+self.buf.len()
+}
+/// The bytes buffered and not yet handed to the inner writer: rustc's `buffer`.
+pub fn buffer(&self) -> &[u8] {
+&self.buf[..self.filled]
+}
+fn drain(&mut self) -> Result<()> {
+let mut written = 0;
+while written < self.filled {
+let n = match self.inner.write(&self.buf[written..self.filled]) {
+Ok(n) => n,
+Err(error) => return Err(error),
+};
+if n == 0 {
+return Err(Error::from(ErrorKind::WriteZero));
+}
+written += n;
+}
+self.filled = 0;
+Result::Ok(())
+}
+}
+impl<W: Write> Write for BufWriter<W> {
+fn write(&mut self, buf: &[u8]) -> Result<usize> {
+if self.filled == self.buf.len() {
+match self.drain() {
+Ok(()) => {}
+Err(error) => return Err(error),
+}
+}
+let mut room = self.buf.len() - self.filled;
+let mut n = buf.len();
+if n > room {
+n = room;
+}
+let mut i = 0;
+while i < n {
+self.buf[self.filled + i] = buf[i];
+i += 1;
+}
+self.filled += n;
+Result::Ok(n)
+}
+fn flush(&mut self) -> Result<()> {
+self.drain()
+}
+}
 /// The standard streams: handles whose `lock` hands back the writer the
 /// `Write` impl below serves. This build writes its bytes through the same
 /// runtime stdout/stderr path `print!` uses.

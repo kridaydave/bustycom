@@ -46703,8 +46703,35 @@ self.is_place(base)
                 None => false,
             },
             Ty::Adt(def) => self.adt_holds_buffer(def),
+            Ty::App(id) => self.app_holds_buffer(id),
             _ => false,
         }
+    }
+
+    /// An open application `Pair<T>` holds a buffer when the template field it
+    /// stands for does at the arguments in hand: `Inner<T>` inside a generic body
+    /// was answered `false` because only `Adt` was matched, so `let c = self.field`
+    /// copied the value instead of moving it and the parent's release freed the
+    /// buffer the copy still owned (the proc-macro host's SIGSEGV in a dylib's
+    /// `RefCell::into_inner`).
+    fn app_holds_buffer(&self, id: u32) -> bool {
+        let Some((def, args)) = self.res.apps.get(id as usize).cloned() else { return false };
+        if self.res.drop_method(Ty::Adt(def)).is_some() {
+            return true;
+        }
+        if self.res.builtin_kind(def).is_some_and(|(kind, _)| kind.owns_storage()) {
+            return true;
+        }
+        let Some(layout) = self.res.layout(def) else { return false };
+        layout.variants.iter().any(|variant| {
+            variant.fields.iter().any(|field| {
+                let resolved = match *field {
+                    Ty::Param(index) => args.get(index as usize).copied().unwrap_or(*field),
+                    other => other,
+                };
+                self.holds_buffer(resolved) || !self.res.is_copy(self.store, resolved)
+            })
+        })
     }
 
     /// A struct or enum holds a buffer when it has a drop of its own (its `drop`
@@ -46824,6 +46851,10 @@ self.is_place(base)
                 None => false,
             },
             Ty::Adt(def) => self.adt_cut_from_place(def),
+            Ty::App(id) => match self.res.apps.get(id as usize).cloned() {
+                Some((def, args)) => self.app_cut_from_place(def, &args),
+                None => false,
+            },
             _ => false,
         }
     }
@@ -46852,6 +46883,18 @@ self.is_place(base)
                         layout.variants.first().map(|variant| variant.fields.clone())
                     }
                     _ => None,
+                },
+                Ty::App(id) => match self.res.apps.get(id as usize).cloned() {
+                    Some((def, args)) => match self.res.layout(def) {
+                        Some(layout) if !layout.has_tag && !layout.union => {
+                            layout.variants.first().map(|variant| variant.fields.iter().map(|field| match *field {
+                                Ty::Param(index) => args.get(index as usize).copied().unwrap_or(*field),
+                                other => other,
+                            }).collect())
+                        }
+                        _ => None,
+                    },
+                    None => None,
                 },
                 Ty::Tuple(index) => self.store.tuple_of(index).map(<[Ty]>::to_vec),
                 _ => None,
@@ -46882,6 +46925,15 @@ self.is_place(base)
                 _ => false,
             },
             Ty::Tuple(index) => self.store.tuple_of(index).is_some(),
+            Ty::App(id) => match self.res.apps.get(id as usize) {
+                Some((def, _)) => match self.res.layout(*def) {
+                    Some(layout) if !layout.has_tag && !layout.union => {
+                        self.res.drop_method(Ty::Adt(*def)).is_none() && layout.variants.first().is_some()
+                    }
+                    _ => false,
+                },
+                None => false,
+            },
             _ => false,
         }
     }
@@ -46924,6 +46976,43 @@ self.is_place(base)
             && walked
                 .iter()
                 .all(|variant| variant.fields.iter().all(|field| self.cut_from_place(*field)))
+    }
+
+    fn app_cut_from_place(&self, def: DefId, args: &[Ty]) -> bool {
+        if self.res.drop_method(Ty::Adt(def)).is_some() {
+            return false;
+        }
+        if matches!(
+            self.res.builtin_kind(def),
+            Some((
+                busty_store::BuiltinKind::Arc
+                    | busty_store::BuiltinKind::Rc
+                    | busty_store::BuiltinKind::Weak
+                    | busty_store::BuiltinKind::HashMap
+                    | busty_store::BuiltinKind::HashSet
+                    | busty_store::BuiltinKind::BTreeMap
+                    | busty_store::BuiltinKind::BTreeSet
+                    | busty_store::BuiltinKind::MapEntry,
+                _
+            ))
+        ) {
+            return false;
+        }
+        let Some(layout) = self.res.layout(def) else { return false };
+        let walked: Vec<&busty_store::VariantLayout> = match layout.has_tag {
+            true => layout.variants.iter().filter(|variant| variant.tag == 0).collect(),
+            false => layout.variants.iter().collect(),
+        };
+        !walked.is_empty()
+            && walked.iter().all(|variant| {
+                variant.fields.iter().all(|field| {
+                    let resolved = match *field {
+                        Ty::Param(index) => args.get(index as usize).copied().unwrap_or(*field),
+                        other => other,
+                    };
+                    self.cut_from_place(resolved)
+                })
+            })
     }
 
     /// The reference a place is reached *through*, if any: a `Deref` step whose

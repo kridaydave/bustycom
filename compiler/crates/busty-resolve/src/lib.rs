@@ -842,6 +842,9 @@ pub struct DerefImpl {
     pub method: DefId,
     /// `true` for `DerefMut`, `false` for `Deref`.
     pub mutable: bool,
+    /// A row read from another crate's image, whose own compilation already
+    /// checked the supertrait pair; the dependent's coherence check skips it.
+    pub foreign: bool,
 }
 
 /// A constant's value. Only what a constant initialiser of this layer can be.
@@ -11460,6 +11463,16 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 // A signature and an alias's right-hand side fail here for the
                 // same reason and are named apart: the record that failed is not
                 // always a signature.
+                if path.starts_with('{') {
+                    diags.push(busty_diag::Diagnostic::warning(
+                        Some(Code::UNSUPPORTED),
+                        Span::DUMMY,
+                        format!(
+                            "`{krate}` exports `{path}`, whose signature names `{spelling}`, a type this build cannot spell here: the item is withheld, and a dependent that names it is refused by name"
+                        ),
+                    ));
+                    continue;
+                }
                 let shape = match &record {
                     DeferredRecord::Alias { .. } => "a right-hand side",
                     _ => "a signature",
@@ -13633,6 +13646,21 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
                 root
             }
         };
+        // A dependency that re-exports macros of a proc-macro crate it links
+        // advertises them under its own surface: `clap` writes
+        // `pub use clap_derive::Parser`, and the image records that path so a
+        // dependent with no `--extern` for the declaring crate can still write
+        // `use clap::Parser`. The root answers those names in the macro namespace
+        // exactly as a directly linked proc-macro crate does.
+        let reexported_macros: Vec<String> = krate
+            .proc_macro_reexports
+            .iter()
+            .filter(|item| !item.path.contains("::"))
+            .map(|item| item.path.clone())
+            .collect();
+        if !reexported_macros.is_empty() {
+            res.proc_macro_crates.push((root, reexported_macros));
+        }
         // The modules the dependency publishes, before the items inside them: a
         // `use dep::inner;` imports a module and not an item, so a module with
         // nothing the image carries at its top level would otherwise be a name
@@ -14095,6 +14123,10 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             }
             let (params, ret) = match extern_sig(store, res, &adts, &mut opaques, &method.params, &method.ret) {
                 Ok(sig) => sig,
+                Err(spelling) if method.ty.starts_with('{') => {
+                    withhold_unspellable(diags, &mut unspellable, &krate.name, format!("{}::{}", method.ty, method.name), spelling);
+                    continue;
+                }
                 Err(spelling) => {
                     diags.error(
                         Code::UNSUPPORTED,
@@ -14680,10 +14712,10 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             });
             if trait_name == "Deref" {
                 if let Some(target) = deref_target {
-                    res.derefs.push(DerefImpl { self_ty, target, method: def, mutable: false });
+                    res.derefs.push(DerefImpl { self_ty, target, method: def, mutable: false, foreign: true });
                 }
             } else if trait_name == "DerefMut" {
-                res.derefs.push(DerefImpl { self_ty, target: Ty::Unit, method: def, mutable: true });
+                res.derefs.push(DerefImpl { self_ty, target: Ty::Unit, method: def, mutable: true, foreign: true });
             }
             impl_defs.push(Some(def));
             // An impl record with no method row hanging off it: this crate answers
@@ -15048,6 +15080,10 @@ fn register_externs(store: &mut Store, res: &mut Resolution, externs: &Externs, 
             }
             let (params, ret) = match extern_sig(store, res, &adts, &mut opaques, &method.params, &method.ret) {
                 Ok(sig) => sig,
+                Err(spelling) if method.self_ty.starts_with('{') => {
+                    withhold_unspellable(diags, &mut unspellable, &krate.name, format!("{}::{}", method.self_ty, method.name), spelling);
+                    continue;
+                }
                 Err(spelling) => {
                     diags.error(
                         Code::UNSUPPORTED,
@@ -20253,7 +20289,7 @@ pub fn register(
     // here, after every impl is registered, so the two may be written in either
     // order.
     for row in res.derefs.clone() {
-        if !row.mutable {
+        if !row.mutable || row.foreign {
             continue;
         }
         let head = res.head(row.self_ty);
@@ -28848,6 +28884,7 @@ fn register_impl(
                         target: target.unwrap_or(Ty::Unit),
                         method,
                         mutable: name == "DerefMut",
+                        foreign: false,
                     }),
                     _ => diags.error(
                         Code::MISSING_TRAIT_ITEM,

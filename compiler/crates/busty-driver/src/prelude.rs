@@ -1715,10 +1715,19 @@ pub const PROC_MACRO_ANSWER_CAPACITY: usize = 65535;
 /// procedural macro, and so does this build — which is what keeps the API a
 /// program sees identical to the one rustc gives it.
 pub fn proc_macro_surface(build: bool) -> &'static str {
-    match build {
-        true => PROC_MACRO_CRATE_BUILD(),
-        false => PROC_MACRO_CRATE(),
+    if build {
+        return PROC_MACRO_CRATE_BUILD();
     }
+    static NON_BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NON_BUILD.get_or_init(|| {
+        let mut text = PROC_MACRO_CRATE_BUILD().to_owned();
+        text = text.replace("pub fn is_available() -> bool { true }", "pub fn is_available() -> bool { false }");
+        text = text.replace(
+            "            impl core::iter::ExactSizeIterator for IntoIter { fn len(&self) -> usize { self.items.len() - self.pos } }\n",
+            "",
+        );
+        text
+    })
 }
 
 /// The `proc_macro` crate's surface inside a `--crate-type proc-macro` build.

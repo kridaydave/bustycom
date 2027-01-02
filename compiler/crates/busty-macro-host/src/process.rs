@@ -118,6 +118,8 @@ pub struct Response {
     pub crate_name: Option<String>,
     pub tokens: Option<String>,
     pub macros: Vec<(String, MacroKind)>,
+    /// Helper attributes each derive registered, by macro name.
+    pub macro_helpers: Vec<(String, Vec<String>)>,
     /// The host's own peak resident set, in kB, when it answered. A measurement of
     /// the host process, not of the compiler.
     pub peak_vm_hwm_kb: Option<u64>,
@@ -201,6 +203,14 @@ impl Response {
         let fields = json::parse_object(line)?;
         let ok = json::field(&fields, "ok") == Some("true");
         let number = |key: &str| json::field(&fields, key).and_then(|v| v.parse().ok());
+        let mut macro_helpers = Vec::new();
+        if let Some(list) = json::field(&fields, "macro_helpers") {
+            for entry in list.split(';').filter(|e| !e.is_empty()) {
+                if let Some((name, helpers)) = entry.split_once('=') {
+                    macro_helpers.push((name.to_owned(), helpers.split(',').filter(|h| !h.is_empty()).map(str::to_owned).collect()));
+                }
+            }
+        }
         let mut macros = Vec::new();
         if let Some(list) = json::field(&fields, "macros") {
             for entry in list.split(';').filter(|e| !e.is_empty()) {
@@ -228,6 +238,7 @@ impl Response {
             crate_name: json::field(&fields, "crate").map(str::to_owned),
             tokens: json::field(&fields, "tokens").map(str::to_owned),
             macros,
+            macro_helpers,
             peak_vm_hwm_kb: number("peak_vm_hwm_kb"),
             vm_rss_kb: number("vm_rss_kb"),
             load_vm_hwm_kb: number("load_vm_hwm_kb"),

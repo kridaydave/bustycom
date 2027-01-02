@@ -19,6 +19,7 @@ pub mod __busty_proc_macro_crate {
 use core::fmt;
 /// `proc_macro::is_available`: inside a procedural-macro build the API is usable.
 pub fn is_available() -> bool { true }
+fn outside_a_procedural_macro<T>() -> T { panic!("procedural macro API is used outside of a procedural macro") }
 const CALL_SITE_ID: u32 = 0;
 const MIXED_SITE_ID: u32 = 1;
 /// `proc_macro::Delimiter`.
@@ -62,6 +63,10 @@ pub fn join(&self, other: Span) -> Option<Span> {
 let _ = other;
 Some(Span { id: self.id })
 }
+pub fn source_text(&self) -> Option<String> { None }
+}
+impl fmt::Debug for Span {
+fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("bytes(0..0)") }
 }
 /// `proc_macro::TokenTree`.
 pub enum TokenTree {
@@ -135,8 +140,14 @@ text: String,
 span: Span,
 }
 impl Ident {
-pub fn new(string: &str, span: Span) -> Ident { Ident { text: String::from(string), span: span } }
-pub fn new_raw(string: &str, span: Span) -> Ident { Ident { text: String::from(string), span: span } }
+pub fn new(string: &str, span: Span) -> Ident {
+if !is_available() { let _: Ident = outside_a_procedural_macro(); }
+Ident { text: String::from(string), span: span }
+}
+pub fn new_raw(string: &str, span: Span) -> Ident {
+if !is_available() { let _: Ident = outside_a_procedural_macro(); }
+Ident { text: String::from(string), span: span }
+}
 pub fn span(&self) -> Span { self.span }
 pub fn set_span(&mut self, span: Span) { self.span = span; }
 }
@@ -187,6 +198,7 @@ out.push('"');
                 out.push('\'');
                 Literal::spelled(out)
             }
+            pub fn c_string(string: &core::ffi::CStr) -> Literal { let _ = string; Literal::spelled(String::from("c\"\"")) }
             pub fn byte_string(buf: &[u8]) -> Literal {
                 let mut out = String::from("b\"");
 for b in buf {
@@ -255,14 +267,17 @@ out.push('"');
             pub fn new() -> TokenStream { TokenStream { trees: Vec::new() } }
             pub fn is_empty(&self) -> bool { self.trees.is_empty() }
             pub fn from_str_checked(src: &str) -> core::result::Result<TokenStream, LexError> {
+                if !is_available() { let _: core::result::Result<TokenStream, LexError> = outside_a_procedural_macro(); }
                 let buf = src.as_bytes();
                 let mut pos: usize = 0;
                 let trees = lex_until(src, buf, &mut pos, false, 0)?;
                 Ok(TokenStream { trees: trees })
             }
             pub fn from_str_unchecked(src: &str) -> TokenStream {
-                match TokenStream::from_str_checked(src) {
-                    Ok(ts) => ts,
+                let buf = src.as_bytes();
+                let mut pos: usize = 0;
+                match lex_until(src, buf, &mut pos, false, 0) {
+                    Ok(trees) => TokenStream { trees: trees },
                     Err(_) => TokenStream::new(),
                 }
             }
@@ -274,15 +289,33 @@ out.push('"');
         /// leans on.
         impl core::iter::Extend<TokenTree> for TokenStream {
             fn extend<I: IntoIterator<Item = TokenTree>>(&mut self, trees: I) {
-                self.trees.extend(trees);
+                let mut walk = trees.into_iter();
+                loop {
+                    match walk.next() {
+                        Some(tree) => self.trees.push(tree),
+                        None => break,
+                    }
+                }
             }
         }
 
         impl core::iter::Extend<TokenStream> for TokenStream {
             fn extend<I: IntoIterator<Item = TokenStream>>(&mut self, streams: I) {
-                for stream in streams {
-                    let TokenStream { trees } = stream;
-                    self.trees.extend(trees);
+                let mut walk = streams.into_iter();
+                loop {
+                    match walk.next() {
+                        Some(stream) => {
+                            let TokenStream { trees } = stream;
+                            let mut inner = trees.into_iter();
+                            loop {
+                                match inner.next() {
+                                    Some(tree) => self.trees.push(tree),
+                                    None => break,
+                                }
+                            }
+                        }
+                        None => break,
+                    }
                 }
             }
         }
@@ -305,16 +338,36 @@ out.push('"');
         /// `proc-macro2`'s wrapper reaches.
         impl core::iter::FromIterator<TokenTree> for TokenStream {
             fn from_iter<I: IntoIterator<Item = TokenTree>>(trees: I) -> TokenStream {
-                TokenStream { trees: trees.into_iter().collect() }
+                let mut out: Vec<TokenTree> = Vec::new();
+                let mut walk = trees.into_iter();
+                loop {
+                    match walk.next() {
+                        Some(tree) => out.push(tree),
+                        None => break,
+                    }
+                }
+                TokenStream { trees: out }
             }
         }
 
         impl core::iter::FromIterator<TokenStream> for TokenStream {
             fn from_iter<I: IntoIterator<Item = TokenStream>>(streams: I) -> TokenStream {
                 let mut trees: Vec<TokenTree> = Vec::new();
-                for stream in streams {
-                    let TokenStream { trees: inner } = stream;
-                    trees.extend(inner);
+                let mut walk = streams.into_iter();
+                loop {
+                    match walk.next() {
+                        Some(stream) => {
+                            let TokenStream { trees: inner } = stream;
+                            let mut inner = inner.into_iter();
+                            loop {
+                                match inner.next() {
+                                    Some(tree) => trees.push(tree),
+                                    None => break,
+                                }
+                            }
+                        }
+                        None => break,
+                    }
                 }
                 TokenStream { trees: trees }
             }
@@ -363,6 +416,13 @@ out.push('"');
                 }
                 pub fn len(&self) -> usize { self.items.len() - self.pos }
             }
+            impl Clone for IntoIter {
+                fn clone(&self) -> IntoIter {
+                    let mut items: Vec<super::TokenTree> = Vec::new();
+                    for item in &self.items { items.push(item.clone()); }
+                    IntoIter { items: items, pos: self.pos }
+                }
+            }
             impl core::iter::Iterator for IntoIter {
                 type Item = super::TokenTree;
                 fn next(&mut self) -> Option<super::TokenTree> {
@@ -373,7 +433,6 @@ out.push('"');
                     } else { None }
                 }
             }
-            impl core::iter::ExactSizeIterator for IntoIter { fn len(&self) -> usize { self.items.len() - self.pos } }
         }
 
         /// The driver's declaration-table reader calls this: the byte at `index`, or `0`

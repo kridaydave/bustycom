@@ -708,7 +708,7 @@ fn splice_floor(wants: Floor) -> String {
             + if wants.alloc_crate && wants.alloc.sync { stripped(ALLOC_CRATE_SYNC()) } else { 0 }
             + if wants.alloc_crate && wants.alloc.collections { stripped(ALLOC_CRATE_COLLECTIONS()) } else { 0 }
             + if wants.alloc_crate && wants.alloc.ffi { stripped(ALLOC_CRATE_FFI()) } else { 0 }
-            + if wants.proc_macro { stripped(crate::prelude::PROC_MACRO_CRATE()) } else { 0 },
+            + if wants.proc_macro { stripped(crate::prelude::proc_macro_surface(wants.proc_macro_build)) } else { 0 },
     );
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE());
     // `core::any`'s trait is inside the module `CORE_PRELUDE` opens, so the
@@ -3957,7 +3957,29 @@ fn open_projection_in(res: &busty_resolve::Resolution, store: &busty_store::Stor
                 drop(keeping);
                 linked
             }
-            Artifact::Shared => s.linker.link_shared(&object_views(&s.written), &out, inv),
+            Artifact::Shared => {
+                // A shared object carries the same C runtimes a binary does: a
+                // proc-macro dylib expands code that calls them (`syn` reaches
+                // `busty_str_test` through `str::starts_with`), and the loader
+                // resolves every undefined symbol before running an expansion.
+                let mut objects = object_views(&s.written);
+                let mut keeping = Vec::new();
+                for stem in ["hashmap_runtime", "std_runtime"] {
+                    match runtime_object(stem) {
+                        Ok(runtime) => {
+                            objects.push(runtime.object);
+                            keeping.push(runtime.scratch);
+                        }
+                        Err(message) => {
+                            s.diags.error(Code::UNSUPPORTED, Span::DUMMY, message);
+                            return finish(s, inv, input_path.as_deref());
+                        }
+                    }
+                }
+                let linked = s.linker.link_shared(&objects, &out, inv);
+                drop(keeping);
+                linked
+            }
             Artifact::Archive | Artifact::StaticArchive => match s.pack.take() {
                 Some(pack) => s.linker.archive_packed(pack, &out),
                 None => s.linker.archive(&object_views(&s.written), &out),
@@ -8747,6 +8769,7 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
     let reexported = reexported_proc_macros(inv);
     let links_proc_macro = inv.externs.iter().any(|extern_crate| extern_crate.is_proc_macro()) || !reexported.is_empty();
     let mut host: Option<crate::macros::ProcMacros> = None;
+    let mut helpers_by_derive: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     let cfg = busty_syntax::CfgSet::for_target(&inv.cfgs);
     let mut expanded = 0usize;
     while let Some(Pending { derives, input, shape, depth }) = worklist.pop_front() {
@@ -8796,6 +8819,10 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
                     }
                     let macros = host.as_mut().expect("the host was opened above");
                     expanded += 1;
+                    let helpers = macros.helper_attributes(derive);
+                    if !helpers.is_empty() {
+                        helpers_by_derive.insert(derive.name.clone(), helpers);
+                    }
                     let tokens = input.as_deref().unwrap_or("");
                     if let Some(mut written) = expand_one(macros, derive, tokens, &cfg, diags) {
                         for item in &written {
@@ -8859,7 +8886,46 @@ fn expand_derives(items: &mut Vec<ItemTree>, inv: &Invocation, diags: &mut Diags
             items.extend(made);
         }
     }
+    strip_helper_attributes(items, &helpers_by_derive);
     diags.errors() == errors_before
+}
+
+/// A derive's helper attributes are inert marks its own expansion reads: leaving
+/// them on the item makes the resolver judge them as unclassified attributes.
+/// Removing them after the derive ran is what rustc's expansion leaves behind.
+fn strip_helper_attributes(items: &mut [ItemTree], helpers: &std::collections::HashMap<String, Vec<String>>) {
+    if helpers.is_empty() {
+        return;
+    }
+    for item in items {
+        let derives: Vec<String> = match &item.data {
+            ItemData::Struct(structure) | ItemData::Union(structure) => {
+                structure.derives.iter().map(|derive| derive.name.clone()).collect()
+            }
+            ItemData::Enum(enumeration) => enumeration.derives.iter().map(|derive| derive.name.clone()).collect(),
+            _ => continue,
+        };
+        let mut names: Vec<String> = Vec::new();
+        for derive in &derives {
+            if let Some(helpers) = helpers.get(derive) {
+                for helper in helpers {
+                    if !names.contains(helper) {
+                        names.push(helper.clone());
+                    }
+                }
+            }
+        }
+        if names.is_empty() {
+            continue;
+        }
+        let keep = |attr: &busty_syntax::Attr| !names.iter().any(|name| name == &attr.path);
+        item.attrs.list.retain(keep);
+        match &mut item.data {
+            ItemData::Struct(structure) | ItemData::Union(structure) => structure.attrs.list.retain(keep),
+            ItemData::Enum(enumeration) => enumeration.attrs.list.retain(keep),
+            _ => {}
+        }
+    }
 }
 
 /// Stamp the items a derive wrote with the scope of the module they landed in, and
