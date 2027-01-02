@@ -978,6 +978,9 @@ pub fn build(store: &Store, res: &Resolution, checked: &CheckedBody, body: BodyI
             .map(|(index, _)| VecRelease { local: Local(index as u32), from: None })
             .collect(),
         temps: Vec::new(),
+        statement_ids: Vec::new(),
+        next_statement_id: 0,
+        statement_temps: Vec::new(),
         moved_fields: Vec::new(),
     };
     for index in 0..checked.params.len() {
@@ -1515,6 +1518,16 @@ struct Builder<'a> {
     /// `continue`) runs the scopes outside it. Each one carries a drop flag, so a
     /// path that never built it, or that moved it out, does not release it twice.
     temps: Vec<Local>,
+    /// The ids of the statements whose lowering is in progress, outermost first.
+    statement_ids: Vec<u64>,
+    next_statement_id: u64,
+    /// Temporaries a nested block a statement was lowered through built, whose
+    /// lifetime is that enclosing statement's and not the inner statement's: the
+    /// synthesized `let` of `trim_start_matches` binds a `&str` view of a
+    /// temporary `String` in a block the caller reads after the block ends, so
+    /// releasing it at the inner statement's end frees the bytes the outer call
+    /// reads. Each entry names the statement id that releases it.
+    statement_temps: Vec<(u64, Local)>,
     /// The scope a `let` initialiser's extended temporary belongs to: the block
     /// the binding is declared in. Set while that initialiser is lowered, because
     /// the drop has to land past the expression the borrow was written in — an
@@ -3147,6 +3160,35 @@ impl Builder<'_> {
         self.temps.push(local);
     }
 
+    /// A temporary built inside a block this statement lowered through, whose
+    /// bytes a view the block hands out still names. Releasing it belongs to the
+    /// statement the block sits in, not to the inner statement's end.
+    fn defer_statement_temp(&mut self, local: Local) {
+        self.set_flag(local, true);
+        match self.statement_ids.first().copied() {
+            Some(id) => self.statement_temps.push((id, local)),
+            None => self.temps.push(local),
+        }
+    }
+
+    /// The end of one statement: its own temporaries newest first, then the
+    /// statement-lived ones its nested blocks built.
+    fn flush_statement_temps(&mut self, mark: usize, id: u64) {
+        self.flush_temps_since(mark);
+        let mut held = Vec::new();
+        let mut index = 0;
+        while index < self.statement_temps.len() {
+            if self.statement_temps[index].0 == id {
+                held.push(self.statement_temps.remove(index).1);
+            } else {
+                index += 1;
+            }
+        }
+        for local in held.into_iter().rev() {
+            self.drop_local(local);
+        }
+    }
+
     /// A field this body took out of a place: the release that reaches the place
     /// later must skip it, and a `bool` that starts false says whether this path
     /// took it. Only a path of plain fields is recorded: a move through a box's
@@ -3180,6 +3222,10 @@ impl Builder<'_> {
             let local = self.temps[index];
             self.drop_local(local);
         }
+        for index in (0..self.statement_temps.len()).rev() {
+            let local = self.statement_temps[index].1;
+            self.drop_local(local);
+        }
     }
 
     fn assign(&mut self, local: Local, value: Rvalue) {
@@ -3210,6 +3256,9 @@ impl Builder<'_> {
             // A statement's temporaries die where it ends, and the ones an
             // enclosing statement built stay pending across it.
             let temps = self.temps.len();
+            let statement_id = self.next_statement_id;
+            self.next_statement_id += 1;
+            self.statement_ids.push(statement_id);
             match stmt {
                 TStmt::Let { local, init } => {
                     match init {
@@ -3286,7 +3335,8 @@ impl Builder<'_> {
                                 self.defer_temp_drop(temp);
                             }
                         }
-                        self.flush_temps_since(temps);
+                        self.flush_statement_temps(temps, statement_id);
+                        self.statement_ids.pop();
                         continue;
                     }
                     // The value is read once and every binding comes out of that
@@ -3393,7 +3443,8 @@ impl Builder<'_> {
                 // lowered as that item; the statement emits nothing.
                 TStmt::Item => {}
             }
-            self.flush_temps_since(temps);
+            self.flush_statement_temps(temps, statement_id);
+            self.statement_ids.pop();
         }
         let value = match &block.tail {
             None => None,
@@ -4938,8 +4989,22 @@ impl Builder<'_> {
                 // dereference in, not at the pointer's own first word.
                 let address = matches!(value.ty, Ty::PrimRef { .. } | Ty::RawPtr { .. } | Ty::Ref { .. });
                 let local = self.materialise(lowered, value.ty);
-                if matches!(value.kind, TExprKind::Fmt { .. }) {
-                    self.defer_temp_drop(local);
+                // The view points into the value's buffer. A value the statement
+                // built is released at the end of the enclosing statement, and a
+                // nested block the statement was lowered through does not end it:
+                // the synthesized `trim_start_matches` block hands the view out.
+                // A read of storage is not the statement's to release — its owner
+                // still frees it.
+                let from_storage = matches!(
+                    value.kind,
+                    TExprKind::Local(_)
+                        | TExprKind::Read { .. }
+                        | TExprKind::ReadField { .. }
+                        | TExprKind::DerefRead { .. }
+                        | TExprKind::BoxTake { .. }
+                );
+                if !from_storage && releases_on_drop(self.store, value.ty) {
+                    self.defer_statement_temp(local);
                 }
                 let mut place = Place { local, projections: Vec::new() };
                 if address {
