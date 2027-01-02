@@ -3546,6 +3546,7 @@ pub enum BodyOp {
     /// symbol (`==`, `<<`, `&&`), so the file carries no operator table of its own
     /// and an operator a reader does not know is refused rather than guessed.
     Binary { to: u32, op: String, left: MetaOperand, right: MetaOperand },
+    IntMethod { to: u32, op: String, value: MetaOperand, arg: Option<MetaOperand>, arg2: Option<MetaOperand> },
     /// `to = panic!(<message>)`: a call to something that does not return
     /// normally. `at` is the place the library's own driver resolved for it —
     /// `<file>:<line>:<col>`, which rustc prints in the frame before the message —
@@ -4003,6 +4004,19 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&left.encode());
                     out.push('\t');
                     out.push_str(&right.encode());
+                    out.push('\n');
+                }
+                BodyOp::IntMethod { to, op, value, arg, arg2 } => {
+                    out.push_str("intmethod\t");
+                    out.push_str(&to.to_string());
+                    out.push('\t');
+                    out.push_str(op);
+                    out.push('\t');
+                    out.push_str(&value.encode());
+                    out.push('\t');
+                    out.push_str(&arg.as_ref().map(MetaOperand::encode).unwrap_or_else(|| "-".to_owned()));
+                    out.push('\t');
+                    out.push_str(&arg2.as_ref().map(MetaOperand::encode).unwrap_or_else(|| "-".to_owned()));
                     out.push('\n');
                 }
                 BodyOp::PanicFrame { to } => {
@@ -4500,6 +4514,7 @@ fn write_term(out: &mut String, term: &BodyTerm) {
                 // not have been handed.
                 BodyOp::Borrow { .. } | BodyOp::Read { .. } | BodyOp::Deref { .. } | BodyOp::Disc { .. } | BodyOp::BoundCall { .. } | BodyOp::BoundCallTys { .. }
                 | BodyOp::Binary { .. }
+                | BodyOp::IntMethod { .. }
                 | BodyOp::Unit { .. }
                 | BodyOp::Call { .. }
                 | BodyOp::MethodCall { .. }
@@ -4586,6 +4601,7 @@ fn op_from(op: &BodyOp) -> u32 {
         // spells as a copy or a move.
         BodyOp::Borrow { .. } | BodyOp::Read { .. } | BodyOp::Deref { .. } | BodyOp::Disc { .. } | BodyOp::BoundCall { .. } | BodyOp::BoundCallTys { .. }
         | BodyOp::Binary { .. }
+                | BodyOp::IntMethod { .. }
         | BodyOp::Unit { .. }
         | BodyOp::Call { .. }
         | BodyOp::MethodCall { .. }
@@ -4677,6 +4693,7 @@ fn seal(open: &mut Option<BodyBuilder>, file: &mut BodyFile) -> Result<(), MetaE
                 BodyOp::Const { .. } => true,
                 BodyOp::Borrow { .. } | BodyOp::Read { .. } | BodyOp::Deref { .. } | BodyOp::Disc { .. } | BodyOp::BoundCall { .. } | BodyOp::BoundCallTys { .. }
                 | BodyOp::Binary { .. }
+                | BodyOp::IntMethod { .. }
                 | BodyOp::Unit { .. }
                 | BodyOp::Call { .. }
                 | BodyOp::MethodCall { .. }
@@ -5553,6 +5570,25 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
                 let (ops, _) = current(&mut open, one_block, line)?;
                 ops.push(BodyOp::Binary { to, op, left, right });
+            }
+            Some("intmethod") => {
+                let number = |parts: &mut std::str::Split<'_, char>| {
+                    parts.next().and_then(|text| text.parse::<u32>().ok()).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))
+                };
+                let to = number(&mut parts)?;
+                let op = parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?.to_owned();
+                let value = MetaOperand::decode(parts.next().ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?)
+                    .ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?;
+                let optional = |text: &str, line: &str, line_no: usize| -> Result<Option<MetaOperand>, MetaError> {
+                    match text {
+                        "-" => Ok(None),
+                        other => MetaOperand::decode(other).map(Some).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}"))),
+                    }
+                };
+                let arg = optional(parts.next().unwrap_or("-"), line, line_no)?;
+                let arg2 = optional(parts.next().unwrap_or("-"), line, line_no)?;
+                let (ops, _) = current(&mut open, one_block, line)?;
+                ops.push(BodyOp::IntMethod { to, op, value, arg, arg2 });
             }
             Some("panic") => {
                 let to = parts

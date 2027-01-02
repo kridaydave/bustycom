@@ -9332,7 +9332,10 @@ impl<'a> Checker<'a> {
                         (Some(want), Some(got)) => self.unify(want, got).is_some(),
                         _ => false,
                     };
+                    let boxed = pointee.is_some_and(|inner| matches!(self.representative(inner), Ty::Box(_) | Ty::BoxSlice { .. } | Ty::BoxStr));
                     let converts = match (self.representative(expected), pointee) {
+                        // `&Box<T>` where `&T` is wanted: rustc's deref coercion.
+                        _ if boxed && expected_referent.is_some() => true,
                         (Ty::Str | Ty::StrMut, Some(Ty::String)) => true,
                         // `&Box<str>` where a `&str` is wanted — `f.write_str(&self.sym)`:
                         // the box's two words are the view's, so the borrow keeps its
@@ -21818,6 +21821,7 @@ self.is_place(base)
             Ty::Str | Ty::StrMut | Ty::Slice { .. } | Ty::Dyn { .. } => None,
             Ty::Ref { def, .. } => Some(Ty::Adt(def)),
             Ty::AppRef { app, .. } => Some(Ty::App(app)),
+            Ty::ParamRef { index, .. } => Some(Ty::Param(index)),
             Ty::PrimRef { elem, .. } => Some(elem.ty(self.store)),
             Ty::RefTo { pointee, .. } => self.store.pointee_of(pointee),
             Ty::Box(id) if next => self.store.pointee_of(id),
@@ -36503,6 +36507,12 @@ self.is_place(base)
     fn reference_of(&mut self, target: Ty, mutable: bool) -> Ty {
         match target {
             Ty::Adt(def) => Ty::Ref { def, mutable },
+            // `&T` for an open generic parameter is the `ParamRef` the checker
+            // spells references to parameters with, not an interned `RefTo` row:
+            // a carried body's deref coercion `&Box<T>` to `&T` otherwise builds a
+            // reference shape the expectation does not meet, and the body is
+            // withheld from the image (syn's `Punctuated<T,P>::index`).
+            Ty::Param(index) => Ty::ParamRef { index, mutable },
             // A reference to a trait object's type is the two-word pair itself:
             // `&Self::Target` where the block bound `Target = dyn Trait`.
             Ty::DynPointee { def, row } => Ty::Dyn { def, row: row.of_like(row.args(), mutable, false, row.markers()) },
@@ -59194,6 +59204,42 @@ self.function_item_of(segments)
                                 span,
                                 kind: TExprKind::FieldRef { base: Box::new(pointer), deref: true, index, mutable: *mutable },
                             });
+                        }
+                        // `&self.inner[index].0`: an element of a sequence is a
+                        // place, and a field of it is storage the sequence owns.
+                        // The field borrow goes through the indexed element's own
+                        // address rather than copying the element into a temporary,
+                        // whose borrow the lifetime rule would refuse (and whose
+                        // copy would drop the sequence's buffer a second time).
+                        if let ExprKind::Index { base: indexed, index } = &base.kind {
+                            if !matches!(index.kind, ExprKind::Range { .. }) && self.is_place(indexed) {
+                                let mark = self.diags.checkpoint();
+                                let borrow = ExprTree { span, kind: ExprKind::Ref { mutable: *mutable, inner: base.clone() } };
+                                if let Ok(reference) = self.check_expr(&borrow, None) {
+                                    let target = match self.representative(reference.ty) {
+                                        Ty::Ref { def, mutable: only, .. } if only || !*mutable => Some(Ty::Adt(def)),
+                                        Ty::AppRef { app, mutable: only, .. } if only || !*mutable => Some(Ty::App(app)),
+                                        Ty::RefTo { pointee, mutable: only } if only || !*mutable => self.store.pointee_of(pointee),
+                                        Ty::PrimRef { elem, mutable: only } if only || !*mutable => Some(elem.ty(self.store)),
+                                        Ty::Box(id) => self.store.pointee_of(id),
+                                        _ => None,
+                                    };
+                                    if let Some(target) = target {
+                                        let found_mark = self.diags.checkpoint();
+                                        if let Ok((index, ty)) = self.field_of(self.representative(target), field, *field_span) {
+                                            let borrowed = self.reference_of(ty, *mutable);
+                                            let ty = self.expect(span, borrowed, expected)?;
+                                            return Ok(TExpr {
+                                                ty,
+                                                span,
+                                                kind: TExprKind::FieldRef { base: Box::new(reference), deref: true, index, mutable: *mutable },
+                                            });
+                                        }
+                                        self.diags.rewind(found_mark);
+                                    }
+                                }
+                                self.diags.rewind(mark);
+                            }
                         }
                         // `&path.segments.last().unwrap().arguments`: the base is a
                         // reference value (a call's answer), and the field sits in

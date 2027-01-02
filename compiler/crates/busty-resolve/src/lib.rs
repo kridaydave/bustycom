@@ -1082,6 +1082,7 @@ pub enum ImportedOp {
     /// reader that does not know one refuses the instantiation rather than
     /// substituting the nearest operator it does.
     Binary { to: u32, op: String, left: ImportedOperand, right: ImportedOperand },
+    IntMethod { to: u32, op: String, value: ImportedOperand, arg: Option<ImportedOperand>, arg2: Option<ImportedOperand> },
     /// `to = panic!(<message>)`, with the place the declaring crate's driver
     /// resolved for the statement: `<file>:<line>:<col>`, which the frame prints.
     Panic { to: u32, at: String, message: String },
@@ -3283,6 +3284,37 @@ fn install_body(
                     let (Some(left), Some(right)) = (left, right) else { return None };
                     ops.push(ImportedOp::Binary { to: *to, op: op.clone(), left, right })
                 }
+                busty_meta::BodyOp::IntMethod { to, op, value, arg, arg2 } => {
+                    let mut operand = |operand: &busty_meta::MetaOperand, opaques: &mut Opaques| -> Option<ImportedOperand> {
+                        match operand {
+                            busty_meta::MetaOperand::Local(at) => Some(ImportedOperand::Local(*at)),
+                            busty_meta::MetaOperand::Unit => Some(ImportedOperand::Unit),
+                            busty_meta::MetaOperand::FnAddr(path) => extern_fn_def(store, res, fn_root, path).map(ImportedOperand::FnAddr),
+                            busty_meta::MetaOperand::Int { value, ty } => {
+                                let ty = resolve_meta_ty(store, res, ty, &paths, opaques)?;
+                                Some(ImportedOperand::Int { value: *value, ty })
+                            }
+                        }
+                    };
+                    let Some(value) = operand(value, opaques) else { return None };
+                    let mut arg = arg;
+                    let arg = match arg {
+                        Some(item) => match operand(item, opaques) {
+                            Some(found) => Some(found),
+                            None => return None,
+                        },
+                        None => None,
+                    };
+                    let mut arg2 = arg2;
+                    let arg2 = match arg2 {
+                        Some(item) => match operand(item, opaques) {
+                            Some(found) => Some(found),
+                            None => return None,
+                        },
+                        None => None,
+                    };
+                    ops.push(ImportedOp::IntMethod { to: *to, op: op.clone(), value, arg, arg2 })
+                }
                 busty_meta::BodyOp::Panic { to, at, message } => {
                     ops.push(ImportedOp::Panic { to: *to, at: at.clone(), message: message.clone() })
                 }
@@ -3366,6 +3398,7 @@ fn install_body(
                 | busty_meta::BodyOp::BoundCall { .. }
                 | busty_meta::BodyOp::BoundCallTys { .. }
                 | busty_meta::BodyOp::Binary { .. }
+                | busty_meta::BodyOp::IntMethod { .. }
                 | busty_meta::BodyOp::Unit { .. }
                 | busty_meta::BodyOp::Call { .. }
                 | busty_meta::BodyOp::MethodCall { .. }

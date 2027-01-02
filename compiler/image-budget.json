@@ -255,6 +255,12 @@
       "reason": "capability landing naming its draw: BUST-1080 adds open generic application ownership in typeck (=App field moves/cuts), std::io::BufWriter, proc-macro re-export resolution and helper-attribute stripping, and the proc-macro TokenStream surface parity; measured +7,904 B (+7,648 .text, +256 .rodata) against master 0c849cd on this host. The waiver covers the 3,808 B above the 4,096 allowance for this branch only; the allowance stays 4,096.",
       "ref": "capy/open-app-field-move",
       "repay": "none claimed; a later diet landing absorbs the draw"
+    },
+    {
+      "bytes": 8192,
+      "reason": "capability landing naming its draw: BUST-1080 follow-up carries IntMethod in generic bodies, fixes &Box<T> to &T coercion and &index.field borrows, so syn's Punctuated::index body crosses the image; measured +10,248 B (+8,800 .text, +1,448 .rodata) against master 11d8ca2. Covers the 6,152 B over the 4,096 allowance for this branch only.",
+      "ref": "capy/carried-index-body",
+      "repay": "none claimed; a later diet landing absorbs the draw"
     }
   ]
 }
