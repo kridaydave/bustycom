@@ -2360,6 +2360,7 @@ fn instantiate_body(
                 if method == "as_ref"
                     && res.trait_of(*trait_def).is_some_and(|decl| decl.name == "AsRef")
                     && matches!(self_ty, Ty::Str | Ty::StrPointee | Ty::String)
+                    && locals.get(*to as usize).copied().is_some_and(|ty| ty == Ty::Str)
                 {
                     let recv_ty = locals.get(self_local as usize).copied();
                     if let Some(recv_ty) = recv_ty {
