@@ -261,6 +261,12 @@
       "reason": "capability landing naming its draw: BUST-1080 follow-up carries IntMethod in generic bodies, fixes &Box<T> to &T coercion and &index.field borrows, so syn's Punctuated::index body crosses the image; measured +10,248 B (+8,800 .text, +1,448 .rodata) against master 11d8ca2. Covers the 6,152 B over the 4,096 allowance for this branch only.",
       "ref": "capy/carried-index-body",
       "repay": "none claimed; a later diet landing absorbs the draw"
+    },
+    {
+      "bytes": 2048,
+      "reason": "capability landing naming its draw: BUST-1084 carries a trait call's own type arguments on bound/boundtys (BUSTYBODY39) so TokenStream::extend selects Extend<TokenStream> over Extend<TokenTree>, dedups extern declarations by symbol, and closes every scope a for head opens (the for-head shadow leak behind the NUL punctuation panic). The memory lane measured +5,712 B (+5,584 .text, +128 .rodata) against its base, 1,616 B over the 4,096 B allowance; this 2,048 B waiver raises the branch cap to 6,144 for this branch alone and is spent when the landing is squashed; the allowance stays 4,096.",
+      "ref": "carry-trait-args",
+      "repay": "none claimed; the next carry landing absorbs the draw"
     }
   ]
 }

@@ -1059,6 +1059,11 @@ pub enum ImportedOp {
         /// by `boundtys`. `Extend::extend<I>` is the shape: `I` is the body's own
         /// parameter, so the instantiation has to carry which type fills it.
         type_args: Vec<Ty>,
+        /// The trait's own type arguments as the declaring crate's impl header
+        /// wrote them (`Extend<TokenStream>` versus `Extend<TokenTree>`): a type
+        /// can implement one trait twice with different arguments, and the name
+        /// alone picks the first.
+        trait_args: Vec<Ty>,
         autoref: Option<bool>,
         /// Operands, not locals: a `boundtys` call is also the shape that carries an
         /// integer argument (`self.inner.tag::<T>(5)`), where a local would have to
@@ -3320,7 +3325,7 @@ fn install_body(
                 }
                 busty_meta::BodyOp::PanicFrame { to } => ops.push(ImportedOp::PanicFrame { to: *to }),
                 busty_meta::BodyOp::PanicNote { to } => ops.push(ImportedOp::PanicNote { to: *to }),
-                busty_meta::BodyOp::BoundCall { to, self_local, trait_path, method, self_ty, autoref, args } => {
+                busty_meta::BodyOp::BoundCall { to, self_local, trait_path, method, self_ty, autoref, args, trait_args } => {
                     // The trait is named the way the image names one in its own
                     // `trait-impl` and `trait-method` rows, so it resolves from the
                     // *declaring* crate's root: `Tagged` there and `Tagged` here are
@@ -3330,6 +3335,11 @@ fn install_body(
                         return None;
                     };
                     let Some(self_ty) = resolve_meta_ty(store, res, self_ty, &paths, opaques) else { return None };
+                    let mut wanted = Vec::with_capacity(trait_args.len());
+                    for ty in trait_args {
+                        let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                        wanted.push(ty);
+                    }
                     ops.push(ImportedOp::BoundCall {
                         to: *to,
                         self_local: *self_local,
@@ -3337,11 +3347,12 @@ fn install_body(
                         method: method.clone(),
                         self_ty,
                         type_args: Vec::new(),
+                        trait_args: wanted,
                         autoref: *autoref,
                         args: args.iter().map(|at| ImportedOperand::Local(*at)).collect(),
                     });
                 }
-                busty_meta::BodyOp::BoundCallTys { to, self_local, trait_path, method, self_ty, type_args, autoref, args } => {
+                busty_meta::BodyOp::BoundCallTys { to, self_local, trait_path, method, self_ty, type_args, autoref, args, trait_args } => {
                     let Some((_, trait_def)) = extern_trait_def(store, res, base.unwrap_or(CRATE_ROOT), trait_path) else {
                         return None;
                     };
@@ -3350,6 +3361,11 @@ fn install_body(
                     for ty in type_args {
                         let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
                         typed.push(ty);
+                    }
+                    let mut wanted = Vec::with_capacity(trait_args.len());
+                    for ty in trait_args {
+                        let Some(ty) = resolve_meta_ty(store, res, ty, &paths, opaques) else { return None };
+                        wanted.push(ty);
                     }
                     let mut carried = Vec::with_capacity(args.len());
                     for arg in args {
@@ -3373,6 +3389,7 @@ fn install_body(
                         method: method.clone(),
                         self_ty,
                         type_args: typed,
+                        trait_args: wanted,
                         autoref: *autoref,
                         args: carried,
                     });
@@ -7254,6 +7271,10 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     }
 
     fn impl_method_in_matching(&self, store: &Store, subject: Ty, trait_def: DefId, want: Option<&[Ty]>, name: &str, fit_bounds: bool) -> Option<(DefId, Vec<Ty>)> {
+        // A header whose trait arguments match but whose method was withheld has
+        // no body to run; the caller falls back to the impl it would have chosen
+        // without the trait arguments, which may still have one.
+        let mut want_matched = false;
         for header in self.impls_of(trait_def) {
             let Some(mut binds) = self.header_binds_in(store, header, subject) else {
                 continue;
@@ -7270,6 +7291,7 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
                 if !self.trait_args_match(store, &header.trait_args(), want, &mut binds, &[]) {
                     continue;
                 }
+                want_matched = true;
             }
             // A provided trait method is registered on every impl that left it
             // out, before a dependency's own override row may be read. The body
@@ -7288,6 +7310,9 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
             };
             let inst: Vec<Ty> = binds.iter_mut().map(|bind| bind.take().unwrap_or(Ty::Unit)).collect();
             return Some((method.def, inst));
+        }
+        if want_matched {
+            return None;
         }
         self.impl_method_row(subject, trait_def, name)
     }
@@ -15649,10 +15674,18 @@ fn walk_op_paths(op: &busty_meta::BodyOp, walk: &mut impl FnMut(&busty_meta::Met
         }
         busty_meta::BodyOp::ElementRef { index, .. } => operand(index, walk),
         busty_meta::BodyOp::Unary { value, .. } => operand(value, walk),
-        busty_meta::BodyOp::BoundCall { self_ty, .. } => walk(self_ty),
-        busty_meta::BodyOp::BoundCallTys { self_ty, type_args, .. } => {
+        busty_meta::BodyOp::BoundCall { self_ty, trait_args, .. } => {
+            walk(self_ty);
+            for ty in trait_args {
+                walk(ty);
+            }
+        }
+        busty_meta::BodyOp::BoundCallTys { self_ty, type_args, trait_args, .. } => {
             walk(self_ty);
             for ty in type_args {
+                walk(ty);
+            }
+            for ty in trait_args {
                 walk(ty);
             }
         }

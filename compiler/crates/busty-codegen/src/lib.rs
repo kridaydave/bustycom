@@ -1882,6 +1882,10 @@ impl LlvmBackend {
             })
         });
         let mut declared: Vec<DefId> = Vec::new();
+        // The same external function can be reached by two defs (`unwrap_nightly`
+        // called and also taken as a function pointer), and the declaration is
+        // keyed by the symbol it writes, not by the def that named it.
+        let mut declared_names: Vec<String> = Vec::new();
         let mut used_intrinsics: Vec<Intrinsic> = Vec::new();
         let mut uses_str_replace = false;
         let mut uses_str_ascii_case = false;
@@ -2259,7 +2263,12 @@ impl LlvmBackend {
                         let Some(sig) = item.sig(*def) else {
                             return Err(format!("a call to def {def} has no registered signature"));
                         };
+                        let symbol = symbol_of_with(&self.prefix, item.externs, *def);
                         declared.push(*def);
+                        if declared_names.iter().any(|seen| *seen == symbol) {
+                            continue;
+                        }
+                        declared_names.push(symbol.clone());
                         let params: Vec<String> = sig
                             .params
                             .iter()
@@ -2278,7 +2287,7 @@ impl LlvmBackend {
                         declares.push_str(&format!(
                             "declare {convention}{} @{}({})\n",
                             item.llvm(sig.ret),
-                            symbol_of_with(&self.prefix, item.externs, *def),
+                            symbol,
                             params.join(", ")
                         ));
                     }
@@ -2305,12 +2314,17 @@ impl LlvmBackend {
                 let Some(sig) = item.sig(*method) else {
                     return Err(format!("a vtable entry naming def {method}, which has no registered signature"));
                 };
+                let symbol = symbol_of_with(item.prefix, item.externs, *method);
                 declared.push(*method);
+                if declared_names.iter().any(|seen| *seen == symbol) {
+                    continue;
+                }
+                declared_names.push(symbol.clone());
                 let params: Vec<String> = sig.params.iter().filter(|ty| moves_bytes(item, **ty)).map(|ty| format!("{} noundef", item.llvm(*ty))).collect();
                 declares.push_str(&format!(
                     "declare {} @{}({})\n",
                     item.llvm(sig.ret),
-                    symbol_of_with(item.prefix, item.externs, *method),
+                    symbol,
                     params.join(", ")
                 ));
             }
@@ -2327,12 +2341,17 @@ impl LlvmBackend {
             let Some(sig) = item.sig(def) else {
                 return Err(format!("an address taken of def {def}, which has no registered signature"));
             };
+            let symbol = symbol_of_with(item.prefix, item.externs, def);
             declared.push(def);
+            if declared_names.iter().any(|seen| *seen == symbol) {
+                continue;
+            }
+            declared_names.push(symbol.clone());
             let params: Vec<String> = sig.params.iter().filter(|ty| moves_bytes(item, **ty)).map(|ty| format!("{} noundef", item.llvm(*ty))).collect();
             declares.push_str(&format!(
                 "declare {} @{}({})\n",
                 item.llvm(sig.ret),
-                symbol_of_with(item.prefix, item.externs, def),
+                symbol,
                 params.join(", ")
             ));
         }

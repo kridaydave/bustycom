@@ -44227,6 +44227,12 @@ self.is_place(base)
         body: &BodyTree,
         span: Span,
     ) -> Result<TExpr, ()> {
+        // A head opens one scope per name it binds (`for (a, b)` opens three:
+        // the item and its two sides), and every one of them closes with the
+        // loop. Popping a fixed one left the pair's scopes behind, so a name
+        // the loop shadowed (`let ch = …; for (ch, x) in …`) resolved to the
+        // loop binding after the loop instead of the outer local.
+        let scopes_before = self.scopes.len();
         // A `for` head is a pattern. The shapes below are the loops that bind a
         // bare name — or a pair of them — while they walk, so they read those names
         // out of the head; every other head (`for &b in bytes`, `for (i, &b) in
@@ -44754,7 +44760,9 @@ self.is_place(base)
         let info = self.loops.pop();
         let exits = info.as_ref().and_then(|info| info.break_flags.clone());
         let exit_inits = info.and_then(|info| info.break_inits);
-        self.scopes.pop();
+        while self.scopes.len() > scopes_before {
+            self.scopes.pop();
+        }
         self.item_views.truncate(item_views_before);
         let checked = checked?;
         // A pair-destructured loop reads its two names out of the item the walk
