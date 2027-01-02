@@ -43522,14 +43522,22 @@ self.is_place(base)
         ) {
             self.item_views.push(second_var);
         }
-        let field = |at: u32, ty: Ty| TExpr {
-            ty,
-            span,
-            kind: TExprKind::Read { place: TPlace { local: pair, projections: vec![TProjection::Field(at)] } },
+        // A field the loop binds by value is a move out of the pair, the same
+        // partial move `for (k, v) in …` makes for any other pair: a plain read
+        // leaves the pair owning a buffer the binding also owns, and the turn's
+        // drop of the pair frees it a second time (`for (t, _) in v` over
+        // `Vec<(S, _)>` where `S` holds a `String`).
+        let field = |this: &Self, at: u32, ty: Ty| {
+            let place = TPlace { local: pair, projections: vec![TProjection::Field(at)] };
+            let kind = match this.owns_a_read_value(ty) {
+                true => TExprKind::Move { place },
+                false => TExprKind::Read { place },
+            };
+            TExpr { ty, span, kind }
         };
         let destructure = vec![
-            TStmt::Let { local: first_var, init: Some(field(0, first_ty)) },
-            TStmt::Let { local: second_var, init: Some(field(1, second_ty)) },
+            TStmt::Let { local: first_var, init: Some(field(self, 0, first_ty)) },
+            TStmt::Let { local: second_var, init: Some(field(self, 1, second_ty)) },
         ];
         let body = TBlock { stmts: Vec::new(), tail: None, ty: Ty::Unit, diverges: false };
         let kind = TExprKind::ForVec { label: None, var: pair, vec: Box::new(value), body };
