@@ -2013,19 +2013,33 @@ fn settle_closed_app(res: &mut busty_resolve::Resolution, store: &mut Store, ty:
     match ty {
         Ty::App(_) => {
             let Some((def, args)) = res.decompose(ty) else { return ty };
-            if args.is_empty() || !args.iter().all(|arg| res.is_closed(*arg)) {
+            if !args.iter().all(|arg| res.is_closed(*arg)) {
                 return ty;
             }
             res.instantiate(store, def, &args).map(Ty::Adt).unwrap_or(ty)
         }
         Ty::AppRef { app, mutable } => {
             let Some((def, args)) = res.decompose(Ty::App(app)) else { return ty };
-            if args.is_empty() || !args.iter().all(|arg| res.is_closed(*arg)) {
+            if !args.iter().all(|arg| res.is_closed(*arg)) {
                 return ty;
             }
             match res.instantiate(store, def, &args) {
                 Some(clone) => Ty::Ref { def: clone, mutable },
                 None => ty,
+            }
+        }
+        Ty::Tuple(index) => {
+            let Some(elements) = store.tuple_of(index).map(<[Ty]>::to_vec) else { return ty };
+            let mut settled = Vec::with_capacity(elements.len());
+            let mut changed = false;
+            for element in elements {
+                let new = settle_closed_app(res, store, element);
+                changed |= new != element;
+                settled.push(new);
+            }
+            match changed {
+                true => Ty::Tuple(store.intern_tuple(&settled)),
+                false => ty,
             }
         }
         other => other,

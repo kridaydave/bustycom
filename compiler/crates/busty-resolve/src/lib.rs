@@ -6157,12 +6157,37 @@ fn elem_item(store: &Store, ty: Ty) -> Option<Ty> {
     /// A closed application is the instantiation it names: a signature's
     /// substituted Result at its settled arguments is the Adt row a caller reads.
     fn settle_closed_app(&mut self, store: &mut Store, ty: Ty) -> Ty {
-        let Ty::App(id) = ty else { return ty };
-        let Some((def, args)) = self.apps.get(id as usize).cloned() else { return ty };
-        if !args.iter().all(|arg| self.is_closed(*arg)) {
-            return ty;
+        match ty {
+            Ty::App(id) => {
+                let Some((def, args)) = self.apps.get(id as usize).cloned() else { return ty };
+                if !args.iter().all(|arg| self.is_closed(*arg)) {
+                    return ty;
+                }
+                self.instantiate(store, def, &args).map(Ty::Adt).unwrap_or(ty)
+            }
+            // A tuple is substituted field by field, so an application the
+            // arguments made closed can sit inside one. A return type left as an
+            // `App` is a type with no layout, and a caller reads it as a tuple of
+            // that width: `quote_into_iter` returns `(slice::Iter<T>, _)`, whose
+            // `App` field made the instantiation's return eight bytes and the call
+            // pass no slot for the aggregate — the callee wrote it through the
+            // register the receiver arrived in.
+            Ty::Tuple(index) => {
+                let Some(elements) = store.tuple_of(index).map(<[Ty]>::to_vec) else { return ty };
+                let mut settled = Vec::with_capacity(elements.len());
+                let mut changed = false;
+                for element in elements {
+                    let new = self.settle_closed_app(store, element);
+                    changed |= new != element;
+                    settled.push(new);
+                }
+                match changed {
+                    true => Ty::Tuple(store.intern_tuple(&settled)),
+                    false => ty,
+                }
+            }
+            _ => ty,
         }
-        self.instantiate(store, def, &args).map(Ty::Adt).unwrap_or(ty)
     }
 
     /// Intern an applied type with open arguments: two `Pair<?0>` rows that name
