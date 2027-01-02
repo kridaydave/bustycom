@@ -631,7 +631,7 @@ fn floor_parts(wants: Floor) -> Vec<(&'static str, &'static str, bool)> {
         ("alloc_ffi", ALLOC_CRATE_FFI(), with_alloc && wants.alloc.ffi),
         ("alloc_members", ALLOC_CRATE_MEMBERS(), with_alloc),
         ("alloc_close", ALLOC_CRATE_CLOSE(), with_alloc),
-        ("proc_macro", crate::prelude::proc_macro_surface(wants.proc_macro_build), wants.proc_macro),
+        ("proc_macro", crate::prelude::proc_macro_surface(), wants.proc_macro),
     ]
 }
 
@@ -708,7 +708,7 @@ fn splice_floor(wants: Floor) -> String {
             + if wants.alloc_crate && wants.alloc.sync { stripped(ALLOC_CRATE_SYNC()) } else { 0 }
             + if wants.alloc_crate && wants.alloc.collections { stripped(ALLOC_CRATE_COLLECTIONS()) } else { 0 }
             + if wants.alloc_crate && wants.alloc.ffi { stripped(ALLOC_CRATE_FFI()) } else { 0 }
-            + if wants.proc_macro { stripped(crate::prelude::proc_macro_surface(wants.proc_macro_build)) } else { 0 },
+            + if wants.proc_macro { stripped(crate::prelude::proc_macro_surface()) } else { 0 },
     );
     crate::prelude::push_without_comment_lines(&mut text, CORE_PRELUDE());
     // `core::any`'s trait is inside the module `CORE_PRELUDE` opens, so the
@@ -853,7 +853,7 @@ fn splice_floor(wants: Floor) -> String {
     // After the tail, because the tail's last line closes `__busty_alloc_crate`:
     // this module is a root of the crate, not a member of the `alloc` surface.
     if wants.proc_macro {
-        crate::prelude::push_without_comment_lines(&mut text, crate::prelude::proc_macro_surface(wants.proc_macro_build));
+        crate::prelude::push_without_comment_lines(&mut text, crate::prelude::proc_macro_surface());
     }
     text
 }
@@ -8464,12 +8464,22 @@ fn proc_macro_expander_source(declared: &[ProcMacroDecl]) -> String {
              true\n\
          }}\n\
          \n\
+         unsafe extern \"C\" {{\n    \
+             fn busty_proc_macro_active_enter() -> i32;\n    \
+             fn busty_proc_macro_active_leave(was: i32);\n\
+         }}\n\
          /// Expand one derive of this crate (`crate::prelude::PROC_MACRO_EXPAND_SYMBOL`):\n\
          /// the request holds the name's `name_len` bytes first, then the item's\n\
          /// `input_len` bytes. The answer is the length of the output token text, or\n\
          /// one of the sentinels in `crate::prelude`. Every position is `usize`\n\
          /// because this build refuses `extern \"C\"` functions.\n\
          pub fn busty_proc_macro_expand_v1(name_len: usize, input_len: usize) -> usize {{\n    \
+             let was = unsafe {{ busty_proc_macro_active_enter() }};\n    \
+             let answer = busty_proc_macro_expand_inner(name_len, input_len);\n    \
+             unsafe {{ busty_proc_macro_active_leave(was) }};\n    \
+             answer\n\
+         }}\n\
+         fn busty_proc_macro_expand_inner(name_len: usize, input_len: usize) -> usize {{\n    \
              let bytes: &[u8] = unsafe {{ &BUSTY_PROC_MACRO_REQUEST[name_len..name_len + input_len] }};\n    \
              let text = match core::str::from_utf8(bytes) {{\n        \
                  Ok(text) => text,\n        \

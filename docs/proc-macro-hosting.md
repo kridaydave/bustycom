@@ -304,19 +304,26 @@ proc-macro crate hit first:
   (`RelocKind::GotPcRel`, `R_X86_64_REX_GOTPCRELX`) rather than PC-relatively.
   `NativeBackend::shared()` is the one switch, set from `Artifact::Shared`, so an
   executable's code is unchanged.
-- **The `proc_macro` surface is real inside a proc-macro build.** The splice is
-  flavour-dependent: outside one, every bridge member panics exactly as rustc's does
-  (that behaviour is pinned by the `conformance/corpus/proc_macro/` cases); inside
-  one, `TokenStream` is a `Vec` of `TokenTree` — `from_str` lexes Rust token text
-  (idents and raw idents, lifetimes as a joint quote plus an ident, every quoted
-  literal form keeping its exact spelling, numbers through radix/fraction/exponent/
-  suffix, punctuation with joint spacing, nested groups, both comment forms), the
-  walk hands the trees out in order, and `Display` renders text that lexes back to
-  the same trees. `Group`, `Ident`, `Literal`, `Punct`, `Span`, `Delimiter` and
-  `Spacing` are the rustc surface at their rustc signatures. The build surface
-  forces the floor parts it reaches (`alloc`, `rc`, `text`, `exact_size`,
-  `builders`, `scalar_rows`) for that one crate type, so no other crate pays for
-  them, and the surface is shared (`Rc`) because this build clones no `Vec<T>`.
+- **The `proc_macro` surface is real and one shape for every crate.** `TokenStream`
+  is a `Vec` of `TokenTree` — `from_str` lexes Rust token text (idents and raw
+  idents, lifetimes as a joint quote plus an ident, every quoted literal form
+  keeping its exact spelling, numbers through radix/fraction/exponent/suffix,
+  punctuation with joint spacing, nested groups, both comment forms), the walk
+  hands the trees out in order, and `Display` renders text that lexes back to the
+  same trees. `Group`, `Ident`, `Literal`, `Punct`, `Span`, `Delimiter` and
+  `Spacing` are the rustc surface at their rustc signatures. The splice is not
+  flavour-dependent: a proc-macro dylib holds the proc-macro crate and its
+  dependencies (`proc-macro2`), and the two exchange `proc_macro::TokenStream`
+  values across crate boundaries, so two representations would be two types with
+  one name. `is_available()` is a runtime question — the surface calls a flag in
+  the runtime every binary and shared object links (`std_runtime.c`), and the
+  generated expander sets it around an expansion — so `proc-macro2` takes its
+  wrapper path inside the dylib and its fallback outside one, and every bridge
+  member still panics outside an expansion as rustc's does (pinned by the
+  `conformance/corpus/proc_macro/` cases). The build surface forces the floor
+  parts it reaches (`alloc`, `rc`, `text`, `exact_size`, `builders`,
+  `scalar_rows`) for that one crate type, and the surface is shared (`Rc`) because
+  this build clones no `Vec<T>`.
 
 What a loader gets. The compiler embeds a declaration table in the artifact — a
 marker line, one line per macro (`name|kind|helper,helper`), an end line — generated
