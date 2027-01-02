@@ -4938,6 +4938,9 @@ impl Builder<'_> {
                 // dereference in, not at the pointer's own first word.
                 let address = matches!(value.ty, Ty::PrimRef { .. } | Ty::RawPtr { .. } | Ty::Ref { .. });
                 let local = self.materialise(lowered, value.ty);
+                if matches!(value.kind, TExprKind::Fmt { .. }) {
+                    self.defer_temp_drop(local);
+                }
                 let mut place = Place { local, projections: Vec::new() };
                 if address {
                     place.projections.push(Projection::Deref);
@@ -10887,6 +10890,12 @@ impl Builder<'_> {
                 let empty = self.temp(ty);
                 self.assign(empty, Rvalue::VecNew { elem: busty_store::ElemTy::Int(IntTy::U8) });
                 self.emit(Statement::Store { place: place.clone(), value: Operand::Copy(empty) });
+            }
+            // A boxed str moved out of an option, tuple or struct payload leaves
+            // the source's address word behind; zeroing it makes the source's drop
+            // a null-pointer release that frees nothing.
+            Ty::BoxStr => {
+                self.emit(Statement::Inert(place.clone()));
             }
             Ty::Tuple(index) => {
                 let Some(elements) = self.store.tuple_of(index).map(<[Ty]>::to_vec) else { return };

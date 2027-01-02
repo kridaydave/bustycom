@@ -1945,6 +1945,79 @@ impl IntMethod {
         )
     }
 
+    /// The name this method is written with, for a carried body to spell.
+    pub fn name(self) -> &'static str {
+        match self {
+            IntMethod::WrappingAdd => "wrapping_add",
+            IntMethod::WrappingSub => "wrapping_sub",
+            IntMethod::WrappingMul => "wrapping_mul",
+            IntMethod::WrappingShl => "wrapping_shl",
+            IntMethod::WrappingShr => "wrapping_shr",
+            IntMethod::WrappingNeg => "wrapping_neg",
+            IntMethod::CheckedAdd => "checked_add",
+            IntMethod::CheckedSub => "checked_sub",
+            IntMethod::CheckedMul => "checked_mul",
+            IntMethod::CheckedDiv => "checked_div",
+            IntMethod::CheckedShl => "checked_shl",
+            IntMethod::CheckedShr => "checked_shr",
+            IntMethod::SaturatingAdd => "saturating_add",
+            IntMethod::SaturatingSub => "saturating_sub",
+            IntMethod::SaturatingMul => "saturating_mul",
+            IntMethod::TrailingZeros => "trailing_zeros",
+            IntMethod::LeadingZeros => "leading_zeros",
+            IntMethod::CountOnes => "count_ones",
+            IntMethod::Ilog10 => "ilog10",
+            IntMethod::Abs => "abs",
+            IntMethod::UnsignedAbs => "unsigned_abs",
+            IntMethod::RotateLeft => "rotate_left",
+            IntMethod::RotateRight => "rotate_right",
+            IntMethod::Max => "max",
+            IntMethod::Min => "min",
+            IntMethod::Clamp => "clamp",
+            IntMethod::Pow => "pow",
+            IntMethod::DivEuclid => "div_euclid",
+            IntMethod::RemEuclid => "rem_euclid",
+            IntMethod::Midpoint => "midpoint",
+            IntMethod::Signum => "signum",
+            IntMethod::NextPowerOfTwo => "next_power_of_two",
+            IntMethod::CheckedNextPowerOfTwo => "checked_next_power_of_two",
+            IntMethod::SwapBytes => "swap_bytes",
+            IntMethod::ToLe => "to_le",
+            IntMethod::ToBe => "to_be",
+            IntMethod::FromLe => "from_le",
+            IntMethod::FromBe => "from_be",
+            IntMethod::ToLeBytes => "to_le_bytes",
+            IntMethod::ToBeBytes => "to_be_bytes",
+            IntMethod::FromLeBytes => "from_le_bytes",
+            IntMethod::FromBeBytes => "from_be_bytes",
+            IntMethod::WrappingDiv => "wrapping_div",
+            IntMethod::WrappingRem => "wrapping_rem",
+            IntMethod::WrappingDivEuclid => "wrapping_div_euclid",
+            IntMethod::WrappingRemEuclid => "wrapping_rem_euclid",
+            IntMethod::WrappingPow => "wrapping_pow",
+            IntMethod::WrappingAbs => "wrapping_abs",
+            IntMethod::CheckedNeg => "checked_neg",
+            IntMethod::CheckedRem => "checked_rem",
+            IntMethod::CheckedAbs => "checked_abs",
+            IntMethod::CheckedPow => "checked_pow",
+            IntMethod::CheckedDivEuclid => "checked_div_euclid",
+            IntMethod::CheckedRemEuclid => "checked_rem_euclid",
+            IntMethod::OverflowingAdd => "overflowing_add",
+            IntMethod::OverflowingSub => "overflowing_sub",
+            IntMethod::OverflowingMul => "overflowing_mul",
+            IntMethod::OverflowingShl => "overflowing_shl",
+            IntMethod::OverflowingShr => "overflowing_shr",
+            IntMethod::OverflowingDiv => "overflowing_div",
+            IntMethod::OverflowingRem => "overflowing_rem",
+            IntMethod::OverflowingPow => "overflowing_pow",
+            IntMethod::OverflowingNeg => "overflowing_neg",
+            IntMethod::OverflowingAbs => "overflowing_abs",
+            IntMethod::SaturatingDiv => "saturating_div",
+            IntMethod::SaturatingPow => "saturating_pow",
+            IntMethod::SaturatingAbs => "saturating_abs",
+        }
+    }
+
     /// The methods rustc has only on a signed receiver: on one of the unsigned
     /// widths the name is not a method at all, and `E0599` is what rustc says.
     pub fn signed_only(self) -> bool {
@@ -9565,6 +9638,7 @@ impl<'a> Checker<'a> {
                 | Ty::Ref { .. }
                 | Ty::RefTo { .. }
                 | Ty::AppRef { .. }
+                | Ty::ParamRef { .. }
                 | Ty::PrimRef { .. }
         )
     }
@@ -14428,6 +14502,44 @@ self.is_place(base)
     /// An equality/ordering whose left side is a concrete type named in a
     /// subject bound (`where Ident: PartialEq<I>`): lower it as a bound call the
     /// dependent resolves when the method body is instantiated.
+    /// A comparison between a foreign text-equality type and an open parameter
+    /// (`where Ident: PartialEq<I>`): the crate's promise is that `Ident` compares
+    /// with every `T: AsRef<str>`, so the pair is the value's Display text against
+    /// the parameter's `AsRef<str>`. The impl body itself cannot be carried — a
+    /// proc-macro2 blanket impl is withheld — so the comparison is lowered to the
+    /// bytes the promise describes.
+    fn text_eq_bound_comparison(
+        &mut self,
+        op: BinOp,
+        left: &TExpr,
+        right: &TExpr,
+        span: Span,
+    ) -> Result<Option<(Ty, TExprKind)>, ()> {
+        if !matches!(op, BinOp::Eq | BinOp::Ne) {
+            return Ok(None);
+        }
+        let right_is_open_reference = matches!(self.representative(right.ty), Ty::ParamRef { .. } | Ty::RefTo { .. });
+        if !self.is_text_eq_ty(left.ty) || !right_is_open_reference {
+            return Ok(None);
+        }
+        let Some(as_ref) = self.res.builtin_trait_def("AsRef") else { return Ok(None) };
+        if self.subject_bound_comparison_trait(left.ty, right.ty).is_none() {
+            return Ok(None);
+        }
+        let busty_resolve::NearestDeclared::One(_, slot, _) = self.res.nearest_declared_method(&[as_ref], "as_ref") else {
+            return Ok(None);
+        };
+        let string = self.display_key_string(left.clone(), span)?;
+        let Some(left_view) = self.text_view(span, string) else { return Ok(None) };
+        let sig = self.store.intern_fn_ptr(busty_store::FnSig { unsafety: false, params: Vec::new(), ret: Ty::Str });
+        let right_view = TExpr {
+            ty: Ty::Str,
+            span: right.span,
+            kind: TExprKind::BoundCall { receiver: Box::new(right.clone()), trait_def: as_ref, slot, sig, args: Vec::new() },
+        };
+        Ok(Some(self.text_comparison(op, left_view, right_view, span)))
+    }
+
     fn subject_bound_comparison_call(
         &mut self,
         op: BinOp,
@@ -18058,6 +18170,9 @@ self.is_place(base)
         }
         let right_ty = self.representative(right.ty);
         if op.is_comparison() {
+            if let Some(made) = self.text_eq_bound_comparison(op, &left, &right, span)? {
+                return Ok(made);
+            }
             if let Some(call) = self.subject_bound_comparison_call(op, &left, &right, span)? {
                 return Ok((call.ty, call.kind));
             }
@@ -18069,8 +18184,16 @@ self.is_place(base)
         // is an `i32`. One impl is not this question — its own parameter settles the
         // literal (`Add<u8>` alone makes `2` a `u8`, which rustc accepts) — so the
         // fallback is asked only where the operand decides.
+        let literal_operand = matches!(right_ty, Ty::IntVar(_)) && by_operand;
         let operand_ty = match right_ty {
             Ty::IntVar(_) if by_operand => Ty::Int(IntTy::I32),
+            other if op.is_comparison() && by_operand => {
+                let mut ty = other;
+                while let Some(inner) = self.referent_of(ty, false) {
+                    ty = inner;
+                }
+                ty
+            }
             other => other,
         };
         // The operand is known now, so the impl is: `m + 2i64` on a type with an
@@ -18081,7 +18204,7 @@ self.is_place(base)
                 Some(found) => Some(found),
                 // The fallback named a right-hand type the crate does not implement:
                 // rustc's `E0277` on a program it refuses, never a picked impl.
-                None if operand_ty != right_ty => {
+                None if literal_operand && operand_ty != right_ty => {
                     let (trait_name, _) = Self::operator_trait_of(op).unwrap_or(("", ""));
                     self.diags.error(
                         Code::BAD_OPERATOR_OPERAND,
@@ -21774,7 +21897,7 @@ self.is_place(base)
                 kind: TExprKind::Borrow { place: place.clone(), mutable },
             };
             let wanted = self.settled(want);
-            if self.settled(reference.ty) == wanted {
+            if self.settled(reference.ty) == wanted || self.unify(reference.ty, want).is_some() {
                 return Some(reference);
             }
             match self.representative(want) {
@@ -37407,35 +37530,6 @@ self.is_place(base)
                 }
             }
             other => {
-                // `syn`'s `Punctuated` indexes the vector it stores: its own
-                // `Index` impl forwards `self.inner[index]`, so the place is that
-                // field read through the same index lowering.
-                if let Ty::Adt(_) = other
-                    && let Some((template, args)) = self.res.decompose(other)
-                    && self.res.adt_name(template) == Some("Punctuated")
-                    && let Some(fields) = self.res.adt(template).and_then(|adt| adt.variants.first()).map(|variant| variant.fields.clone())
-                    && let Some(at) = fields.iter().position(|field| field.name.as_deref() == Some("inner"))
-                {
-                    let field_ty = self.res.subst_shape(&mut *self.store, fields[at].ty, &args);
-                    if let Ty::Vec { elem } = self.representative(field_ty) {
-                        place.projections.push(TProjection::Field(at as u32));
-                        let tuple_ty = elem.ty(self.store);
-                        match elem {
-                            ElemTy::Tuple(tuple) => {
-                                let Some(member) = self.store.tuple_of(tuple).and_then(|members| members.first().copied()) else {
-                                    refusal(self.diags, span, "a `Punctuated` inner tuple without an element");
-                                    return Err(());
-                                };
-                                let Some(elem) = ElemTy::of(self.store, member) else {
-                                    refusal(self.diags, span, "a `Punctuated` element this build cannot index");
-                                    return Err(());
-                                };
-                                return Ok((place, elem, member, Some((0, tuple_ty))));
-                            }
-                            other => return Ok((place, other, other.ty(self.store), None)),
-                        }
-                    }
-                }
                 // A smart pointer's word holds its value, so indexing one reads
                 // its pointee's index: `arc[1]` is `(*arc)[1]`, the same two
                 // projections the written form builds.
@@ -59811,8 +59905,14 @@ self.function_item_of(segments)
                 // read below either reads where it lies (a borrow context) or
                 // refuses the move with `E0507`, which is rustc's answer to a field
                 // read that is not one.
-                if (self.owns_a_read_value(elem.ty(self.store)) || open_element)
-                    && (self.place_base > 0 || std::mem::take(&mut self.borrow_element))
+                let element_ty = elem.ty(self.store);
+                let element_is_a_reference = matches!(
+                    self.representative(element_ty),
+                    Ty::Ref { .. } | Ty::AppRef { .. } | Ty::PrimRef { .. } | Ty::RefTo { .. } | Ty::ParamRef { .. }
+                );
+                if (self.place_base > 0 && !element_is_a_reference)
+                    || ((self.owns_a_read_value(element_ty) || open_element)
+                        && std::mem::take(&mut self.borrow_element))
                 {
                     let index = self.check_expr(index, Some(Ty::Int(IntTy::Usize)))?;
                     // A borrow of an element whose type is the body's own parameter
