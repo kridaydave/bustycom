@@ -30280,20 +30280,27 @@ self.is_place(base)
         if let ("take", 0) = (name, args.len()) {
             if let Ty::OptRef { elem, mutable, raw } = base_ty {
                 let opt_ty = Ty::OptRef { elem, mutable, raw };
-                let reference = match option_ref_place(&receiver_expr) {
-                    Some(place) => {
-                        self.check_place_can_write(&place, span, false)?;
-                        TExpr {
+                let reference = if matches!(
+                    self.representative(receiver_expr.ty),
+                    Ty::RefTo { pointee, .. } if self.store.pointee_of(pointee) == Some(opt_ty)
+                ) {
+                    receiver_expr.clone()
+                } else {
+                    match option_ref_place(&receiver_expr) {
+                        Some(place) => {
+                            self.check_place_can_write(&place, span, false)?;
+                            TExpr {
+                                ty: self.reference_of(opt_ty, true),
+                                span: receiver_expr.span,
+                                kind: TExprKind::Borrow { place, mutable: true },
+                            }
+                        }
+                        None => TExpr {
                             ty: self.reference_of(opt_ty, true),
                             span: receiver_expr.span,
-                            kind: TExprKind::Borrow { place, mutable: true },
-                        }
+                            kind: TExprKind::TempRef { value: Box::new(receiver_expr), mutable: true },
+                        },
                     }
-                    None => TExpr {
-                        ty: self.reference_of(opt_ty, true),
-                        span: receiver_expr.span,
-                        kind: TExprKind::TempRef { value: Box::new(receiver_expr), mutable: true },
-                    },
                 };
                 let path = ["core".to_owned(), "mem".to_owned(), "replace".to_owned()];
                 let Ok(callee) = self.res.item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, Namespace::Value, span) else {
@@ -33608,21 +33615,33 @@ self.is_place(base)
                     // `Some(String::from("x")).take()` — through the slot the
                     // statement gives it, which is the borrow rustc's own temporary
                     // being `&mut`-borrowed is, and it is released where the
-                    // statement ends exactly as rustc's is.
-                    let reference = match option_ref_place(&receiver_expr) {
-                        Some(place) => {
-                            self.check_place_can_write(&place, span, false)?;
-                            TExpr {
+                    // statement ends exactly as rustc's is. An expression that is
+                    // already `&mut Option<..>` (a call returning one, or the
+                    // `DerefMut` a `RefMut` goes through) is the borrow itself:
+                    // wrapping it in a slot would borrow the reference and hand
+                    // `replace` its pointer word as an `Option`. That is the bug
+                    // `c.borrow_mut().take()` hit as a segfault from `len()`.
+                    let reference = if matches!(
+                        self.representative(receiver_expr.ty),
+                        Ty::RefTo { pointee, .. } if self.store.pointee_of(pointee) == Some(opt_ty)
+                    ) {
+                        receiver_expr.clone()
+                    } else {
+                        match option_ref_place(&receiver_expr) {
+                            Some(place) => {
+                                self.check_place_can_write(&place, span, false)?;
+                                TExpr {
+                                    ty: self.reference_of(opt_ty, true),
+                                    span: receiver_expr.span,
+                                    kind: TExprKind::Borrow { place, mutable: true },
+                                }
+                            }
+                            None => TExpr {
                                 ty: self.reference_of(opt_ty, true),
                                 span: receiver_expr.span,
-                                kind: TExprKind::Borrow { place, mutable: true },
-                            }
+                                kind: TExprKind::TempRef { value: Box::new(receiver_expr), mutable: true },
+                            },
                         }
-                        None => TExpr {
-                            ty: self.reference_of(opt_ty, true),
-                            span: receiver_expr.span,
-                            kind: TExprKind::TempRef { value: Box::new(receiver_expr), mutable: true },
-                        },
                     };
                     let path = ["core".to_owned(), "mem".to_owned(), "replace".to_owned()];
                     let Ok(callee) = self.res.item_path(self.store, busty_resolve::CRATE_ROOT, &path, false, Namespace::Value, span) else {

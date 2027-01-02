@@ -17,9 +17,21 @@
 // `Formatter::write_str` refuses `&String` (render to a `String`, hand it to `write!`).
 pub mod __busty_proc_macro_crate {
 use core::fmt;
-/// `proc_macro::is_available`: inside a procedural-macro build the API is usable.
-pub fn is_available() -> bool { true }
+unsafe extern "C" {
+    fn busty_proc_macro_active_get() -> i32;
+}
+/// `proc_macro::is_available`: whether an expansion is running in this process.
+/// rustc answers this from the bridge's runtime flag, and so does this surface:
+/// the flag is read from the runtime every crate in the dylib shares, so a
+/// dependency (proc-macro2) and the proc-macro crate itself see one answer.
+pub fn is_available() -> bool {
+    unsafe { busty_proc_macro_active_get() != 0 }
+}
 fn outside_a_procedural_macro<T>() -> T { panic!("procedural macro API is used outside of a procedural macro") }
+/// Every bridge member aborts outside an expansion, as rustc's does.
+fn require_available() {
+    if !is_available() { let _: u8 = outside_a_procedural_macro(); }
+}
 const CALL_SITE_ID: u32 = 0;
 const MIXED_SITE_ID: u32 = 1;
 /// `proc_macro::Delimiter`.
@@ -49,21 +61,24 @@ pub struct Span {
 id: u32,
 }
 impl Span {
-pub fn call_site() -> Span { Span { id: CALL_SITE_ID } }
-pub fn mixed_site() -> Span { Span { id: MIXED_SITE_ID } }
+pub fn call_site() -> Span { require_available(); Span { id: CALL_SITE_ID } }
+pub fn mixed_site() -> Span { require_available(); Span { id: MIXED_SITE_ID } }
 pub fn resolved_at(&self, other: Span) -> Span {
+require_available();
 let _ = other;
 Span { id: self.id }
 }
 pub fn located_at(&self, other: Span) -> Span {
+require_available();
 let _ = other;
 Span { id: self.id }
 }
 pub fn join(&self, other: Span) -> Option<Span> {
+require_available();
 let _ = other;
 Some(Span { id: self.id })
 }
-pub fn source_text(&self) -> Option<String> { None }
+pub fn source_text(&self) -> Option<String> { require_available(); None }
 }
 impl fmt::Debug for Span {
 fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("bytes(0..0)") }
@@ -87,6 +102,7 @@ TokenTree::Literal(l) => TokenTree::Literal(l.clone()),
 }
 impl TokenTree {
 pub fn span(&self) -> Span {
+require_available();
 match self {
 TokenTree::Group(g) => g.span(),
 TokenTree::Ident(i) => i.span(),
@@ -116,6 +132,7 @@ span_close: self.span_close,
 }
 impl Group {
 pub fn new(delimiter: Delimiter, stream: TokenStream) -> Group {
+require_available();
 let span = Span::call_site();
 Group {
 delimiter: delimiter,
@@ -125,12 +142,12 @@ span_open: span,
 span_close: span,
 }
 }
-pub fn delimiter(&self) -> Delimiter { self.delimiter }
-pub fn stream(&self) -> TokenStream { self.stream.clone() }
-pub fn span(&self) -> Span { self.span }
-pub fn span_open(&self) -> Span { self.span_open }
-pub fn span_close(&self) -> Span { self.span_close }
-pub fn set_span(&mut self, span: Span) { self.span = span; }
+pub fn delimiter(&self) -> Delimiter { require_available(); self.delimiter }
+pub fn stream(&self) -> TokenStream { require_available(); self.stream.clone() }
+pub fn span(&self) -> Span { require_available(); self.span }
+pub fn span_open(&self) -> Span { require_available(); self.span_open }
+pub fn span_close(&self) -> Span { require_available(); self.span_close }
+pub fn set_span(&mut self, span: Span) { require_available(); self.span = span; }
 }
 /// `proc_macro::Ident`, holding the text as written: a raw identifier keeps its
 /// `r#` in the text, which is what it prints.
@@ -141,15 +158,15 @@ span: Span,
 }
 impl Ident {
 pub fn new(string: &str, span: Span) -> Ident {
-if !is_available() { let _: Ident = outside_a_procedural_macro(); }
+require_available();
 Ident { text: String::from(string), span: span }
 }
 pub fn new_raw(string: &str, span: Span) -> Ident {
-if !is_available() { let _: Ident = outside_a_procedural_macro(); }
+require_available();
 Ident { text: String::from(string), span: span }
 }
-pub fn span(&self) -> Span { self.span }
-pub fn set_span(&mut self, span: Span) { self.span = span; }
+pub fn span(&self) -> Span { require_available(); self.span }
+pub fn set_span(&mut self, span: Span) { require_available(); self.span = span; }
 }
 /// `proc_macro::Punct`: one punctuation character and its spacing.
 #[derive(Clone, Copy)]
@@ -159,11 +176,11 @@ spacing: Spacing,
 span: Span,
 }
 impl Punct {
-pub fn new(ch: char, spacing: Spacing) -> Punct { Punct { ch: ch, spacing: spacing, span: Span::call_site() } }
-pub fn as_char(&self) -> char { self.ch }
-pub fn spacing(&self) -> Spacing { self.spacing }
-pub fn span(&self) -> Span { self.span }
-pub fn set_span(&mut self, span: Span) { self.span = span; }
+pub fn new(ch: char, spacing: Spacing) -> Punct { require_available(); Punct { ch: ch, spacing: spacing, span: Span::call_site() } }
+pub fn as_char(&self) -> char { require_available(); self.ch }
+pub fn spacing(&self) -> Spacing { require_available(); self.spacing }
+pub fn span(&self) -> Span { require_available(); self.span }
+pub fn set_span(&mut self, span: Span) { require_available(); self.span = span; }
 }
 /// `proc_macro::Literal`, holding a literal's exact source spelling.
 #[derive(Clone)]
@@ -174,32 +191,37 @@ span: Span,
 impl Literal {
 fn spelled(text: String) -> Literal { Literal { text: text, span: Span::call_site() } }
 pub fn from_str_checked(repr: &str) -> core::result::Result<Literal, LexError> {
+require_available();
 match literal_text_is_valid(repr) {
 true => Ok(Literal::spelled(String::from(repr))),
 false => Err(bad_token()),
 }
 }
-pub unsafe fn from_str_unchecked(repr: &str) -> Literal { Literal::spelled(String::from(repr)) }
+pub unsafe fn from_str_unchecked(repr: &str) -> Literal { require_available(); Literal::spelled(String::from(repr)) }
 pub fn string(string: &str) -> Literal {
+require_available();
 let mut out = String::from("\"");
 push_escaped(&mut out, string, Quote::Str);
 out.push('"');
                 Literal::spelled(out)
             }
             pub fn character(ch: char) -> Literal {
+                require_available();
                 let mut out = String::from("'");
                 push_char_escaped(&mut out, ch, Quote::Char);
                 out.push('\'');
                 Literal::spelled(out)
             }
             pub fn byte_character(byte: u8) -> Literal {
+                require_available();
                 let mut out = String::from("b'");
                 push_byte(&mut out, byte, Quote::Char);
                 out.push('\'');
                 Literal::spelled(out)
             }
-            pub fn c_string(string: &core::ffi::CStr) -> Literal { let _ = string; Literal::spelled(String::from("c\"\"")) }
+            pub fn c_string(string: &core::ffi::CStr) -> Literal { require_available(); let _ = string; Literal::spelled(String::from("c\"\"")) }
             pub fn byte_string(buf: &[u8]) -> Literal {
+                require_available();
                 let mut out = String::from("b\"");
 for b in buf {
 push_byte(&mut out, *b, Quote::Str);
@@ -207,36 +229,36 @@ push_byte(&mut out, *b, Quote::Str);
 out.push('"');
                 Literal::spelled(out)
             }
-            pub fn u8_suffixed(n: u8) -> Literal { Literal::spelled(format!("{}u8", n)) }
-            pub fn u16_suffixed(n: u16) -> Literal { Literal::spelled(format!("{}u16", n)) }
-            pub fn u32_suffixed(n: u32) -> Literal { Literal::spelled(format!("{}u32", n)) }
-            pub fn u64_suffixed(n: u64) -> Literal { Literal::spelled(format!("{}u64", n)) }
-            pub fn u128_suffixed(n: u128) -> Literal { Literal::spelled(format!("{}u128", n)) }
-            pub fn usize_suffixed(n: usize) -> Literal { Literal::spelled(format!("{}usize", n)) }
-            pub fn i8_suffixed(n: i8) -> Literal { Literal::spelled(format!("{}i8", n)) }
-            pub fn i16_suffixed(n: i16) -> Literal { Literal::spelled(format!("{}i16", n)) }
-            pub fn i32_suffixed(n: i32) -> Literal { Literal::spelled(format!("{}i32", n)) }
-            pub fn i64_suffixed(n: i64) -> Literal { Literal::spelled(format!("{}i64", n)) }
-            pub fn i128_suffixed(n: i128) -> Literal { Literal::spelled(format!("{}i128", n)) }
-            pub fn isize_suffixed(n: isize) -> Literal { Literal::spelled(format!("{}isize", n)) }
-            pub fn u8_unsuffixed(n: u8) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn u16_unsuffixed(n: u16) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn u32_unsuffixed(n: u32) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn u64_unsuffixed(n: u64) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn u128_unsuffixed(n: u128) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn usize_unsuffixed(n: usize) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn i8_unsuffixed(n: i8) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn i16_unsuffixed(n: i16) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn i32_unsuffixed(n: i32) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn i64_unsuffixed(n: i64) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn i128_unsuffixed(n: i128) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn isize_unsuffixed(n: isize) -> Literal { Literal::spelled(format!("{}", n)) }
-            pub fn f32_suffixed(f: f32) -> Literal { Literal::spelled(format!("{}f32", float_text32(f))) }
-            pub fn f64_suffixed(f: f64) -> Literal { Literal::spelled(format!("{}f64", float_text64(f))) }
-            pub fn f32_unsuffixed(f: f32) -> Literal { Literal::spelled(float_text32(f)) }
-            pub fn f64_unsuffixed(f: f64) -> Literal { Literal::spelled(float_text64(f)) }
-            pub fn span(&self) -> Span { self.span }
-            pub fn set_span(&mut self, span: Span) { self.span = span; }
+            pub fn u8_suffixed(n: u8) -> Literal { require_available(); Literal::spelled(format!("{}u8", n)) }
+            pub fn u16_suffixed(n: u16) -> Literal { require_available(); Literal::spelled(format!("{}u16", n)) }
+            pub fn u32_suffixed(n: u32) -> Literal { require_available(); Literal::spelled(format!("{}u32", n)) }
+            pub fn u64_suffixed(n: u64) -> Literal { require_available(); Literal::spelled(format!("{}u64", n)) }
+            pub fn u128_suffixed(n: u128) -> Literal { require_available(); Literal::spelled(format!("{}u128", n)) }
+            pub fn usize_suffixed(n: usize) -> Literal { require_available(); Literal::spelled(format!("{}usize", n)) }
+            pub fn i8_suffixed(n: i8) -> Literal { require_available(); Literal::spelled(format!("{}i8", n)) }
+            pub fn i16_suffixed(n: i16) -> Literal { require_available(); Literal::spelled(format!("{}i16", n)) }
+            pub fn i32_suffixed(n: i32) -> Literal { require_available(); Literal::spelled(format!("{}i32", n)) }
+            pub fn i64_suffixed(n: i64) -> Literal { require_available(); Literal::spelled(format!("{}i64", n)) }
+            pub fn i128_suffixed(n: i128) -> Literal { require_available(); Literal::spelled(format!("{}i128", n)) }
+            pub fn isize_suffixed(n: isize) -> Literal { require_available(); Literal::spelled(format!("{}isize", n)) }
+            pub fn u8_unsuffixed(n: u8) -> Literal { require_available(); Literal::spelled(format!("{}", n)) }
+            pub fn u16_unsuffixed(n: u16) -> Literal { require_available(); Literal::spelled(format!("{}", n)) }
+            pub fn u32_unsuffixed(n: u32) -> Literal { require_available(); Literal::spelled(format!("{}", n)) }
+            pub fn u64_unsuffixed(n: u64) -> Literal { require_available(); Literal::spelled(format!("{}", n)) }
+            pub fn u128_unsuffixed(n: u128) -> Literal { require_available(); Literal::spelled(format!("{}", n)) }
+            pub fn usize_unsuffixed(n: usize) -> Literal { require_available(); Literal::spelled(format!("{}", n)) }
+            pub fn i8_unsuffixed(n: i8) -> Literal { require_available(); Literal::spelled(format!("{}", n)) }
+            pub fn i16_unsuffixed(n: i16) -> Literal { require_available(); Literal::spelled(format!("{}", n)) }
+            pub fn i32_unsuffixed(n: i32) -> Literal { require_available(); Literal::spelled(format!("{}", n)) }
+            pub fn i64_unsuffixed(n: i64) -> Literal { require_available(); Literal::spelled(format!("{}", n)) }
+            pub fn i128_unsuffixed(n: i128) -> Literal { require_available(); Literal::spelled(format!("{}", n)) }
+            pub fn isize_unsuffixed(n: isize) -> Literal { require_available(); Literal::spelled(format!("{}", n)) }
+            pub fn f32_suffixed(f: f32) -> Literal { require_available(); Literal::spelled(format!("{}f32", float_text32(f))) }
+            pub fn f64_suffixed(f: f64) -> Literal { require_available(); Literal::spelled(format!("{}f64", float_text64(f))) }
+            pub fn f32_unsuffixed(f: f32) -> Literal { require_available(); Literal::spelled(float_text32(f)) }
+            pub fn f64_unsuffixed(f: f64) -> Literal { require_available(); Literal::spelled(float_text64(f)) }
+            pub fn span(&self) -> Span { require_available(); self.span }
+            pub fn set_span(&mut self, span: Span) { require_available(); self.span = span; }
         }
 
         /// `proc_macro::LexError`: the text is not a token sequence (or a literal).
@@ -274,6 +296,7 @@ out.push('"');
                 Ok(TokenStream { trees: trees })
             }
             pub fn from_str_unchecked(src: &str) -> TokenStream {
+                require_available();
                 let buf = src.as_bytes();
                 let mut pos: usize = 0;
                 match lex_until(src, buf, &mut pos, false, 0) {
@@ -289,6 +312,7 @@ out.push('"');
         /// leans on.
         impl core::iter::Extend<TokenTree> for TokenStream {
             fn extend<I: IntoIterator<Item = TokenTree>>(&mut self, trees: I) {
+                require_available();
                 let mut walk = trees.into_iter();
                 loop {
                     match walk.next() {
@@ -301,6 +325,7 @@ out.push('"');
 
         impl core::iter::Extend<TokenStream> for TokenStream {
             fn extend<I: IntoIterator<Item = TokenStream>>(&mut self, streams: I) {
+                require_available();
                 let mut walk = streams.into_iter();
                 loop {
                     match walk.next() {
@@ -328,6 +353,7 @@ out.push('"');
         /// it yet, so no impl is declared.
         impl From<TokenTree> for TokenStream {
             fn from(tree: TokenTree) -> TokenStream {
+                require_available();
                 let mut trees: Vec<TokenTree> = Vec::new();
                 trees.push(tree);
                 TokenStream { trees: trees }
@@ -338,6 +364,7 @@ out.push('"');
         /// `proc-macro2`'s wrapper reaches.
         impl core::iter::FromIterator<TokenTree> for TokenStream {
             fn from_iter<I: IntoIterator<Item = TokenTree>>(trees: I) -> TokenStream {
+                require_available();
                 let mut out: Vec<TokenTree> = Vec::new();
                 let mut walk = trees.into_iter();
                 loop {
@@ -352,6 +379,7 @@ out.push('"');
 
         impl core::iter::FromIterator<TokenStream> for TokenStream {
             fn from_iter<I: IntoIterator<Item = TokenStream>>(streams: I) -> TokenStream {
+                require_available();
                 let mut trees: Vec<TokenTree> = Vec::new();
                 let mut walk = streams.into_iter();
                 loop {

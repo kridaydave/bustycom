@@ -35,6 +35,27 @@
 #include <string.h>
 #include <unistd.h>
 
+/* Whether a procedural-macro expansion is running in this process. The
+ * `proc_macro` surface's `is_available()` reads this, so a dependency crate
+ * linked into a proc-macro dylib (proc-macro2) sees the same answer as the
+ * dylib's own crate: rustc's runtime flag, not a compile-time constant. The
+ * generated `busty_proc_macro_expand_v1` sets it around the expansion. */
+static int busty_proc_macro_active = 0;
+
+int busty_proc_macro_active_get(void) {
+    return busty_proc_macro_active;
+}
+
+int busty_proc_macro_active_enter(void) {
+    int was = busty_proc_macro_active;
+    busty_proc_macro_active = 1;
+    return was;
+}
+
+void busty_proc_macro_active_leave(int was) {
+    busty_proc_macro_active = was;
+}
+
 static void busty_std_oom(void) {
     static const char message[] = "memory allocation failed\n";
     if (write(2, message, sizeof message - 1) < 0) {

@@ -1709,25 +1709,16 @@ pub const PROC_MACRO_ANSWER_CAPACITY: usize = 65535;
 
 /// The `proc_macro` surface a crate is spliced with.
 ///
-/// A proc-macro build **is** the macro: its functions run inside an expansion, so
-/// the surface has to hold and walk real token trees. Every other crate reaches
-/// the same names and nothing else — rustc answers them with a panic outside a
-/// procedural macro, and so does this build — which is what keeps the API a
-/// program sees identical to the one rustc gives it.
-pub fn proc_macro_surface(build: bool) -> &'static str {
-    if build {
-        return PROC_MACRO_CRATE_BUILD();
-    }
-    static NON_BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    NON_BUILD.get_or_init(|| {
-        let mut text = PROC_MACRO_CRATE_BUILD().to_owned();
-        text = text.replace("pub fn is_available() -> bool { true }", "pub fn is_available() -> bool { false }");
-        text = text.replace(
-            "            impl core::iter::ExactSizeIterator for IntoIter { fn len(&self) -> usize { self.items.len() - self.pos } }\n",
-            "",
-        );
-        text
-    })
+/// One surface for every crate. A proc-macro dylib carries the proc-macro crate
+/// and its dependencies (`proc-macro2`) in one process, and both sides exchange
+/// `proc_macro::TokenStream` values across crate boundaries: two flavours with
+/// different representations are two types with one name, and the conversion
+/// between them reads a token stream as a value of the wrong layout. `is_available`
+/// is therefore a runtime question — the process reads whether an expansion is
+/// running — exactly as it is under rustc, and every bridge member still aborts
+/// outside one.
+pub fn proc_macro_surface() -> &'static str {
+    PROC_MACRO_CRATE_BUILD()
 }
 
 /// The `proc_macro` crate's surface inside a `--crate-type proc-macro` build.

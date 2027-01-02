@@ -144,8 +144,11 @@ impl Fragment {
         match self {
             // One token tree. A lifetime is lexed as `'` and its name, two tokens,
             // but rustc matches it as a single `:tt` — `impl_copy_clone!($ty:ident
-            // $(<$lifetime:tt>)*)` takes `<'de>` this way.
-            Fragment::Tt => tokens.len() == 1 || is_one_lifetime(tokens),
+            // $(<$lifetime:tt>)*)` takes `<'de>` this way. A glued punctuation
+            // token such as `::` or `+=` is one token too: `quote_token!` receives
+            // its `$curr:tt` as the whole run, and a matcher that split it into two
+            // `:` tokens took the single-colon arm and built `: :` instead.
+            Fragment::Tt => tokens.len() == 1 || is_one_lifetime(tokens) || is_one_punctuation(tokens),
             Fragment::Ident => matches!(tokens, [TokenTree::Ident(_)]),
             Fragment::Literal => match tokens {
                 [TokenTree::Literal(_)] => true,
@@ -186,6 +189,49 @@ impl Fragment {
 /// matches as a single token tree even though the lexer writes two.
 fn is_one_lifetime(tokens: &[TokenTree]) -> bool {
     matches!(tokens, [TokenTree::Punct(tick), TokenTree::Ident(_)] if tick.as_char() == '\'')
+}
+
+/// The end of the one `tt` token at `pos`. A lifetime is two tokens (`'` and
+/// its name); a multi-character Rust punctuation token (`::`, `=>`, `+=`, `..=`,
+/// `<<`) is one; and any other token is one. Adjacent characters that do not
+/// spell a Rust punctuation token are separate, as rustc lexes them: `,*` is two
+/// `tt`s even with no space between them.
+fn tt_end(tokens: &[TokenTree], pos: usize) -> usize {
+    if is_one_lifetime(&tokens[pos..(pos + 2).min(tokens.len())]) {
+        return (pos + 2).min(tokens.len());
+    }
+    for width in [3usize, 2] {
+        if pos + width <= tokens.len() && is_one_punctuation(&tokens[pos..pos + width]) {
+            return pos + width;
+        }
+    }
+    pos + 1
+}
+
+/// Whether these tokens are one multi-character Rust punctuation token, the
+/// spelling the lexer joins into one `tt`: `::`, `=>`, `+=`, `..=`, `<<` and the
+/// rest of the language's joined punctuation.
+fn is_one_punctuation(tokens: &[TokenTree]) -> bool {
+    if tokens.len() < 2 || tokens.len() > 3 {
+        return false;
+    }
+    let mut text = String::new();
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            TokenTree::Punct(p) => {
+                if i + 1 < tokens.len() && p.spacing() != Spacing::Joint {
+                    return false;
+                }
+                text.push(p.as_char());
+            }
+            _ => return false,
+        }
+    }
+    matches!(
+        text.as_str(),
+        "::" | "->" | "=>" | ".." | "<<" | ">>" | "&&" | "||" | "==" | "!=" | "<=" | ">="
+            | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "&=" | "|=" | "..=" | "..." | "<<=" | ">>="
+    )
 }
 
 /// Whether these tokens are a visibility qualifier, **including the empty one**:
@@ -823,7 +869,8 @@ fn match_from(
                 // A `tt` is one token tree, and a lifetime `'a` is one even though it
                 // is written two, so both lengths are tried when one starts here.
                 Fragment::Tt if is_one_lifetime(&tokens[pos..(pos + 2).min(tokens.len())]) => vec![pos + 2, pos + 1],
-                Fragment::Tt | Fragment::Ident => vec![pos + 1],
+                Fragment::Tt => vec![tt_end(tokens, pos)],
+                Fragment::Ident => vec![pos + 1],
                 Fragment::Lifetime => vec![pos + 2],
                 Fragment::Literal => vec![pos + 2, pos + 1],
                 // One brace group, and only one: a `{}` group is where a `block`

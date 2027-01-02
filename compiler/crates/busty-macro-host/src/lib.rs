@@ -743,20 +743,62 @@ fn terminated_string(tail: &[u8], prefix_len: usize) -> Option<String> {
 /// reports the file as not a proc-macro crate rather than listing half of it.
 pub fn bustc_declarations(path: &Path) -> std::io::Result<Option<Vec<MacroInfo>>> {
     let mut file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    // The table is a few hundred bytes at most, and it sits in `.rodata` of an
-    // artifact this host is about to map anyway: reading the file once here costs
-    // no more than the symbol scan the rustc path already does.
-    std::io::Read::read_to_end(&mut file, &mut bytes)?;
-    let Some(marker) = find_bytes(&bytes, BUSTC_DECLS_MARKER.as_bytes()) else {
-        return Ok(None);
-    };
-    let table = &bytes[marker + BUSTC_DECLS_MARKER.len()..];
-    let end = match find_bytes(table, BUSTC_DECLS_END.as_bytes()) {
-        Some(end) => end,
-        None => return Ok(None),
-    };
-    let text = String::from_utf8_lossy(&table[..end]);
+    let marker = BUSTC_DECLS_MARKER.as_bytes();
+    let end_marker = BUSTC_DECLS_END.as_bytes();
+    // The table is a few hundred bytes in an artifact this host is about to map,
+    // so the artifact is scanned through a fixed window rather than read whole: a
+    // proc-macro dylib built by this compiler can be over a gigabyte, and holding
+    // it resident just to find the table charges the load stage for the artifact
+    // the loader has not asked for yet.
+    const WINDOW_BYTES: usize = 64 * 1024;
+    // A table that has not ended after this many bytes is not a table this host
+    // can trust, and reading on would be an unbounded allocation again.
+    const MAX_TABLE_BYTES: usize = 1024 * 1024;
+    let overlap = marker.len().saturating_sub(1);
+    let mut window = vec![0u8; WINDOW_BYTES + overlap];
+    let mut kept = 0usize;
+    let mut table = Vec::new();
+    let mut in_table = false;
+    let mut taken = 0usize;
+    loop {
+        let read = read_into(&mut file, &mut window[kept..])?;
+        let filled = kept + read;
+        let mut at = 0usize;
+        while at < filled {
+            if !in_table {
+                let Some(found) = find_bytes(&window[at..filled], marker) else { break };
+                at += found + marker.len();
+                in_table = true;
+            } else {
+                let Some(found) = find_bytes(&window[at..filled], end_marker) else {
+                    at = filled;
+                    break;
+                };
+                table.extend_from_slice(&window[at..at + found]);
+                let text = String::from_utf8_lossy(&table);
+                return Ok(parse_table(&text));
+            }
+        }
+        if in_table {
+            table.extend_from_slice(&window[at..filled]);
+            taken += filled - at;
+            if taken > MAX_TABLE_BYTES {
+                return Ok(None);
+            }
+        }
+        // A short read is the end of the file: nothing more can start after it.
+        if read < window.len() - kept {
+            return Ok(None);
+        }
+        let carry = overlap.min(filled);
+        kept = carry;
+        window.copy_within(filled - carry..filled, 0);
+    }
+}
+
+/// The macros one declaration table's body names, in order; `None` when the
+/// body names none (a table with no macro is not a table this host lists).
+fn parse_table(text: &str) -> Option<Vec<MacroInfo>> {
     let mut macros: Vec<MacroInfo> = Vec::new();
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         let mut fields = line.split('|');
@@ -772,10 +814,10 @@ pub fn bustc_declarations(path: &Path) -> std::io::Result<Option<Vec<MacroInfo>>
             .collect();
         macros.push(MacroInfo { name: name.to_owned(), kind, helper_attributes });
     }
-    Ok(match macros.is_empty() {
+    match macros.is_empty() {
         true => None,
         false => Some(macros),
-    })
+    }
 }
 
 /// The first offset of `needle` in `haystack`.
