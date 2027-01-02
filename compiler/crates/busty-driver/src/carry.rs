@@ -96,6 +96,27 @@ fn spell_reference(ty: Ty, store: &Store, res: &busty_resolve::Resolution) -> Op
     })
 }
 
+/// The trait arguments of the impl block a method row belongs to, as the image
+/// spells types. A type can implement one trait twice with different arguments
+/// (`Extend<TokenTree>` and `Extend<TokenStream>` for `TokenStream`), and the
+/// carried call has to name which one the declaring crate's checker chose.
+fn trait_args_of<N: Fn(DefId) -> Option<String>>(
+    encoding: &Encoding<'_, N>,
+    row: &busty_resolve::Method,
+) -> Result<Vec<busty_meta::MetaTy>, String> {
+    let Some(header) = encoding.res.impls.iter().find(|header| header.def == row.impl_def) else {
+        return Ok(Vec::new());
+    };
+    let mut spelled = Vec::new();
+    for ty in header.trait_args() {
+        let Some(arg) = encoding.spell(*ty) else {
+            return Err(format!("a trait's type argument `{}` that the image cannot spell", ty.name()));
+        };
+        spelled.push(arg);
+    }
+    Ok(spelled)
+}
+
 /// The context one body's statements are encoded against: the locals it keeps, the
 /// borrow temporaries it folds into a bound call, and the two lookups its names need.
 struct Encoding<'a, N: Fn(DefId) -> Option<String>> {
@@ -767,6 +788,7 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                         return Err("a bound call through a trait this image has no path for".to_owned());
                     };
                     let (to, self_local) = (ctx.at(to.0)?, ctx.at(self_local)?);
+                    let trait_args = trait_args_of(ctx, row)?;
                     // `bound`'s argument slot is a list of **locals** and `boundtys`'s
                     // is a list of **operands**: a bound call with type arguments is
                     // also the shape that carries a constant argument —
@@ -788,6 +810,7 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                                 self_ty,
                                 autoref,
                                 args: carried,
+                                trait_args: trait_args.clone(),
                             }
                         }
                         false => {
@@ -804,6 +827,7 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                                 type_args,
                                 autoref,
                                 args: carried,
+                                trait_args,
                             }
                         }
                     }));
@@ -1102,6 +1126,7 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 self_ty: spelled,
                 autoref,
                 args: carried,
+                trait_args: Vec::new(),
             }))
         }
         // A call through a closure value the body holds in a local: the callee is
@@ -2352,7 +2377,7 @@ fn instantiate_body(
             // A method a declared bound promised: the instantiation is where the
             // type to dispatch at is known, so the callee is the impl's own function
             // — the declaring crate emitted it, and its symbol crosses in the image.
-            busty_resolve::ImportedOp::BoundCall { to, self_local, trait_def, method, self_ty, type_args, autoref, args: written } => {
+            busty_resolve::ImportedOp::BoundCall { to, self_local, trait_def, method, self_ty, type_args, trait_args, autoref, args: written } => {
                 let mut self_local = *self_local;
                 let Some(self_ty) = subst_with_closures(res, store, *self_ty, args_types, closure_map) else {
                     return Err(format!("a call's dispatch type `{}` does not settle at this instantiation", self_ty.name()));
@@ -2487,6 +2512,20 @@ fn instantiate_body(
                         continue;
                     }
                 }
+                // The impl block the declaring crate chose, named by the trait's
+                // own type arguments: `TokenStream` implements both
+                // `Extend<TokenTree>` and `Extend<TokenStream>`, and the method's
+                // name selects the first unless the arguments say which.
+                let mut wanted: Vec<Ty> = Vec::with_capacity(trait_args.len());
+                for ty in trait_args {
+                    let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                        return Err(format!(
+                            "a trait type argument `{}` does not settle at this instantiation",
+                            ty.name()
+                        ));
+                    };
+                    wanted.push(ty);
+                }
                 // An operator comparison is `PartialEq<Rhs>::eq` / `PartialOrd<Rhs>`:
                 // the impl is chosen by the operand's own type, not by the receiver
                 // alone. `Ident` has both `PartialEq` and the blanket
@@ -2519,11 +2558,18 @@ fn instantiate_body(
                     }
                     Some(ty)
                 });
-                let comparison_found = comparison_arg
-                    .and_then(|arg| res.impl_method_in_at(store, self_ty, *trait_def, Some(&[arg]), method));
-                let (callee, inst) = match comparison_found
-                    .or_else(|| res.impl_method_in_exact(store, self_ty, *trait_def, method))
-                {
+                if wanted.is_empty() {
+                    if let Some(arg) = comparison_arg {
+                        wanted.push(arg);
+                    }
+                }
+                let chosen = match wanted.is_empty() {
+                    true => res.impl_method_in_exact(store, self_ty, *trait_def, method),
+                    false => res
+                        .impl_method_in_at(store, self_ty, *trait_def, Some(&wanted), method)
+                        .or_else(|| res.impl_method_in_exact(store, self_ty, *trait_def, method)),
+                };
+                let (callee, inst) = match chosen {
                     Some(found) => found,
                     None => {
                         // `U: Into<T>` is rustc's blanket over `From`: the impl to

@@ -3042,6 +3042,12 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// reader that read a type where a local goes would place the call silently wrong.
 /// A `7` file has no such record and reads unchanged.
 ///
+/// `BUSTYBODY39` adds the trait's own type arguments to `bound` and `boundtys`, as
+/// a trailing field. A type can implement one trait twice with different arguments
+/// (`Extend<TokenTree>` beside `Extend<TokenStream>` for `TokenStream`), and the
+/// method name alone selected the first. A file from before the field reads it as
+/// empty, which is the old selection.
+///
 /// A `5` file still reads, and for the same reason `4` does: `6` **adds** records
 /// and spells no existing one differently. A body written before `6` has no
 /// `release` row and no drop statement, which is exactly a body that releases
@@ -3117,6 +3123,8 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// `BUSTYBODY28` adds `constlit`: a constant value carried with its type and data.
 /// `BUSTYBODY29` adds `arraylit`: a fixed array literal carried with its operands.
 /// `BUSTYBODY30` adds `makeslice`: a slice view over a carried array place.
+/// `BUSTYBODY39` adds the trait's own type arguments to the `bound` and
+/// `boundtys` records, so a call through `Extend` reaches the impl the arg matches.
 /// `BUSTYBODY38` adds `btreewalknew`: a BTreeMap or BTreeSet walk value built
 /// from the table's block and length, so a generic impl's `iter()` method can
 /// cross a crate boundary.
@@ -3134,7 +3142,7 @@ fn read_variant(text: &str) -> Option<MetaVariant> {
 /// spelling.
 /// `BUSTYBODY32` adds `heap` and `optionasref`, and carries a trait object's
 /// arguments and ownership flags on the `dyn:` token.
-pub const BODY_MAGIC: &str = "BUSTYBODY38";
+pub const BODY_MAGIC: &str = "BUSTYBODY39";
 
 /// What this reader does with one version of the side body file.
 #[derive(Clone, Copy)]
@@ -3162,8 +3170,9 @@ enum BodyVersion {
 /// ("the bytes are not this format"), which names neither version and tells a
 /// dependent's user nothing. `BUSTYBODY4` had no row until this table existed, so a
 /// file from the immediately previous compiler was called corrupt.
-const BODY_VERSIONS: [(&str, BodyVersion); 30] = [
+const BODY_VERSIONS: [(&str, BodyVersion); 31] = [
     (BODY_MAGIC, BodyVersion::Current),
+    ("BUSTYBODY38", BodyVersion::Reads),
     ("BUSTYBODY36", BodyVersion::Reads),
     ("BUSTYBODY35", BodyVersion::Reads),
     ("BUSTYBODY29", BodyVersion::Reads),
@@ -3432,7 +3441,16 @@ pub enum BodyOp {
     /// for `&self` and `Some(true)` for `&mut self` — the value itself is
     /// `self_local`, so the reader forms the borrow at the instantiated type rather
     /// than carrying a reference local this format has no spelling for.
-    BoundCall { to: u32, self_local: u32, trait_path: String, method: String, self_ty: MetaTy, autoref: Option<bool>, args: Vec<u32> },
+    BoundCall {
+        to: u32,
+        self_local: u32,
+        trait_path: String,
+        method: String,
+        self_ty: MetaTy,
+        autoref: Option<bool>,
+        args: Vec<u32>,
+        trait_args: Vec<MetaTy>,
+    },
     /// The same call, at a method that **declares type parameters of its own**:
     /// `self.inner.extend(iter)` where `extend<I: IntoIterator>` is `Extend`'s, and
     /// `I` is filled by the body's own parameter.
@@ -3451,6 +3469,7 @@ pub enum BodyOp {
         type_args: Vec<MetaTy>,
         autoref: Option<bool>,
         args: Vec<MetaOperand>,
+        trait_args: Vec<MetaTy>,
     },
     /// `to = <path>(<args…>)`: a call to an ordinary function the declaring crate
     /// publishes. The callee is named by the path its image publishes — the same
@@ -3869,7 +3888,7 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push_str(&option_local(*cursor));
                     out.push('\n');
                 }
-                BodyOp::BoundCall { to, self_local, trait_path, method, self_ty, autoref, args } => {
+                BodyOp::BoundCall { to, self_local, trait_path, method, self_ty, autoref, args, trait_args } => {
                     out.push_str("bound\t");
                     out.push_str(&to.to_string());
                     out.push('\t');
@@ -3889,9 +3908,14 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push('\t');
                     let listed: Vec<String> = args.iter().map(u32::to_string).collect();
                     out.push_str(&listed.join(","));
+                    let spelled: Vec<String> = trait_args.iter().map(MetaTy::encode).collect();
+                    if !spelled.is_empty() {
+                        out.push('\t');
+                        out.push_str(&spelled.join(","));
+                    }
                     out.push('\n');
                 }
-                BodyOp::BoundCallTys { to, self_local, trait_path, method, self_ty, type_args, autoref, args } => {
+                BodyOp::BoundCallTys { to, self_local, trait_path, method, self_ty, type_args, autoref, args, trait_args } => {
                     out.push_str("boundtys\t");
                     out.push_str(&to.to_string());
                     out.push('\t');
@@ -3914,6 +3938,11 @@ fn write_ops(out: &mut String, ops: &[BodyOp]) {
                     out.push('\t');
                     let listed: Vec<String> = args.iter().map(MetaOperand::encode).collect();
                     out.push_str(&listed.join(","));
+                    let spelled: Vec<String> = trait_args.iter().map(MetaTy::encode).collect();
+                    if !spelled.is_empty() {
+                        out.push('\t');
+                        out.push_str(&spelled.join(","));
+                    }
                     out.push('\n');
                 }
                 BodyOp::Call { to, path, type_args, args } => {
@@ -4935,8 +4964,12 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     }
                     args.push(text.parse::<u32>().map_err(|_| MetaError::Record(format!("line {line_no}: {line}")))?);
                 }
+                let trait_args = match parts.next().unwrap_or("-") {
+                    "-" => Vec::new(),
+                    field => decode_ty_list(field).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?,
+                };
                 let (ops, _) = current(&mut open, one_block, line)?;
-                ops.push(BodyOp::BoundCall { to, self_local, trait_path, method, self_ty, autoref, args });
+                ops.push(BodyOp::BoundCall { to, self_local, trait_path, method, self_ty, autoref, args, trait_args });
             }
             Some("boundtys") => {
                 let field = |parts: &mut std::str::Split<'_, char>| parts.next().map(str::to_owned);
@@ -4965,8 +4998,12 @@ pub fn read_bodies(bytes: &[u8]) -> Result<BodyFile, MetaError> {
                     }
                     args.push(MetaOperand::decode(text).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?);
                 }
+                let trait_args = match parts.next().unwrap_or("-") {
+                    "-" => Vec::new(),
+                    field => decode_ty_list(field).ok_or_else(|| MetaError::Record(format!("line {line_no}: {line}")))?,
+                };
                 let (ops, _) = current(&mut open, one_block, line)?;
-                ops.push(BodyOp::BoundCallTys { to, self_local, trait_path, method, self_ty, type_args, autoref, args });
+                ops.push(BodyOp::BoundCallTys { to, self_local, trait_path, method, self_ty, type_args, autoref, args, trait_args });
             }
             Some("closure") => {
                 // A closure's own body, as a hex-encoded body file of its own: the
@@ -5780,6 +5817,7 @@ mod tests {
                     self_ty: MetaTy::Param(0),
                     autoref: Some(false),
                     args: vec![0],
+                    trait_args: Vec::new(),
                 }],
                 term: BodyTerm::Return(Some(BodyOp::Copy { to: 0, from: 1 })),
             }],
@@ -5801,7 +5839,7 @@ mod tests {
     #[test]
     fn the_previous_body_format_is_refused_by_its_magic() {
         let bytes = write_bodies(&BodyFile::default());
-        assert!(bytes.starts_with(b"BUSTYBODY38\n"));
+        assert!(bytes.starts_with(b"BUSTYBODY39\n"));
         let mut old = b"BUSTYBODY1\n".to_vec();
         old.extend_from_slice(&bytes[12..]);
         assert!(read_bodies(&old).is_err());
@@ -5829,6 +5867,7 @@ mod tests {
                         self_ty: MetaTy::Param(1),
                         autoref: None,
                         args: Vec::new(),
+                        trait_args: Vec::new(),
                     }],
                     term: BodyTerm::Switch { cond: 2, then_bb: 1, else_bb: 2 },
                 },

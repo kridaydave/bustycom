@@ -213,7 +213,7 @@ fn a_seven_file_is_not_the_format_this_build_writes() {
     let dir = scratch("seven");
     let out = dependency(&dir, None);
     let side = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
-    assert!(side.starts_with("BUSTYBODY38\n"), "this build writes the version that spells `boundtys`: {side}");
+    assert!(side.starts_with("BUSTYBODY39\n"), "this build writes the version that spells `boundtys`: {side}");
 }
 
 /// A generic method of a foreign trait whose body builds a shipped generic
@@ -272,4 +272,64 @@ fn a_foreign_generic_trait_method_instantiates_through_a_shipped_generic() {
     let (code, stdout, stderr) = program_on(&dir, &out, GENERIC_TRAIT_APP, None);
     assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
     assert_eq!(stdout, rustc_program(&dir, GENERIC_TRAIT_APP), "and prints what rustc prints for it");
+}
+
+/// A type that implements one trait twice with different arguments: the carried
+/// call names the trait and the method, and the declaring crate's choice between
+/// the two impls rides the same record as the trait's type arguments. Picking the
+/// first impl by method name would run the other one — `Extend<TokenTree>` called
+/// with a `TokenStream` was the SIGILL in `proc_macro2::TokenStream::extend`.
+const DEP_TWO_IMPLS: &str = "\
+pub struct A(pub u64);
+pub struct B(pub u64);
+
+pub trait Put<E> {
+    fn put<I: IntoIterator<Item = E>>(&mut self, items: I);
+}
+
+pub struct Sink { first: u64, second: u64 }
+
+impl Put<A> for Sink {
+    fn put<I: IntoIterator<Item = A>>(&mut self, items: I) {
+        for item in items {
+            self.first = self.first + item.0;
+        }
+    }
+}
+
+impl Put<B> for Sink {
+    fn put<I: IntoIterator<Item = B>>(&mut self, items: I) {
+        for item in items {
+            self.second = self.second + item.0;
+        }
+    }
+}
+
+impl Sink {
+    pub fn new() -> Sink { Sink { first: 0, second: 0 } }
+    pub fn feed<I: IntoIterator<Item = B>>(&mut self, items: I) {
+        self.put(items);
+    }
+    pub fn total(&self) -> u64 { self.first * 1000 + self.second }
+}
+";
+
+const APP_TWO_IMPLS: &str = "\
+fn main() {
+    let mut sink = dep::Sink::new();
+    sink.feed(vec![dep::B(5), dep::B(7)]);
+    println!(\"{}\", sink.total());
+}
+";
+
+#[test]
+fn a_call_names_the_impl_by_the_traits_type_arguments() {
+    let dir = scratch("two-impls");
+    let out = dependency_from(&dir, DEP_TWO_IMPLS, None);
+    let side = std::fs::read_to_string(out.join("libdep.bmeta")).expect("the side file");
+    assert!(side.contains("\nboundtys\t"), "the call is the record that carries the trait's arguments: {side}");
+    let (code, stdout, stderr) = program_on(&dir, &out, APP_TWO_IMPLS, None);
+    assert_eq!(code, Some(0), "the program builds and runs:\n{stderr}");
+    assert_eq!(stdout.trim(), "12", "the `Put<B>` impl ran, not the first impl of `Put`: {stdout}");
+    assert_eq!(stdout, rustc_program(&dir, APP_TWO_IMPLS), "and prints what rustc prints for it");
 }

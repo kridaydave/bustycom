@@ -709,6 +709,12 @@ Before this version a body holding a `String` was withheld with "a body with a d
 flag or a release cursor": the format could say a local was a parameter's and
 nothing about a local the frame ends owning.
 
+`BUSTYBODY39` adds the trait's own type arguments to the `bound` and `boundtys`
+records as a trailing field (empty in older files). One type can implement a trait
+twice with different arguments — `Extend<TokenTree>` and `Extend<TokenStream>` for
+`TokenStream` — and the method name alone passed over the choice the declaring
+crate made, calling the other impl's body.
+
 `BUSTYBODY5` adds the two records a body that hands a **field** to a call is made
 of. A whole-local borrow
 that only serves a call is already folded into that call — the record names the
