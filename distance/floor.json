@@ -1,6 +1,6 @@
 {
   "why": "How many crates in `fixtures/distance-tree` compile under bustc, and which. A minimum that only rises, written by `scripts/crate_census.py --write --as-writer` from a census of its own, and verified by the `census` lane on every master push. `compiled` is the number of `crates`; a crate leaving that list fails the lane by name; `crates_total` is the whole field it was counted over, because a break in the middle of the graph takes its dependents out of the census and shrinks the denominator under a count that looks like it went up. The `consumable` count the same artifact publishes is not here on purpose: it is the smaller number of crates a compiled dependent read the metadata of, it moves when a dependent refuses for its own reason, and it is published beside this floor rather than floored with it.",
-  "compiled": 20,
+  "compiled": 21,
   "crates": [
     "anstyle 1.0.15",
     "anyhow 1.0.105",
@@ -16,6 +16,7 @@
     "proc-macro2 1.0.107",
     "quote 1.0.47",
     "ryu 1.0.23",
+    "serde 1.0.230",
     "serde_core 1.0.230",
     "serde_derive 1.0.230",
     "serde_json 1.0.157",
@@ -29,9 +30,9 @@
   "lockfile_sha256": "a1d14de3e5573ba2164aaab3766c3c6829212b18b28d0eeb80a57530781a58f9",
   "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
   "measured": {
-    "sha": "3773521b5d47686e915684a909d6e35d934e7a1d",
-    "bustc_md5": "0579aa58d22a1c6cdfeac9fec3d918dd",
-    "at": "2027-01-01T20:14:37Z",
+    "sha": "0c849cd3653b5f14291d46059cf8dcdd1952b336",
+    "bustc_md5": "57abdd706e4e983b73e1785b64435c76",
+    "at": "2027-01-01T21:57:15Z",
     "reps": 2
   }
 }
