@@ -1280,6 +1280,22 @@ fn encode_statement<N: Fn(DefId) -> Option<String>>(
                 right: carried_operand(right, ctx)?,
             }))
         }
+        Rvalue::IntMethod { op, value, arg, arg2 } => {
+            let spelling = match op {
+                busty_typeck::IntMethod::CheckedAdd => "checked_add",
+                other => return Err(format!("an integer method `{other:?}` across a crate boundary")),
+            };
+            let value = carried_operand(value, ctx)?;
+            let mut option = |item: &Option<Operand>| -> Result<Option<busty_meta::MetaOperand>, String> {
+                match item {
+                    Some(operand) => carried_operand(operand, ctx).map(Some),
+                    None => Ok(None),
+                }
+            };
+            let arg = option(arg)?;
+            let arg2 = option(arg2)?;
+            Ok(Some(busty_meta::BodyOp::IntMethod { to: ctx.at(to.0)?, op: spelling.to_owned(), value, arg, arg2 }))
+        }
         // `panic!(<message>)`: the message is the body's own literal and the place
         // is what the declaring crate's driver resolved for this statement. A
         // dependent cannot invent either, so both cross.
@@ -3245,6 +3261,35 @@ fn instantiate_body(
             busty_resolve::ImportedOp::Inert { from, deref, field } => {
                 block.statements.push(Statement::Inert(carried_place(*from, *deref, *field)));
             }
+            busty_resolve::ImportedOp::IntMethod { to, op, value, arg, arg2 } => {
+                let op = match op.as_str() {
+                    "checked_add" => busty_mir::IntMethod::CheckedAdd,
+                    other => return Err(format!("an integer method this build does not spell (`{other}`)")),
+                };
+                let mut operand = |operand: &busty_resolve::ImportedOperand| -> Result<Operand, String> {
+                    match operand {
+                        busty_resolve::ImportedOperand::Local(at) => Ok(Operand::Copy(Local(*at))),
+                        busty_resolve::ImportedOperand::Int { value, ty } => {
+                            let Some(ty) = subst_with_closures(res, store, *ty, args_types, closure_map) else {
+                                return Err(format!("an operand's type `{}` does not settle at this instantiation", ty.name()));
+                            };
+                            Ok(Operand::Int(*value, ty))
+                        }
+                        busty_resolve::ImportedOperand::FnAddr(def) => Ok(Operand::FnAddr(*def)),
+                        busty_resolve::ImportedOperand::Unit => Ok(Operand::Unit),
+                    }
+                };
+                let value = operand(value)?;
+                let arg = match arg {
+                    Some(item) => Some(operand(item)?),
+                    None => None,
+                };
+                let arg2 = match arg2 {
+                    Some(item) => Some(operand(item)?),
+                    None => None,
+                };
+                block.statements.push(Statement::Assign(Local(*to), Rvalue::IntMethod { op, value, arg, arg2 }));
+            }
             busty_resolve::ImportedOp::PanicFrame { to } => {
                 block.statements.push(Statement::Assign(Local(*to), Rvalue::Call { callee: Callee::PanicFrame, args: Vec::new() }));
             }
@@ -3607,6 +3652,7 @@ fn held_after(imported: &ImportedBody, store: &Store, res: &busty_resolve::Resol
             | busty_resolve::ImportedOp::StringView { to, .. }
             | busty_resolve::ImportedOp::Unit { to }
             | busty_resolve::ImportedOp::Binary { to, .. }
+            | busty_resolve::ImportedOp::IntMethod { to, .. }
             | busty_resolve::ImportedOp::Closure { to, .. }
             | busty_resolve::ImportedOp::OptionNone { to, .. }
             | busty_resolve::ImportedOp::OptionTag { to, .. }
